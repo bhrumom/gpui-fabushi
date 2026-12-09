@@ -1009,6 +1009,73 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::MomentProfileBio => {
                         self.save_moment_profile_bio(cx);
                     }
+                    ActiveCommunityInput::MomentMusicTitle => {
+                        self.state.focus_input(ActiveCommunityInput::MomentMusicArtist);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentMusicArtist => {
+                        self.state.focus_input(ActiveCommunityInput::MomentMusicAlbum);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentMusicAlbum => {
+                        self.state.focus_input(ActiveCommunityInput::MomentMusicGenre);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentMusicGenre => {
+                        self.state.focus_input(ActiveCommunityInput::MomentMusicLyrics);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentMusicLyrics => {
+                        self.submit_moments_music_publish(cx);
+                    }
+                    ActiveCommunityInput::MomentBookTitle => {
+                        self.state.focus_input(ActiveCommunityInput::MomentBookAuthor);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentBookAuthor => {
+                        self.state.focus_input(ActiveCommunityInput::MomentBookSummary);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentBookSummary => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentBookChapterTitle);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentBookChapterTitle => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentBookChapterContent);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentBookChapterContent => {
+                        self.submit_moments_book_publish(cx);
+                    }
+                    ActiveCommunityInput::MomentShopTitle => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentShopPriceYuan);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentShopPriceYuan => {
+                        self.state.focus_input(ActiveCommunityInput::MomentShopStock);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentShopStock => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentShopCategory);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentShopCategory => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentShopCoverUrl);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentShopCoverUrl => {
+                        self.state
+                            .focus_input(ActiveCommunityInput::MomentShopDescription);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::MomentShopDescription => {
+                        self.submit_moments_shop_editor(cx);
+                    }
                     ActiveCommunityInput::None => return false,
                 }
                 true
@@ -1123,6 +1190,54 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::MomentComposerTags => {
                         ActiveCommunityInput::MomentComposerBody
                     }
+                    ActiveCommunityInput::MomentMusicTitle => {
+                        ActiveCommunityInput::MomentMusicArtist
+                    }
+                    ActiveCommunityInput::MomentMusicArtist => {
+                        ActiveCommunityInput::MomentMusicAlbum
+                    }
+                    ActiveCommunityInput::MomentMusicAlbum => {
+                        ActiveCommunityInput::MomentMusicGenre
+                    }
+                    ActiveCommunityInput::MomentMusicGenre => {
+                        ActiveCommunityInput::MomentMusicLyrics
+                    }
+                    ActiveCommunityInput::MomentMusicLyrics => {
+                        ActiveCommunityInput::MomentMusicTitle
+                    }
+                    ActiveCommunityInput::MomentBookTitle => {
+                        ActiveCommunityInput::MomentBookAuthor
+                    }
+                    ActiveCommunityInput::MomentBookAuthor => {
+                        ActiveCommunityInput::MomentBookSummary
+                    }
+                    ActiveCommunityInput::MomentBookSummary => {
+                        ActiveCommunityInput::MomentBookChapterTitle
+                    }
+                    ActiveCommunityInput::MomentBookChapterTitle => {
+                        ActiveCommunityInput::MomentBookChapterContent
+                    }
+                    ActiveCommunityInput::MomentBookChapterContent => {
+                        ActiveCommunityInput::MomentBookTitle
+                    }
+                    ActiveCommunityInput::MomentShopTitle => {
+                        ActiveCommunityInput::MomentShopPriceYuan
+                    }
+                    ActiveCommunityInput::MomentShopPriceYuan => {
+                        ActiveCommunityInput::MomentShopStock
+                    }
+                    ActiveCommunityInput::MomentShopStock => {
+                        ActiveCommunityInput::MomentShopCategory
+                    }
+                    ActiveCommunityInput::MomentShopCategory => {
+                        ActiveCommunityInput::MomentShopCoverUrl
+                    }
+                    ActiveCommunityInput::MomentShopCoverUrl => {
+                        ActiveCommunityInput::MomentShopDescription
+                    }
+                    ActiveCommunityInput::MomentShopDescription => {
+                        ActiveCommunityInput::MomentShopTitle
+                    }
                     other => other,
                 };
                 self.state.focus_input(next);
@@ -1191,6 +1306,18 @@ impl CommunityWorkspace {
         }
         if self.state.moments.composer_open {
             self.close_moment_composer(cx);
+            return true;
+        }
+        if self.state.moments.music_publish_open {
+            self.close_moments_music_publish_form(cx);
+            return true;
+        }
+        if self.state.moments.book_publish_open {
+            self.close_moments_book_publish_form(cx);
+            return true;
+        }
+        if self.state.moments.shop_editor.open {
+            self.close_moments_shop_editor(cx);
             return true;
         }
         if self.state.editorial.manual_composer_open {

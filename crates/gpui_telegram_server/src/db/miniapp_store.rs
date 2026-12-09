@@ -8,6 +8,9 @@ use gpui_telegram_proto::miniapp_contracts::{
     default_fabushi_avatar_shape, derive_safe_agent_id, normalize_fabushi_avatar_color,
     normalize_fabushi_avatar_shape, validate_bot_username, validate_miniapp_short_name,
 };
+use gpui_telegram_proto::miniapp_package_contracts::{
+    miniapp_category_matches_filter, normalize_miniapp_category,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +19,7 @@ use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 
 pub const BOTFATHER_USER_ID: u64 = 777_001;
+const ADHOC_WEBAPP_CATEGORY: &str = "__bot_inline_webapp__";
 
 pub const USER_BOT_ID_START: i64 = 600_001;
 pub const USER_BOT_ID_MAX: i64 = 699_999;
@@ -2099,10 +2103,10 @@ impl ServerDatabase {
         } else {
             icon_emoji.trim()
         };
-        let cat = if category.trim().is_empty() {
-            "productivity"
+        let cat = if category.trim() == ADHOC_WEBAPP_CATEGORY {
+            ADHOC_WEBAPP_CATEGORY.to_string()
         } else {
-            category.trim()
+            normalize_miniapp_category(category)
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -2327,26 +2331,36 @@ impl ServerDatabase {
         query: &str,
         category: Option<&str>,
     ) -> Result<Vec<MiniAppRecord>> {
-        let q = query.trim().to_ascii_lowercase();
-        let cat = category
-            .map(str::trim)
-            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("all"));
+        let q = query.trim().to_lowercase();
+        let cat = category.map(str::trim).filter(|c| !c.is_empty());
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn
+                .prepare(&format!(
                     "SELECT {MINIAPP_COLS} FROM mini_apps WHERE is_published = 1 ORDER BY install_count DESC, created_at DESC"
-                )).map_db()?;
-            let all = stmt.query_map([], row_to_mini_app).map_db()?.collect::<std::result::Result<Vec<_>, _>>()
+                ))
                 .map_db()?;
-            let filtered = all.into_iter().filter(|app| {
-                    let cat_ok = match cat { Some(c) => app.category.eq_ignore_ascii_case(c), None => true, };
+            let all = stmt
+                .query_map([], row_to_mini_app)
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            let filtered = all
+                .into_iter()
+                .filter(|app| {
+                    let cat_ok = match cat {
+                        Some(c) => miniapp_category_matches_filter(&app.category, c),
+                        None => true,
+                    };
                     let q_ok = q.is_empty()
-                        || app.title.to_ascii_lowercase().contains(&q)
-                        || app.description.to_ascii_lowercase().contains(&q)
-                        || app.bot_username.to_ascii_lowercase().contains(&q)
-                        || app.short_name.to_ascii_lowercase().contains(&q)
-                        || app.category.to_ascii_lowercase().contains(&q);
+                        || app.title.to_lowercase().contains(&q)
+                        || app.description.to_lowercase().contains(&q)
+                        || app.bot_username.to_lowercase().contains(&q)
+                        || app.short_name.to_lowercase().contains(&q)
+                        || app.category.to_lowercase().contains(&q)
+                        || normalize_miniapp_category(&app.category).contains(&q);
                     cat_ok && q_ok
-                }).collect();
+                })
+                .collect();
             Ok(filtered)
         })
     }
@@ -3656,5 +3670,112 @@ impl ServerDatabase {
             }
             Ok(filtered)
         })
+    }
+}
+
+#[cfg(test)]
+mod category_filter_tests {
+    use super::*;
+
+    #[test]
+    fn miniapp_category_normalizes_games_preserves_adhoc_and_matches_legacy_aliases() {
+        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
+        let bot = db
+            .create_registered_bot_with_options(
+                9001,
+                "arcade_test_bot",
+                "Arcade Test Bot",
+                "Game bot",
+                "About",
+                "",
+                "default",
+                "",
+                "",
+                "[]",
+                false,
+                false,
+                false,
+            )
+            .expect("create bot");
+
+        // Upsert with Chinese game alias normalizes to canonical `"game"`.
+        let game_app = db
+            .create_or_upsert_mini_app(
+                bot.bot_user_id,
+                &bot.username,
+                "snake",
+                "Neon Snake",
+                "Classic arcade snake",
+                "小游戏",
+                "🎮",
+                None,
+                "{}",
+                true,
+                false,
+                false,
+            )
+            .expect("upsert game app");
+        assert_eq!(game_app.category, "game");
+
+        // Upsert with internal ADHOC_WEBAPP_CATEGORY sentinel preserves it untouched.
+        let adhoc_app = db
+            .create_or_upsert_mini_app(
+                bot.bot_user_id,
+                &bot.username,
+                "inline_wv",
+                "Inline WebView",
+                "Adhoc inline view",
+                ADHOC_WEBAPP_CATEGORY,
+                "🌐",
+                None,
+                "{}",
+                false,
+                false,
+                false,
+            )
+            .expect("upsert adhoc app");
+        assert_eq!(adhoc_app.category, ADHOC_WEBAPP_CATEGORY);
+
+        // Simulate a legacy pre-normalization row with raw `"Games"` / `"gaming"` in SQLite.
+        let legacy_app = db
+            .create_or_upsert_mini_app(
+                bot.bot_user_id,
+                &bot.username,
+                "tetris",
+                "Block Drop",
+                "Puzzle blocks",
+                "productivity",
+                "🧱",
+                None,
+                "{}",
+                true,
+                false,
+                false,
+            )
+            .expect("upsert legacy app");
+        db.pool
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mini_apps SET category = 'Games' WHERE app_id = ?1",
+                    params![legacy_app.app_id],
+                )
+                .map_db()?;
+                Ok(())
+            })
+            .expect("inject legacy raw Games category");
+
+        // Filtering by `"game"` or `"游戏"` matches BOTH normalized and legacy raw rows!
+        let by_en = db
+            .search_published_mini_apps("", Some("game"))
+            .expect("search game");
+        assert_eq!(by_en.len(), 2);
+        let by_zh = db
+            .search_published_mini_apps("", Some("游戏"))
+            .expect("search 游戏");
+        assert_eq!(by_zh.len(), 2);
+        let by_all = db
+            .search_published_mini_apps("", Some("全部"))
+            .expect("search 全部");
+        assert_eq!(by_all.len(), 2);
     }
 }

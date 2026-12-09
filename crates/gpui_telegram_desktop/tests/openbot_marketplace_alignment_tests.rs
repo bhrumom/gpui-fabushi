@@ -1,6 +1,6 @@
 //! End-to-end verification tests for unified Fabushi Marketplace alignment (`openbot_marketplace_alignment_tests`):
-//! 1. Removal of `McpTools` and `Schedule` entry points from the left rail, More menu, and persisted pins.
-//! 2. Relocation of `Books`, `Games`, and `MiniApps` into Marketplace strictly below `Skills`.
+//! 1. Removal of `McpTools`, `Schedule`, and standalone `Music`/`Books`/`Games` entries from the left rail, More menu, and persisted pins.
+//! 2. Consolidation of Marketplace below `Skills` to `MiniApps` (`小程序应用`, with Games integrated as a first-class MiniApp category).
 //! 3. Full 266-app / 29-agent / 40-skill catalog parity backed directly by `fabushi_harness::marketplace`
 //!    (zero `openbot_runtime` or `openbot_storage` dependencies).
 
@@ -15,6 +15,12 @@ use gpui_telegram_desktop::views::apple_sidebar::{
     AppleAppSidebar, AppleSidebarSection, DEFAULT_PINNED_SECTIONS, PINNABLE_SECTIONS,
     load_page_rail_pins, sanitize_pinned_sections,
 };
+use gpui_telegram_desktop::views::content_hub::app_store_view::{
+    MINIAPP_QUICK_CATEGORY_FILTERS, localized_miniapp_category_label,
+};
+use gpui_telegram_desktop::views::content_hub::miniapp_publish_modal::{
+    MINIAPP_PUBLISH_CATEGORY_CHIPS, MiniAppPublishModalState,
+};
 use gpui_telegram_desktop::views::content_hub::{
     ContentHubSection, ContentHubWorkspace, CustomServerFormDraft, MarketplaceHubState,
     MarketplaceNavTab, MarketplaceRoute,
@@ -25,17 +31,19 @@ use parking_lot::RwLock;
 fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_marketplace() {
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!AppleSidebarSection::McpTools.is_pinnable());
     assert!(!AppleSidebarSection::Schedule.is_pinnable());
+    assert!(!AppleSidebarSection::Music.is_pinnable());
 
     assert_eq!(
         DEFAULT_PINNED_SECTIONS,
         [
             AppleSidebarSection::Workflows,
             AppleSidebarSection::Community,
-            AppleSidebarSection::Music,
             AppleSidebarSection::RemoteComputer,
         ]
     );
@@ -67,7 +75,6 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
         load_page_rail_pins(tmp.path()),
         vec![
             AppleSidebarSection::Community,
-            AppleSidebarSection::Music,
             AppleSidebarSection::Browser,
         ]
     );
@@ -77,6 +84,7 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
             AppleSidebarSection::McpTools,
             AppleSidebarSection::Schedule,
             AppleSidebarSection::Books,
+            AppleSidebarSection::Music,
             AppleSidebarSection::Games,
             AppleSidebarSection::AppStore,
             AppleSidebarSection::Marketplace,
@@ -98,12 +106,10 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
     );
     assert_eq!(
         MarketplaceNavTab::MEDIA_STORE_TABS,
-        [
-            MarketplaceNavTab::MiniApps,
-            MarketplaceNavTab::Books,
-            MarketplaceNavTab::Games,
-        ]
+        [MarketplaceNavTab::MiniApps]
     );
+    assert!(!MarketplaceNavTab::MEDIA_STORE_TABS.contains(&MarketplaceNavTab::Books));
+    assert!(!MarketplaceNavTab::MEDIA_STORE_TABS.contains(&MarketplaceNavTab::Games));
 
     let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
     assert_eq!(ws.active_section, ContentHubSection::Marketplace);
@@ -111,12 +117,6 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
 
     ws.set_section(ContentHubSection::AppStore);
     assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::MiniApps);
-
-    ws.set_section(ContentHubSection::Books);
-    assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::Books);
-
-    ws.set_section(ContentHubSection::Games);
-    assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::Games);
 
     let draft = CustomServerFormDraft::default();
     assert_eq!(draft.transport, McpTransport::Http);
@@ -128,6 +128,40 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
         ws.marketplace.stack.first().cloned(),
         Some(MarketplaceRoute::Browse)
     );
+}
+
+#[test]
+fn test_miniapp_game_category_integration_and_publish_quick_chips() {
+    assert!(MINIAPP_QUICK_CATEGORY_FILTERS.contains(&"game"));
+    assert!(MINIAPP_QUICK_CATEGORY_FILTERS.contains(&"tool"));
+    assert_eq!(localized_miniapp_category_label("game", "zh-CN"), "游戏");
+    assert_eq!(localized_miniapp_category_label("小游戏", "zh-CN"), "游戏");
+    assert_eq!(localized_miniapp_category_label("tool", "zh-CN"), "工具");
+    assert_eq!(localized_miniapp_category_label("utilities", "zh-CN"), "工具");
+    assert_eq!(localized_miniapp_category_label("game", "en"), "Games");
+    assert_eq!(localized_miniapp_category_label("tool", "en"), "Tools");
+
+    assert!(MINIAPP_PUBLISH_CATEGORY_CHIPS.iter().any(|&(slug, _, _)| slug == "game"));
+    assert!(MINIAPP_PUBLISH_CATEGORY_CHIPS.iter().any(|&(slug, _, _)| slug == "tool"));
+
+    let mut modal = MiniAppPublishModalState::default();
+    modal.select_quick_category("game");
+    assert_eq!(modal.site_category.text, "game");
+    assert_eq!(modal.build_website_overrides().category.as_deref(), Some("game"));
+
+    modal.site_category.set_text("游戏".to_string());
+    assert_eq!(modal.build_website_overrides().category.as_deref(), Some("game"));
+
+    modal.select_quick_category("utilities");
+    assert_eq!(modal.site_category.text, "tool");
+    assert_eq!(modal.build_website_overrides().category.as_deref(), Some("tool"));
+
+    // Guardrail: App Store / MiniApps must no longer render cross-vertical standalone Books/Music/Games jumps.
+    let app_store_src = include_str!("../src/views/content_hub/app_store_view.rs");
+    assert!(!app_store_src.contains("跨板块精品推荐"));
+    assert!(!app_store_src.contains("ContentHubSection::Books"));
+    assert!(!app_store_src.contains("ContentHubSection::Music"));
+    assert!(!app_store_src.contains("ContentHubSection::Games"));
 }
 
 #[test]

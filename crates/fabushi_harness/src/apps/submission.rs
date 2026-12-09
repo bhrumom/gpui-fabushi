@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
+use super::category::normalize_miniapp_category;
 use super::manifest::{
     AppDistributionKind, AppReviewBadgeSpec, AppSourceTrack, AppStoreListingSpec,
     FabushiAppManifestV1, ManifestError,
@@ -253,6 +254,7 @@ impl SubmissionService {
         if let Some(ov) = overrides {
             apply_website_overrides(&mut manifest, ov);
         }
+        manifest.category = normalize_miniapp_category(&manifest.category);
         let analysis = run_preflight_hosted_url(&manifest, Some(inspection))?;
         let now_ms = Utc::now().timestamp_millis();
         let status = if analysis.report.passed {
@@ -744,12 +746,8 @@ fn apply_website_overrides(manifest: &mut FabushiAppManifestV1, ov: WebsiteDraft
     {
         manifest.description = desc;
     }
-    if let Some(cat) = ov
-        .category
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        manifest.category = cat;
+    if let Some(cat) = ov.category.filter(|s| !s.trim().is_empty()) {
+        manifest.category = normalize_miniapp_category(&cat);
     }
     let listing = manifest
         .listing

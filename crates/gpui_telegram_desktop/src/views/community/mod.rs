@@ -29,8 +29,12 @@ pub mod feed_view;
 pub mod left_nav;
 pub mod mod_queue_view;
 pub mod moments_album;
+pub mod moments_books_tab;
 pub mod moments_composer;
+pub mod moments_games_tab;
 pub mod moments_header;
+pub mod moments_music_tab;
+pub mod moments_shop_tab;
 pub mod moments_state;
 pub mod moments_sync;
 pub mod moments_view;
@@ -64,10 +68,13 @@ pub use editorial_feed_icons::{
     icon_badge_palette, render_editorial_icon_badge, FeedIconBadgePalette,
 };
 pub use moments_state::{
-    MOMENT_COVER_PRESETS, MomentCoverPreset, MomentDraftMediaItem, MomentsEntryContext,
-    MomentsFeedTab, MomentsIdentityOption, MomentsProfileTab, MomentsSubView, MomentsUiState,
-    clean_moment_handle, effective_post_author_id, is_actor_post, parse_tags_input,
-    resolve_cover_preset,
+    MOMENT_COVER_PRESETS, MomentCoverPreset, MomentDraftMediaItem, MomentsBookItem,
+    MomentsBookPublishDraft, MomentsEntryContext, MomentsFeedTab, MomentsGameItem,
+    MomentsGameSource, MomentsGamesFilter, MomentsIdentityOption, MomentsMusicAlbumItem,
+    MomentsMusicPublishDraft, MomentsMusicTrackItem, MomentsProfileTab, MomentsShopEditorState,
+    MomentsShopFilter, MomentsSubView, MomentsUiState, MomentsWorksFilter, clean_moment_handle,
+    effective_post_author_id, format_duration_mm_ss, format_moments_play_count, is_actor_post,
+    parse_tags_input, resolve_cover_preset,
 };
 pub use moments_view::render_moments_surface;
 

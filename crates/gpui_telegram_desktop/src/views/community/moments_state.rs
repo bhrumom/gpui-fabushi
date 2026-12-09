@@ -8,6 +8,9 @@ use fabushi_harness::feed::{
     DEFAULT_COVER_PRESET, FeedAuthorKind, FeedMomentComment, FeedMomentProfile, FeedPost,
     MAX_MOMENT_TAGS, MomentActorIdentity,
 };
+use gpui_telegram_proto::fabushi_shop_contracts::{
+    DEFAULT_SHOP_GOODS_CATEGORY, FabushiShopGoodsDto, FabushiShopGoodsStatus,
+};
 
 /// How the user entered the Moments ("动态") surface.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -42,18 +45,250 @@ pub enum MomentsProfileTab {
     Likes,
 }
 
-/// Active underline tab on the main X/Twitter Moments timeline (Global or Per-Bot).
+/// Active underline tab on the main Moments (`动态`) timeline (Global or Per-Bot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MomentsFeedTab {
     /// Unified stream across self, other users, Bots, and curated briefings.
     #[default]
     All,
-    /// Posts authored specifically by the active/bound identity.
-    ActorPosts,
     /// Posts containing image attachments (1–9 photos).
     Media,
+    /// Integrated Music (`音乐`) works & albums tab.
+    Music,
+    /// Integrated Books (`图书`) library & reader tab.
+    Books,
+    /// Integrated Games (`游戏`) tab unified with MiniApps `category = "game"`.
+    Games,
+    /// Integrated WeChat-Shop-style Goods (`商品`) tab.
+    Shop,
+    /// Posts authored specifically by the active/bound identity.
+    ActorPosts,
     /// Posts liked by the active/bound identity.
     Liked,
+}
+
+impl MomentsFeedTab {
+    /// Returns `true` for the four integrated vertical tabs (`Music`, `Books`, `Games`, `Shop`)
+    /// that replace the post composer and post timeline with dedicated vertical surfaces.
+    pub const fn is_vertical_tab(self) -> bool {
+        matches!(self, Self::Music | Self::Books | Self::Games | Self::Shop)
+    }
+}
+
+/// Ownership filter shared by the Moments `音乐` and `图书` tabs (`全部作品` / `我的作品`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MomentsWorksFilter {
+    #[default]
+    All,
+    Mine,
+}
+
+/// Source filter for the Moments `游戏` tab (`全部` / `已安装` / `商店`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MomentsGamesFilter {
+    #[default]
+    All,
+    Installed,
+    Store,
+}
+
+/// Listing status filter for the Moments `商品` tab (`在售` / `已下架` / `全部`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MomentsShopFilter {
+    #[default]
+    OnSale,
+    OffShelf,
+    All,
+}
+
+/// Lightweight track ViewModel pushed from `AppShell` into the Moments `音乐` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MomentsMusicTrackItem {
+    pub creation_id: String,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub duration_secs: u32,
+    pub play_count: u64,
+    pub release_year: u16,
+    pub genre: String,
+    pub cover_image_url: Option<String>,
+    pub cover_emoji: String,
+    pub cover_accent_hex: u32,
+    pub is_mine: bool,
+    pub status_label: Option<String>,
+    pub loved: bool,
+    pub creator_name: String,
+}
+
+/// Lightweight album card ViewModel pushed from `AppShell` into the Moments `音乐` tab (`专辑`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MomentsMusicAlbumItem {
+    pub creation_id: String,
+    pub album_title: String,
+    pub artist: String,
+    pub release_year: u16,
+    pub play_count: u64,
+    pub track_count: usize,
+    pub first_track_id: Option<String>,
+    pub cover_image_url: Option<String>,
+    pub cover_emoji: String,
+    pub cover_accent_hex: u32,
+    pub is_mine: bool,
+}
+
+/// Inline `发表音乐` form draft inside the Moments `音乐` tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MomentsMusicPublishDraft {
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub genre: String,
+    pub lyrics_or_style: String,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+/// Lightweight book card ViewModel pushed from `AppShell` into the Moments `图书` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MomentsBookItem {
+    pub creation_id: String,
+    pub title: String,
+    pub author: String,
+    pub summary: String,
+    pub chapter_count: usize,
+    pub word_count: u32,
+    pub estimated_read_mins: u32,
+    pub progress_percent: u8,
+    pub finished: bool,
+    pub cover_image_url: Option<String>,
+    pub cover_emoji: String,
+    pub cover_accent_hex: u32,
+    pub is_mine: bool,
+    pub status_label: Option<String>,
+    pub creator_name: String,
+    pub read_count: u64,
+}
+
+/// Inline `发表图书` form draft inside the Moments `图书` tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MomentsBookPublishDraft {
+    pub title: String,
+    pub author: String,
+    pub summary: String,
+    pub chapter_title: String,
+    pub chapter_content: String,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+/// Origin source of a unified game entry inside the Moments `游戏` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MomentsGameSource {
+    /// Locally installed or local-dev `.fapp` MiniApp (`category = "game"`).
+    InstalledMiniApp,
+    /// Hosted remote/bot MiniApp (`category = "game"`).
+    HostedMiniApp,
+    /// Remote MiniApp Store catalog entry (`category = "game"`).
+    StoreMiniApp,
+    /// Legacy catalog game (`CreationKind::Game`).
+    LegacyCatalogGame,
+}
+
+/// Unified game card ViewModel pushed from `AppShell` into the Moments `游戏` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MomentsGameItem {
+    pub id: String,
+    pub title: String,
+    pub developer: String,
+    pub description: String,
+    pub category: String,
+    pub source: MomentsGameSource,
+    pub app_id: Option<String>,
+    pub creation_id: Option<String>,
+    pub launch_url: Option<String>,
+    pub local_path: Option<String>,
+    pub icon_url: Option<String>,
+    pub icon_emoji: String,
+    pub accent_hex: u32,
+    pub is_installed: bool,
+    pub play_count: u64,
+}
+
+/// Inline WeChat-Shop-style publish/edit goods form state inside the Moments `商品` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MomentsShopEditorState {
+    pub open: bool,
+    /// `None` when creating a new goods listing; `Some(goods_id)` when editing an existing listing.
+    pub editing_goods_id: Option<String>,
+    pub title: String,
+    /// Decimal yuan string (e.g. `"19.90"`), parsed via `parse_price_to_cents`.
+    pub price_yuan: String,
+    /// Non-negative integer stock string (e.g. `"99"`).
+    pub stock: String,
+    pub category: String,
+    pub cover_image_url: String,
+    pub description: String,
+    pub status: FabushiShopGoodsStatus,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+impl Default for MomentsShopEditorState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing_goods_id: None,
+            title: String::new(),
+            price_yuan: String::new(),
+            stock: "1".to_string(),
+            category: DEFAULT_SHOP_GOODS_CATEGORY.to_string(),
+            cover_image_url: String::new(),
+            description: String::new(),
+            status: FabushiShopGoodsStatus::OnSale,
+            error: None,
+            submitting: false,
+        }
+    }
+}
+
+impl MomentsShopEditorState {
+    pub fn reset_for_create(&mut self) {
+        *self = Self {
+            open: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn load_from_goods(&mut self, goods: &FabushiShopGoodsDto) {
+        let price_yuan = if goods.price_cents <= 0 {
+            "0".to_string()
+        } else {
+            let major = goods.price_cents / 100;
+            let minor = goods.price_cents % 100;
+            format!("{major}.{minor:02}")
+        };
+        let editable_status = match goods.status {
+            FabushiShopGoodsStatus::Draft => FabushiShopGoodsStatus::Draft,
+            _ => FabushiShopGoodsStatus::OnSale,
+        };
+        self.open = true;
+        self.editing_goods_id = Some(goods.id.clone());
+        self.title = goods.title.clone();
+        self.price_yuan = price_yuan;
+        self.stock = goods.stock.max(0).to_string();
+        self.category = if goods.category.trim().is_empty() {
+            DEFAULT_SHOP_GOODS_CATEGORY.to_string()
+        } else {
+            goods.category.clone()
+        };
+        self.cover_image_url = goods.cover_image_url.clone().unwrap_or_default();
+        self.description = goods.description.clone();
+        self.status = editable_status;
+        self.error = None;
+        self.submitting = false;
+    }
 }
 
 /// Cleans a raw username/handle string by trimming whitespace and leading `@`.
@@ -269,6 +504,34 @@ pub struct MomentsUiState {
     pub last_sync_ms: i64,
     pub sync_error: Option<String>,
     pub prefetching_media_ids: HashSet<String>,
+    // Integrated Music (`音乐`) tab snapshot & inline publish form state
+    pub music_tracks: Vec<MomentsMusicTrackItem>,
+    pub music_albums: Vec<MomentsMusicAlbumItem>,
+    pub active_music_creation_id: Option<String>,
+    pub active_music_track_id: Option<String>,
+    pub is_music_playing: bool,
+    pub music_filter: MomentsWorksFilter,
+    pub music_tracks_expanded: bool,
+    pub music_albums_expanded: bool,
+    pub music_publish_open: bool,
+    pub music_publish_draft: MomentsMusicPublishDraft,
+    // Integrated Books (`图书`) tab snapshot & inline publish form state
+    pub books: Vec<MomentsBookItem>,
+    pub active_book_creation_id: Option<String>,
+    pub books_filter: MomentsWorksFilter,
+    pub book_publish_open: bool,
+    pub book_publish_draft: MomentsBookPublishDraft,
+    // Integrated Games (`游戏`, MiniApps `category = "game"`) tab snapshot & filter
+    pub games: Vec<MomentsGameItem>,
+    pub active_game_id: Option<String>,
+    pub games_filter: MomentsGamesFilter,
+    // Integrated WeChat-Shop-style Goods (`商品`) tab snapshot & inline editor
+    pub shop_goods: Vec<FabushiShopGoodsDto>,
+    pub shop_filter: MomentsShopFilter,
+    pub shop_editor: MomentsShopEditorState,
+    pub shop_loading: bool,
+    pub shop_error: Option<String>,
+    pub viewer_user_id: Option<i64>,
 }
 
 impl MomentsUiState {
@@ -592,6 +855,85 @@ impl MomentsUiState {
         }
         changed
     }
+
+    /// Returns `true` when the given music track is the active track in the Global Floating Dock.
+    pub fn is_music_track_active(&self, track: &MomentsMusicTrackItem) -> bool {
+        if self.active_music_creation_id.as_deref() != Some(track.creation_id.as_str()) {
+            return false;
+        }
+        match self.active_music_track_id.as_deref() {
+            Some(tid) if !tid.is_empty() => tid == track.track_id,
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when the given book is currently open in the Global Floating Dock reader.
+    pub fn is_book_active(&self, creation_id: &str) -> bool {
+        self.active_book_creation_id.as_deref() == Some(creation_id)
+    }
+
+    /// Returns `true` when the given game is currently running in the Global Floating Dock.
+    pub fn is_game_active(&self, game: &MomentsGameItem) -> bool {
+        let Some(active) = self.active_game_id.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        active == game.id
+            || game.app_id.as_deref() == Some(active)
+            || game.creation_id.as_deref() == Some(active)
+    }
+
+    /// Returns `true` if the current local user or one of their owned Bots owns this goods listing.
+    pub fn can_manage_shop_goods(&self, goods: &FabushiShopGoodsDto) -> bool {
+        if let Some(uid) = self.viewer_user_id.filter(|&u| u > 0) {
+            if goods.owner_user_id == uid {
+                return true;
+            }
+        }
+        if let Some(ref human) = self.human_identity {
+            if let Some(uid) = human
+                .actor_id
+                .strip_prefix("user:")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&u| u > 0)
+            {
+                if goods.owner_user_id == uid {
+                    return true;
+                }
+            }
+        }
+        if !goods.seller_actor_id.trim().is_empty()
+            && self.is_controlled_actor(&goods.seller_actor_id)
+        {
+            return true;
+        }
+        goods.owner_user_id == 0 && goods.seller_actor_id.trim().is_empty()
+    }
+}
+
+/// Formats seconds into `MM:SS` (e.g. `225 -> "03:45"`).
+pub fn format_duration_mm_ss(duration_secs: u32) -> String {
+    let mins = duration_secs / 60;
+    let secs = duration_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+/// Formats compact play/view counts matching WeChat Channels (`14200 -> "1.4万次"`, `220 -> "220次"`).
+pub fn format_moments_play_count(count: u64, is_zh: bool) -> String {
+    if is_zh {
+        if count >= 100_000_000 {
+            format!("{:.1}亿次", count as f64 / 100_000_000.0)
+        } else if count >= 10_000 {
+            format!("{:.1}万次", count as f64 / 10_000.0)
+        } else {
+            format!("{count}次")
+        }
+    } else if count >= 1_000_000 {
+        format!("{:.1}M plays", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K plays", count as f64 / 1_000.0)
+    } else {
+        format!("{count} plays")
+    }
 }
 
 pub fn parse_bot_id_from_actor_id(actor_id: &str) -> Option<i64> {
@@ -827,5 +1169,104 @@ mod tests {
     fn parse_tags_input_strips_hashes_and_deduplicates() {
         let parsed = parse_tags_input("#Rust, #SQLite，gpui #rust  #动态");
         assert_eq!(parsed, vec!["Rust", "SQLite", "gpui", "动态"]);
+    }
+
+    #[test]
+    fn moments_feed_tab_vertical_classification_and_formatters() {
+        assert!(!MomentsFeedTab::All.is_vertical_tab());
+        assert!(!MomentsFeedTab::Media.is_vertical_tab());
+        assert!(!MomentsFeedTab::ActorPosts.is_vertical_tab());
+        assert!(!MomentsFeedTab::Liked.is_vertical_tab());
+        assert!(MomentsFeedTab::Music.is_vertical_tab());
+        assert!(MomentsFeedTab::Books.is_vertical_tab());
+        assert!(MomentsFeedTab::Games.is_vertical_tab());
+        assert!(MomentsFeedTab::Shop.is_vertical_tab());
+
+        assert_eq!(format_duration_mm_ss(0), "00:00");
+        assert_eq!(format_duration_mm_ss(225), "03:45");
+        assert_eq!(format_moments_play_count(220, true), "220次");
+        assert_eq!(format_moments_play_count(14_200, true), "1.4万次");
+        assert_eq!(format_moments_play_count(1_500, false), "1.5K plays");
+    }
+
+    #[test]
+    fn moments_vertical_active_matchers_and_shop_editor_roundtrip() {
+        let track = MomentsMusicTrackItem {
+            creation_id: "c_music_1".into(),
+            track_id: "t_1".into(),
+            title: "Morning Rain".into(),
+            artist: "Lin".into(),
+            album_title: "Breeze".into(),
+            duration_secs: 210,
+            play_count: 88,
+            release_year: 2026,
+            genre: "Lo-Fi".into(),
+            cover_image_url: None,
+            cover_emoji: "🎵".into(),
+            cover_accent_hex: 0x1D4ED8,
+            is_mine: true,
+            status_label: None,
+            loved: false,
+            creator_name: "Lin".into(),
+        };
+        let game = MomentsGameItem {
+            id: "fapp_snake".into(),
+            title: "Neon Snake".into(),
+            developer: "Fabushi Studio".into(),
+            description: "Arcade snake".into(),
+            category: "game".into(),
+            source: MomentsGameSource::InstalledMiniApp,
+            app_id: Some("com.fabushi.snake".into()),
+            creation_id: None,
+            launch_url: None,
+            local_path: Some("/tmp/snake.fapp".into()),
+            icon_url: None,
+            icon_emoji: "🎮".into(),
+            accent_hex: 0x4F46E5,
+            is_installed: true,
+            play_count: 12,
+        };
+        let goods = FabushiShopGoodsDto {
+            id: "fgoods_9".into(),
+            owner_user_id: 42,
+            seller_actor_id: "user:42".into(),
+            seller_kind: "human".into(),
+            seller_name: "Alice".into(),
+            title: "Rust Notes".into(),
+            description: "Digital booklet".into(),
+            price_cents: 1990,
+            currency: "CNY".into(),
+            stock: 50,
+            status: FabushiShopGoodsStatus::OnSale,
+            category: "digital".into(),
+            cover_image_url: Some("https://cdn.example.com/book.png".into()),
+            ..Default::default()
+        };
+
+        let mut st = MomentsUiState {
+            viewer_user_id: Some(42),
+            active_music_creation_id: Some("c_music_1".into()),
+            active_music_track_id: Some("t_1".into()),
+            active_book_creation_id: Some("c_book_1".into()),
+            active_game_id: Some("com.fabushi.snake".into()),
+            ..Default::default()
+        };
+        assert!(st.is_music_track_active(&track));
+        assert!(st.is_book_active("c_book_1"));
+        assert!(!st.is_book_active("c_book_2"));
+        assert!(st.is_game_active(&game));
+        assert!(st.can_manage_shop_goods(&goods));
+
+        st.shop_editor.load_from_goods(&goods);
+        assert!(st.shop_editor.open);
+        assert_eq!(st.shop_editor.editing_goods_id.as_deref(), Some("fgoods_9"));
+        assert_eq!(st.shop_editor.price_yuan, "19.90");
+        assert_eq!(st.shop_editor.stock, "50");
+
+        st.shop_editor.reset_for_create();
+        assert!(st.shop_editor.open);
+        assert!(st.shop_editor.editing_goods_id.is_none());
+        assert_eq!(st.shop_editor.stock, "1");
+        assert_eq!(st.shop_editor.status, FabushiShopGoodsStatus::OnSale);
     }
 }

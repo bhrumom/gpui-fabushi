@@ -24,6 +24,7 @@ pub mod m2_dtos;
 pub mod moments_client;
 pub mod orca_client;
 pub mod proxy;
+pub mod shop_client;
 pub mod tailnet;
 pub mod ws_channel;
 pub mod ws_transport;
@@ -110,9 +111,11 @@ pub use api_fapp_apps::{
 pub use api_fapp_repo::{open_developer_key_vault_payload, seal_developer_key_vault_payload};
 pub use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppForkSourceSpec,
-    AppPlatform, AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, FABUSHI_FAPP_MIME_TYPE,
-    FabushiAppManifestV1, InstalledAppDesiredState, InstalledAppsStateResponse,
-    PublishAppPackageResponse, UpsertInstalledAppsRequest,
+    AppPlatform, AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, CANONICAL_MINIAPP_CATEGORIES,
+    DEFAULT_MINIAPP_CATEGORY, FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1,
+    InstalledAppDesiredState, InstalledAppsStateResponse, PublishAppPackageResponse,
+    UpsertInstalledAppsRequest, is_game_miniapp_category, miniapp_category_display_label,
+    miniapp_category_matches_filter, normalize_miniapp_category,
 };
 pub use gpui_telegram_proto::miniapp_repo_contracts::{
     DEVELOPER_KEY_VAULT_SCHEMA_V1, DeveloperKeyVaultPayloadDto, MiniAppBumpVersionRequest,
@@ -251,6 +254,15 @@ pub use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
     FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
     FabushiMomentsListResponse,
+};
+pub use shop_client::ShopClient;
+pub use gpui_telegram_proto::fabushi_shop_contracts::{
+    CreateShopGoodsRequest, DEFAULT_SHOP_CURRENCY, DEFAULT_SHOP_GOODS_CATEGORY,
+    DEFAULT_SHOP_SELLER_KIND, DeleteShopGoodsResponse, FabushiShopGoodsDto,
+    FabushiShopGoodsStatus, MAX_SHOP_GOODS_DESCRIPTION_CHARS, MAX_SHOP_GOODS_IMAGES,
+    MAX_SHOP_GOODS_PRICE_CENTS, MAX_SHOP_GOODS_TITLE_CHARS, ShopGoodsListQuery,
+    ShopGoodsListResponse, ShopGoodsMutationResponse, UpdateShopGoodsRequest, format_price_cny,
+    parse_price_to_cents,
 };
 pub use orca_client::{OrcaClient, OrcaClientError};
 pub use ws_channel::WsChannel;

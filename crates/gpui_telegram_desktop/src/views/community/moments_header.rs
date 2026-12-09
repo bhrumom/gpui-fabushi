@@ -9,7 +9,9 @@ use gpui::*;
 
 use crate::components::avatar::{parse_fabushi_hex_color, render_canonical_bot_avatar};
 use crate::components::bloub_avatar::clusters_and_editor::cached_custom_url_render_image;
-use crate::components::ui::{notify_caret_activity, render_unified_single_line_input};
+use crate::components::ui::{
+    notify_caret_activity, render_unified_multiline_input, render_unified_single_line_input,
+};
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
@@ -21,7 +23,7 @@ use super::moments_state::{
     MomentsSubView,
 };
 use super::shared_widgets::{format_compact_count, resolve_community_media_url};
-use super::state::ActiveCommunityInput;
+use super::state::{ActiveCommunityInput, CommunityWorkspaceAction};
 use super::workspace::CommunityWorkspace;
 
 const HUMAN_AVATAR_PALETTE: [u32; 8] = [
@@ -1201,13 +1203,18 @@ pub(super) fn render_x_underline_tabs_bar(
 ) -> AnyElement {
     let ob = pal.openbot_palette();
     let mut bar = div()
+        .id("moments-x-underline-tabs-scroll")
         .w_full()
         .min_w(px(0.0))
         .border_b_1()
         .border_color(ob.border_hairline())
         .bg(ob.bg_canvas())
+        .px(px(6.0))
         .flex()
-        .items_center();
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .overflow_x_scroll();
 
     for tab in tabs {
         let on_select = tab.on_select;
@@ -1215,12 +1222,11 @@ pub(super) fn render_x_underline_tabs_bar(
         bar = bar.child(
             div()
                 .id(tab.id)
-                .flex_1()
-                .min_w(px(0.0))
+                .flex_shrink_0()
                 .cursor_pointer()
                 .relative()
                 .h(px(42.0))
-                .px(px(6.0))
+                .px(px(12.0))
                 .hover(|s| s.bg(ob.hover()))
                 .flex()
                 .flex_col()
@@ -1235,8 +1241,8 @@ pub(super) fn render_x_underline_tabs_bar(
                 )
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(13.0))
+                        .whitespace_nowrap()
+                        .text_size(px(13.5))
                         .font_weight(if is_active {
                             FontWeight::BOLD
                         } else {
@@ -1254,8 +1260,8 @@ pub(super) fn render_x_underline_tabs_bar(
                         div()
                             .absolute()
                             .bottom_0()
-                            .w(px(44.0))
-                            .h(px(3.0))
+                            .w(px(24.0))
+                            .h(px(2.5))
                             .rounded_full()
                             .bg(ob.accent()),
                     )
@@ -1655,9 +1661,621 @@ fn render_moments_cover_picker_popover(
                                     this.clear_moment_cover_image(cx);
                                 }),
                             )
-                            .child(tr_str(lang, "恢复默认封面", "Reset Cover")),
+                        .child(tr_str(lang, "恢复默认封面", "Reset Cover")),
                     )
                 }),
         )
         .into_any_element()
+}
+
+/// Shared accent text action link used across the top bar of Moments Music/Books/Games/Shop tabs.
+pub(super) fn render_moments_action_link(
+    id: &'static str,
+    label: &'static str,
+    emphasized: bool,
+    primary_tone: bool,
+    pal: &TdesktopThemePalette,
+    on_click: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(2.0))
+        .py(px(2.0))
+        .text_size(px(13.0))
+        .font_weight(if emphasized {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if primary_tone {
+            ob.text_primary()
+        } else {
+            ob.accent_text()
+        })
+        .hover(|s| s.opacity(0.78))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_click(this, cx);
+            }),
+        )
+        .child(label)
+        .into_any_element()
+}
+
+/// Shared muted refresh trigger for Moments Music/Books/Games/Shop tabs.
+pub(super) fn render_moments_refresh_chip(
+    id: &'static str,
+    action: CommunityWorkspaceAction,
+    loading: bool,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded_full()
+        .hover(|s| s.bg(ob.hover()))
+        .when(loading, |el| el.opacity(0.5))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(12.0))
+        .text_color(ob.text_muted())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.emit_action(action.clone(), cx);
+            }),
+        )
+        .child(openbot_stage_icon(
+            OpenBotStageIcon::RotateCcw,
+            12.5,
+            ob.text_muted(),
+        ))
+        .child(tr_str(lang, "刷新", "Refresh"))
+        .into_any_element()
+}
+
+/// Shared IME-wired single-line text input field for inline Moments forms.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_moments_single_line_field(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    val: &str,
+    placeholder: &str,
+    target: ActiveCommunityInput,
+    disabled: bool,
+    ws: &CommunityWorkspace,
+    mode: EditorialFeedDisplayMode,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let ob = pal.openbot_palette();
+    let focused = ws.state.active_input == target;
+    let preedit = if focused {
+        ws.state.ime_preedit.as_deref()
+    } else {
+        None
+    };
+
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ob.text_muted())
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(8.0))
+                .bg(ob.bg_canvas())
+                .border_1()
+                .border_color(if focused {
+                    ob.accent()
+                } else {
+                    ob.border_hairline()
+                })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        notify_caret_activity();
+                        this.focus_editorial_input(target, cx);
+                    }),
+                )
+                .child(render_unified_single_line_input(
+                    val,
+                    preedit,
+                    placeholder,
+                    focused,
+                    false,
+                    disabled,
+                    12.5,
+                    editorial_ime_anchor(mode),
+                    &pal,
+                )),
+        )
+        .into_any_element()
+}
+
+/// Shared IME-wired multiline text input field for inline Moments forms.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_moments_multiline_field(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    val: &str,
+    placeholder: &str,
+    min_h_px: f32,
+    target: ActiveCommunityInput,
+    disabled: bool,
+    ws: &CommunityWorkspace,
+    mode: EditorialFeedDisplayMode,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let ob = pal.openbot_palette();
+    let focused = ws.state.active_input == target;
+    let preedit = if focused {
+        ws.state.ime_preedit.as_deref()
+    } else {
+        None
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ob.text_muted())
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .id(id)
+                .w_full()
+                .min_h(px(min_h_px))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(ob.bg_canvas())
+                .border_1()
+                .border_color(if focused {
+                    ob.accent()
+                } else {
+                    ob.border_hairline()
+                })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        notify_caret_activity();
+                        this.focus_editorial_input(target, cx);
+                    }),
+                )
+                .child(render_unified_multiline_input(
+                    val,
+                    preedit,
+                    placeholder,
+                    focused,
+                    disabled,
+                    12.5,
+                    editorial_ime_anchor(mode),
+                    &pal,
+                )),
+        )
+        .into_any_element()
+}
+
+/// Shared inline form header (`title` + optional badge + `×` close button).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_moments_form_header(
+    close_id: &'static str,
+    title: &'static str,
+    badge: Option<String>,
+    pal: &TdesktopThemePalette,
+    on_close: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ob.text_primary())
+                        .child(title),
+                )
+                .when_some(badge, |row, b| {
+                    row.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(ob.bg_control())
+                            .text_size(px(10.5))
+                            .text_color(ob.text_muted())
+                            .child(b),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(close_id)
+                .cursor_pointer()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.5))
+                .text_color(ob.text_muted())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        on_close(this, cx);
+                    }),
+                )
+                .child("×"),
+        )
+        .into_any_element()
+}
+
+/// Shared Cancel + Primary Submit action button pair for inline Moments forms.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_moments_form_actions(
+    cancel_id: &'static str,
+    submit_id: &'static str,
+    submit_label: &'static str,
+    can_submit: bool,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    on_cancel: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    on_submit: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id(cancel_id)
+                .cursor_pointer()
+                .px(px(12.0))
+                .py(px(5.5))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
+                .text_size(px(12.0))
+                .text_color(ob.text_muted())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        on_cancel(this, cx);
+                    }),
+                )
+                .child(tr_str(lang, "取消", "Cancel")),
+        )
+        .child(
+            div()
+                .id(submit_id)
+                .px(px(16.0))
+                .py(px(6.0))
+                .rounded_full()
+                .bg(if can_submit {
+                    ob.accent()
+                } else {
+                    ob.bg_control()
+                })
+                .when(can_submit, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                on_submit(this, cx);
+                            }),
+                        )
+                })
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if can_submit {
+                    rgb(0xFFFFFF)
+                } else {
+                    ob.text_dim()
+                })
+                .child(submit_label),
+        )
+        .into_any_element()
+}
+
+/// Shared compact rounded filter pill used by Games and Shop Moments tabs.
+pub(super) fn render_moments_filter_pill(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    pal: &TdesktopThemePalette,
+    on_select: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(if selected { ob.accent_soft() } else { ob.bg_control() })
+        .border_1()
+        .border_color(if selected { ob.accent() } else { ob.border_hairline() })
+        .text_size(px(11.0))
+        .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .text_color(if selected { ob.accent_text() } else { ob.text_muted() })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_select(this, cx);
+            }),
+        )
+        .child(label)
+        .into_any_element()
+}
+
+/// Shared minimalist empty-state block for Moments Music/Books/Games/Shop tabs.
+pub(super) fn render_moments_empty_card(
+    emblem: AnyElement,
+    title: &'static str,
+    subtitle: &'static str,
+    actions: Vec<AnyElement>,
+    pal: &TdesktopThemePalette,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let mut btn_row = div()
+        .pt(px(4.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0));
+    for act in actions {
+        btn_row = btn_row.child(act);
+    }
+    div()
+        .w_full()
+        .py(px(46.0))
+        .px(px(20.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .child(emblem)
+        .child(
+            div()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(ob.text_primary())
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(330.0))
+                .text_center()
+                .text_size(px(12.5))
+                .line_height(px(18.5))
+                .text_color(ob.text_muted())
+                .child(subtitle),
+        )
+        .child(btn_row)
+        .into_any_element()
+}
+
+/// Shared primary/secondary rounded pill button for Moments tab empty states and actions.
+pub(super) fn render_moments_pill_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    pal: &TdesktopThemePalette,
+    on_click: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let hover_bg = if primary {
+        ob.accent_hover()
+    } else {
+        ob.bg_control_hover()
+    };
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(if primary { 16.0 } else { 14.0 }))
+        .py(px(if primary { 6.5 } else { 6.0 }))
+        .rounded_full()
+        .bg(if primary { ob.accent() } else { ob.bg_control() })
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(if primary { 12.5 } else { 12.0 }))
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if primary {
+            rgb(0xFFFFFF)
+        } else {
+            ob.text_primary()
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                on_click(this, cx);
+            }),
+        )
+        .child(label)
+        .into_any_element()
+}
+
+/// Shared subtle dismissible error/info banner for Moments vertical tabs.
+pub(super) fn render_moments_dismissible_notice(
+    close_id: &'static str,
+    text: String,
+    side_pad: f32,
+    pal: &TdesktopThemePalette,
+    on_dismiss: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .w_full()
+        .px(px(side_pad))
+        .pt(px(8.0))
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_muted())
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id(close_id)
+                        .cursor_pointer()
+                        .px(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(ob.text_dim())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                on_dismiss(this, cx);
+                            }),
+                        )
+                        .child("×"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Shared hairline-bordered top action bar (`left` action items + `right` refresh chip).
+pub(super) fn render_moments_action_bar(
+    left_items: Vec<AnyElement>,
+    right_el: AnyElement,
+    side_pad: f32,
+    pal: &TdesktopThemePalette,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let mut left_row = div().flex().items_center().flex_wrap().gap(px(12.0));
+    for item in left_items {
+        left_row = left_row.child(item);
+    }
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(side_pad))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(left_row)
+        .child(right_el)
+        .into_any_element()
+}
+
+/// Shared rounded cover/icon artwork container with resolved image or colored emoji fallback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_moments_cover_box(
+    media_base_url: &str,
+    url: Option<&str>,
+    accent_hex: u32,
+    fallback_hex: u32,
+    emoji: &str,
+    fallback_emoji: &str,
+    emoji_px: f32,
+    border: Rgba,
+) -> Div {
+    let cover_src = resolve_moment_image_source(media_base_url, url, None);
+    let has_src = cover_src.is_some();
+    let bg_hex = if accent_hex == 0 {
+        fallback_hex
+    } else {
+        accent_hex
+    };
+    let glyph = if emoji.trim().is_empty() {
+        fallback_emoji
+    } else {
+        emoji
+    };
+    div()
+        .relative()
+        .overflow_hidden()
+        .bg(rgb(bg_hex))
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(cover_src, |el, src| {
+            el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+        })
+        .when(!has_src, |el| {
+            el.child(div().text_size(px(emoji_px)).child(glyph.to_string()))
+        })
 }

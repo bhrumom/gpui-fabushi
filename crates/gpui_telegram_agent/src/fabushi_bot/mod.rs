@@ -1771,8 +1771,61 @@ impl FabushiBotHost {
         let is_generic_action = [
             "miniapp",
             "mini app",
+            "mini-app",
+            "fapp",
+            ".fapp",
             "webmcp",
             "小程序",
+            "游戏",
+            "小游戏",
+            "做游戏",
+            "开发游戏",
+            "game",
+            "minigame",
+            "mini-game",
+            "arcade",
+            "puzzle",
+            "图书",
+            "写书",
+            "电子书",
+            "绘本",
+            "书籍",
+            "写一本",
+            "小说",
+            "book",
+            "ebook",
+            "novel",
+            "音乐",
+            "作曲",
+            "写歌",
+            "谱曲",
+            "专辑",
+            "单曲",
+            "歌曲",
+            "编曲",
+            "music",
+            "song",
+            "album",
+            "compose",
+            "melody",
+            "商品",
+            "上架",
+            "小店",
+            "商店",
+            "定价",
+            "货架",
+            "下架",
+            "卖货",
+            "shop",
+            "goods",
+            "product",
+            "store",
+            "catalog",
+            "merch",
+            "创作",
+            "作品",
+            "creation",
+            "creations",
             "打开",
             "操控",
             "操作",
@@ -3028,5 +3081,57 @@ mod moment_identity_tests {
             updated_id.avatar_color.as_deref(),
             Some(updated.profile().avatar_color.as_str())
         );
+    }
+
+    #[test]
+    fn adaptive_turn_profile_keeps_file_and_skills_for_creations_games_and_shop() {
+        for prompt in [
+            "帮我做一个贪吃蛇游戏",
+            "开发一款小游戏给我玩",
+            "build a puzzle minigame",
+            "帮我写一本关于海洋的电子书",
+            "写一本绘本图书",
+            "write an ebook about distributed systems",
+            "帮我作曲写一首歌",
+            "创作一张轻音乐专辑",
+            "compose a lo-fi music song",
+            "帮我上架一个商品，定价 29.9 元",
+            "在我的小店商店上架手工茶具",
+            "list a new product in my shop goods",
+        ] {
+            let profile = FabushiBotHost::classify_adaptive_turn(
+                prompt,
+                "claude-sonnet-4",
+                "medium",
+                false,
+                false,
+            );
+            assert_eq!(
+                profile.tier, "action",
+                "prompt `{prompt}` must stay in action tier, got {}",
+                profile.tier
+            );
+            let sets = profile.toolsets.as_ref().expect("action tier toolsets");
+            assert!(
+                sets.contains(&ToolsetId::Core),
+                "prompt `{prompt}` must retain ToolsetId::Core"
+            );
+            assert!(
+                sets.contains(&ToolsetId::File),
+                "prompt `{prompt}` must retain ToolsetId::File"
+            );
+            assert!(
+                sets.contains(&ToolsetId::Skills),
+                "prompt `{prompt}` must retain ToolsetId::Skills"
+            );
+            assert!(
+                sets.contains(&ToolsetId::PlatformIm),
+                "prompt `{prompt}` must retain ToolsetId::PlatformIm"
+            );
+        }
+
+        let greeting =
+            FabushiBotHost::classify_adaptive_turn("你好", "claude-sonnet-4", "medium", false, false);
+        assert_eq!(greeting.tier, "fast");
     }
 }

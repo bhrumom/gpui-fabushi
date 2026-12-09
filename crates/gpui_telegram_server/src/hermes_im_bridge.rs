@@ -1,4 +1,6 @@
 use crate::db::miniapp_store::MiniAppRecord;
+use crate::db::moments_store::extract_server_media_id;
+use crate::db::shop_store::{NewShopGoodsInput, ShopGoodsPatchInput};
 use crate::db::{ChatMemberRecord, ChatRecord, CreationOpError, ForumTopicRecord, ServerDatabase};
 use crate::media::cas_store::CasStore;
 use crate::messaging::pipeline::MessagePipeline;
@@ -20,16 +22,25 @@ use crate::server::{AppState, extract_message_content_text};
 use crate::sync::pts_engine::PtsEngine;
 use crate::ws::GatewayHub;
 use chrono::Utc;
+use fabushi_harness::feed::goods_tools::{
+    parse_goods_create_args, parse_goods_delete_args, parse_goods_list_args,
+    parse_goods_update_args, validate_goods_image_url,
+};
 use gpui_telegram_agent::hermes::toolsets::{BoxFuture, PlatformImBridge, PlatformImCaller};
 use gpui_telegram_core::core::deep_links::{AppleDeepLink, AppleDeepLinkSection};
+use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_core::types::{ChatId, MsgId, PeerId, TopicId, UserId};
 use gpui_telegram_proto::cards::GenerativeCard;
 use gpui_telegram_proto::contracts::ForumTopicDto;
 use gpui_telegram_proto::creations::{
-    BookPayload, CatalogSortMode, CoverArtwork, CreateCreationRequest, CreationKind,
+    BookPayload, CatalogSortMode, ChordEvent, CoverArtwork, CreateCreationRequest, CreationKind,
     CreationPayload, CreationReviewStatus, CreationVisibility, GameAchievementDef, GameCategory,
-    GameEngineKind, GamePayload, GameSpec, MusicPayload, MusicTrack, SubmitReviewRequest,
+    GameEngineKind, GamePayload, GameSpec, InstrumentSpec, MAX_CREATION_GENRES, MAX_CREATION_TAGS,
+    MusicPayload, MusicTrack, NoteEvent, SubmitReviewRequest, SyncedLyricLine, SynthWaveform,
     UpdateCreationRequest, UserCreationDto,
+};
+use gpui_telegram_proto::fabushi_shop_contracts::{
+    FabushiShopGoodsStatus, ShopGoodsListQuery, format_price_cny,
 };
 use gpui_telegram_proto::message::{MessageContent, MessageItem, ReplyHeader};
 use gpui_telegram_proto::miniapp_contracts::{
@@ -1010,6 +1021,325 @@ impl ServerPlatformImBridge {
         AppleDeepLink::for_creation(AppleDeepLinkSection::Creations, creation_id).to_uri()
     }
 
+    fn ensure_caller_media_access(
+        &self,
+        owner_uid: UserId,
+        validated_url: &str,
+        field_name: &str,
+    ) -> Result<(), String> {
+        let Some(media_id) = extract_server_media_id(validated_url) else {
+            return Ok(());
+        };
+        let allowed = self
+            .db
+            .user_can_access_media(owner_uid, media_id)
+            .map_err(|e| e.to_string())?;
+        if !allowed {
+            return Err(format!(
+                "forbidden: caller cannot reference {field_name} media file"
+            ));
+        }
+        Ok(())
+    }
+
+    fn optional_non_empty_string_any<'a>(
+        args: &'a Value,
+        keys: &[&str],
+    ) -> Result<Option<&'a str>, String> {
+        for key in keys {
+            if let Some(s) = Self::optional_string_arg(args, key)?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_server_creation_cover(
+        &self,
+        args: &Value,
+        kind: CreationKind,
+        owner_uid: UserId,
+    ) -> Result<CoverArtwork, String> {
+        let mut cover = match args.get("cover").filter(|v| !v.is_null()) {
+            Some(v) => serde_json::from_value::<CoverArtwork>(v.clone())
+                .map_err(|e| format!("Invalid 'cover': {e}"))?,
+            None => default_cover_for_kind(kind),
+        };
+        if let Some(raw_url) =
+            Self::optional_non_empty_string_any(args, &["cover_image_url", "cover_url"])?
+        {
+            let validated = validate_goods_image_url(raw_url)
+                .map_err(|e| format!("Invalid 'cover_image_url': {e}"))?;
+            self.ensure_caller_media_access(owner_uid, &validated, "cover_image_url")?;
+            if let Some(media_id) = extract_server_media_id(&validated) {
+                if cover.media_file_id.is_none() {
+                    cover.media_file_id = Some(media_id.to_string());
+                }
+            } else if cover.thumbnail_data_url.is_none() {
+                cover.thumbnail_data_url = Some(validated);
+            }
+        }
+        Ok(cover)
+    }
+
+    fn parse_server_lenient_lyrics(val: &Value) -> Vec<SyncedLyricLine> {
+        if let Ok(lines) = serde_json::from_value::<Vec<SyncedLyricLine>>(val.clone()) {
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+        if let Some(arr) = val.as_array() {
+            let mut out = Vec::new();
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(SyncedLyricLine {
+                        timestamp_ms: (idx as u32).saturating_mul(2500),
+                        text: s.to_string(),
+                    });
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(text) = obj
+                        .get("text")
+                        .or_else(|| obj.get("line"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ts = obj
+                            .get("timestamp_ms")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or_else(|| (idx as u32).saturating_mul(2500));
+                        out.push(SyncedLyricLine {
+                            timestamp_ms: ts,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+            return out;
+        }
+        if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(|(idx, line)| SyncedLyricLine {
+                    timestamp_ms: (idx as u32).saturating_mul(2500),
+                    text: line.to_string(),
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn parse_server_lenient_instruments(val: &Value) -> Vec<InstrumentSpec> {
+        if let Ok(specs) = serde_json::from_value::<Vec<InstrumentSpec>>(val.clone()) {
+            if !specs.is_empty() {
+                return specs;
+            }
+        }
+        let Some(arr) = val.as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let waveform = SynthWaveform::parse(name).unwrap_or(match idx {
+                    0 => SynthWaveform::Piano,
+                    1 => SynthWaveform::Pad,
+                    _ => SynthWaveform::Bass,
+                });
+                out.push(InstrumentSpec {
+                    channel: (idx.min(15)) as u8,
+                    name: name.to_string(),
+                    waveform,
+                    gain: if idx == 0 { 0.80 } else { 0.55 },
+                    pan: 0.0,
+                });
+            } else if let Some(obj) = item.as_object() {
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Instrument")
+                    .to_string();
+                let waveform = obj
+                    .get("waveform")
+                    .and_then(Value::as_str)
+                    .and_then(SynthWaveform::parse)
+                    .or_else(|| SynthWaveform::parse(&name))
+                    .unwrap_or(SynthWaveform::Piano);
+                let channel = obj
+                    .get("channel")
+                    .and_then(Value::as_u64)
+                    .map(|c| c.min(15) as u8)
+                    .unwrap_or((idx.min(15)) as u8);
+                let gain = obj
+                    .get("gain")
+                    .and_then(Value::as_f64)
+                    .map(|g| g as f32)
+                    .filter(|g| g.is_finite() && *g >= 0.0)
+                    .unwrap_or(0.8);
+                let pan = obj
+                    .get("pan")
+                    .and_then(Value::as_f64)
+                    .map(|p| p as f32)
+                    .filter(|p| p.is_finite())
+                    .map(|p| p.clamp(-1.0, 1.0))
+                    .unwrap_or(0.0);
+                out.push(InstrumentSpec {
+                    channel,
+                    name,
+                    waveform,
+                    gain,
+                    pan,
+                });
+            }
+        }
+        out
+    }
+
+    fn parse_server_lenient_notes(val: &Value) -> Vec<NoteEvent> {
+        if let Ok(notes) = serde_json::from_value::<Vec<NoteEvent>>(val.clone()) {
+            if !notes.is_empty() {
+                return notes
+                    .into_iter()
+                    .filter(|n| {
+                        n.midi_note <= 127
+                            && n.start_beat.is_finite()
+                            && n.start_beat >= 0.0
+                            && n.duration_beats.is_finite()
+                            && n.duration_beats > 0.0
+                    })
+                    .collect();
+            }
+        }
+        let Some(arr) = val.as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(midi_raw) = obj
+                .get("midi_note")
+                .or_else(|| obj.get("note"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= 127)
+            else {
+                continue;
+            };
+            let start_beat = obj
+                .get("start_beat")
+                .and_then(Value::as_f64)
+                .map(|b| b as f32)
+                .filter(|b| b.is_finite() && *b >= 0.0)
+                .unwrap_or(idx as f32 * 0.75);
+            let duration_beats = obj
+                .get("duration_beats")
+                .and_then(Value::as_f64)
+                .map(|b| b as f32)
+                .filter(|b| b.is_finite() && *b > 0.0)
+                .unwrap_or(0.65);
+            let velocity = obj
+                .get("velocity")
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, 127) as u8)
+                .unwrap_or(96);
+            let channel = obj
+                .get("channel")
+                .and_then(Value::as_u64)
+                .map(|c| c.min(15) as u8)
+                .unwrap_or(0);
+            out.push(NoteEvent {
+                midi_note: midi_raw as u8,
+                start_beat,
+                duration_beats,
+                velocity,
+                channel,
+            });
+        }
+        out
+    }
+
+    fn parse_server_lenient_chords(val: &Value) -> Vec<ChordEvent> {
+        if let Ok(chords) = serde_json::from_value::<Vec<ChordEvent>>(val.clone()) {
+            if !chords.is_empty() {
+                return chords
+                    .into_iter()
+                    .filter(|c| {
+                        !c.symbol.trim().is_empty()
+                            && c.start_beat.is_finite()
+                            && c.start_beat >= 0.0
+                            && c.duration_beats.is_finite()
+                            && c.duration_beats > 0.0
+                    })
+                    .collect();
+            }
+        }
+        let Some(arr) = val.as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(sym) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(ChordEvent {
+                    symbol: sym.to_string(),
+                    start_beat: (idx * 2) as f32,
+                    duration_beats: 2.0,
+                    velocity: 70,
+                    channel: Some(1),
+                });
+            } else if let Some(obj) = item.as_object() {
+                let Some(sym) = obj
+                    .get("symbol")
+                    .or_else(|| obj.get("chord"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let start_beat = obj
+                    .get("start_beat")
+                    .and_then(Value::as_f64)
+                    .map(|b| b as f32)
+                    .filter(|b| b.is_finite() && *b >= 0.0)
+                    .unwrap_or((idx * 2) as f32);
+                let duration_beats = obj
+                    .get("duration_beats")
+                    .and_then(Value::as_f64)
+                    .map(|b| b as f32)
+                    .filter(|b| b.is_finite() && *b > 0.0)
+                    .unwrap_or(2.0);
+                let velocity = obj
+                    .get("velocity")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(1, 127) as u8)
+                    .unwrap_or(68);
+                let channel = obj
+                    .get("channel")
+                    .and_then(Value::as_u64)
+                    .map(|c| c.min(15) as u8)
+                    .or(Some(1));
+                out.push(ChordEvent {
+                    symbol: sym.to_string(),
+                    start_beat,
+                    duration_beats,
+                    velocity,
+                    channel,
+                });
+            }
+        }
+        out
+    }
+
     fn exec_create_book(
         &self,
         args: &Value,
@@ -1025,29 +1355,29 @@ impl ServerPlatformImBridge {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let summary = match Self::optional_string_arg(args, "summary")? {
-            Some(s) => s.trim().to_string(),
-            None => ensure_bot_summary(title, None, CreationKind::Book),
-        };
-        let author = Self::optional_string_arg(args, "author")?
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
+        let summary = ensure_bot_summary(
+            title,
+            Self::optional_string_arg(args, "summary")?,
+            CreationKind::Book,
+        );
+        let author =
+            Self::optional_non_empty_string_any(args, &["author", "author_display_name"])?
+                .map(ToString::to_string)
+                .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
         let language = Self::optional_string_arg(args, "language")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
-        let genres = Self::parse_string_vec(args, "genres")?
+        let mut genres = Self::parse_string_vec(args, "genres")?
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["Fiction".into(), "Originals".into()]);
-        let tags = Self::parse_string_vec(args, "tags")?
+        genres.truncate(MAX_CREATION_GENRES);
+        let mut tags = Self::parse_string_vec(args, "tags")?
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["bot-created".into(), "book".into()]);
-        let cover = match args.get("cover").filter(|v| !v.is_null()) {
-            Some(v) => serde_json::from_value::<CoverArtwork>(v.clone())
-                .map_err(|e| format!("Invalid 'cover': {e}"))?,
-            None => default_cover_for_kind(CreationKind::Book),
-        };
+        tags.truncate(MAX_CREATION_TAGS);
+        let cover = self.parse_server_creation_cover(args, CreationKind::Book, owner_uid)?;
         let chapters = parse_book_chapters_or_default(
             args.get("chapters"),
             title,
@@ -1139,15 +1469,17 @@ impl ServerPlatformImBridge {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let summary = match Self::optional_string_arg(args, "summary")? {
-            Some(s) => s.trim().to_string(),
-            None => ensure_bot_summary(title, None, CreationKind::Music),
-        };
-        let artist = Self::optional_string_arg(args, "artist")?
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
+        let summary = ensure_bot_summary(
+            title,
+            Self::optional_string_arg(args, "summary")?,
+            CreationKind::Music,
+        );
+        let artist = Self::optional_non_empty_string_any(
+            args,
+            &["artist", "author_display_name", "author"],
+        )?
+        .map(ToString::to_string)
+        .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
         let language = Self::optional_string_arg(args, "language")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1165,42 +1497,245 @@ impl ServerPlatformImBridge {
             }
             None => 108,
         };
-        let musical_key = Self::optional_string_arg(args, "musical_key")?
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let primary_genre = Self::optional_string_arg(args, "primary_genre")?
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let album_title_opt = Self::optional_string_arg(args, "album_title")?
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let musical_key = Self::optional_non_empty_string_any(args, &["musical_key", "key"])?;
+        let primary_genre = Self::optional_non_empty_string_any(args, &["primary_genre", "genre"])?;
+        let album_title_opt = Self::optional_non_empty_string_any(args, &["album_title", "album"])?;
         let time_signature_opt = Self::optional_string_arg(args, "time_signature")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let release_year_opt = args
+            .get("release_year")
+            .or_else(|| args.get("year"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .and_then(|y| u16::try_from(y.clamp(1900, 2100)).ok());
+        let default_release_year = release_year_opt.unwrap_or_else(|| {
+            Utc::now()
+                .format("%Y")
+                .to_string()
+                .parse::<u16>()
+                .unwrap_or(2026)
+        });
+        let top_level_lyrics = args
+            .get("lyrics")
+            .filter(|v| !v.is_null())
+            .map(Self::parse_server_lenient_lyrics)
+            .unwrap_or_default();
 
         let mut music_payload =
             if let Some(tracks_val) = args.get("tracks").filter(|v| !v.is_null()) {
-                let tracks: Vec<MusicTrack> = serde_json::from_value(tracks_val.clone())
-                    .map_err(|e| format!("Invalid 'tracks': {e}"))?;
-                let total_duration_secs: u32 = tracks
-                    .iter()
-                    .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
-                MusicPayload {
-                    artist: artist.clone(),
-                    album_title: album_title_opt.unwrap_or(title).to_string(),
-                    release_year: Utc::now()
-                        .format("%Y")
-                        .to_string()
-                        .parse::<u16>()
-                        .unwrap_or(2026),
-                    primary_genre: primary_genre.unwrap_or("Electronic").to_string(),
-                    mood_tags: Self::parse_string_vec(args, "mood_tags")?
-                        .unwrap_or_else(|| vec!["Original".into()]),
-                    bpm,
-                    musical_key: musical_key.unwrap_or("C major").to_string(),
-                    time_signature: time_signature_opt.unwrap_or("4/4").to_string(),
-                    total_duration_secs,
-                    tracks,
+                let arr = tracks_val
+                    .as_array()
+                    .ok_or_else(|| "Invalid 'tracks': must be an array".to_string())?;
+                let mut tracks: Vec<MusicTrack> = Vec::with_capacity(arr.len());
+                let mut resolved_album_key = musical_key.map(ToString::to_string);
+
+                for (idx, item) in arr.iter().enumerate() {
+                    let obj = item
+                        .as_object()
+                        .ok_or_else(|| format!("Invalid 'tracks[{idx}]': must be an object"))?;
+                    let track_id = obj
+                        .get("track_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("trk_{}", idx + 1));
+                    let track_number = obj
+                        .get("track_number")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n >= 1)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or((idx + 1) as u32);
+                    let track_title = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            if arr.len() == 1 {
+                                title.to_string()
+                            } else {
+                                format!("{title} — Track {}", idx + 1)
+                            }
+                        });
+                    let track_bpm = obj
+                        .get("bpm")
+                        .and_then(Value::as_i64)
+                        .map(|n| n.clamp(30, 300) as u16)
+                        .unwrap_or(bpm);
+                    let track_key_opt = obj
+                        .get("musical_key")
+                        .or_else(|| obj.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(musical_key);
+                    let mut duration_secs = obj
+                        .get("duration_secs")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    let mut instruments = obj
+                        .get("instruments")
+                        .filter(|v| !v.is_null())
+                        .map(Self::parse_server_lenient_instruments)
+                        .unwrap_or_default();
+                    let mut melody_notes = obj
+                        .get("melody_notes")
+                        .filter(|v| !v.is_null())
+                        .map(Self::parse_server_lenient_notes)
+                        .unwrap_or_default();
+                    let mut chord_progression = obj
+                        .get("chord_progression")
+                        .filter(|v| !v.is_null())
+                        .map(Self::parse_server_lenient_chords)
+                        .unwrap_or_default();
+                    let mut lyrics = obj
+                        .get("lyrics")
+                        .filter(|v| !v.is_null())
+                        .map(Self::parse_server_lenient_lyrics)
+                        .unwrap_or_default();
+                    if lyrics.is_empty() && idx == 0 && !top_level_lyrics.is_empty() {
+                        lyrics = top_level_lyrics.clone();
+                    }
+                    let audio_media_file_id = obj
+                        .get("audio_media_file_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let waveform_5bit: Vec<u8> = obj
+                        .get("waveform_5bit")
+                        .and_then(Value::as_array)
+                        .map(|wf| {
+                            wf.iter()
+                                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut resolved_track_key = track_key_opt.unwrap_or("C major").to_string();
+                    if melody_notes.is_empty() && chord_progression.is_empty() {
+                        let fallback = build_default_music_payload(
+                            &track_title,
+                            &summary,
+                            &artist,
+                            track_bpm,
+                            track_key_opt,
+                            primary_genre,
+                            &language,
+                            (owner_uid.0 ^ (now_ms as u64))
+                                .wrapping_add((idx as u64 + 1).wrapping_mul(97)),
+                        );
+                        if let Some(gen_track) = fallback.tracks.into_iter().next() {
+                            if instruments.is_empty() {
+                                instruments = gen_track.instruments;
+                            }
+                            melody_notes = gen_track.melody_notes;
+                            chord_progression = gen_track.chord_progression;
+                            if lyrics.is_empty() {
+                                lyrics = gen_track.lyrics;
+                            }
+                            if duration_secs < 3 {
+                                duration_secs = gen_track.duration_secs;
+                            }
+                            resolved_track_key = gen_track.musical_key;
+                        }
+                    } else {
+                        if instruments.is_empty() {
+                            let fallback = build_default_music_payload(
+                                &track_title,
+                                &summary,
+                                &artist,
+                                track_bpm,
+                                track_key_opt,
+                                primary_genre,
+                                &language,
+                                (owner_uid.0 ^ (now_ms as u64)).wrapping_add(idx as u64 + 1),
+                            );
+                            if let Some(gen_track) = fallback.tracks.into_iter().next() {
+                                instruments = gen_track.instruments;
+                            }
+                        }
+                        if duration_secs < 3 {
+                            duration_secs = ((9.5_f32 * 60.0 / f32::from(track_bpm.clamp(30, 300)))
+                                .ceil() as u32)
+                                .max(4);
+                        }
+                    }
+
+                    if resolved_album_key.is_none() {
+                        resolved_album_key = Some(resolved_track_key.clone());
+                    }
+
+                    tracks.push(MusicTrack {
+                        track_id,
+                        track_number,
+                        title: track_title,
+                        duration_secs,
+                        bpm: track_bpm,
+                        musical_key: resolved_track_key,
+                        instruments,
+                        melody_notes,
+                        chord_progression,
+                        lyrics,
+                        audio_media_file_id,
+                        waveform_5bit,
+                    });
+                }
+
+                if tracks.is_empty() {
+                    let mut built = build_default_music_payload(
+                        title,
+                        &summary,
+                        &artist,
+                        bpm,
+                        musical_key,
+                        primary_genre,
+                        &language,
+                        (owner_uid.0 ^ (now_ms as u64)).wrapping_add(31),
+                    );
+                    if let Some(album) = album_title_opt {
+                        built.album_title = album.to_string();
+                    }
+                    built.release_year = default_release_year;
+                    if let Some(ts) = time_signature_opt {
+                        built.time_signature = ts.to_string();
+                    }
+                    if let Some(moods) = Self::parse_string_vec(args, "mood_tags")? {
+                        if !moods.is_empty() {
+                            built.mood_tags = moods;
+                        }
+                    }
+                    if !top_level_lyrics.is_empty() {
+                        if let Some(first) = built.tracks.first_mut() {
+                            first.lyrics = top_level_lyrics;
+                        }
+                    }
+                    built
+                } else {
+                    let total_duration_secs: u32 = tracks
+                        .iter()
+                        .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
+                    MusicPayload {
+                        artist: artist.clone(),
+                        album_title: album_title_opt.unwrap_or(title).to_string(),
+                        release_year: default_release_year,
+                        primary_genre: primary_genre.unwrap_or("Electronic").to_string(),
+                        mood_tags: Self::parse_string_vec(args, "mood_tags")?
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| vec!["Atmospheric".into(), "Original".into()]),
+                        bpm,
+                        musical_key: resolved_album_key.unwrap_or_else(|| "C major".to_string()),
+                        time_signature: time_signature_opt.unwrap_or("4/4").to_string(),
+                        total_duration_secs,
+                        tracks,
+                    }
                 }
             } else {
                 let mut built = build_default_music_payload(
@@ -1216,11 +1751,19 @@ impl ServerPlatformImBridge {
                 if let Some(album) = album_title_opt {
                     built.album_title = album.to_string();
                 }
+                built.release_year = default_release_year;
                 if let Some(ts) = time_signature_opt {
                     built.time_signature = ts.to_string();
                 }
                 if let Some(moods) = Self::parse_string_vec(args, "mood_tags")? {
-                    built.mood_tags = moods;
+                    if !moods.is_empty() {
+                        built.mood_tags = moods;
+                    }
+                }
+                if !top_level_lyrics.is_empty() {
+                    if let Some(first) = built.tracks.first_mut() {
+                        first.lyrics = top_level_lyrics;
+                    }
                 }
                 built
             };
@@ -1245,15 +1788,15 @@ impl ServerPlatformImBridge {
             Vec::new()
         };
 
-        let genres = Self::parse_string_vec(args, "genres")?
+        let mut genres = Self::parse_string_vec(args, "genres")?
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![music_payload.primary_genre.clone(), "Originals".into()]);
-        let tags = Self::parse_string_vec(args, "tags")?
+        genres.truncate(MAX_CREATION_GENRES);
+        let mut tags = Self::parse_string_vec(args, "tags")?
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["bot-created".into(), "music".into()]);
-        let cover = match args.get("cover").filter(|v| !v.is_null()) {
-            Some(v) => serde_json::from_value::<CoverArtwork>(v.clone())
-                .map_err(|e| format!("Invalid 'cover': {e}"))?,
-            None => default_cover_for_kind(CreationKind::Music),
-        };
+        tags.truncate(MAX_CREATION_TAGS);
+        let cover = self.parse_server_creation_cover(args, CreationKind::Music, owner_uid)?;
 
         let req = CreateCreationRequest {
             kind: CreationKind::Music,
@@ -1746,6 +2289,236 @@ impl ServerPlatformImBridge {
             item.reason = sanitize_recommendation_reason(&item.reason);
         }
         Ok(json!({ "success": true, "count": resp.items.len(), "items": resp.items, }))
+    }
+
+    fn map_shop_db_err(err: TelegramError) -> String {
+        match err {
+            TelegramError::NotFound(msg) => format!("not_found: {msg}"),
+            TelegramError::PermissionDenied(msg) => format!("forbidden: {msg}"),
+            other => other.to_string(),
+        }
+    }
+
+    /// Resolves host-verified seller attribution for Fabushi Shop goods strictly from
+    /// `owner_uid` and server DB bot ownership (never trusting untrusted LLM arguments).
+    fn resolve_verified_shop_seller(
+        &self,
+        caller: &PlatformImCaller,
+        owner_uid: UserId,
+    ) -> (String, String, Option<String>, String, Option<String>) {
+        let owner_i64 = owner_uid.0 as i64;
+        let candidate_bot_id = caller.bot_id.filter(|&b| b > 0).or_else(|| {
+            let aid = caller.bound_agent_id.as_deref()?.trim();
+            if aid.is_empty() {
+                return None;
+            }
+            if let Ok(bots) = self.db.list_all_bots() {
+                if let Some(bot) = bots
+                    .into_iter()
+                    .find(|b| b.agent_id == aid && b.owner_user_id == owner_i64)
+                {
+                    return Some(bot.bot_user_id);
+                }
+            }
+            self.db
+                .get_bot_by_username(aid)
+                .ok()
+                .flatten()
+                .filter(|b| b.owner_user_id == owner_i64)
+                .map(|b| b.bot_user_id)
+        });
+
+        if let Some(bid) = candidate_bot_id {
+            if let Ok(Some(bot)) = self.db.get_bot_by_user_id(bid) {
+                if bot.owner_user_id == owner_i64 {
+                    let seller_name = if !bot.display_name.trim().is_empty() {
+                        bot.display_name.trim().to_string()
+                    } else if !bot.username.trim().is_empty() {
+                        format!("@{}", bot.username.trim().trim_start_matches('@'))
+                    } else {
+                        format!("Bot {bid}")
+                    };
+                    return (
+                        format!("bot:{bid}"),
+                        "bot".to_string(),
+                        Some(bid.to_string()),
+                        seller_name,
+                        None,
+                    );
+                }
+            }
+        }
+
+        let seller_name = resolve_owner_display_name(&self.db, owner_uid);
+        (
+            format!("user:{}", owner_uid.0),
+            "human".to_string(),
+            None,
+            seller_name,
+            None,
+        )
+    }
+
+    fn exec_create_shop_goods(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let owner_uid = Self::require_authenticated_owner(caller)?;
+        let parsed = parse_goods_create_args(args)?;
+        if let Some(ref cover_url) = parsed.cover_image_url {
+            self.ensure_caller_media_access(owner_uid, cover_url, "cover_image_url")?;
+        }
+        for url in &parsed.image_urls {
+            self.ensure_caller_media_access(owner_uid, url, "image_urls")?;
+        }
+        let (seller_actor_id, seller_kind, seller_bot_id, seller_name, seller_avatar_url) =
+            self.resolve_verified_shop_seller(caller, owner_uid);
+        let status = FabushiShopGoodsStatus::from_str_lenient(&parsed.status)
+            .unwrap_or(FabushiShopGoodsStatus::OnSale);
+        let input = NewShopGoodsInput {
+            owner_user_id: owner_uid.0 as i64,
+            seller_actor_id,
+            seller_kind,
+            seller_bot_id,
+            seller_name,
+            seller_avatar_url,
+            title: parsed.title,
+            description: parsed.description,
+            price_cents: parsed.price_cents,
+            currency: parsed.currency,
+            stock: parsed.stock,
+            status,
+            category: parsed.category,
+            cover_image_url: parsed.cover_image_url,
+            images: parsed.image_urls,
+        };
+        let goods = self
+            .db
+            .create_shop_goods(&input)
+            .map_err(Self::map_shop_db_err)?;
+        Ok(json!({
+            "success": true,
+            "goods_id": goods.id,
+            "title": goods.title,
+            "price_cents": goods.price_cents,
+            "price_display": format_price_cny(goods.price_cents, &goods.currency),
+            "currency": goods.currency,
+            "stock": goods.stock,
+            "status": goods.status.as_str(),
+            "category": goods.category,
+            "seller_actor_id": goods.seller_actor_id,
+            "goods": goods,
+        }))
+    }
+
+    fn exec_update_shop_goods(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let owner_uid = Self::require_authenticated_owner(caller)?;
+        let parsed = parse_goods_update_args(args)?;
+        if let Some(ref cover_url) = parsed.cover_image_url {
+            self.ensure_caller_media_access(owner_uid, cover_url, "cover_image_url")?;
+        }
+        if let Some(ref urls) = parsed.image_urls {
+            for url in urls {
+                self.ensure_caller_media_access(owner_uid, url, "image_urls")?;
+            }
+        }
+        let status = parsed
+            .status
+            .as_deref()
+            .and_then(FabushiShopGoodsStatus::from_str_lenient);
+        let patch = ShopGoodsPatchInput {
+            title: parsed.title,
+            description: parsed.description,
+            price_cents: parsed.price_cents,
+            currency: parsed.currency,
+            stock: parsed.stock,
+            status,
+            category: parsed.category,
+            cover_image_url: parsed.cover_image_url.map(Some),
+            images: parsed.image_urls,
+        };
+        let goods = self
+            .db
+            .update_shop_goods(&parsed.goods_id, owner_uid.0 as i64, &patch)
+            .map_err(Self::map_shop_db_err)?;
+        Ok(json!({
+            "success": true,
+            "goods_id": goods.id,
+            "title": goods.title,
+            "price_cents": goods.price_cents,
+            "price_display": format_price_cny(goods.price_cents, &goods.currency),
+            "currency": goods.currency,
+            "stock": goods.stock,
+            "status": goods.status.as_str(),
+            "category": goods.category,
+            "seller_actor_id": goods.seller_actor_id,
+            "goods": goods,
+        }))
+    }
+
+    fn exec_list_shop_goods(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let owner_uid = Self::require_authenticated_owner(caller)?;
+        let parsed = parse_goods_list_args(args)?;
+        let query = ShopGoodsListQuery {
+            status: parsed.status,
+            category: parsed.category,
+            seller_actor_id: None,
+            seller_bot_id: None,
+            q: parsed.query,
+            limit: Some(parsed.limit),
+            offset: Some(parsed.offset),
+        };
+        let (items, raw_total) = self
+            .db
+            .list_shop_goods(&query)
+            .map_err(Self::map_shop_db_err)?;
+        let owner_i64 = owner_uid.0 as i64;
+        let fetched_len = items.len();
+        let visible: Vec<_> = items
+            .into_iter()
+            .filter(|g| {
+                g.owner_user_id == owner_i64
+                    || matches!(
+                        g.status,
+                        FabushiShopGoodsStatus::OnSale | FabushiShopGoodsStatus::SoldOut
+                    )
+            })
+            .collect();
+        let hidden = fetched_len.saturating_sub(visible.len());
+        let total = raw_total.saturating_sub(hidden);
+        Ok(json!({
+            "success": true,
+            "total": total,
+            "count": visible.len(),
+            "goods": visible,
+        }))
+    }
+
+    fn exec_delete_shop_goods(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let owner_uid = Self::require_authenticated_owner(caller)?;
+        let parsed = parse_goods_delete_args(args)?;
+        let deleted = self
+            .db
+            .soft_delete_shop_goods(&parsed.goods_id, owner_uid.0 as i64)
+            .map_err(Self::map_shop_db_err)?;
+        Ok(json!({
+            "success": true,
+            "goods_id": parsed.goods_id,
+            "deleted": deleted,
+        }))
     }
 }
 
@@ -3640,9 +4413,45 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 }
                 "search_public_catalog" => self.exec_search_public_catalog(args),
                 "recommend_public_creations" => self.exec_recommend_public_creations(args),
+                "fabushi_goods_create" => self.exec_create_shop_goods(args, &caller),
+                "fabushi_goods_update" => self.exec_update_shop_goods(args, &caller),
+                "fabushi_goods_list" => self.exec_list_shop_goods(args, &caller),
+                "fabushi_goods_delete" => self.exec_delete_shop_goods(args, &caller),
                 other => Err(format!("Unsupported PlatformIm tool '{other}'")),
             }
         })
+    }
+
+    fn create_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exec_create_shop_goods(args, &caller) })
+    }
+
+    fn update_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exec_update_shop_goods(args, &caller) })
+    }
+
+    fn list_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exec_list_shop_goods(args, &caller) })
+    }
+
+    fn delete_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exec_delete_shop_goods(args, &caller) })
     }
 }
 
@@ -4647,5 +5456,242 @@ mod tests {
             .expect("filter with no matches");
         assert_eq!(none["count"], 0);
         assert_eq!(none["miniapps"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn create_music_lenient_tracks_synthesizes_playable_music_and_preserves_metadata() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let uid = 42_101u64;
+        db.create_user(&test_user_record(uid, "music_creator"))
+            .expect("create user");
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let caller = PlatformImCaller {
+            user_id: Some(uid),
+            chat_id: None,
+            bot_id: None,
+            bound_agent_id: None,
+            session_id: "sess_music_lenient".to_string(),
+        };
+
+        let res = bridge
+            .execute_im_tool(
+                "create_music",
+                &json!({
+                    "title": "云端微风",
+                    "artist": "Fabushi Ensemble",
+                    "album_title": "青空物语",
+                    "release_year": 2025,
+                    "primary_genre": "Ambient",
+                    "mood_tags": ["Calm", "Uplifting"],
+                    "bpm": 96,
+                    "musical_key": "G major",
+                    "cover_image_url": "https://cdn.example.com/music/cloud.png",
+                    "tracks": [
+                        { "title": "晨露", "lyrics": ["第一缕光照亮山谷", "微风掠过青色树梢"] },
+                        { "title": "归途", "bpm": 112 }
+                    ]
+                }),
+                caller,
+            )
+            .await
+            .expect("lenient tracks create_music must succeed");
+        assert_eq!(res["success"], true);
+        let creation: UserCreationDto =
+            serde_json::from_value(res["creation"].clone()).expect("creation dto");
+        assert_eq!(
+            creation.cover.thumbnail_data_url.as_deref(),
+            Some("https://cdn.example.com/music/cloud.png")
+        );
+        let CreationPayload::Music(ref payload) = creation.payload else {
+            panic!("expected Music payload");
+        };
+        assert_eq!(payload.artist, "Fabushi Ensemble");
+        assert_eq!(payload.album_title, "青空物语");
+        assert_eq!(payload.release_year, 2025);
+        assert_eq!(payload.primary_genre, "Ambient");
+        assert_eq!(payload.mood_tags, vec!["Calm", "Uplifting"]);
+        assert_eq!(payload.tracks.len(), 2);
+        assert_eq!(payload.tracks[0].track_id, "trk_1");
+        assert_eq!(payload.tracks[0].lyrics.len(), 2);
+        assert_eq!(payload.tracks[1].track_id, "trk_2");
+        assert_eq!(payload.tracks[1].bpm, 112);
+        for track in &payload.tracks {
+            assert!(!track.instruments.is_empty());
+            assert!(!track.melody_notes.is_empty());
+            assert!(!track.chord_progression.is_empty());
+            assert!(!track.waveform_5bit.is_empty());
+            assert!(track.duration_secs >= 3);
+        }
+        assert_eq!(
+            payload.total_duration_secs,
+            payload.tracks[0].duration_secs + payload.tracks[1].duration_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn shop_goods_bridge_enforces_host_verified_ownership_and_crud() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let owner_uid = 42_201u64;
+        let other_uid = 42_202u64;
+        db.create_user(&test_user_record(owner_uid, "shop_owner"))
+            .expect("create owner");
+        db.create_user(&test_user_record(other_uid, "shop_other"))
+            .expect("create other");
+        let bot = db
+            .create_registered_bot(
+                owner_uid as i64,
+                "shop_helper_bot",
+                "法布施小店助手",
+                "Shop helper",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create owned bot");
+
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+
+        let owner_bot_caller = PlatformImCaller {
+            user_id: Some(owner_uid),
+            chat_id: None,
+            bot_id: Some(bot.bot_user_id),
+            bound_agent_id: None,
+            session_id: "sess_shop_owner".to_string(),
+        };
+        let other_caller = PlatformImCaller {
+            user_id: Some(other_uid),
+            chat_id: None,
+            bot_id: Some(bot.bot_user_id), // NOT owned by other_uid!
+            bound_agent_id: None,
+            session_id: "sess_shop_other".to_string(),
+        };
+
+        // 1. Owned bot creates goods; spoofed owner_user_id/seller_actor_id in args are ignored.
+        let created = bridge
+            .create_shop_goods(
+                &json!({
+                    "title": "手工陶瓷茶杯",
+                    "description": "极简素烧茶器",
+                    "price_yuan": "68.50",
+                    "stock": 12,
+                    "status": "draft",
+                    "category": "physical",
+                    "cover_image_url": "https://cdn.example.com/shop/cup.jpg",
+                    "owner_user_id": other_uid,
+                    "seller_actor_id": "user:99999"
+                }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect("owned bot creates goods");
+        assert_eq!(created["success"], true);
+        assert_eq!(created["price_cents"], 6850);
+        assert_eq!(created["price_display"], "¥68.50");
+        assert_eq!(created["goods"]["owner_user_id"], owner_uid as i64);
+        assert_eq!(
+            created["goods"]["seller_actor_id"],
+            format!("bot:{}", bot.bot_user_id)
+        );
+        assert_eq!(created["goods"]["seller_kind"], "bot");
+        let goods_id = created["goods_id"].as_str().expect("goods_id").to_string();
+
+        // 2. Other user calling with someone else's bot_id falls back to human attribution,
+        //    cannot see owner's draft item, and cannot mutate/delete owner's goods.
+        let other_list = bridge
+            .list_shop_goods(&json!({ "status": "all" }), other_caller.clone())
+            .await
+            .expect("other list");
+        assert_eq!(other_list["count"], 0, "other user must not see private draft");
+
+        let other_created = bridge
+            .create_shop_goods(
+                &json!({ "title": "数字笔记", "price_cents": 1990 }),
+                other_caller.clone(),
+            )
+            .await
+            .expect("other creates own goods");
+        assert_eq!(
+            other_created["goods"]["seller_actor_id"],
+            format!("user:{other_uid}"),
+            "unowned bot_id must fall back to caller human identity"
+        );
+        assert_eq!(other_created["goods"]["seller_kind"], "human");
+
+        let update_denied = bridge
+            .update_shop_goods(
+                &json!({ "goods_id": goods_id, "price_cents": 1 }),
+                other_caller.clone(),
+            )
+            .await
+            .expect_err("non-owner update must fail closed");
+        assert!(update_denied.contains("forbidden"), "got: {update_denied}");
+
+        let delete_denied = bridge
+            .delete_shop_goods(&json!({ "goods_id": goods_id }), other_caller)
+            .await
+            .expect_err("non-owner delete must fail closed");
+        assert!(delete_denied.contains("forbidden"), "got: {delete_denied}");
+
+        // 3. SSRF image URL must be rejected fail-closed.
+        let ssrf_err = bridge
+            .create_shop_goods(
+                &json!({
+                    "title": "Bad URL",
+                    "price_cents": 100,
+                    "cover_image_url": "http://127.0.0.1/internal.png"
+                }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect_err("SSRF image URL must be rejected");
+        assert!(ssrf_err.contains("rejected"), "got: {ssrf_err}");
+
+        // 4. Owner updates to on_sale, lists, and deletes cleanly.
+        let updated = bridge
+            .update_shop_goods(
+                &json!({
+                    "goods_id": goods_id,
+                    "status": "on_sale",
+                    "stock": 20,
+                    "price_yuan": "72.00"
+                }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect("owner update succeeds");
+        assert_eq!(updated["status"], "on_sale");
+        assert_eq!(updated["price_cents"], 7200);
+        assert_eq!(updated["stock"], 20);
+
+        let owner_list = bridge
+            .list_shop_goods(
+                &json!({ "status": "on_sale", "query": "陶瓷" }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect("owner list");
+        assert_eq!(owner_list["count"], 1);
+        assert_eq!(owner_list["goods"][0]["id"], goods_id);
+
+        let deleted = bridge
+            .delete_shop_goods(&json!({ "goods_id": goods_id }), owner_bot_caller)
+            .await
+            .expect("owner delete succeeds");
+        assert_eq!(deleted["success"], true);
+        assert_eq!(deleted["deleted"], true);
     }
 }

@@ -1200,4 +1200,111 @@ origin: bundled
 2. Lead with the answer or outcome, followed by structured supporting detail.
 3. Eliminate filler and verify all paths, commands, and code snippets.
 "#,
+    r#"---
+name: fabushi-book-creator
+description: "Create, refine, and publish rich multi-chapter Books in Fabushi (图书创作与发布工作流)."
+platforms: [macos, linux, windows]
+toolsets: [platform_im, memory]
+tags: [fabushi, book, ebook, writing, creations, 图书, 写书, 电子书]
+version: "1.0.0"
+origin: bundled
+---
+
+# Fabushi Book Creator
+
+1. Plan a coherent structure: compelling `title`, `author`, concise `summary` (10..=2000 chars), `language`, `genres`, `tags`, and a clear multi-chapter outline.
+2. Call `create_book` with complete `chapters` containing substantive `title` and `paragraphs` (or `content`) with genuine prose (>= 50 readable chars, never placeholders or stubs).
+3. Refine chapters or metadata via `update_my_creation` and verify saved books via `list_my_creations`.
+4. When requested to publish publicly, call `submit_creation_for_review(creation_id, visibility="public")` and report the verified `creation_id` and status.
+"#,
+    r#"---
+name: fabushi-music-composer
+description: "Compose playable Music tracks and albums with melody, chords, lyrics, and automatic audio synthesis in Fabushi (音乐作曲与专辑工作流)."
+platforms: [macos, linux, windows]
+toolsets: [platform_im, memory]
+tags: [fabushi, music, song, album, compose, creations, 音乐, 作曲, 写歌, 专辑]
+version: "1.0.0"
+origin: bundled
+---
+
+# Fabushi Music Composer
+
+1. Define musical direction: `title`, `artist`, `album_title`, `primary_genre`, `mood_tags`, `bpm` (30..=300), and `musical_key`.
+2. Call `create_music` with structured `tracks` containing `title`, `lyrics`, `melody_notes`, and `chord_progression` (leaving `synthesize_audio: true` so playable PCM/WAV audio and 5-bit waveform are generated automatically).
+3. Inspect or polish existing drafts with `list_my_creations` and `update_my_creation`.
+4. When requested to publish, call `submit_creation_for_review` and report the verified track/album details.
+"#,
+    r#"---
+name: fabushi-game-miniapp-studio
+description: "Build playable HTML5 Canvas Games as unified Fabushi MiniApps (category=\"game\") that run in both Apps and 动态 -> 游戏."
+platforms: [macos, linux, windows]
+toolsets: [core, file, skills]
+tags: [fabushi, game, minigame, miniapp, canvas, html5, 游戏, 小游戏, 小程序]
+version: "1.0.0"
+origin: bundled
+---
+
+# Fabushi Game MiniApp Studio
+
+1. Games in Fabushi ARE MiniApps: call `miniapp_scaffold_project` with `slug`, `name`, `description`, and `category: "game"` (auto-scaffolds an interactive HTML5 Canvas starter template under `~/.fabushi/miniapp-studio/<slug>/`).
+2. Edit `ui/web/index.html` using `read_file`, `write_file`, or `patch` to implement a complete, responsive, zero-external-dependency playable game with keyboard + touch/pointer controls, clear HUD/score/restart flow, and high-score persistence via `fabushi.host.v1` `storage.local` (with `localStorage` fallback).
+3. Call `miniapp_preview_install(project_dir)` to pack, install, and open the playable game live (automatically visible in Apps and `动态 -> 游戏`).
+4. When the user wants to publish to the Official Fabushi App Store, run `miniapp_prepare_submission(target=project_dir)` followed by `miniapp_request_official_review(draft_id, auto_publish=true)` (never fabricate review approval; wait for the user's inline chat authorization click).
+"#,
+    r#"---
+name: fabushi-shop-goods-manager
+description: "Create, price, update, list, and manage Fabushi Shop Goods listings safely (小店商品上架与管理工作流)."
+platforms: [macos, linux, windows]
+toolsets: [platform_im, memory]
+tags: [fabushi, shop, goods, product, commerce, 商品, 小店, 商店, 上架, 定价]
+version: "1.0.0"
+origin: bundled
+---
+
+# Fabushi Shop Goods Manager
+
+1. Gather clean product details: `title` (1..=120 chars), clear `description`, exact price via `price_yuan` (e.g. `"29.90"`) or integer `price_cents` (e.g. `2990`), `stock`, `category`, and `status` (`on_sale`, `off_shelf`, `draft`, or `sold_out`).
+2. Call `fabushi_goods_create` (optional `cover_image_url` / `image_urls` must be public HTTP(S) URLs or `/api/v1/media/*` paths; seller identity is automatically derived from your host-verified identity).
+3. Use `fabushi_goods_update` for price, stock, description, or shelf-status updates, `fabushi_goods_list` to verify live inventory, and `fabushi_goods_delete` when removing an item by exact `goods_id`.
+4. Always confirm the verified `goods_id`, formatted price, stock, and status in your final answer.
+"#,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_fabushi_creator_skills_load_cleanly_and_pass_security_scan() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mgr = SkillsManager::with_dir(dir.path()).expect("skills manager");
+        let index_text = mgr.render_progressive_index();
+
+        for skill_name in [
+            "fabushi-book-creator",
+            "fabushi-music-composer",
+            "fabushi-game-miniapp-studio",
+            "fabushi-shop-goods-manager",
+        ] {
+            let doc = mgr
+                .skill_view(skill_name)
+                .unwrap_or_else(|e| panic!("expected bundled skill `{skill_name}`: {e}"));
+            assert_eq!(doc.frontmatter.origin, SkillOrigin::Bundled);
+            assert_eq!(
+                doc.security_report.risk_level,
+                SkillSecurityRisk::Safe,
+                "bundled skill `{skill_name}` must pass security scan as Safe"
+            );
+            assert!(
+                index_text.contains(skill_name),
+                "progressive index must include `{skill_name}`"
+            );
+            let lower = doc.raw_markdown.to_ascii_lowercase();
+            assert!(!lower.contains("hermes"));
+            assert!(!lower.contains("openbot"));
+            assert!(!lower.contains("apple books"));
+            assert!(!lower.contains("apple music"));
+            assert!(!lower.contains("apple games"));
+        }
+    }
+}

@@ -44,7 +44,8 @@ use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppDistributionKind,
     AppPlatform, AppReviewBadgeSpec, AppSourceTrack, AppSyncDeltaBatch, AppTrustTier,
     FABUSHI_FAPP_MIME_TYPE, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1,
-    PublishAppPackageResponse, UpsertInstalledAppsRequest,
+    PublishAppPackageResponse, UpsertInstalledAppsRequest, miniapp_category_matches_filter,
+    normalize_miniapp_category,
 };
 use gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel;
 use gpui_telegram_proto::miniapp_submission_contracts::{
@@ -182,6 +183,16 @@ pub fn router() -> Router<Arc<AppState>> {
                 .post(apps_sync_push)
                 .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES)),
         )
+}
+
+const ADHOC_WEBAPP_CATEGORY: &str = "__bot_inline_webapp__";
+
+fn normalize_catalog_category(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == ADHOC_WEBAPP_CATEGORY {
+        return ADHOC_WEBAPP_CATEGORY.to_string();
+    }
+    normalize_miniapp_category(trimmed)
 }
 
 fn package_download_url(app_id: &str, version: &str) -> String {
@@ -391,7 +402,7 @@ fn build_catalog_item(
         name: latest.title.clone(),
         version: latest.version.clone(),
         description: latest.description.clone(),
-        category: latest.category.clone(),
+        category: normalize_catalog_category(&latest.category),
         icon_emoji: manifest.icon_emoji.clone(),
         trust_tier: latest.trust_tier,
         platforms: manifest.platforms.clone(),
@@ -574,8 +585,7 @@ pub async fn apps_catalog_list(
         .category
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .filter(|s| !s.is_empty());
     let platform_filter = match query
         .platform
         .as_deref()
@@ -642,8 +652,8 @@ pub async fn apps_catalog_list(
             )
         })
         .filter(|item| {
-            if let Some(ref cat) = cat_filter {
-                if item.category.to_ascii_lowercase() != *cat {
+            if let Some(cat) = cat_filter {
+                if !miniapp_category_matches_filter(&item.category, cat) {
                     return false;
                 }
             }
@@ -1037,7 +1047,9 @@ pub async fn apps_packages_publish(
         );
     }
 
-    let manifest_json = match serde_json::to_string(&verified.manifest) {
+    let mut normalized_manifest = verified.manifest;
+    normalized_manifest.category = normalize_catalog_category(&normalized_manifest.category);
+    let manifest_json = match serde_json::to_string(&normalized_manifest) {
         Ok(j) => j,
         Err(err) => {
             return err_resp(
@@ -1050,12 +1062,12 @@ pub async fn apps_packages_publish(
 
     let now_ms = Utc::now().timestamp_millis();
     let new_pkg = NewFappPackage {
-        app_id: &verified.manifest.id,
-        version: &verified.manifest.version,
-        slug: &verified.manifest.slug,
-        title: &verified.manifest.name,
-        description: &verified.manifest.description,
-        category: &verified.manifest.category,
+        app_id: &normalized_manifest.id,
+        version: &normalized_manifest.version,
+        slug: &normalized_manifest.slug,
+        title: &normalized_manifest.name,
+        description: &normalized_manifest.description,
+        category: &normalized_manifest.category,
         trust_tier,
         sha256: &verified.package_sha256,
         manifest_json: &manifest_json,
@@ -1064,7 +1076,7 @@ pub async fn apps_packages_publish(
         published_at_ms: now_ms,
     };
 
-    if verified.manifest.id == FLAGSHIP_APP_ID {
+    if normalized_manifest.id == FLAGSHIP_APP_ID {
         let _ = state.db.seed_flagship_fapp_if_absent();
     }
 
@@ -1757,7 +1769,9 @@ pub(crate) async fn execute_store_submission(
         APP_STATUS_PUBLISHED
     };
 
-    // 7. Stamp verified review badge onto listing metadata and serialize persisted records.
+    // 7. Normalize canonical category (preserving ADHOC_WEBAPP_CATEGORY sentinel), stamp verified
+    // review badge onto listing metadata, and serialize persisted records.
+    stored_manifest.category = normalize_catalog_category(&stored_manifest.category);
     let listing = stored_manifest
         .listing
         .get_or_insert_with(HarnessStoreListingSpec::default);
@@ -2068,3 +2082,29 @@ pub async fn apps_submission_report(
 #[cfg(test)]
 #[path = "fapp_apps_submissions_tests.rs"]
 mod submissions_tests;
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_catalog_category_unifies_game_aliases_and_preserves_adhoc_sentinel() {
+        for raw in ["game", "Games", "GAMING", "arcade", "puzzle", "游戏", "小游戏"] {
+            assert_eq!(
+                normalize_catalog_category(raw),
+                "game",
+                "expected `{raw}` to normalize to `game`"
+            );
+            assert!(miniapp_category_matches_filter(raw, "game"));
+            assert!(miniapp_category_matches_filter(raw, "游戏"));
+            assert!(miniapp_category_matches_filter("game", raw));
+        }
+        assert_eq!(
+            normalize_catalog_category(ADHOC_WEBAPP_CATEGORY),
+            ADHOC_WEBAPP_CATEGORY
+        );
+        assert!(!miniapp_category_matches_filter("productivity", "game"));
+        assert!(miniapp_category_matches_filter("productivity", "all"));
+        assert!(miniapp_category_matches_filter("productivity", "全部"));
+    }
+}

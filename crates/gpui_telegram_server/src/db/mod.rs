@@ -25,6 +25,7 @@ pub mod rich_store;
 pub mod schema;
 pub mod schema_parity;
 pub mod schema_parity_extra;
+pub mod shop_store;
 pub mod social_store;
 pub mod user_vault_store;
 

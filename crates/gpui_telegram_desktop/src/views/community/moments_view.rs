@@ -36,12 +36,16 @@ use super::editorial_feed_controls::{
     render_editorial_status_banner, render_provider_unavailable_banner,
 };
 use super::moments_album::render_moments_profile_album;
+use super::moments_books_tab::render_moments_books_tab;
 use super::moments_composer::render_moments_composer;
+use super::moments_games_tab::render_moments_games_tab;
 use super::moments_header::{
     XUnderlineTabItem, render_moment_actor_avatar, render_x_identity_switcher_if_open,
     render_x_profile_header, render_x_sticky_top_bar, render_x_underline_tabs_bar,
     resolve_moment_image_source,
 };
+use super::moments_music_tab::render_moments_music_tab;
+use super::moments_shop_tab::render_moments_shop_tab;
 use super::moments_state::{
     MomentsEntryContext, MomentsFeedTab, MomentsSubView, clean_moment_handle,
     effective_post_author_id, is_actor_post,
@@ -79,48 +83,6 @@ pub fn render_moments_surface(
             let is_bot_context = matches!(moments.entry_context, MomentsEntryContext::Bot { .. });
             let active_feed_tab = moments.feed_tab;
 
-            let visible_posts: Vec<&FeedPost> = moments
-                .posts
-                .iter()
-                .filter(|p| {
-                    if p.dismissed {
-                        return false;
-                    }
-                    let matches_feed_tab = match active_feed_tab {
-                        MomentsFeedTab::All => true,
-                        MomentsFeedTab::ActorPosts => is_actor_post(p, &active_aid),
-                        MomentsFeedTab::Media => !p.media.is_empty(),
-                        MomentsFeedTab::Liked => moments.is_post_liked_by(p, &active_aid),
-                    };
-                    if !matches_feed_tab {
-                        return false;
-                    }
-                    match ed.filter {
-                        EditorialFeedFilter::All => true,
-                        EditorialFeedFilter::Unread => !p.is_read,
-                        EditorialFeedFilter::Actionable => {
-                            p.action_kind == FeedActionKind::StartNow
-                                || matches!(
-                                    p.signal_kind,
-                                    FeedSignalKind::ActionRequired
-                                        | FeedSignalKind::WorkflowAlert
-                                        | FeedSignalKind::ConnectorHealth
-                                )
-                                || p.action_prompt.is_some()
-                        }
-                        EditorialFeedFilter::Deadlines => {
-                            p.deadline_at_ms.is_some()
-                                || p.signal_kind == FeedSignalKind::Deadline
-                                || p.attachment_cards
-                                    .iter()
-                                    .any(|c| matches!(c, FeedAttachmentCard::Deadline { .. }))
-                        }
-                        EditorialFeedFilter::Liked => moments.is_post_liked_by(p, &active_aid),
-                        EditorialFeedFilter::Bookmarked => p.is_bookmarked,
-                    }
-                })
-                .collect();
-
             let actor_posts_tab_label = if is_bot_context || active_identity.is_bot() {
                 tr_str(lang, "TA 的动态", "Bot Posts").to_string()
             } else {
@@ -137,19 +99,51 @@ pub fn render_moments_surface(
                     }),
                 },
                 XUnderlineTabItem {
-                    id: SharedString::from("moments-x-feed-tab-actor"),
-                    label: actor_posts_tab_label,
-                    active: active_feed_tab == MomentsFeedTab::ActorPosts,
-                    on_select: Box::new(|this, cx| {
-                        this.set_moment_feed_tab(MomentsFeedTab::ActorPosts, cx);
-                    }),
-                },
-                XUnderlineTabItem {
                     id: SharedString::from("moments-x-feed-tab-media"),
                     label: tr_str(lang, "图文", "Media").to_string(),
                     active: active_feed_tab == MomentsFeedTab::Media,
                     on_select: Box::new(|this, cx| {
                         this.set_moment_feed_tab(MomentsFeedTab::Media, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-music"),
+                    label: tr_str(lang, "音乐", "Music").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Music,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Music, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-books"),
+                    label: tr_str(lang, "图书", "Books").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Books,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Books, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-games"),
+                    label: tr_str(lang, "游戏", "Games").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Games,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Games, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-shop"),
+                    label: tr_str(lang, "商品", "Shop").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Shop,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Shop, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-actor"),
+                    label: actor_posts_tab_label,
+                    active: active_feed_tab == MomentsFeedTab::ActorPosts,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::ActorPosts, cx);
                     }),
                 },
                 XUnderlineTabItem {
@@ -180,53 +174,108 @@ pub fn render_moments_surface(
                 ));
             }
 
-            // X Underline Tabs Bar + Inline X "有什么新鲜事？" Composer
-            feed_col = feed_col
-                .child(render_x_underline_tabs_bar(feed_tabs, &pal, cx))
-                .child(render_moments_composer(ws, mode, true, cx));
+            // Underline Tabs Bar (WeChat Channels clean scrollable strip)
+            feed_col = feed_col.child(render_x_underline_tabs_bar(feed_tabs, &pal, cx));
 
-            // Collapsible Editorial Brief / Controls / Status / Sync Error banners
-            let banner_pad = if docked { 12.0 } else { 16.0 };
-            if ed.controls_open {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .pt(px(10.0))
-                        .child(render_editorial_controls_panel(ws, mode, cx)),
-                );
-            } else if let Some(ref reason) = ed.provider_unavailable_reason {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .pt(px(10.0))
-                        .child(render_provider_unavailable_banner(reason, &pal, lang, cx)),
-                );
-            } else if let Some((ref notice, is_err)) = ed.status_notice {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .pt(px(10.0))
-                        .child(render_editorial_status_banner(
-                            notice,
-                            is_err,
-                            ed.is_generating,
-                            &pal,
-                            lang,
-                            cx,
-                        )),
-                );
-            }
+            // Dedicated vertical tabs (`音乐` / `图书` / `游戏` / `商品`) hide the post composer
+            // and render their clean showcase directly below the underline tabs bar.
+            if active_feed_tab.is_vertical_tab() {
+                let vertical_body = match active_feed_tab {
+                    MomentsFeedTab::Music => render_moments_music_tab(ws, mode, cx),
+                    MomentsFeedTab::Books => render_moments_books_tab(ws, mode, cx),
+                    MomentsFeedTab::Games => render_moments_games_tab(ws, mode, cx),
+                    MomentsFeedTab::Shop => render_moments_shop_tab(ws, mode, cx),
+                    _ => div().into_any_element(),
+                };
+                feed_col = feed_col.child(vertical_body);
+            } else {
+                let visible_posts: Vec<&FeedPost> = moments
+                    .posts
+                    .iter()
+                    .filter(|p| {
+                        if p.dismissed {
+                            return false;
+                        }
+                        let matches_feed_tab = match active_feed_tab {
+                            MomentsFeedTab::All => true,
+                            MomentsFeedTab::ActorPosts => is_actor_post(p, &active_aid),
+                            MomentsFeedTab::Media => !p.media.is_empty(),
+                            MomentsFeedTab::Liked => moments.is_post_liked_by(p, &active_aid),
+                            MomentsFeedTab::Music
+                            | MomentsFeedTab::Books
+                            | MomentsFeedTab::Games
+                            | MomentsFeedTab::Shop => false,
+                        };
+                        if !matches_feed_tab {
+                            return false;
+                        }
+                        match ed.filter {
+                            EditorialFeedFilter::All => true,
+                            EditorialFeedFilter::Unread => !p.is_read,
+                            EditorialFeedFilter::Actionable => {
+                                p.action_kind == FeedActionKind::StartNow
+                                    || matches!(
+                                        p.signal_kind,
+                                        FeedSignalKind::ActionRequired
+                                            | FeedSignalKind::WorkflowAlert
+                                            | FeedSignalKind::ConnectorHealth
+                                    )
+                                    || p.action_prompt.is_some()
+                            }
+                            EditorialFeedFilter::Deadlines => {
+                                p.deadline_at_ms.is_some()
+                                    || p.signal_kind == FeedSignalKind::Deadline
+                                    || p.attachment_cards
+                                        .iter()
+                                        .any(|c| matches!(c, FeedAttachmentCard::Deadline { .. }))
+                            }
+                            EditorialFeedFilter::Liked => moments.is_post_liked_by(p, &active_aid),
+                            EditorialFeedFilter::Bookmarked => p.is_bookmarked,
+                        }
+                    })
+                    .collect();
 
-            if let Some(ref sync_err) = moments.sync_error {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .pt(px(8.0))
-                        .child(
+                // Inline X "有什么新鲜事？" Composer for post-stream tabs
+                feed_col = feed_col.child(render_moments_composer(ws, mode, true, cx));
+
+                // Collapsible Editorial Brief / Controls / Status / Sync Error banners
+                let banner_pad = if docked { 12.0 } else { 16.0 };
+                if ed.controls_open {
+                    feed_col = feed_col.child(
+                        div()
+                            .w_full()
+                            .px(px(banner_pad))
+                            .pt(px(10.0))
+                            .child(render_editorial_controls_panel(ws, mode, cx)),
+                    );
+                } else if let Some(ref reason) = ed.provider_unavailable_reason {
+                    feed_col = feed_col.child(
+                        div()
+                            .w_full()
+                            .px(px(banner_pad))
+                            .pt(px(10.0))
+                            .child(render_provider_unavailable_banner(reason, &pal, lang, cx)),
+                    );
+                } else if let Some((ref notice, is_err)) = ed.status_notice {
+                    feed_col = feed_col.child(
+                        div()
+                            .w_full()
+                            .px(px(banner_pad))
+                            .pt(px(10.0))
+                            .child(render_editorial_status_banner(
+                                notice,
+                                is_err,
+                                ed.is_generating,
+                                &pal,
+                                lang,
+                                cx,
+                            )),
+                    );
+                }
+
+                if let Some(ref sync_err) = moments.sync_error {
+                    feed_col = feed_col.child(
+                        div().w_full().px(px(banner_pad)).pt(px(8.0)).child(
                             div()
                                 .px(px(10.0))
                                 .py(px(6.0))
@@ -264,99 +313,100 @@ pub fn render_moments_surface(
                                         .child("×"),
                                 ),
                         ),
-                );
-            }
-
-            if ed.is_generating {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .py(px(8.0))
-                        .border_b_1()
-                        .border_color(ob.border_hairline())
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Sparkles,
-                            12.5,
-                            ob.accent_text(),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(ob.text_secondary())
-                                .child(tr_str(
-                                    lang,
-                                    "正在为你生成新动态…",
-                                    "Generating fresh feed insight…",
-                                )),
-                        ),
-                );
-            }
-
-            if ed.filter != EditorialFeedFilter::All {
-                feed_col = feed_col.child(
-                    div()
-                        .w_full()
-                        .px(px(banner_pad))
-                        .py(px(7.0))
-                        .border_b_1()
-                        .border_color(ob.border_hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(ob.text_muted())
-                                .child(format!(
-                                    "{}: {}",
-                                    tr_str(lang, "当前筛选", "Filter"),
-                                    ed.filter.label(lang)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("moments-clear-filter-btn")
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.accent_text())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_editorial_filter(EditorialFeedFilter::All, cx);
-                                    }),
-                                )
-                                .child(tr_str(lang, "显示全部", "Show All")),
-                        ),
-                );
-            }
-
-            // Unified X Post Stream or honest empty state
-            if visible_posts.is_empty() {
-                let filtered_out = moments.posts.iter().any(|p| !p.dismissed)
-                    && (ed.filter != EditorialFeedFilter::All
-                        || active_feed_tab != MomentsFeedTab::All);
-                feed_col = feed_col.child(render_moments_empty_state(
-                    filtered_out,
-                    active_feed_tab,
-                    active_identity.is_bot(),
-                    &pal,
-                    lang,
-                    cx,
-                ));
-            } else {
-                let mut stream = div().w_full().min_w(px(0.0)).flex().flex_col();
-                for (idx, post) in visible_posts.iter().copied().enumerate() {
-                    stream = stream.child(render_moment_feed_card(
-                        ws, post, idx, mode, now_ms, is_zh, "feed", cx,
-                    ));
+                    );
                 }
-                feed_col = feed_col.child(stream);
+
+                if ed.is_generating {
+                    feed_col = feed_col.child(
+                        div()
+                            .w_full()
+                            .px(px(banner_pad))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Sparkles,
+                                12.5,
+                                ob.accent_text(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(tr_str(
+                                        lang,
+                                        "正在为你生成新动态…",
+                                        "Generating fresh feed insight…",
+                                    )),
+                            ),
+                    );
+                }
+
+                if ed.filter != EditorialFeedFilter::All {
+                    feed_col = feed_col.child(
+                        div()
+                            .w_full()
+                            .px(px(banner_pad))
+                            .py(px(7.0))
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_muted())
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr_str(lang, "当前筛选", "Filter"),
+                                        ed.filter.label(lang)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("moments-clear-filter-btn")
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.accent_text())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_editorial_filter(EditorialFeedFilter::All, cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "显示全部", "Show All")),
+                            ),
+                    );
+                }
+
+                // Unified X Post Stream or honest empty state
+                if visible_posts.is_empty() {
+                    let filtered_out = moments.posts.iter().any(|p| !p.dismissed)
+                        && (ed.filter != EditorialFeedFilter::All
+                            || active_feed_tab != MomentsFeedTab::All);
+                    feed_col = feed_col.child(render_moments_empty_state(
+                        filtered_out,
+                        active_feed_tab,
+                        active_identity.is_bot(),
+                        &pal,
+                        lang,
+                        cx,
+                    ));
+                } else {
+                    let mut stream = div().w_full().min_w(px(0.0)).flex().flex_col();
+                    for (idx, post) in visible_posts.iter().copied().enumerate() {
+                        stream = stream.child(render_moment_feed_card(
+                            ws, post, idx, mode, now_ms, is_zh, "feed", cx,
+                        ));
+                    }
+                    feed_col = feed_col.child(stream);
+                }
             }
 
             feed_col.into_any_element()
@@ -1958,7 +2008,11 @@ fn render_moments_empty_state(
                     "Tap the heart on any post to save it under Likes.",
                 ),
             ),
-            MomentsFeedTab::All => (
+            MomentsFeedTab::All
+            | MomentsFeedTab::Music
+            | MomentsFeedTab::Books
+            | MomentsFeedTab::Games
+            | MomentsFeedTab::Shop => (
                 tr_str(lang, "当前筛选条件下没有动态", "No posts match this filter"),
                 tr_str(
                     lang,

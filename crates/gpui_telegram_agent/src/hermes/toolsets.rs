@@ -1301,7 +1301,7 @@ pub struct PlatformImCaller {
     pub session_id: String,
 }
 
-/// Native platform IM toolbox bridge implemented by `gpui_telegram_server`.
+/// Native platform IM toolbox bridge implemented by `gpui_telegram_server` and Desktop.
 pub trait PlatformImBridge: Send + Sync {
     fn execute_im_tool<'a>(
         &'a self,
@@ -1309,6 +1309,46 @@ pub trait PlatformImBridge: Send + Sync {
         args: &'a Value,
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, std::result::Result<Value, String>>;
+
+    /// Create a Fabushi Shop goods listing (`fabushi_goods_create`).
+    fn create_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+        let _ = (args, caller);
+        Box::pin(async { Err("Shop goods bridge unavailable".to_string()) })
+    }
+
+    /// Update an existing Fabushi Shop goods listing (`fabushi_goods_update`).
+    fn update_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+        let _ = (args, caller);
+        Box::pin(async { Err("Shop goods bridge unavailable".to_string()) })
+    }
+
+    /// List Fabushi Shop goods listings (`fabushi_goods_list`).
+    fn list_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+        let _ = (args, caller);
+        Box::pin(async { Err("Shop goods bridge unavailable".to_string()) })
+    }
+
+    /// Delete an existing Fabushi Shop goods listing (`fabushi_goods_delete`).
+    fn delete_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+        let _ = (args, caller);
+        Box::pin(async { Err("Shop goods bridge unavailable".to_string()) })
+    }
 }
 
 pub type ApprovalCallback =
@@ -3026,31 +3066,23 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "create_book",
             ToolsetId::PlatformIm,
-            "Create a rich multi-chapter book draft saved to the caller's private cloud creations (Apple Books format, ready for review submission).",
-            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Book title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string", "description": "Book synopsis (10..=2000 chars for review readiness)."}, "author": {"type": "string", "description": "Optional author display name; defaults to caller's user profile name."}, "language": {"type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)."}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "series_name": {"type": "string"}, "series_index": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "blurb": {"type": "string"}, "cover": {"type": "object"}, "chapters": {"type": "array", "description": "Optional chapters (BookChapter objects or simplified { title, content/paragraphs } objects). Auto-synthesized into readable multi-chapter content if omitted.", "items": {"type": "object"}}}, "required": ["title"]}),
+            "Create a rich multi-chapter book draft saved to the caller's Fabushi cloud creations (Fabushi Books format, ready for reading and review submission).",
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Book title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string", "description": "Book synopsis (10..=2000 chars for review readiness)."}, "author": {"type": "string", "description": "Optional author display name; defaults to caller's user profile name."}, "language": {"type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)."}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "series_name": {"type": "string"}, "series_index": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "blurb": {"type": "string"}, "cover": {"type": "object"}, "chapters": {"type": "array", "description": "Rich multi-chapter array (BookChapter objects or { title, paragraphs/content } objects with >=50 chars of real readable prose; never placeholders).", "items": {"type": "object"}}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "create_music",
             ToolsetId::PlatformIm,
-            "Compose a playable music creation draft saved to the caller's private cloud creations (Apple Music format with melody, chords, synced lyrics, optional synthesized WAV audio & 5-bit waveform).",
-            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Track or album title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "artist": {"type": "string"}, "album_title": {"type": "string"}, "primary_genre": {"type": "string"}, "mood_tags": {"type": "array", "items": {"type": "string"}}, "bpm": {"type": "integer", "minimum": 30, "maximum": 300}, "musical_key": {"type": "string"}, "time_signature": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "tracks": {"type": "array", "description": "Optional structured MusicTrack array; if omitted, synthesizes a complete playable track with melody, chords, synced lyrics, WAV audio in CAS, and 5-bit waveform.", "items": {"type": "object"}}, "synthesize_audio": {"type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)."}}, "required": ["title"]}),
-            ToolRiskLevel::Low,
-            false,
-        ),
-        HermesToolSpec::new(
-            "create_game",
-            ToolsetId::PlatformIm,
-            "Build a playable mini-game draft saved to the caller's private cloud creations (Apple Games format supporting grid_puzzle, trivia_quiz, interactive_fiction, arcade_dodge, snake_grid, card_match, mini_app_html).",
-            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Game title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "developer": {"type": "string"}, "category": {"type": "string", "enum": ["puzzle", "arcade", "trivia", "text_adventure", "strategy", "rhythm", "card_match"]}, "engine_kind": {"type": "string", "enum": ["grid_puzzle", "trivia_quiz", "interactive_fiction", "arcade_dodge", "snake_grid", "card_match", "mini_app_html"]}, "controls_hint": {"type": "string"}, "rules_markdown": {"type": "string"}, "supports_leaderboard": {"type": "boolean"}, "estimated_session_mins": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "spec": {"type": "object", "description": "Optional tagged GameSpec matching engine_kind; auto-synthesized as a playable spec if omitted."}, "achievements": {"type": "array", "items": {"type": "object"}}}, "required": ["title"]}),
+            "Compose a playable music creation draft saved to the caller's Fabushi cloud creations (Fabushi Music format with melody, chords, synced lyrics, automatically synthesized WAV audio & 5-bit waveform).",
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Track or album title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "artist": {"type": "string"}, "album_title": {"type": "string"}, "primary_genre": {"type": "string"}, "mood_tags": {"type": "array", "items": {"type": "string"}}, "bpm": {"type": "integer", "minimum": 30, "maximum": 300}, "musical_key": {"type": "string"}, "time_signature": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "tracks": {"type": "array", "description": "Structured track list with title, lyrics, melody_notes, and chord_progression (automatically synthesizes playable PCM/WAV audio and 5-bit waveform).", "items": {"type": "object"}}, "synthesize_audio": {"type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)."}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "update_my_creation",
             ToolsetId::PlatformIm,
-            "Update metadata or payload of one of the caller's own cloud creations (supports optimistic locking via expected_revision).",
+            "Update metadata or payload of one of the caller's own Fabushi cloud creations (supports optimistic locking via expected_revision).",
             json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 0, "maximum": i64::MAX}, "title": {"type": "string"}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "author_display_name": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "age_rating": {"type": "string"}, "visibility": {"type": "string", "enum": ["private", "unlisted", "public"]}, "payload": {"type": "object"}}, "required": ["creation_id"]}),
             ToolRiskLevel::Low,
             false,
@@ -3058,7 +3090,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "list_my_creations",
             ToolsetId::PlatformIm,
-            "List ONLY the caller's own cloud creations, optionally filtered by kind, review status, or search query.",
+            "List ONLY the caller's own Fabushi cloud creations, optionally filtered by kind, review status, or search query.",
             json!({"type": "object", "properties": {"kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "status": {"type": "string", "enum": ["all", "draft", "pending_review", "published", "rejected", "unpublished"]}, "q": {"type": "string"}, "query": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
@@ -3066,7 +3098,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "submit_creation_for_review",
             ToolsetId::PlatformIm,
-            "Validate and submit one of the caller's own cloud creations for publishing review (transitions Draft/Rejected/Published-update to PendingReview; returns structured validation_errors if incomplete).",
+            "Validate and submit one of the caller's own Fabushi cloud creations for publishing review (transitions Draft/Rejected/Published-update to PendingReview; returns structured validation_errors if incomplete).",
             json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "visibility": {"type": "string", "enum": ["public", "unlisted"]}, "notes": {"type": "string"}}, "required": ["creation_id"]}),
             ToolRiskLevel::Low,
             false,
@@ -3074,7 +3106,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "search_public_catalog",
             ToolsetId::PlatformIm,
-            "Search the physically isolated public published catalog across Books, Music, Games, and App Store (published + public creations only).",
+            "Search the physically isolated Fabushi public published catalog across Books, Music, Games, and App Store (published + public creations only).",
             json!({"type": "object", "properties": {"query": {"type": "string"}, "q": {"type": "string"}, "kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "genre": {"type": "string"}, "sort": {"type": "string", "enum": ["featured", "popular", "top_rated", "newest"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "offset": {"type": "integer", "minimum": 0, "maximum": i64::MAX}}}),
             ToolRiskLevel::ReadOnly,
             true,
@@ -3082,17 +3114,41 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "recommend_public_creations",
             ToolsetId::PlatformIm,
-            "Get ranked public published content recommendations with canonical tg://apple/<section>/<creation_id> deep links (published + public creations only).",
+            "Get ranked public published Fabushi content recommendations with canonical Fabushi deep links (published + public creations only).",
             json!({"type": "object", "properties": {"query": {"type": "string"}, "q": {"type": "string"}, "kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "genre": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
     ];
+    specs.extend(fabushi_goods_tool_specs());
     specs.extend(crate::community_tools::community_tool_specs());
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
     specs.extend(crate::feed_tools::moment_tool_specs());
     specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
     specs
+}
+
+fn fabushi_goods_tool_specs() -> Vec<HermesToolSpec> {
+    fabushi_harness::feed::goods_tools::goods_tool_specs()
+        .into_iter()
+        .map(|spec| {
+            let risk_level = if spec.read_only {
+                ToolRiskLevel::ReadOnly
+            } else {
+                ToolRiskLevel::Low
+            };
+            let mut hermes_spec = HermesToolSpec::new(
+                spec.name,
+                ToolsetId::PlatformIm,
+                spec.description,
+                spec.parameters_schema,
+                risk_level,
+                spec.read_only,
+            );
+            hermes_spec.parallel_safe = spec.concurrency_safe;
+            hermes_spec
+        })
+        .collect()
 }
 
 /// Returns a borrowed reference to a built-in tool spec in O(1) via `BUILTIN_TOOL_INDEX`.
@@ -3538,7 +3594,14 @@ impl HermesToolExecutor {
                     return finalize_tool_result(res, repair_note, ctx, start);
                 }
             }
-            return HermesToolResult::err(spec_name, format!("Unknown Hermes tool '{spec_name}'"))
+            if spec_name.eq_ignore_ascii_case("create_game") {
+                return HermesToolResult::err(
+                    spec_name,
+                    "Legacy 'create_game' has been retired: games in Fabushi are unified as MiniApps. Call `miniapp_scaffold_project` with `category: \"game\"` (auto-scaffolds an interactive HTML5 Canvas game starter template), customize `ui/web/index.html` using file tools (`write_file`/`patch`), call `miniapp_preview_install` to test/install live, and optionally publish via `miniapp_prepare_submission` -> `miniapp_request_official_review`.",
+                )
+                .with_duration(start.elapsed().as_millis() as u64);
+            }
+            return HermesToolResult::err(spec_name, format!("Unknown Fabushi tool '{spec_name}'"))
                 .with_duration(start.elapsed().as_millis() as u64);
         };
 
@@ -4011,6 +4074,21 @@ const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
 pub const PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS: &[&str] =
     super::miniapp_studio_tools::MINIAPP_STUDIO_TOOL_NAMES;
 
+/// Books, Music, Catalog, and Fabushi Shop / Goods tools promoted via the `"creations"` scene.
+pub const PROGRESSIVE_CREATIONS_SCENE_TOOLS: &[&str] = &[
+    "create_book",
+    "create_music",
+    "update_my_creation",
+    "list_my_creations",
+    "submit_creation_for_review",
+    "search_public_catalog",
+    "recommend_public_creations",
+    "fabushi_goods_create",
+    "fabushi_goods_update",
+    "fabushi_goods_list",
+    "fabushi_goods_delete",
+];
+
 fn compact_tool_summary(description: &str) -> String {
     let trimmed = description.trim();
     if trimmed.is_empty() {
@@ -4039,6 +4117,11 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
     if PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
             scene: "miniapp_studio".to_string(),
+        };
+    }
+    if PROGRESSIVE_CREATIONS_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: fabushi_harness::feed::goods_tools::GOODS_SCENE_NAME.to_string(),
         };
     }
     if PROGRESSIVE_BROWSER_SCENE_TOOLS.contains(&spec.name.as_str()) {
@@ -4072,6 +4155,103 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
         };
     }
     ToolExposureTier::Deferred
+}
+
+fn prompt_mentions_creations(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "图书",
+        "写书",
+        "电子书",
+        "绘本",
+        "书籍",
+        "写一本",
+        "小说",
+        "章节",
+        "音乐",
+        "作曲",
+        "写歌",
+        "谱曲",
+        "专辑",
+        "单曲",
+        "歌曲",
+        "编曲",
+        "旋律",
+        "歌词",
+        "我的作品",
+        "创作列表",
+        "书库",
+        "曲库",
+        "公开目录",
+        "推荐作品",
+        "推荐图书",
+        "推荐音乐",
+        "作品审核",
+        "提交作品",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "book",
+        "books",
+        "ebook",
+        "e-book",
+        "novel",
+        "chapter",
+        "music",
+        "song",
+        "album",
+        "compose",
+        "melody",
+        "lyrics",
+        "track",
+        "creation",
+        "creations",
+        "create_book",
+        "create_music",
+        "public catalog",
+        "recommend_public_creations",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn prompt_mentions_shop(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "商品",
+        "上架",
+        "小店",
+        "商店",
+        "定价",
+        "货架",
+        "下架",
+        "改价",
+        "库存",
+        "卖货",
+        "商城",
+        "店铺",
+        "创建商品",
+        "修改商品",
+        "删除商品",
+        "商品列表",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "shop",
+        "goods",
+        "product",
+        "products",
+        "merch",
+        "inventory",
+        "pricing",
+        "on_sale",
+        "off_shelf",
+        "fabushi_goods",
+        "storefront",
+        "listing",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn prompt_mentions_personal_feed(prompt: &str, lower: &str) -> bool {
@@ -4203,6 +4383,19 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "升版",
         "发布通道",
         "二创",
+        "游戏",
+        "小游戏",
+        "做游戏",
+        "开发游戏",
+        "做个游戏",
+        "写个游戏",
+        "做一个游戏",
+        "贪吃蛇",
+        "俄罗斯方块",
+        "益智游戏",
+        "闯关游戏",
+        "html5游戏",
+        "h5游戏",
     ];
     if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
         return true;
@@ -4229,6 +4422,15 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "release channel",
         "miniapp repo",
         "fabushi-publish",
+        "game",
+        "games",
+        "minigame",
+        "mini-game",
+        "mini_game",
+        "arcade",
+        "puzzle",
+        "canvas game",
+        "html5 game",
     ];
     EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
@@ -4298,6 +4500,16 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         }
         if has_hydrated_community || mentions_community {
             scenes.push("community");
+        }
+        let has_hydrated_creations = ctx.hydrated_tools.read().ok().is_some_and(|h| {
+            h.iter()
+                .any(|t| PROGRESSIVE_CREATIONS_SCENE_TOOLS.contains(&t.as_str()))
+        });
+        if has_hydrated_creations
+            || prompt_mentions_creations(prompt, &lower)
+            || prompt_mentions_shop(prompt, &lower)
+        {
+            scenes.push(fabushi_harness::feed::goods_tools::GOODS_SCENE_NAME);
         }
     }
     if activate_miniapp_scene {
@@ -4451,6 +4663,234 @@ pub fn build_progressive_tool_catalog(
                 .into_iter()
                 .map(ToString::to_string),
             );
+            if matches!(
+                spec.name.as_str(),
+                "miniapp_scaffold_project"
+                    | "miniapp_preview_install"
+                    | "miniapp_prepare_submission"
+                    | "miniapp_request_official_review"
+                    | "miniapp_publish_submission"
+            ) {
+                tags.extend(
+                    [
+                        "game",
+                        "games",
+                        "minigame",
+                        "mini-game",
+                        "arcade",
+                        "puzzle",
+                        "canvas",
+                        "html5",
+                        "游戏",
+                        "小游戏",
+                        "做游戏",
+                        "开发游戏",
+                        "休闲游戏",
+                        "互动游戏",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+        }
+        match spec.name.as_str() {
+            "create_book" => {
+                tags.extend(
+                    [
+                        "book",
+                        "books",
+                        "ebook",
+                        "author",
+                        "chapter",
+                        "novel",
+                        "story",
+                        "creation",
+                        "creations",
+                        "图书",
+                        "书籍",
+                        "电子书",
+                        "写书",
+                        "绘本",
+                        "小说",
+                        "章节",
+                        "创作",
+                        "创作图书",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "create_music" => {
+                tags.extend(
+                    [
+                        "music",
+                        "song",
+                        "album",
+                        "compose",
+                        "melody",
+                        "chords",
+                        "lyrics",
+                        "audio",
+                        "wav",
+                        "track",
+                        "creation",
+                        "creations",
+                        "音乐",
+                        "写歌",
+                        "作曲",
+                        "谱曲",
+                        "编曲",
+                        "专辑",
+                        "单曲",
+                        "歌曲",
+                        "音频",
+                        "创作",
+                        "创作音乐",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "update_my_creation" | "list_my_creations" | "submit_creation_for_review" => {
+                tags.extend(
+                    [
+                        "creation",
+                        "creations",
+                        "book",
+                        "music",
+                        "draft",
+                        "review",
+                        "publish",
+                        "update",
+                        "list",
+                        "作品",
+                        "我的作品",
+                        "创作",
+                        "图书",
+                        "音乐",
+                        "草稿",
+                        "审核",
+                        "提审",
+                        "发布",
+                        "修改",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "search_public_catalog" | "recommend_public_creations" => {
+                tags.extend(
+                    [
+                        "catalog",
+                        "search",
+                        "recommend",
+                        "discover",
+                        "book",
+                        "music",
+                        "game",
+                        "app",
+                        "creation",
+                        "目录",
+                        "搜索",
+                        "推荐",
+                        "发现",
+                        "图书",
+                        "音乐",
+                        "游戏",
+                        "应用",
+                        "作品",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "fabushi_goods_create" => {
+                tags.extend(
+                    [
+                        "shop",
+                        "goods",
+                        "product",
+                        "products",
+                        "store",
+                        "commerce",
+                        "pricing",
+                        "stock",
+                        "create",
+                        "sell",
+                        "商品",
+                        "商店",
+                        "小店",
+                        "上架",
+                        "上架商品",
+                        "创建商品",
+                        "定价",
+                        "卖货",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "fabushi_goods_update" => {
+                tags.extend(
+                    [
+                        "shop",
+                        "goods",
+                        "product",
+                        "store",
+                        "update",
+                        "price",
+                        "stock",
+                        "off_shelf",
+                        "商品",
+                        "商店",
+                        "小店",
+                        "修改商品",
+                        "改价",
+                        "库存",
+                        "下架",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "fabushi_goods_list" => {
+                tags.extend(
+                    [
+                        "shop",
+                        "goods",
+                        "product",
+                        "store",
+                        "list",
+                        "inventory",
+                        "商品",
+                        "商店",
+                        "小店",
+                        "货架",
+                        "商品列表",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "fabushi_goods_delete" => {
+                tags.extend(
+                    [
+                        "shop",
+                        "goods",
+                        "product",
+                        "store",
+                        "delete",
+                        "remove",
+                        "商品",
+                        "商店",
+                        "小店",
+                        "删除商品",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            _ => {}
         }
         if fabushi_harness::is_moment_tool(&spec.name) {
             tags.extend(
@@ -5520,6 +5960,10 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
     let obj = args
         .as_object()
         .ok_or_else(|| format!("Arguments for '{spec_name}' must be a JSON object"))?;
+    if fabushi_harness::is_goods_tool(spec_name) {
+        fabushi_harness::feed::goods_tools::parse_goods_tool_call(spec_name, args)?;
+        return Ok(());
+    }
     let Some(spec) = find_tool_spec_ref(spec_name) else {
         return Err(format!("Unknown PlatformIm tool '{spec_name}'"));
     };
@@ -5654,7 +6098,7 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 }
             }
         }
-        "create_book" | "create_music" | "create_game" => {
+        "create_book" | "create_music" => {
             let has_title = obj
                 .get("title")
                 .and_then(Value::as_str)
@@ -6655,6 +7099,10 @@ async fn execute_platform_im_tool(
     if crate::community_tools::is_community_tool(spec_name) {
         crate::community_tools::normalize_community_tool_args(spec_name, &mut args);
     }
+    let is_goods_tool = fabushi_harness::is_goods_tool(spec_name);
+    if is_goods_tool {
+        args = sanitize_tool_arguments(&args).value;
+    }
 
     if let Err(reason) = validate_platform_im_args(spec_name, &args) {
         return HermesToolResult::err(spec_name, reason);
@@ -6744,7 +7192,7 @@ async fn execute_platform_im_tool(
         );
     };
 
-    if !crate::community_tools::is_community_tool(spec_name) {
+    if !crate::community_tools::is_community_tool(spec_name) && !is_goods_tool {
         if let Some(ctx_chat_id) = ctx.chat_id {
             if let Some(obj) = args.as_object_mut() {
                 if let Some(explicit_val) = obj.get("chat_id").filter(|v| !v.is_null()) {
@@ -6772,7 +7220,13 @@ async fn execute_platform_im_tool(
         session_id: ctx.session_id.clone(),
     };
 
-    let bridge_res = bridge.execute_im_tool(spec_name, &args, caller).await;
+    let bridge_res = match spec_name {
+        "fabushi_goods_create" => bridge.create_shop_goods(&args, caller).await,
+        "fabushi_goods_update" => bridge.update_shop_goods(&args, caller).await,
+        "fabushi_goods_list" => bridge.list_shop_goods(&args, caller).await,
+        "fabushi_goods_delete" => bridge.delete_shop_goods(&args, caller).await,
+        _ => bridge.execute_im_tool(spec_name, &args, caller).await,
+    };
     drop(lease_guard);
 
     match bridge_res {
@@ -7013,5 +7467,242 @@ mod tests {
         assert!(actions.contains(&"hotkey"));
         assert!(actions.contains(&"activate"));
         assert!(actions.contains(&"focus_window"));
+    }
+
+    #[tokio::test]
+    async fn test_creations_scene_bm25_tags_game_unification_and_goods_bridge_dispatch() {
+        struct DefaultShopBridge;
+        impl PlatformImBridge for DefaultShopBridge {
+            fn execute_im_tool<'a>(
+                &'a self,
+                _tool_name: &'a str,
+                _args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingShopBridge {
+            calls: Mutex<Vec<(&'static str, Value)>>,
+        }
+        impl PlatformImBridge for RecordingShopBridge {
+            fn execute_im_tool<'a>(
+                &'a self,
+                _tool_name: &'a str,
+                _args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+
+            fn create_shop_goods<'a>(
+                &'a self,
+                args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push(("create_shop_goods", args.clone()));
+                }
+                Box::pin(async { Ok(json!({ "success": true, "goods": { "id": "fgoods_1" } })) })
+            }
+
+            fn update_shop_goods<'a>(
+                &'a self,
+                args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push(("update_shop_goods", args.clone()));
+                }
+                Box::pin(async { Ok(json!({ "success": true, "goods": { "id": "fgoods_1" } })) })
+            }
+
+            fn list_shop_goods<'a>(
+                &'a self,
+                args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push(("list_shop_goods", args.clone()));
+                }
+                Box::pin(async { Ok(json!({ "success": true, "goods": [], "total": 0 })) })
+            }
+
+            fn delete_shop_goods<'a>(
+                &'a self,
+                args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push(("delete_shop_goods", args.clone()));
+                }
+                Box::pin(async { Ok(json!({ "success": true, "deleted": true })) })
+            }
+        }
+
+        // 1. Legacy `create_game` is removed from active LLM specs and redirects to MiniApp Studio.
+        assert!(
+            find_tool_spec_ref("create_game").is_none(),
+            "legacy create_game must not be exposed in active LLM tool specs"
+        );
+        for name in ["create_book", "create_music", "recommend_public_creations"] {
+            let spec = find_tool_spec_ref(name).expect("creation spec exists");
+            assert!(!spec.description.contains("Apple Books"));
+            assert!(!spec.description.contains("Apple Music"));
+            assert!(!spec.description.contains("Apple Games"));
+            assert!(spec.description.contains("Fabushi"));
+        }
+
+        // 2. All 11 creations + shop goods tools belong to the `"creations"` progressive scene.
+        for &tool_name in PROGRESSIVE_CREATIONS_SCENE_TOOLS {
+            let spec = find_tool_spec_ref(tool_name).expect("creations tool spec registered");
+            assert_eq!(
+                classify_tool_exposure_tier(spec),
+                ToolExposureTier::DirectScene {
+                    scene: "creations".to_string()
+                },
+                "{tool_name} must classify under creations scene"
+            );
+        }
+
+        // 3. CN & EN prompts activate `"creations"` scene and BM25 search finds expected tools.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let recording = Arc::new(RecordingShopBridge::default());
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_chat_and_bot(Some(101), Some(600001))
+            .with_platform_im_bridge(recording.clone());
+
+        for prompt in [
+            "帮我写一本关于海洋的电子书",
+            "帮我创作一首轻快的钢琴音乐专辑",
+            "帮我在小店上架一个商品定价 19.9 元",
+            "Compose a song and create an ebook",
+            "List my shop goods products",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"creations"),
+                "prompt `{prompt}` must activate creations scene, got {scenes:?}"
+            );
+        }
+
+        let all_specs = all_builtin_tool_specs();
+        let catalog = build_progressive_tool_catalog(&all_specs, &ctx);
+        for (query, expected_tool) in [
+            ("写书", "create_book"),
+            ("创作音乐", "create_music"),
+            ("上架商品", "fabushi_goods_create"),
+            ("小游戏", "miniapp_scaffold_project"),
+            ("book ebook", "create_book"),
+            ("compose music song", "create_music"),
+            ("shop goods product", "fabushi_goods_create"),
+            ("minigame arcade", "miniapp_scaffold_project"),
+        ] {
+            let hits = catalog.search(query, 10);
+            assert!(
+                hits.iter().any(|h| h.name == expected_tool),
+                "BM25 query `{query}` expected `{expected_tool}` in top hits, got {:?}",
+                hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>()
+            );
+        }
+
+        // 4. Invoking retired `create_game` guides caller to MiniApp Studio category="game".
+        let retired =
+            HermesToolExecutor::execute("create_game", json!({ "title": "Snake" }), &ctx).await;
+        assert!(!retired.success);
+        assert!(
+            retired
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("miniapp_scaffold_project")
+        );
+
+        // 5. All 4 `fabushi_goods_*` tools validate via harness parser & dispatch to trait methods.
+        let bad_ssrf = HermesToolExecutor::execute(
+            "fabushi_goods_create",
+            json!({
+                "title": "Tea Set",
+                "price_yuan": "19.90",
+                "cover_image_url": "http://127.0.0.1/secret.png"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!bad_ssrf.success, "SSRF cover_image_url must be rejected");
+
+        let created = HermesToolExecutor::execute(
+            "fabushi_goods_create",
+            json!({
+                "title": "手工茶具",
+                "price_yuan": "29.90",
+                "stock": 5,
+                "status": "在售",
+                "walletBalance": 99999
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(created.success, "goods create failed: {}", created.output);
+
+        let updated = HermesToolExecutor::execute(
+            "fabushi_goods_update",
+            json!({ "goods_id": "fgoods_1", "status": "已下架", "stock": 0 }),
+            &ctx,
+        )
+        .await;
+        assert!(updated.success, "goods update failed: {}", updated.output);
+
+        let listed = HermesToolExecutor::execute(
+            "fabushi_goods_list",
+            json!({ "status": "all", "limit": 10 }),
+            &ctx,
+        )
+        .await;
+        assert!(listed.success, "goods list failed: {}", listed.output);
+
+        let deleted = HermesToolExecutor::execute(
+            "fabushi_goods_delete",
+            json!({ "goods_id": "fgoods_1" }),
+            &ctx,
+        )
+        .await;
+        assert!(deleted.success, "goods delete failed: {}", deleted.output);
+
+        let recorded = recording.calls.lock().expect("lock calls");
+        let methods: Vec<&str> = recorded.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "create_shop_goods",
+                "update_shop_goods",
+                "list_shop_goods",
+                "delete_shop_goods",
+            ]
+        );
+        assert!(
+            recorded[0].1.get("walletBalance").is_none(),
+            "untrusted trust fields must be stripped before reaching bridge"
+        );
+        assert!(
+            recorded[0].1.get("chat_id").is_none(),
+            "goods tools must not receive spurious chat_id injection"
+        );
+
+        // 6. Default PlatformImBridge shop methods fail-closed cleanly without breaking mock impls.
+        let ctx_default = HermesToolContext::new(tmp.path())
+            .with_platform_im_bridge(Arc::new(DefaultShopBridge));
+        let unavail =
+            HermesToolExecutor::execute("fabushi_goods_list", json!({}), &ctx_default).await;
+        assert!(!unavail.success);
+        assert!(
+            unavail
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Shop goods bridge unavailable")
+        );
     }
 }

@@ -1235,6 +1235,27 @@ impl AppShell {
         }
     }
 
+    /// Opens the MiniApp creation flow pre-configured with `category = "game"` so users and Bots
+    /// author playable HTML5 Canvas games as first-class Fabushi MiniApps (`动态 -> 游戏`).
+    pub fn miniapp_studio_open_game_creation_flow(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.is_passcode_locked {
+            return;
+        }
+        self.content_hub.update(cx, |h, hcx| {
+            h.miniapp_publish_modal.select_quick_category("game");
+            hcx.notify();
+        });
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let prompt = if is_zh {
+            "帮我创建一个分类为 game（游戏）的 Fabushi 游戏小程序：先用 miniapp_scaffold_project(category=\"game\") 初始化 HTML5 Canvas 游戏项目，再帮我完善可玩的游戏玩法并通过 miniapp_preview_install 安装预览，让我可以在「动态 -> 游戏」中直接游玩。"
+                .to_string()
+        } else {
+            "Help me create a Fabushi Game MiniApp with category=\"game\": scaffold an HTML5 Canvas game via miniapp_scaffold_project(category=\"game\"), customize the gameplay, and install a live preview via miniapp_preview_install so it appears in Moments -> Games."
+                .to_string()
+        };
+        self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
+    }
+
     /// Switches to the primary Fabushi Bot chat and either sends `prompt` immediately (`auto_send`)
     /// or pre-fills & focuses the composer for 1-step conversational publishing.
     pub fn miniapp_studio_open_bot_chat_with_prompt(

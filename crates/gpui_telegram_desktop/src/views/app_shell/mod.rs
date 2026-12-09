@@ -60,6 +60,7 @@ pub use shell_e2ee::ShellE2eeState;
 pub mod shell_extension_bridge;
 pub use shell_extension_bridge::{DesktopExtensionSnapshot, ShellExtensionBridgeState};
 pub mod shell_fapp_host;
+pub mod shell_floating_dock;
 pub mod shell_floating_tabs;
 pub mod shell_floating_tabs_render;
 pub use shell_floating_tabs::{
@@ -178,6 +179,7 @@ pub use shell_panels::{
     render_panel_header,
 };
 pub use shell_state::{
+    FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingDockState, GlobalFloatingMediaKind,
     ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
     ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState, reconcile_stage_message_list,
     should_switch_to_chats_on_sidebar_selection,

@@ -21,7 +21,10 @@ use fabushi_harness::apps::{
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_agent::hermes::ReviewQuotaProviderInfo;
-use gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind as ProtoDistributionKind;
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppDistributionKind as ProtoDistributionKind, miniapp_category_matches_filter,
+    normalize_miniapp_category,
+};
 use gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel;
 use gpui_telegram_proto::miniapp_submission_contracts::{
     MyAppSubmissionItemDto, SubmitStoreAppResponse,
@@ -38,6 +41,19 @@ use crate::views::content_hub::miniapp_repo_panel::{
     MiniAppRepoPanelState, render_miniapp_repo_management_panel,
 };
 use crate::views::content_hub::{ContentHubEvent, ContentHubWorkspace};
+
+/// Quick category selector chips offered in the MiniApp publishing studio so authors
+/// can pick `游戏 (game)`, `工具 (tool)`, etc. in one click while keeping the exact same
+/// publishing pipeline.
+pub const MINIAPP_PUBLISH_CATEGORY_CHIPS: &[(&str, &str, &str)] = &[
+    ("tool", "工具 (tool)", "Tool"),
+    ("game", "游戏 (game)", "Game"),
+    ("productivity", "效率 (productivity)", "Productivity"),
+    ("ai", "AI (ai)", "AI"),
+    ("entertainment", "娱乐 (entertainment)", "Entertainment"),
+    ("education", "教育 (education)", "Education"),
+    ("other", "其他", "Other"),
+];
 
 /// Logical entry intent routed from App Store / Marketplace triggers into Fabushi Bot chat
 /// (and tab discriminator for [`MiniAppPublishModalState`]).
@@ -434,6 +450,13 @@ impl MiniAppPublishModalState {
         self.review_progress_log.clear();
     }
 
+    pub fn select_quick_category(&mut self, category_slug: &str) {
+        let normalized = normalize_miniapp_category(category_slug);
+        self.site_category.set_text(normalized);
+        self.site_category.set_ime_preedit(None);
+        self.error_message = None;
+    }
+
     pub fn build_website_overrides(&self) -> WebsiteDraftOverrides {
         let opt_non_empty = |s: &str| {
             let t = s.trim();
@@ -450,7 +473,8 @@ impl MiniAppPublishModalState {
         WebsiteDraftOverrides {
             name: opt_non_empty(&self.site_name.text),
             description: opt_non_empty(&self.site_description.text),
-            category: opt_non_empty(&self.site_category.text),
+            category: opt_non_empty(&self.site_category.text)
+                .map(|raw| normalize_miniapp_category(&raw)),
             tagline: opt_non_empty(&self.site_tagline.text),
             tags: (!tags.is_empty()).then_some(tags),
             privacy_disclosure: None,
@@ -1305,6 +1329,69 @@ fn render_website_tab(
                         div()
                             .w_full()
                             .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_muted())
+                                    .child(tr_str(
+                                        lang,
+                                        "快捷分类（游戏、工具、效率等均走同一发布流程）",
+                                        "Quick Category (Games, Tools & more use the same publish flow)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children(MINIAPP_PUBLISH_CATEGORY_CHIPS.iter().map(
+                                        |&(slug, zh, en)| {
+                                            let raw_cat = modal.site_category.text.trim();
+                                            let selected = if slug == "other" {
+                                                !raw_cat.is_empty()
+                                                    && !MINIAPP_PUBLISH_CATEGORY_CHIPS
+                                                        .iter()
+                                                        .filter(|&&(s, _, _)| s != "other")
+                                                        .any(|&(s, _, _)| {
+                                                            miniapp_category_matches_filter(
+                                                                raw_cat, s,
+                                                            )
+                                                        })
+                                            } else {
+                                                !raw_cat.is_empty()
+                                                    && miniapp_category_matches_filter(
+                                                        raw_cat, slug,
+                                                    )
+                                            };
+                                            let hub_cat = hub.clone();
+                                            filter_pill(
+                                                SharedString::from(format!(
+                                                    "miniapp-studio-category-chip-{slug}"
+                                                )),
+                                                tr_str(lang, zh, en),
+                                                selected,
+                                                pal,
+                                            )
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                hub_cat.update(cx, |h, hcx| {
+                                                    h.miniapp_publish_modal
+                                                        .select_quick_category(slug);
+                                                    hcx.notify();
+                                                });
+                                            })
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
                             .gap(px(10.0))
                             .child(div().flex_1().child(render_studio_field(
                                 "miniapp-studio-site-name",
@@ -1319,7 +1406,7 @@ fn render_website_tab(
                             .child(div().w(px(180.0)).child(render_studio_field(
                                 "miniapp-studio-site-category",
                                 tr_str(lang, "分类", "Category"),
-                                "utilities / reference",
+                                "tool / game / productivity",
                                 MiniAppPublishField::SiteCategory,
                                 false,
                                 modal,

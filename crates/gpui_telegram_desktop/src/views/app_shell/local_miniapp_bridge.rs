@@ -2763,6 +2763,38 @@ impl PlatformImBridge for CompositeDesktopPlatformImBridge {
             self.primary_im.execute_im_tool(tool_name, args, caller)
         }
     }
+
+    fn create_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.primary_im.create_shop_goods(args, caller)
+    }
+
+    fn update_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.primary_im.update_shop_goods(args, caller)
+    }
+
+    fn list_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.primary_im.list_shop_goods(args, caller)
+    }
+
+    fn delete_shop_goods<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.primary_im.delete_shop_goods(args, caller)
+    }
 }
 
 #[cfg(test)]

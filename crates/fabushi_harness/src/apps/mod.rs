@@ -19,6 +19,8 @@
 //!   and WebMCP `FabushiToolCatalog` + `DurableWorkflow` activation.
 //! - [`mobile_ffi`]: Thread-safe UniFFI-ready [`FabushiMobileAppCore`] for iOS & Android hosts.
 
+pub mod category;
+pub mod game_template;
 pub mod hosted_installer;
 pub mod installer;
 mod installer_assets;
@@ -70,6 +72,11 @@ mod tests_security;
 #[cfg(test)]
 mod tests_wasm_headless;
 
+pub use category::{
+    CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,
+    miniapp_category_display_label, miniapp_category_matches_filter, normalize_miniapp_category,
+};
+pub use game_template::{render_game_starter_html, render_game_starter_ui_schema};
 pub use hosted_installer::{
     FabushiHostedAppInstaller, HostedInstalledAppRecord, HostedInstallerError,
 };

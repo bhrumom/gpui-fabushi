@@ -15,6 +15,7 @@
 pub mod author;
 pub mod cards;
 pub mod generator;
+pub mod goods_tools;
 pub mod moments_schema;
 mod moments_service;
 mod moments_store;
@@ -56,6 +57,16 @@ pub use generator::{
     FeedGenerationDriver, build_generation_prompts, collect_grounded_url_sets, extract_url_domain,
     find_duplicate_reason, sanitize_manual_links, sanitize_manual_preview_cards,
     strip_ungrounded_urls_from_text, validate_and_normalize_public_url,
+};
+pub use goods_tools::{
+    DEFAULT_GOODS_CATEGORY, DEFAULT_GOODS_CURRENCY, GOODS_SCENE_NAME, GOODS_TOOL_NAMES,
+    GoodsCreateArgs, GoodsDeleteArgs, GoodsListArgs, GoodsToolSpec, GoodsUpdateArgs,
+    MAX_GOODS_CATEGORY_CHARS, MAX_GOODS_DESCRIPTION_CHARS, MAX_GOODS_IMAGES,
+    MAX_GOODS_LIST_LIMIT, MAX_GOODS_PRICE_CENTS, MAX_GOODS_STOCK, MAX_GOODS_TITLE_CHARS,
+    ParsedGoodsToolCall, goods_tool_specs, is_goods_tool, normalize_goods_status,
+    parse_goods_create_args, parse_goods_delete_args, parse_goods_list_args,
+    parse_goods_price_to_cents, parse_goods_tool_call, parse_goods_update_args,
+    register_goods_tools_into_catalog, validate_goods_image_url,
 };
 pub use parser::{GeneratedPostDraft, parse_llm_post_payload};
 pub use quality::{

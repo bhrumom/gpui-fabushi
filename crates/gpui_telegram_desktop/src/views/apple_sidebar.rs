@@ -1,10 +1,10 @@
 //! OpenBot `383a35d2` unified `52px` left icon `PageRail` (`AppleAppSidebar`).
 //!
-//! Houses Messages (`Chats`) fixed at top, user-pinnable app verticals (`社区`, `图书`, `音乐`, `游戏`,
-//! `应用商店`) + `...` `RailMoreMenu` (Pin/Unpin across all 16 secondary destinations with atomic
-//! JSON persistence), and a single unified bottom status/account stack (`UsageRings` canvas, Help `?`,
-//! Settings `⚙` with `#ff1e5e` update dot, `24×1px` hairline divider, and sole `24×24px` Workspace
-//! Account plush switcher tile).
+//! Houses Messages (`Chats`) fixed at top, user-pinnable app destinations (`工作流`, `动态`,
+//! `远程电脑`, etc.) + `...` `RailMoreMenu` (Pin/Unpin across all 10 pinnable destinations with
+//! atomic JSON persistence), and a single unified bottom status/account stack (`UsageRings` canvas,
+//! Marketplace `市场`, Help `?`, Settings `⚙` with `#ff1e5e` update dot, `24×1px` hairline divider,
+//! and sole `24×24px` Workspace Account plush switcher tile).
 
 use std::fs;
 use std::path::Path;
@@ -84,21 +84,20 @@ const LEGACY_V1_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 5] = [
 
 /// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
 /// placing `Workflows` first and exposing `RemoteComputer` (Fabushi Remote) in 1 click.
-/// Books, Games, and Mini-Apps (`应用商店`) now live inside the unified OpenBot Marketplace (`市场`).
-pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 4] = [
+/// Music, Books, and Games now live inside Moments (`动态`), while Mini-Apps (`小程序应用`)
+/// live inside the unified Marketplace (`市场`).
+pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
-    AppleSidebarSection::Music,
     AppleSidebarSection::RemoteComputer,
 ];
 
-/// Complete ordered catalog of all 11 pinnable `RailMoreMenu` destinations
-/// (excludes fixed `Chats`, bottom-rail `Marketplace`, removed `Schedule`/`McpTools`,
-/// and Marketplace-hosted `Books`/`Games`/`AppStore`).
-pub const PINNABLE_SECTIONS: [AppleSidebarSection; 11] = [
+/// Complete ordered catalog of all 10 pinnable `RailMoreMenu` destinations
+/// (excludes fixed `Chats`, bottom-rail `Marketplace`, retired `Schedule`/`McpTools`,
+/// Moments-hosted `Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
+pub const PINNABLE_SECTIONS: [AppleSidebarSection; 10] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
-    AppleSidebarSection::Music,
     AppleSidebarSection::MyCreations,
     AppleSidebarSection::Contacts,
     AppleSidebarSection::Calls,
@@ -160,14 +159,15 @@ impl AppleSidebarSection {
     }
 
     /// Returns `true` when this destination may be pinned/unpinned in `RailMoreMenu`.
-    /// Fixed `Chats`, bottom-rail `Marketplace`, Marketplace-hosted verticals (`Books`/`Games`/`AppStore`),
-    /// and retired `Schedule`/`McpTools` are never pinnable on the top rail.
+    /// Fixed `Chats`, bottom-rail `Marketplace`, Moments-hosted verticals (`Music`/`Books`/`Games`),
+    /// Marketplace-hosted `AppStore`, and retired `Schedule`/`McpTools` are never pinnable on the top rail.
     pub const fn is_pinnable(self) -> bool {
         !matches!(
             self,
             Self::Chats
                 | Self::Marketplace
                 | Self::Books
+                | Self::Music
                 | Self::Games
                 | Self::AppStore
                 | Self::Schedule
@@ -1037,12 +1037,7 @@ impl Render for AppleAppSidebar {
         let active_dest = self.active_rail_destination();
         let marketplace_active = matches!(
             active_dest,
-            Some(
-                AppleSidebarSection::Marketplace
-                    | AppleSidebarSection::Books
-                    | AppleSidebarSection::Games
-                    | AppleSidebarSection::AppStore
-            )
+            Some(AppleSidebarSection::Marketplace | AppleSidebarSection::AppStore)
         );
         let more_active = self.more_menu_open || self.current_in_more_menu();
         let help_active = self.help_menu_open;

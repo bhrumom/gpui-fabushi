@@ -1130,6 +1130,96 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
+    pub fn shop(&self) -> crate::net::ShopClient {
+        crate::net::ShopClient::new(self.http_client.clone())
+    }
+
+    pub async fn fabushi_shop_list_goods_with_active_token(
+        &self,
+        query: &gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsListQuery,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsListResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .list_goods(&token, query)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_get_goods_with_active_token(
+        &self,
+        goods_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .get_goods(&token, goods_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_create_goods_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_shop_contracts::CreateShopGoodsRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .create_goods(&token, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_update_goods_with_active_token(
+        &self,
+        goods_id: &str,
+        req: &gpui_telegram_proto::fabushi_shop_contracts::UpdateShopGoodsRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .update_goods(&token, goods_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_delete_goods_with_active_token(
+        &self,
+        goods_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::DeleteShopGoodsResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .delete_goods(&token, goods_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn hermes_magpie_update_masking_with_token(
         &self,
         token: &str,

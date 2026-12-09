@@ -3,9 +3,10 @@ use crate::atproto_bridge::creations_bridge::{
     on_creation_approved, on_creation_unpublished_or_deleted,
 };
 use crate::db::CreationOpError;
+use crate::db::social_store::MediaMetadataDto;
 use crate::routes::creator_bot::{
     build_default_book_payload, build_default_game_payload, build_default_music_payload,
-    resolve_owner_display_name,
+    compute_book_word_count, map_synth_waveform, resolve_owner_display_name,
 };
 use crate::routes::hermes::caller_is_admin;
 use crate::routes::{err_resp, map_telegram_err};
@@ -21,6 +22,11 @@ use axum::{
 };
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
+use gpui_telegram_media::{
+    SynthChord, SynthInstrument, SynthLyricLine, SynthNote, SynthTrackInput,
+    synthesize_music_track_wav,
+};
+use gpui_telegram_proto::creations::{MusicPayload, SyncedLyricLine};
 use gpui_telegram_proto::sync::UpdateEvent;
 use gpui_telegram_proto::ws::WsServerFrame;
 use gpui_telegram_proto::{
@@ -35,6 +41,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use uuid::Uuid;
 
 const ADHOC_WEBAPP_CATEGORY: &str = "__bot_inline_webapp__";
 
@@ -249,7 +256,214 @@ struct ShorthandCreateCreationRequest {
     #[serde(default)]
     author_display_name: Option<String>,
     #[serde(default)]
+    bpm: Option<u16>,
+    #[serde(default)]
+    album_title: Option<String>,
+    #[serde(default)]
     visibility: CreationVisibility,
+}
+
+fn append_riff_junk_chunk(wav_bytes: &mut Vec<u8>, tag_payload: &[u8]) {
+    if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return;
+    }
+    if wav_bytes.len() % 2 != 0 {
+        wav_bytes.push(0);
+    }
+    let mut chunk_data = tag_payload.to_vec();
+    if chunk_data.len() % 2 != 0 {
+        chunk_data.push(0);
+    }
+    let chunk_size = u32::try_from(chunk_data.len()).unwrap_or(u32::MAX);
+    wav_bytes.extend_from_slice(b"JUNK");
+    wav_bytes.extend_from_slice(&chunk_size.to_le_bytes());
+    wav_bytes.extend_from_slice(&chunk_data);
+    let new_riff_size = u32::try_from(wav_bytes.len().saturating_sub(8)).unwrap_or(u32::MAX);
+    wav_bytes[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
+}
+
+/// Ensures every track in a `MusicPayload` lacking an `audio_media_file_id` has a real playable
+/// musical arrangement (falling back to `creator_bot::build_default_music_payload` when empty)
+/// and synthesizes + persists a real WAV file into `state.cas` and `media_files`.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_music_payload_playable_wav(
+    state: &AppState,
+    owner_uid: UserId,
+    title: &str,
+    summary: &str,
+    author_display_name: &str,
+    language: &str,
+    payload: &mut MusicPayload,
+    now_ms: i64,
+) {
+    let default_artist = if payload.artist.trim().is_empty() {
+        author_display_name
+    } else {
+        payload.artist.trim()
+    };
+    let default_genre = Some(payload.primary_genre.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    for (idx, track) in payload.tracks.iter_mut().enumerate() {
+        let already_has_audio = track
+            .audio_media_file_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if already_has_audio {
+            continue;
+        }
+        if track.bpm == 0 && (30..=300).contains(&payload.bpm) {
+            track.bpm = payload.bpm;
+        }
+        if !(30..=300).contains(&track.bpm) {
+            continue;
+        }
+        if track.track_id.trim().is_empty() {
+            track.track_id = format!("trk_{}", idx + 1);
+        }
+
+        if (track.melody_notes.is_empty() && track.chord_progression.is_empty())
+            || track.instruments.is_empty()
+        {
+            let track_title = if track.title.trim().is_empty() {
+                title
+            } else {
+                track.title.trim()
+            };
+            let track_key = Some(track.musical_key.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    Some(payload.musical_key.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let salt = owner_uid
+                .0
+                .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let fallback = build_default_music_payload(
+                track_title,
+                summary,
+                default_artist,
+                track.bpm,
+                track_key,
+                default_genre,
+                language,
+                salt,
+            );
+            if let Some(default_track) = fallback.tracks.into_iter().next() {
+                if track.melody_notes.is_empty() && track.chord_progression.is_empty() {
+                    track.melody_notes = default_track.melody_notes;
+                    track.chord_progression = default_track.chord_progression;
+                }
+                if track.instruments.is_empty() {
+                    track.instruments = default_track.instruments;
+                }
+                if track.musical_key.trim().is_empty() {
+                    track.musical_key = default_track.musical_key;
+                }
+            }
+        }
+
+        if track.melody_notes.is_empty() && track.chord_progression.is_empty() {
+            continue;
+        }
+
+        let synth_input = SynthTrackInput {
+            track_id: track.track_id.clone(),
+            title: track.title.clone(),
+            bpm: track.bpm,
+            sample_rate: 44_100,
+            channels: 1,
+            duration_secs_hint: Some(track.duration_secs.clamp(3, 12) as f32),
+            instruments: track
+                .instruments
+                .iter()
+                .map(|inst| SynthInstrument {
+                    channel: inst.channel,
+                    name: inst.name.clone(),
+                    waveform: map_synth_waveform(inst.waveform),
+                    gain: inst.gain,
+                    pan: inst.pan,
+                    adsr: None,
+                })
+                .collect(),
+            melody_notes: track
+                .melody_notes
+                .iter()
+                .map(|n| SynthNote {
+                    midi_note: n.midi_note,
+                    start_beat: n.start_beat,
+                    duration_beats: n.duration_beats,
+                    velocity: n.velocity,
+                    channel: n.channel,
+                })
+                .collect(),
+            chord_progression: track
+                .chord_progression
+                .iter()
+                .map(|c| SynthChord {
+                    symbol: c.symbol.clone(),
+                    start_beat: c.start_beat,
+                    duration_beats: c.duration_beats,
+                    velocity: c.velocity,
+                    channel: c.channel,
+                })
+                .collect(),
+            lyrics: track
+                .lyrics
+                .iter()
+                .map(|l| SynthLyricLine {
+                    timestamp_ms: l.timestamp_ms,
+                    text: l.text.clone(),
+                })
+                .collect(),
+        };
+
+        let Ok(synth) = synthesize_music_track_wav(&synth_input) else {
+            continue;
+        };
+        track.waveform_5bit = synth.waveform_5bit.clone();
+        let synthesized_secs = u32::try_from(synth.duration_ms.saturating_add(999) / 1000)
+            .unwrap_or(u32::MAX)
+            .max(3);
+        if track.duration_secs < 3 || track.duration_secs < synthesized_secs {
+            track.duration_secs = synthesized_secs;
+        }
+
+        let mut wav_bytes = synth.wav_bytes;
+        let unique_tag = format!("owner:{}:{}", owner_uid.0, Uuid::new_v4().simple());
+        append_riff_junk_chunk(&mut wav_bytes, unique_tag.as_bytes());
+        if let Ok(media_id) = state.cas.store_blob(&wav_bytes).await {
+            let meta = MediaMetadataDto {
+                media_id: media_id.clone(),
+                filename: format!("{}.wav", track.track_id),
+                mime_type: "audio/wav".to_string(),
+                size_bytes: wav_bytes.len() as u64,
+                sha256: media_id.clone(),
+                width: None,
+                height: None,
+                duration_seconds: Some(track.duration_secs),
+                waveform: Some(track.waveform_5bit.clone()),
+                thumbnail_data_url: None,
+                is_voice: false,
+                is_video_note: false,
+                created_at_ms: now_ms,
+            };
+            if state.db.save_media_file(&meta, owner_uid, None).is_ok() {
+                track.audio_media_file_id = Some(media_id);
+            }
+        }
+    }
+
+    let total_secs: u32 = payload
+        .tracks
+        .iter()
+        .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
+    if total_secs > 0 {
+        payload.total_duration_secs = total_secs;
+    }
 }
 
 fn parse_create_creation_request(
@@ -314,7 +528,12 @@ fn parse_create_creation_request(
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(h) = trimmed.strip_prefix("# ") {
+                    if let Some(h) = trimmed.strip_prefix("## ") {
+                        blocks.push(BookRichBlock::Heading {
+                            level: 2,
+                            text: h.trim().to_owned(),
+                        });
+                    } else if let Some(h) = trimmed.strip_prefix("# ") {
                         blocks.push(BookRichBlock::Heading {
                             level: 1,
                             text: h.trim().to_owned(),
@@ -329,18 +548,50 @@ fn parse_create_creation_request(
                     p1.blocks = blocks;
                 }
             }
+            let (word_count, estimated_read_mins) = compute_book_word_count(&book.chapters);
+            book.word_count = word_count;
+            book.estimated_read_mins = estimated_read_mins;
             CreationPayload::Book(book)
         }
-        CreationKind::Music => CreationPayload::Music(build_default_music_payload(
-            &title,
-            &summary,
-            &author_display_name,
-            110,
-            None,
-            sh.genres.first().map(String::as_str),
-            &language,
-            user_id.0,
-        )),
+        CreationKind::Music => {
+            let bpm = sh.bpm.filter(|b| (30..=300).contains(b)).unwrap_or(110);
+            let mut music = build_default_music_payload(
+                &title,
+                &summary,
+                &author_display_name,
+                bpm,
+                None,
+                sh.genres.first().map(String::as_str),
+                &language,
+                user_id.0,
+            );
+            if let Some(album) = sh
+                .album_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                music.album_title = album.to_owned();
+            }
+            if let Some(md) = content_md
+                && let Some(track1) = music.tracks.first_mut()
+            {
+                let lyrics: Vec<SyncedLyricLine> = md
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .enumerate()
+                    .map(|(i, line)| SyncedLyricLine {
+                        timestamp_ms: (i as u32).saturating_mul(1500),
+                        text: line.to_owned(),
+                    })
+                    .collect();
+                if !lyrics.is_empty() {
+                    track1.lyrics = lyrics;
+                }
+            }
+            CreationPayload::Music(music)
+        }
         CreationKind::Game => CreationPayload::Game(build_default_game_payload(
             &title,
             &summary,
@@ -490,11 +741,26 @@ pub async fn creations_create(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let req = match parse_create_creation_request(&state, auth.user_id, &body) {
+    let mut req = match parse_create_creation_request(&state, auth.user_id, &body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let now_ms = Utc::now().timestamp_millis();
+    if req.kind == CreationKind::Music
+        && let CreationPayload::Music(ref mut music) = req.payload
+    {
+        ensure_music_payload_playable_wav(
+            &state,
+            auth.user_id,
+            &req.title,
+            &req.summary,
+            &req.author_display_name,
+            &req.language,
+            music,
+            now_ms,
+        )
+        .await;
+    }
     match state.db.create_user_creation(auth.user_id, &req, now_ms) {
         Ok(dto) => {
             emit_user_creation_changed(&state, &dto);
@@ -592,11 +858,67 @@ pub async fn creations_update(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: UpdateCreationRequest = match parse_required_json(&body) {
+    let mut req: UpdateCreationRequest = match parse_required_json(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let now_ms = Utc::now().timestamp_millis();
+    if let Some(CreationPayload::Music(ref mut music)) = req.payload {
+        let needs_synth = music.tracks.iter().any(|t| {
+            t.audio_media_file_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        });
+        if needs_synth
+            && let Ok(existing) =
+                state
+                    .db
+                    .get_creation_for_caller(&creation_id, auth.user_id, false)
+        {
+            let rev_ok = req
+                .expected_revision
+                .is_none_or(|exp| exp == existing.cloud_revision);
+            if existing.owner_user_id == auth.user_id.0 as i64
+                && existing.kind == CreationKind::Music
+                && existing.review_status != CreationReviewStatus::PendingReview
+                && rev_ok
+            {
+                let title = req
+                    .title
+                    .as_deref()
+                    .unwrap_or(existing.title.as_str())
+                    .to_string();
+                let summary = req
+                    .summary
+                    .as_deref()
+                    .unwrap_or(existing.summary.as_str())
+                    .to_string();
+                let author = req
+                    .author_display_name
+                    .as_deref()
+                    .unwrap_or(existing.author_display_name.as_str())
+                    .to_string();
+                let language = req
+                    .language
+                    .as_deref()
+                    .unwrap_or(existing.language.as_str())
+                    .to_string();
+                ensure_music_payload_playable_wav(
+                    &state,
+                    auth.user_id,
+                    &title,
+                    &summary,
+                    &author,
+                    &language,
+                    music,
+                    now_ms,
+                )
+                .await;
+            }
+        }
+    }
     match state
         .db
         .update_user_creation(&creation_id, auth.user_id, &req, now_ms)
@@ -1073,5 +1395,214 @@ pub async fn catalog_leaderboard(
     match state.db.get_creation_game_leaderboard(&creation_id, limit) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => map_creation_err(err),
+    }
+}
+
+#[cfg(test)]
+mod music_synth_tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use crate::db::schema::UserRecord;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::{post, put};
+    use gpui_telegram_proto::creations::MusicTrack;
+    use tower::ServiceExt;
+
+    fn test_state() -> Arc<AppState> {
+        let mut cfg = ServerConfig::default();
+        cfg.rate_limit_rps = 0;
+        cfg.rate_limit_burst = 0;
+        Arc::new(AppState::new(cfg))
+    }
+
+    fn seed_user(state: &AppState, user_id: u64, username: &str, first_name: &str) -> String {
+        let now_ms = Utc::now().timestamp_millis();
+        state
+            .db
+            .create_user(&UserRecord {
+                user_id: UserId(user_id),
+                username: Some(username.to_string()),
+                phone: None,
+                first_name: first_name.to_string(),
+                last_name: None,
+                bio: None,
+                password_hash: Some("hash".to_string()),
+                is_bot: false,
+                is_verified: true,
+                is_support: false,
+                is_scam: false,
+                is_fake: false,
+                profile_photo_file_id: None,
+                account_generation: 1,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .expect("seed user");
+        let (_, token) = state
+            .session_store
+            .issue_session(user_id, "test-dev", "gpui_desktop", "2.8.0", 1, 3600)
+            .expect("issue session");
+        token
+    }
+
+    async fn read_json<T: DeserializeOwned>(resp: Response) -> T {
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("parse json response")
+    }
+
+    #[tokio::test]
+    async fn creations_create_and_update_auto_synthesize_music_wav_and_preserve_review_fsm() {
+        let state = test_state();
+        let token = seed_user(&state, 8401, "composer", "Aria Composer");
+        let app = Router::new()
+            .route("/api/v1/creations", post(creations_create))
+            .route("/api/v1/creations/{id}", put(creations_update))
+            .route(
+                "/api/v1/creations/{id}/submit-review",
+                post(creations_submit_review),
+            )
+            .with_state(Arc::clone(&state));
+
+        // 1. Shorthand Music creation synthesizes real RIFF/WAVE bytes into CAS & media_files.
+        let shorthand_body = serde_json::to_vec(&json!({
+            "kind": "music",
+            "title": "Midnight Harbor",
+            "summary": "Warm lo-fi piano over harbor waves",
+            "genres": ["Lo-Fi"],
+            "bpm": 96,
+            "album_title": "Harbor Tapes",
+            "content_markdown": "City lights shimmer on the tide\nSoft piano guides us home"
+        }))
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/creations")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(shorthand_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created: UserCreationDto = read_json(resp).await;
+        assert_eq!(created.review_status, CreationReviewStatus::Draft);
+        let CreationPayload::Music(ref music) = created.payload else {
+            panic!("expected Music payload");
+        };
+        assert_eq!(music.album_title, "Harbor Tapes");
+        assert_eq!(music.tracks.len(), 1);
+        assert_eq!(music.tracks[0].lyrics.len(), 2);
+        let media_id_1 = music.tracks[0]
+            .audio_media_file_id
+            .clone()
+            .expect("synthesized audio_media_file_id must be attached");
+        assert!(!music.tracks[0].waveform_5bit.is_empty());
+
+        let wav_bytes = state
+            .cas
+            .read_blob(&media_id_1)
+            .await
+            .expect("WAV blob must exist in CAS");
+        assert!(wav_bytes.len() > 44);
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert!(
+            state
+                .db
+                .get_media_file(&media_id_1)
+                .expect("query media_files")
+                .is_some()
+        );
+
+        // 2. Updating Music creation with a new sparse track synthesizes track 2 while keeping track 1.
+        let mut updated_music = music.clone();
+        updated_music.tracks.push(MusicTrack {
+            track_id: "trk_2".to_string(),
+            track_number: 2,
+            title: "Dawn Departure".to_string(),
+            duration_secs: 6,
+            bpm: 108,
+            musical_key: String::new(),
+            instruments: Vec::new(),
+            melody_notes: Vec::new(),
+            chord_progression: Vec::new(),
+            lyrics: Vec::new(),
+            audio_media_file_id: None,
+            waveform_5bit: Vec::new(),
+        });
+        let update_body = serde_json::to_vec(&UpdateCreationRequest {
+            title: None,
+            subtitle: None,
+            summary: None,
+            author_display_name: None,
+            language: None,
+            genres: None,
+            tags: None,
+            cover: None,
+            age_rating: None,
+            visibility: None,
+            payload: Some(CreationPayload::Music(updated_music)),
+            expected_revision: Some(created.cloud_revision),
+        })
+        .unwrap();
+        let upd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/creations/{}", created.creation_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(update_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let updated_dto: UserCreationDto = read_json(upd_resp).await;
+        let CreationPayload::Music(ref upd_music) = updated_dto.payload else {
+            panic!("expected updated Music payload");
+        };
+        assert_eq!(upd_music.tracks.len(), 2);
+        assert_eq!(
+            upd_music.tracks[0].audio_media_file_id.as_deref(),
+            Some(media_id_1.as_str())
+        );
+        let media_id_2 = upd_music.tracks[1]
+            .audio_media_file_id
+            .clone()
+            .expect("second track must auto-synthesize WAV");
+        assert_ne!(media_id_1, media_id_2);
+        assert!(!upd_music.tracks[1].melody_notes.is_empty());
+
+        // 3. Submit for review preserves canonical PendingReview FSM transition.
+        let sub_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/creations/{}/submit-review",
+                        created.creation_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let sub_dto: SubmitReviewResponse = read_json(sub_resp).await;
+        assert_eq!(
+            sub_dto.creation.review_status,
+            CreationReviewStatus::PendingReview
+        );
     }
 }

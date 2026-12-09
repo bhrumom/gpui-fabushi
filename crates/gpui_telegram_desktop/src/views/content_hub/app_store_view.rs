@@ -1,8 +1,9 @@
 //! Apple App Store macOS unified storefront (`AppStoreHubView`): Today / Discover editorial
-//! hero cards, Create / Work / Play / Develop / Categories / Installed tabs, 3-row shelves
-//! aggregating published `App` creations, `mini_apps`, and cross-vertical Books/Music/Games.
+//! hero cards, Create / Work / Play / Develop / Categories / Installed tabs, and shelves
+//! aggregating published `App` creations, `.fapp` offline apps, hosted Web Apps, and MiniApp
+//! categories (including Games as a first-class MiniApp category).
 
-use fabushi_harness::apps::{HostedInstalledAppRecord, SemVer};
+use fabushi_harness::apps::{HostedInstalledAppRecord, InstalledAppRecord, SemVer};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::creations::{
@@ -10,7 +11,9 @@ use gpui_telegram_proto::creations::{
     CreationReviewStatus, PublicCatalogItemDto, UpsertCreationStateRequest, UserCreationDto,
 };
 use gpui_telegram_proto::miniapp_package_contracts::{
-    AppCatalogItemDto, AppDistributionKind, AppForkSourceSpec,
+    AppCatalogItemDto, AppDistributionKind, AppForkSourceSpec, CANONICAL_MINIAPP_CATEGORIES,
+    is_game_miniapp_category, miniapp_category_display_label, miniapp_category_matches_filter,
+    normalize_miniapp_category,
 };
 
 use crate::components::bots::fapp_host_ui::FappManageAction;
@@ -29,6 +32,17 @@ use crate::views::content_hub::{
 };
 
 pub const APPSTORE_ACCENT: u32 = 0x3A3A3E;
+
+/// Primary MiniApp category filter slugs surfaced directly as quick filter pills inside MiniApps.
+pub const MINIAPP_QUICK_CATEGORY_FILTERS: &[&str] = &[
+    "game",
+    "tool",
+    "productivity",
+    "ai",
+    "entertainment",
+    "education",
+    "developer",
+];
 
 /// Canonical macOS App Store sub-navigation tabs.
 pub const APPSTORE_SUB_TABS: &[(&str, &str, &str)] = &[
@@ -54,6 +68,134 @@ pub fn normalize_appstore_sub_tab(raw: &str) -> &'static str {
     }
 }
 
+/// Returns a localized display label for a MiniApp category slug or alias
+/// (e.g. `"game"` -> `"游戏"` / `"Games"`, `"tool"` -> `"工具"` / `"Tools"`).
+pub fn localized_miniapp_category_label(raw: &str, lang: &str) -> &'static str {
+    if lang.starts_with("zh") {
+        return miniapp_category_display_label(raw);
+    }
+    match normalize_miniapp_category(raw).as_str() {
+        "game" => "Games",
+        "tool" => "Tools",
+        "productivity" => "Productivity",
+        "ai" => "AI Assistants",
+        "entertainment" => "Entertainment",
+        "education" => "Education",
+        "reference" => "Reference",
+        "social" => "Social",
+        "finance" => "Finance",
+        "commerce" => "Commerce",
+        "lifestyle" => "Lifestyle",
+        "developer" => "Developer",
+        _ => "Apps",
+    }
+}
+
+fn miniapp_category_matches_sub_tab(category: &str, tab: &str) -> bool {
+    match tab {
+        "work" => matches!(
+            normalize_miniapp_category(category).as_str(),
+            "productivity" | "tool" | "finance" | "commerce" | "reference"
+        ),
+        "play" => matches!(
+            normalize_miniapp_category(category).as_str(),
+            "game" | "entertainment" | "social" | "lifestyle"
+        ),
+        "develop" => matches!(
+            normalize_miniapp_category(category).as_str(),
+            "developer" | "ai" | "tool"
+        ),
+        "create" => matches!(
+            normalize_miniapp_category(category).as_str(),
+            "ai" | "education" | "reference" | "productivity"
+        ),
+        _ => true,
+    }
+}
+
+fn catalog_item_matches_miniapp_category(
+    item: &PublicCatalogItemDto,
+    filter_category: &str,
+) -> bool {
+    if item
+        .genres
+        .iter()
+        .chain(item.tags.iter())
+        .any(|g| miniapp_category_matches_filter(g, filter_category))
+    {
+        return true;
+    }
+    if is_game_miniapp_category(filter_category) {
+        let hay = format!("{} {} {}", item.title, item.subtitle, item.summary).to_lowercase();
+        return hay.contains("game")
+            || hay.contains("游戏")
+            || hay.contains("小游戏")
+            || hay.contains("arcade")
+            || hay.contains("puzzle");
+    }
+    false
+}
+
+fn miniapp_entry_matches_category(
+    app: &AppStoreMiniAppEntry,
+    filter_category: &str,
+    available_fapps: &[AppCatalogItemDto],
+    installed_fapps: &[InstalledAppRecord],
+) -> bool {
+    if let Some(rec) = installed_fapps.iter().find(|rec| {
+        crate::components::bots::fapp_host::fapp_record_matches_miniapp(
+            rec,
+            &app.bot_username,
+            &app.short_name,
+        )
+    }) {
+        return miniapp_category_matches_filter(&rec.manifest.category, filter_category);
+    }
+    if let Some(item) = available_fapps.iter().find(|item| {
+        crate::components::bots::fapp_host::fapp_catalog_item_matches_miniapp(
+            item,
+            &app.bot_username,
+            &app.short_name,
+        )
+    }) {
+        return miniapp_category_matches_filter(&item.category, filter_category);
+    }
+    let hay = format!("{} {} {}", app.title, app.short_name, app.description).to_lowercase();
+    let canonical = normalize_miniapp_category(filter_category);
+    match canonical.as_str() {
+        "game" => {
+            hay.contains("game")
+                || hay.contains("游戏")
+                || hay.contains("小游戏")
+                || hay.contains("arcade")
+                || hay.contains("puzzle")
+        }
+        "tool" => {
+            hay.contains("tool")
+                || hay.contains("util")
+                || hay.contains("工具")
+                || hay.contains("计算")
+        }
+        "ai" => hay.contains("ai") || hay.contains("智能") || hay.contains("助手"),
+        "education" => {
+            hay.contains("edu")
+                || hay.contains("study")
+                || hay.contains("学习")
+                || hay.contains("词典")
+        }
+        "entertainment" => {
+            hay.contains("fun") || hay.contains("娱乐") || hay.contains("video")
+        }
+        "developer" => {
+            hay.contains("dev")
+                || hay.contains("code")
+                || hay.contains("api")
+                || hay.contains("开发")
+        }
+        _ => hay.contains(canonical.as_str()),
+    }
+}
+
 fn extract_app_payload(creation: &UserCreationDto) -> Option<AppStoreListingPayload> {
     match &creation.payload {
         CreationPayload::App(ap) => Some(ap.clone()),
@@ -71,34 +213,39 @@ fn item_matches_tab(item: &PublicCatalogItemDto, tab: &str) -> bool {
     .to_ascii_lowercase();
     match tab {
         "create" => {
-            matches!(item.kind, CreationKind::Book | CreationKind::Music)
-                || hay.contains("creat")
+            hay.contains("creat")
                 || hay.contains("design")
                 || hay.contains("art")
                 || hay.contains("studio")
+                || hay.contains("ai")
+                || hay.contains("education")
                 || hay.contains("创作")
+                || hay.contains("教育")
         }
         "work" => {
-            item.kind == CreationKind::App
-                || hay.contains("work")
+            hay.contains("work")
                 || hay.contains("prod")
                 || hay.contains("util")
+                || hay.contains("tool")
                 || hay.contains("office")
+                || hay.contains("finance")
+                || hay.contains("效率")
                 || hay.contains("工具")
         }
         "play" => {
-            matches!(item.kind, CreationKind::Game | CreationKind::Music)
-                || hay.contains("game")
+            hay.contains("game")
                 || hay.contains("play")
                 || hay.contains("arcade")
-                || hay.contains("music")
+                || hay.contains("entertain")
+                || hay.contains("游戏")
+                || hay.contains("娱乐")
         }
         "develop" => {
-            item.kind == CreationKind::App
-                || hay.contains("dev")
+            hay.contains("dev")
                 || hay.contains("code")
                 || hay.contains("bot")
                 || hay.contains("api")
+                || hay.contains("tool")
                 || hay.contains("开发")
         }
         _ => true,
@@ -584,7 +731,7 @@ fn render_app_detail_card(
                                     "{}: {} · {} · {}",
                                     tr_str(&lang, "版本", "Version"),
                                     ap.version_string,
-                                    ap.category,
+                                    localized_miniapp_category_label(&ap.category, &lang),
                                     if ap.size_label.trim().is_empty() {
                                         "Cloud App"
                                     } else {
@@ -760,6 +907,69 @@ fn render_distribution_filter_pills(
         }))
 }
 
+fn render_category_filter_pills(
+    id_prefix: &'static str,
+    selected_category: Option<&str>,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> Div {
+    let mut slugs: Vec<&'static str> = MINIAPP_QUICK_CATEGORY_FILTERS.to_vec();
+    if let Some(active_slug) = selected_category {
+        if !slugs.iter().any(|&s| s == active_slug) {
+            if let Some(&(canonical_slug, _)) = CANONICAL_MINIAPP_CATEGORIES
+                .iter()
+                .find(|&&(s, _)| s == active_slug)
+            {
+                slugs.push(canonical_slug);
+            }
+        }
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            filter_pill(
+                SharedString::from(format!("{id_prefix}-cat-all")),
+                tr_str(lang, "全部", "All"),
+                selected_category.is_none(),
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.selected_genre_filter = None;
+                    this.selected_creation_id = None;
+                    this.selected_catalog_item = None;
+                    this.selected_detail_creation = None;
+                    cx.notify();
+                }),
+            ),
+        )
+        .children(slugs.into_iter().map(|slug| {
+            let active = selected_category.is_some_and(|cur| cur == slug);
+            let label = localized_miniapp_category_label(slug, lang);
+            filter_pill(
+                SharedString::from(format!("{id_prefix}-cat-{slug}")),
+                label,
+                active,
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.selected_genre_filter = Some(slug.to_string());
+                    this.selected_creation_id = None;
+                    this.selected_catalog_item = None;
+                    this.selected_detail_creation = None;
+                    cx.notify();
+                }),
+            )
+        }))
+}
+
 /// Returns `true` when `item` (respecting the `stable` channel pointer `item.version`) has a
 /// strictly newer SemVer release than `installed_version`.
 pub fn is_catalog_upgrade_available(
@@ -864,12 +1074,20 @@ fn render_store_dual_track_card(
         .filter(|bv| !bv.is_empty() && *bv != item.version.trim())
         .map(str::to_string);
 
+    let is_game = is_game_miniapp_category(&item.category);
+    let category_label = localized_miniapp_category_label(&item.category, lang);
     let icon_glyph = item
         .icon_emoji
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(if is_hosted { "🌐" } else { "📦" })
+        .unwrap_or(if is_game {
+            "🎮"
+        } else if is_hosted {
+            "🌐"
+        } else {
+            "📦"
+        })
         .to_string();
     let dist_label = if is_hosted {
         tr_str(lang, "网站应用", "Web App")
@@ -997,6 +1215,19 @@ fn render_store_dual_track_card(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(ob.text_secondary())
                                                 .child(dist_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.5))
+                                                .py(px(1.5))
+                                                .rounded(px(999.0))
+                                                .bg(ob.bg_control())
+                                                .border_1()
+                                                .border_color(ob.border_hairline())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ob.text_secondary())
+                                                .child(category_label),
                                         )
                                         .when(upgrade_available, |row| {
                                             let badge_text = if lang.starts_with("zh") {
@@ -1230,7 +1461,7 @@ fn render_store_dual_track_card(
                         .child(attribution_caption.unwrap_or_else(|| {
                             format!(
                                 "{} · {} {}",
-                                item.category,
+                                category_label,
                                 item.install_count,
                                 tr_str(lang, "次使用", "installs")
                             )
@@ -1377,7 +1608,11 @@ fn render_installed_hosted_app_row(
                                 .icon_emoji
                                 .as_deref()
                                 .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("🌐")
+                                .unwrap_or(if is_game_miniapp_category(&rec.manifest.category) {
+                                    "🎮"
+                                } else {
+                                    "🌐"
+                                })
                                 .to_string(),
                         ),
                 )
@@ -1413,6 +1648,22 @@ fn render_installed_hosted_app_row(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_secondary())
                                         .child(tr_str(lang, "网站应用", "Web App")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.5))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(ob.bg_control())
+                                        .border_1()
+                                        .border_color(ob.border_hairline())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_secondary())
+                                        .child(localized_miniapp_category_label(
+                                            &rec.manifest.category,
+                                            lang,
+                                        )),
                                 ),
                         )
                         .child(
@@ -1503,7 +1754,24 @@ fn render_app_store_inner(
     let sort_mode = ws.sort_mode;
     let selected_detail = ws.resolve_selected_detail_creation();
 
-    let all_items = ws.active_catalog_items(ContentHubSection::AppStore);
+    let selected_category: Option<String> = ws
+        .selected_genre_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all") && *s != "全部")
+        .map(normalize_miniapp_category);
+
+    let available_fapps = ws.available_fapp_catalog();
+    let all_items: Vec<PublicCatalogItemDto> = ws
+        .active_catalog_items(ContentHubSection::AppStore)
+        .into_iter()
+        .filter(|i| i.kind == CreationKind::App)
+        .filter(|i| {
+            selected_category
+                .as_deref()
+                .is_none_or(|cat| catalog_item_matches_miniapp_category(i, cat))
+        })
+        .collect();
     let miniapps: Vec<AppStoreMiniAppEntry> = if !ws.appstore_catalog.mini_apps.is_empty() {
         ws.appstore_catalog.mini_apps.clone()
     } else {
@@ -1514,10 +1782,19 @@ fn render_app_store_inner(
     let filtered_miniapps: Vec<AppStoreMiniAppEntry> = miniapps
         .into_iter()
         .filter(|m| {
-            q_lower.is_empty()
+            let q_ok = q_lower.is_empty()
                 || m.title.to_lowercase().contains(&q_lower)
                 || m.description.to_lowercase().contains(&q_lower)
-                || m.bot_username.to_lowercase().contains(&q_lower)
+                || m.bot_username.to_lowercase().contains(&q_lower);
+            let cat_ok = selected_category.as_deref().is_none_or(|cat| {
+                miniapp_entry_matches_category(
+                    m,
+                    cat,
+                    &available_fapps,
+                    &ws.installed_fapp_records,
+                )
+            });
+            q_ok && cat_ok
         })
         .collect();
 
@@ -1534,35 +1811,30 @@ fn render_app_store_inner(
     let tab_items: Vec<PublicCatalogItemDto> = match active_tab {
         "installed" => installed_items.clone(),
         "today" | "categories" => all_items.clone(),
-        other => all_items
+        other if selected_category.is_none() => all_items
             .iter()
             .filter(|i| item_matches_tab(i, other))
             .cloned()
             .collect(),
+        _ => all_items.clone(),
     };
 
     let today_heroes: Vec<PublicCatalogItemDto> = if !ws.appstore_catalog.featured.is_empty() {
         ws.appstore_catalog
             .featured
             .iter()
+            .filter(|i| i.kind == CreationKind::App)
+            .filter(|i| {
+                selected_category
+                    .as_deref()
+                    .is_none_or(|cat| catalog_item_matches_miniapp_category(i, cat))
+            })
             .take(2)
             .cloned()
             .collect()
     } else {
         tab_items.iter().take(2).cloned().collect()
     };
-
-    let cross_vertical: Vec<PublicCatalogItemDto> = ws
-        .appstore_catalog
-        .cross_vertical
-        .iter()
-        .filter(|i| {
-            q_lower.is_empty()
-                || i.title.to_lowercase().contains(&q_lower)
-                || i.summary.to_lowercase().contains(&q_lower)
-        })
-        .cloned()
-        .collect();
 
     let sort_options: &[(CatalogSortMode, &'static str, &'static str, &'static str)] = &[
         (
@@ -1802,7 +2074,14 @@ fn render_app_store_inner(
                                     }),
                                 )
                             })),
-                    ),
+                    )
+                    .child(render_category_filter_pills(
+                        "appstore-embedded",
+                        selected_category.as_deref(),
+                        pal,
+                        &lang,
+                        cx,
+                    )),
             )
         })
         .when_some(selected_detail.clone(), |el, detail| {
@@ -1810,7 +2089,6 @@ fn render_app_store_inner(
         })
         .when(selected_detail.is_none(), |el| {
             let tile_hover = ob.bg_control_hover();
-            let available_fapps = ws.available_fapp_catalog();
             let installed_online_only: Vec<AppStoreMiniAppEntry> = ws
                 .installed_miniapps
                 .iter()
@@ -1827,6 +2105,14 @@ fn render_app_store_inner(
                             || m.title.to_lowercase().contains(&q_lower)
                             || m.description.to_lowercase().contains(&q_lower)
                             || m.bot_username.to_lowercase().contains(&q_lower))
+                        && selected_category.as_deref().is_none_or(|cat| {
+                            miniapp_entry_matches_category(
+                                m,
+                                cat,
+                                &available_fapps,
+                                &ws.installed_fapp_records,
+                            )
+                        })
                 })
                 .cloned()
                 .collect();
@@ -1838,10 +2124,18 @@ fn render_app_store_inner(
                 ws.installed_fapp_records
                     .iter()
                     .filter(|r| {
-                        q_lower.is_empty()
+                        let q_ok = q_lower.is_empty()
                             || r.name.to_lowercase().contains(&q_lower)
                             || r.app_id.to_lowercase().contains(&q_lower)
                             || r.slug.to_lowercase().contains(&q_lower)
+                            || r.manifest.category.to_lowercase().contains(&q_lower)
+                            || localized_miniapp_category_label(&r.manifest.category, &lang)
+                                .to_lowercase()
+                                .contains(&q_lower);
+                        let cat_ok = selected_category.as_deref().is_none_or(|cat| {
+                            miniapp_category_matches_filter(&r.manifest.category, cat)
+                        });
+                        q_ok && cat_ok
                     })
                     .cloned()
                     .collect()
@@ -1852,11 +2146,19 @@ fn render_app_store_inner(
                 ws.installed_hosted_records
                     .iter()
                     .filter(|r| {
-                        q_lower.is_empty()
+                        let q_ok = q_lower.is_empty()
                             || r.name.to_lowercase().contains(&q_lower)
                             || r.app_id.to_lowercase().contains(&q_lower)
                             || r.slug.to_lowercase().contains(&q_lower)
                             || r.canonical_origin.to_lowercase().contains(&q_lower)
+                            || r.manifest.category.to_lowercase().contains(&q_lower)
+                            || localized_miniapp_category_label(&r.manifest.category, &lang)
+                                .to_lowercase()
+                                .contains(&q_lower);
+                        let cat_ok = selected_category.as_deref().is_none_or(|cat| {
+                            miniapp_category_matches_filter(&r.manifest.category, cat)
+                        });
+                        q_ok && cat_ok
                     })
                     .cloned()
                     .collect()
@@ -1872,14 +2174,47 @@ fn render_app_store_inner(
                         || item.id.to_lowercase().contains(&q_lower)
                         || item.description.to_lowercase().contains(&q_lower)
                         || item.category.to_lowercase().contains(&q_lower)
+                        || localized_miniapp_category_label(&item.category, &lang)
+                            .to_lowercase()
+                            .contains(&q_lower)
                         || item
                             .hosted_web
                             .as_ref()
                             .is_some_and(|hw| hw.canonical_origin.to_lowercase().contains(&q_lower));
-                    kind_ok && q_ok
+                    let cat_ok = if let Some(cat) = selected_category.as_deref() {
+                        miniapp_category_matches_filter(&item.category, cat)
+                    } else {
+                        miniapp_category_matches_sub_tab(&item.category, active_tab)
+                    };
+                    kind_ok && q_ok && cat_ok
                 })
                 .cloned()
                 .collect();
+            let count_for_category = |cat_filter: Option<&str>| -> usize {
+                let mut seen = std::collections::HashSet::new();
+                for item in &available_fapps {
+                    if cat_filter
+                        .is_none_or(|c| miniapp_category_matches_filter(&item.category, c))
+                    {
+                        seen.insert(item.id.as_str());
+                    }
+                }
+                for rec in &ws.installed_fapp_records {
+                    if cat_filter.is_none_or(|c| {
+                        miniapp_category_matches_filter(&rec.manifest.category, c)
+                    }) {
+                        seen.insert(rec.app_id.as_str());
+                    }
+                }
+                for rec in &ws.installed_hosted_records {
+                    if cat_filter.is_none_or(|c| {
+                        miniapp_category_matches_filter(&rec.manifest.category, c)
+                    }) {
+                        seen.insert(rec.app_id.as_str());
+                    }
+                }
+                seen.len()
+            };
             el
                 // Today Editorial Hero Cards (OpenBot monochrome editorial cards)
                 .when(active_tab == "today" && !today_heroes.is_empty(), |inner| {
@@ -1909,43 +2244,149 @@ fn render_app_store_inner(
                             }),
                         ))
                 })
-                // Monochrome Category quick-jump tiles on Categories tab
+                // MiniApp Category filter tiles on Categories tab (filters in-place inside MiniApps)
                 .when(active_tab == "categories", |inner| {
-                    let cats: &[(&str, &str, ContentHubSection)] = &[
-                        ("图书 · Books", "Books", ContentHubSection::Books),
-                        ("音乐 · Music", "Music", ContentHubSection::Music),
-                        ("游戏 · Games", "Games", ContentHubSection::Games),
-                    ];
-                    inner.child(div().flex().flex_wrap().gap(px(12.0)).children(
-                        cats.iter().map(|&(zh, en, sec)| {
-                            div()
-                                .id(SharedString::from(format!("appstore-cat-{sec:?}")))
-                                .cursor_pointer()
-                                .w(px(210.0))
-                                .max_w_full()
-                                .p(px(16.0))
-                                .rounded(px(14.0))
-                                .bg(ob.bg_surface())
-                                .hover(move |s| s.bg(tile_hover))
-                                .border_1()
-                                .border_color(ob.frame_card_border())
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_primary())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |_this, _, _, cx| {
-                                        cx.emit(ContentHubEvent::NavigateSection(sec));
-                                    }),
+                    let all_active = selected_category.is_none();
+                    let all_count = count_for_category(None);
+                    inner
+                        .child(apple_shelf_header(
+                            tr_str(&lang, "小程序分类 · Categories", "Mini App Categories"),
+                            Some(
+                                tr_str(
+                                    &lang,
+                                    "游戏、工具、效率等分类均在小程序商店内直接筛选",
+                                    "Filter Games, Tools, Productivity & more right inside Mini Apps",
                                 )
-                                .child(tr_str(&lang, zh, en))
-                        }),
-                    ))
+                                .to_string(),
+                            ),
+                            pal,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .id("appstore-cat-card-all")
+                                        .cursor_pointer()
+                                        .w(px(184.0))
+                                        .max_w_full()
+                                        .p(px(14.0))
+                                        .rounded(px(14.0))
+                                        .bg(if all_active {
+                                            ob.bg_control_active()
+                                        } else {
+                                            ob.bg_surface()
+                                        })
+                                        .when(!all_active, |tile| {
+                                            tile.hover(move |s| s.bg(tile_hover))
+                                        })
+                                        .border_1()
+                                        .border_color(if all_active {
+                                            ob.border_strong_hairline()
+                                        } else {
+                                            ob.frame_card_border()
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.selected_genre_filter = None;
+                                                this.selected_creation_id = None;
+                                                this.selected_catalog_item = None;
+                                                this.selected_detail_creation = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ob.text_primary())
+                                                .child(tr_str(&lang, "全部小程序", "All Mini Apps")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_muted())
+                                                .child(format!(
+                                                    "{all_count} {}",
+                                                    tr_str(&lang, "个小程序", "apps")
+                                                )),
+                                        ),
+                                )
+                                .children(CANONICAL_MINIAPP_CATEGORIES.iter().map(
+                                    |&(slug, _zh_label)| {
+                                        let active =
+                                            selected_category.as_deref() == Some(slug);
+                                        let count = count_for_category(Some(slug));
+                                        let label = localized_miniapp_category_label(slug, &lang);
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "appstore-cat-card-{slug}"
+                                            )))
+                                            .cursor_pointer()
+                                            .w(px(184.0))
+                                            .max_w_full()
+                                            .p(px(14.0))
+                                            .rounded(px(14.0))
+                                            .bg(if active {
+                                                ob.bg_control_active()
+                                            } else {
+                                                ob.bg_surface()
+                                            })
+                                            .when(!active, |tile| {
+                                                tile.hover(move |s| s.bg(tile_hover))
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                ob.border_strong_hairline()
+                                            } else {
+                                                ob.frame_card_border()
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.selected_genre_filter =
+                                                        Some(slug.to_string());
+                                                    this.selected_creation_id = None;
+                                                    this.selected_catalog_item = None;
+                                                    this.selected_detail_creation = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ob.text_primary())
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(ob.text_muted())
+                                                    .child(format!(
+                                                        "{count} {} · {slug}",
+                                                        tr_str(&lang, "个小程序", "apps")
+                                                    )),
+                                            )
+                                    },
+                                )),
+                        )
                 })
                 // Installed Dual-Track Shelf (`.fapp` offline apps + `hostedUrl` website apps)
                 .when(
                     (!fapp_recs.is_empty() || !hosted_recs.is_empty())
-                        && (active_tab == "installed" || active_tab == "today"),
+                        && (active_tab == "installed"
+                            || active_tab == "today"
+                            || active_tab == "categories"),
                     |inner| {
                         let installed_total = fapp_recs.len() + hosted_recs.len();
                         inner
@@ -2227,6 +2668,19 @@ fn render_app_store_inner(
                 )
                 // Remote + built-in flagship Official Dual-Track Store Shelf (`.fapp` + `hostedUrl`)
                 .when(!remote_items.is_empty() && active_tab != "installed", |inner| {
+                    let shelf_subtitle = match selected_category.as_deref() {
+                        Some(cat) => format!(
+                            "{} · {} {}",
+                            localized_miniapp_category_label(cat, &lang),
+                            remote_items.len(),
+                            tr_str(&lang, "个小程序", "apps")
+                        ),
+                        None => format!(
+                            "{} {}",
+                            remote_items.len(),
+                            tr_str(&lang, "个小程序", "apps")
+                        ),
+                    };
                     inner
                         .child(apple_shelf_header(
                             tr_str(
@@ -2234,11 +2688,7 @@ fn render_app_store_inner(
                                 "Fabushi 官方小程序商店（.fapp · 网站应用）",
                                 "Official Fabushi App Store (.fapp & Web Apps)",
                             ),
-                            Some(format!(
-                                "{} {}",
-                                remote_items.len(),
-                                tr_str(&lang, "个小程序", "apps")
-                            )),
+                            Some(shelf_subtitle),
                             pal,
                         ))
                         .child(div().flex().flex_wrap().gap(px(12.0)).children(
@@ -2658,35 +3108,6 @@ fn render_app_store_inner(
                             }),
                         ))
                 })
-                // Cross-Vertical Spotlight (Books + Music + Games)
-                .when(
-                    active_tab == "today" && !cross_vertical.is_empty(),
-                    |inner| {
-                        inner
-                            .child(apple_shelf_header(
-                                tr_str(
-                                    &lang,
-                                    "跨板块精品推荐（图书 · 音乐 · 游戏）",
-                                    "Featured Across Books, Music & Games",
-                                ),
-                                Some(format!(
-                                    "{} {}",
-                                    cross_vertical.len(),
-                                    tr_str(&lang, "款精选", "picks")
-                                )),
-                                pal,
-                            ))
-                            .child(div().flex().flex_wrap().gap(px(12.0)).children(
-                                cross_vertical.iter().map(|item| {
-                                    let installed = ws
-                                        .my_creation_states
-                                        .get(&item.creation_id)
-                                        .is_some_and(|s| s.in_library);
-                                    render_app_store_row_card(item, installed, pal, &lang, cx)
-                                }),
-                            ))
-                    },
-                )
                 // Empty state when truly empty
                 .when(
                     if active_tab == "installed" {
@@ -2922,6 +3343,27 @@ fn render_app_store_inner(
                 .child(div().px(px(4.0)).child(render_distribution_filter_pills(
                     "appstore-standalone",
                     dist_filter,
+                    pal,
+                    &lang,
+                    cx,
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_muted())
+                        .child(tr_str(&lang, "分类", "Categories")),
+                )
+                .child(div().px(px(4.0)).child(render_category_filter_pills(
+                    "appstore-standalone",
+                    selected_category.as_deref(),
                     pal,
                     &lang,
                     cx,

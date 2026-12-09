@@ -42,6 +42,7 @@ use fabushi_harness::apps::{
     run_preflight_fapp, run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex,
     validate_manifest,
 };
+use fabushi_harness::apps::category::normalize_miniapp_category;
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::security::approval::{
     ApprovalCheckResult, canonical_args_sha256, sanitize_tool_arguments,
@@ -498,25 +499,25 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_scaffold_project",
             ToolsetId::Core,
-            "Scaffold a new Bot co-created .fapp MiniApp project inside ~/.fabushi/miniapp-studio/<slug>/ with manifest.json, ui/web/index.html (fabushi.host.v1 SDK ready), ui/schema.json, SVG icon, and README, returning exact file paths for immediate customization.",
+            "Scaffold a new Bot co-created .fapp MiniApp or HTML5 Game project inside ~/.fabushi/miniapp-studio/<slug>/ with manifest.json, ui/web/index.html (fabushi.host.v1 SDK ready; auto-generates an interactive HTML5 Canvas game starter template when category is \"game\"), ui/schema.json, SVG icon, and README, returning exact file paths for immediate customization.",
             json!({
                 "type": "object",
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Lowercase URL-safe slug (e.g. 'pomodoro-timer', matching ^[a-z0-9][a-z0-9-]{0,63}$)."
+                        "description": "Lowercase URL-safe slug (e.g. 'pomodoro-timer' or 'snake-arena', matching ^[a-z0-9][a-z0-9-]{0,63}$)."
                     },
                     "name": {
                         "type": "string",
-                        "description": "Human-readable MiniApp display name (at least 2 visible characters)."
+                        "description": "Human-readable MiniApp or Game display name (at least 2 visible characters)."
                     },
                     "description": {
                         "type": "string",
-                        "description": "Clear store description explaining what the MiniApp does (>= 10 visible characters)."
+                        "description": "Clear store description explaining what the MiniApp or Game does (>= 10 visible characters)."
                     },
                     "category": {
                         "type": "string",
-                        "description": "App Store category (e.g. productivity, reference, utilities, education, tools, lifestyle, developer)."
+                        "description": "Canonical App Store category: use \"game\" (游戏) for playable games/minigames (auto-scaffolds an HTML5 Canvas game starter and appears in both Apps and 动态 -> 游戏), or \"tool\" (工具), \"productivity\" (效率), \"ai\" (AI 助手), \"entertainment\" (娱乐), \"education\" (教育), \"reference\" (参考), \"social\" (社交), \"finance\" (金融), \"commerce\" (商业), \"lifestyle\" (生活), \"developer\" (开发). Aliases such as \"游戏\", \"小游戏\", \"games\", \"arcade\", \"puzzle\" normalize automatically to \"game\"."
                     },
                     "template": {
                         "type": "string",
@@ -535,7 +536,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "icon_emoji": {
                         "type": "string",
-                        "description": "Optional fallback emoji icon."
+                        "description": "Optional fallback emoji icon (defaults to 🎮 when category is \"game\")."
                     }
                 },
                 "required": ["slug", "name", "description", "category"],
@@ -580,7 +581,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "name": { "type": "string", "description": "Optional display name override." },
                     "description": { "type": "string", "description": "Optional store description override." },
-                    "category": { "type": "string", "description": "Optional store category override." },
+                    "category": { "type": "string", "description": "Optional store category override (e.g. \"game\" (游戏), \"tool\" (工具), \"productivity\", \"ai\", \"entertainment\", \"education\", \"reference\", \"social\", \"finance\", \"commerce\", \"lifestyle\", \"developer\"; CN/EN aliases normalize automatically)." },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -1349,12 +1350,13 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
             "Missing required parameter 'description'",
         );
     };
-    let Some(category) = get_non_empty_str(&args, "category") else {
+    let Some(raw_category) = get_non_empty_str(&args, "category") else {
         return HermesToolResult::err(
             "miniapp_scaffold_project",
             "Missing required parameter 'category'",
         );
     };
+    let category = normalize_miniapp_category(raw_category);
 
     let template = match get_non_empty_str(&args, "template") {
         Some(raw) => match parse_template_kind(raw) {
@@ -1389,7 +1391,7 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         slug: slug.to_string(),
         name: name.to_string(),
         description: description.to_string(),
-        category: category.to_string(),
+        category,
         author_name,
         template,
         capabilities,
@@ -1431,6 +1433,7 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 "projectDir": project_dir_str,
                 "appId": scaffolded.manifest.id,
                 "slug": scaffolded.manifest.slug,
+                "category": scaffolded.manifest.category,
                 "version": scaffolded.manifest.version,
                 "manifestPath": manifest_path,
                 "webIndexPath": web_index_path,
@@ -1441,9 +1444,10 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 "manifest": scaffolded.manifest,
             });
             let summary = format!(
-                "Scaffolded MiniApp project '{}' ({}) at '{}'. Key files: {}, {}. Customize the HTML/JS/CSS and call miniapp_preview_install(project_dir) to preview live.",
+                "Scaffolded MiniApp project '{}' ({}, category={}) at '{}'. Key files: {}, {}. Customize the HTML/JS/CSS and call miniapp_preview_install(project_dir) to preview live.",
                 scaffolded.manifest.name,
                 scaffolded.manifest.id,
+                scaffolded.manifest.category,
                 project_dir_str,
                 web_index_path,
                 manifest_path
@@ -1539,7 +1543,7 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
 
     let name_ov = get_non_empty_str(&args, "name").map(ToOwned::to_owned);
     let desc_ov = get_non_empty_str(&args, "description").map(ToOwned::to_owned);
-    let cat_ov = get_non_empty_str(&args, "category").map(ToOwned::to_owned);
+    let cat_ov = get_non_empty_str(&args, "category").map(normalize_miniapp_category);
     let tagline_ov = get_non_empty_str(&args, "tagline").map(ToOwned::to_owned);
     let tags_ov = args
         .get("tags")
@@ -3073,7 +3077,7 @@ fn apply_project_manifest_overrides(
         manifest.description = d;
     }
     if let Some(c) = category {
-        manifest.category = c.to_ascii_lowercase();
+        manifest.category = normalize_miniapp_category(&c);
     }
     let listing = manifest.listing.get_or_insert_with(Default::default);
     if let Some(tl) = tagline {
@@ -4563,6 +4567,58 @@ mod tests {
                             .await;
                     })
                     .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_game_miniapp_category_normalization_and_scene_activation() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ctx = HermesToolContext::new(tmp.path());
+        let studio_root = tmp.path().join("studio");
+
+        for prompt in [
+            "帮我做一个贪吃蛇游戏",
+            "开发一个小游戏给我玩",
+            "Build an HTML5 arcade puzzle minigame",
+            "Make a game for Fabushi",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"miniapp_studio"),
+                "game prompt `{prompt}` must activate miniapp_studio scene, got {scenes:?}"
+            );
+        }
+
+        let spec = find_tool_spec("miniapp_scaffold_project").expect("scaffold spec");
+        let cat_desc = spec.parameters_schema["properties"]["category"]["description"]
+            .as_str()
+            .expect("category description");
+        assert!(cat_desc.contains("\"game\""));
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root.clone(), async {
+                let res = HermesToolExecutor::execute(
+                    "miniapp_scaffold_project",
+                    json!({
+                        "slug": "snake-arena",
+                        "name": "Snake Arena",
+                        "description": "Classic responsive HTML5 Canvas snake arcade game.",
+                        "category": "小游戏"
+                    }),
+                    &ctx,
+                )
+                .await;
+                assert!(res.success, "scaffold failed: {}", res.output);
+                let data = res.structured.expect("structured payload");
+                assert_eq!(data["category"], "game");
+                assert_eq!(data["manifest"]["category"], "game");
+                let web_index = data["webIndexPath"].as_str().expect("webIndexPath");
+                let html = fs::read_to_string(web_index).expect("read scaffolded html");
+                assert!(
+                    html.contains("<canvas"),
+                    "game category scaffold must use HTML5 Canvas game starter template"
+                );
             })
             .await;
     }

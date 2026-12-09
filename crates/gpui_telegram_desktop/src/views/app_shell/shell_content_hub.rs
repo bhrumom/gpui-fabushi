@@ -16,14 +16,19 @@ use gpui_telegram_proto::creations::{
     SubmitGameScoreRequest, SubmitReviewRequest, UpdateCreationRequest, UpsertCreationStateRequest,
     UserCreationDto,
 };
+use gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsDto;
 use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::modal_container::{macos_modal_backdrop_rgba, macos_modal_card};
+use crate::views::app_shell::shell_state::{
+    FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingMediaKind,
+};
 use crate::views::app_shell::shell_truth::SessionRequestFence;
 use crate::views::apple_sidebar::{
     AppleSidebarEvent, AppleSidebarSection, RailHelpAction, save_page_rail_pins,
 };
+use crate::views::community::MomentsFeedTab;
 use crate::views::content_hub::{
     ContentHubEvent, ContentHubInputTarget, ContentHubSection, GameStatus, MarketplaceNavTab,
     PublishModalField, ReviewerAccessState, build_music_track_entries_from_creation,
@@ -44,6 +49,8 @@ pub struct ShellContentHubState {
     pub music_catalog_gen: u64,
     pub games_catalog_gen: u64,
     pub appstore_catalog_gen: u64,
+    pub shop_goods_request_gen: u64,
+    pub shop_goods_cache: Vec<FabushiShopGoodsDto>,
     pub review_queue_request_gen: u64,
     pub detail_request_gen: u64,
     pub audit_request_gen: u64,
@@ -160,6 +167,11 @@ impl ShellContentHubState {
         self.game_tick_gen
     }
 
+    pub fn bump_shop_goods_gen(&mut self) -> u64 {
+        self.shop_goods_request_gen = self.shop_goods_request_gen.wrapping_add(1);
+        self.shop_goods_request_gen
+    }
+
     pub fn reset_generations(&mut self) {
         self.cancel_active_marketplace_oauth();
         self.bump_creations_gen();
@@ -167,6 +179,8 @@ impl ShellContentHubState {
         self.bump_catalog_gen_for(ContentHubSection::Music);
         self.bump_catalog_gen_for(ContentHubSection::Games);
         self.bump_catalog_gen_for(ContentHubSection::AppStore);
+        self.bump_shop_goods_gen();
+        self.shop_goods_cache.clear();
         self.bump_review_queue_gen();
         self.bump_detail_gen();
         self.bump_audit_gen();
@@ -592,6 +606,23 @@ impl AppShell {
             self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
             return;
         }
+        if let Some(moments_tab) = match section {
+            AppleSidebarSection::Books => Some(MomentsFeedTab::Books),
+            AppleSidebarSection::Music => Some(MomentsFeedTab::Music),
+            AppleSidebarSection::Games => Some(MomentsFeedTab::Games),
+            _ => None,
+        } {
+            self.leave_workspace_modal_panel_for_hub(cx);
+            self.dismiss_transient_popovers_for_hub(cx);
+            self.content_hub.update(cx, |h, hcx| {
+                if h.active_input != ContentHubInputTarget::QuickDrawerSearch {
+                    h.active_input = ContentHubInputTarget::None;
+                }
+                hcx.notify();
+            });
+            self.open_moments_vertical_tab(moments_tab, cx);
+            return;
+        }
         if section == AppleSidebarSection::Community {
             self.leave_workspace_modal_panel_for_hub(cx);
             self.dismiss_transient_popovers_for_hub(cx);
@@ -709,12 +740,22 @@ impl AppShell {
     }
 
     /// Mounts `ContentHubWorkspace` at `section` while keeping `ChatSidebar`/`ConversationStage` intact.
+    /// Books, Music, and Games now live exclusively under Moments (`动态`) tabs and redirect there cleanly.
     pub fn switch_to_content_hub(&mut self, section: ContentHubSection, cx: &mut Context<Self>) {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return;
         }
         if section == ContentHubSection::Marketplace {
             self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
+            return;
+        }
+        if let Some(moments_tab) = match section {
+            ContentHubSection::Books => Some(MomentsFeedTab::Books),
+            ContentHubSection::Music => Some(MomentsFeedTab::Music),
+            ContentHubSection::Games => Some(MomentsFeedTab::Games),
+            _ => None,
+        } {
+            self.open_moments_vertical_tab(moments_tab, cx);
             return;
         }
         self.leave_workspace_modal_panel_for_hub(cx);
@@ -1177,20 +1218,41 @@ impl AppShell {
                 creation_id,
                 action,
             } => {
+                let redirected_moments_tab = match section {
+                    ContentHubSection::Books => Some(MomentsFeedTab::Books),
+                    ContentHubSection::Music => Some(MomentsFeedTab::Music),
+                    ContentHubSection::Games => Some(MomentsFeedTab::Games),
+                    _ => None,
+                };
                 self.leave_workspace_modal_panel_for_hub(cx);
                 self.dismiss_transient_popovers_for_hub(cx);
-                self.active_panel = ActiveWorkspacePanel::ContentHub(*section);
-                if self.composer.read(cx).is_compose_isolated
-                    && !self.is_compose_or_creation_modal_active(cx)
-                {
-                    self.exit_compose_or_modal_isolation(true, cx);
+                if let Some(tab) = redirected_moments_tab {
+                    self.open_moments_vertical_tab(tab, cx);
+                } else {
+                    self.active_panel = ActiveWorkspacePanel::ContentHub(*section);
+                    if self.composer.read(cx).is_compose_isolated
+                        && !self.is_compose_or_creation_modal_active(cx)
+                    {
+                        self.exit_compose_or_modal_isolation(true, cx);
+                    }
+                    self.sync_apple_sidebar_to_active_panel(cx);
                 }
-                self.sync_apple_sidebar_to_active_panel(cx);
+                let effective_action = action.clone().or_else(|| {
+                    match section {
+                        ContentHubSection::Books => Some("read".to_string()),
+                        ContentHubSection::Music | ContentHubSection::Games => {
+                            Some("play".to_string())
+                        }
+                        _ => None,
+                    }
+                });
                 self.content_hub.update(cx, |h, hcx| {
                     h.blur_input();
-                    h.set_section(*section);
+                    if redirected_moments_tab.is_none() {
+                        h.set_section(*section);
+                    }
                     h.selected_creation_id = Some(creation_id.clone());
-                    h.active_action_hint = action.clone();
+                    h.active_action_hint = effective_action;
                     h.active_reviews.clear();
                     h.active_leaderboard.clear();
                     h.review_status_notice = None;
@@ -1995,6 +2057,7 @@ impl AppShell {
             h.installed_fapp_records = fapp_records;
             hcx.notify();
         });
+        self.sync_moments_vertical_snapshots(cx);
     }
 
     /// Hydrates cached cloud creations/catalog synchronously on login and launches fenced network syncs.
@@ -2094,6 +2157,7 @@ impl AppShell {
                     shell.clear_all_ime_preedits(cx);
                 }
                 shell.sync_apple_sidebar_badges(cx);
+                shell.sync_moments_vertical_snapshots(cx);
                 cx.notify();
             });
         })
@@ -2200,6 +2264,7 @@ impl AppShell {
                         }
                         hcx.notify();
                     });
+                    shell.sync_moments_vertical_snapshots(cx);
                     cx.notify();
                 });
             } else {
@@ -2253,6 +2318,7 @@ impl AppShell {
                         }
                         hcx.notify();
                     });
+                    shell.sync_moments_vertical_snapshots(cx);
                     cx.notify();
                 });
             }
@@ -3240,9 +3306,12 @@ impl AppShell {
     }
 
     /// Stops playback, wipes in-memory creations/catalogs/review queue, closes modals/drawer,
-    /// and resets `AppleAppSidebar` on logout or account switch.
+    /// dismisses the Global Floating Dock, and resets `AppleAppSidebar` on logout or account switch.
     pub fn reset_content_hub_for_logout_or_account_switch(&mut self, cx: &mut Context<Self>) {
         self.content_hub_state.reset_generations();
+        if let Some(wv) = self.overlays.floating_dock.dismiss() {
+            wv.update(cx, |w, _| w.close());
+        }
         self.apple_sidebar.update(cx, |sb, scx| {
             sb.reset_for_logout_or_account_switch();
             scx.notify();
@@ -3274,6 +3343,7 @@ impl AppShell {
     }
 
     /// Unified Chat-to-Hub deep-link router for `tg://apple/*` and `creation:open:<kind>:<id>`.
+    /// Books, Music, and Games deep links route cleanly into Moments (`动态`) vertical tabs.
     pub fn handle_apple_deep_link(&mut self, uri: &str, cx: &mut Context<Self>) -> bool {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return false;
@@ -3359,18 +3429,47 @@ impl AppShell {
         }
         // Transient popovers (AccountPopover, AppleCompose, MainMenuDrawer, searches, composer blur/IME)
         self.dismiss_transient_popovers_for_hub(cx);
-        self.active_panel = ActiveWorkspacePanel::ContentHub(section);
-        if self.composer.read(cx).is_compose_isolated
-            && !self.is_compose_or_creation_modal_active(cx)
-        {
-            self.exit_compose_or_modal_isolation(true, cx);
+
+        let redirected_moments_tab = match section {
+            ContentHubSection::Books => Some(MomentsFeedTab::Books),
+            ContentHubSection::Music => Some(MomentsFeedTab::Music),
+            ContentHubSection::Games => Some(MomentsFeedTab::Games),
+            _ => None,
+        };
+        if let Some(tab) = redirected_moments_tab {
+            self.open_moments_vertical_tab(tab, cx);
+        } else {
+            self.active_panel = ActiveWorkspacePanel::ContentHub(section);
+            if self.composer.read(cx).is_compose_isolated
+                && !self.is_compose_or_creation_modal_active(cx)
+            {
+                self.exit_compose_or_modal_isolation(true, cx);
+            }
+            self.apple_sidebar.update(cx, |sb, scx| {
+                sb.set_active_section(AppleSidebarSection::from_content_hub_section(section));
+                scx.notify();
+            });
         }
-        self.apple_sidebar.update(cx, |sb, scx| {
-            sb.set_active_section(AppleSidebarSection::from_content_hub_section(section));
-            scx.notify();
-        });
         let needs_detail_fetch = self.content_hub.update(cx, |h, hcx| {
-            h.apply_deep_link(&link);
+            if redirected_moments_tab.is_some() {
+                h.selected_creation_id = link.creation_id.clone();
+                h.active_action_hint = link.action.clone().or_else(|| {
+                    link.creation_id.as_ref().map(|_| match section {
+                        ContentHubSection::Books => "read".to_string(),
+                        _ => "play".to_string(),
+                    })
+                });
+                h.selected_catalog_item = link
+                    .creation_id
+                    .as_deref()
+                    .and_then(|cid| h.find_catalog_item(cid).cloned());
+                h.selected_detail_creation = link
+                    .creation_id
+                    .as_deref()
+                    .and_then(|cid| h.find_my_creation(cid).cloned());
+            } else {
+                h.apply_deep_link(&link);
+            }
             hcx.notify();
             link.creation_id
                 .as_deref()
@@ -3555,20 +3654,14 @@ impl AppShell {
         let normalized = action.trim().to_ascii_lowercase();
         match (detail.kind, normalized.as_str()) {
             (CreationKind::Book, "read") => {
-                let opened_req = self.content_hub.update(cx, |h, hcx| {
+                self.content_hub.update(cx, |h, _| {
                     h.active_action_hint = None;
-                    if h.open_book_reader_for_creation(&detail) {
-                        hcx.notify();
-                        h.book_reader
-                            .as_ref()
-                            .map(|r| (r.creation_id.clone(), r.to_upsert_state_request()))
-                    } else {
-                        None
-                    }
                 });
-                if let Some((cid, req)) = opened_req {
-                    self.upsert_creation_state_fenced(cid, req, cx);
-                }
+                let _ = self.activate_floating_book_session(
+                    &detail,
+                    GlobalFloatingDockMode::FullView,
+                    cx,
+                );
             }
             (CreationKind::Music, "play") => {
                 self.content_hub.update(cx, |h, _| {
@@ -3858,6 +3951,31 @@ impl AppShell {
         shuffle: bool,
         cx: &mut Context<Self>,
     ) {
+        self.play_music_creation_with_mode(
+            creation,
+            track_index,
+            shuffle,
+            if self.overlays.floating_dock.kind == Some(GlobalFloatingMediaKind::Music)
+                && self.overlays.floating_dock.is_visible()
+            {
+                self.overlays.floating_dock.mode
+            } else {
+                GlobalFloatingDockMode::EdgeButton
+            },
+            cx,
+        );
+    }
+
+    /// Synthesizes tracks for a music creation, loads them into `MusicTransportEngine`, starts
+    /// playback, activates the Global Floating Dock in `open_mode`, and drives the 150ms tick loop.
+    pub fn play_music_creation_with_mode(
+        &mut self,
+        creation: UserCreationDto,
+        track_index: usize,
+        shuffle: bool,
+        open_mode: GlobalFloatingDockMode,
+        cx: &mut Context<Self>,
+    ) {
         let entries = build_music_track_entries_from_creation(&creation);
         if entries.is_empty() {
             return;
@@ -3909,7 +4027,7 @@ impl AppShell {
                 cx,
             );
         }
-        self.sync_music_playback_loop(cx);
+        self.activate_floating_music_from_hub(open_mode, cx);
         cx.notify();
     }
 
@@ -3988,11 +4106,20 @@ impl AppShell {
             h.music_now_playing_creation_id = first_cid;
             hcx.notify();
         });
-        self.sync_music_playback_loop(cx);
+        let target_mode = if self.overlays.floating_dock.kind
+            == Some(GlobalFloatingMediaKind::Music)
+            && self.overlays.floating_dock.is_visible()
+        {
+            self.overlays.floating_dock.mode
+        } else {
+            GlobalFloatingDockMode::EdgeButton
+        };
+        self.activate_floating_music_from_hub(target_mode, cx);
         cx.notify();
     }
 
     /// Starts (or stops) the fenced periodic playback clock driving `MusicTransportEngine::tick_ms`.
+    /// Continues running globally across ALL workspace panels while music is playing.
     pub fn sync_music_playback_loop(&mut self, cx: &mut Context<Self>) {
         let playing = self.content_hub.read(cx).music_engine.state() == MusicPlaybackState::Playing;
         let tick_gen = self.content_hub_state.bump_music_tick_gen();
@@ -4025,6 +4152,10 @@ impl AppShell {
                             hcx.notify();
                             next_state == MusicPlaybackState::Playing
                         });
+                        shell.refresh_floating_music_metadata_from_hub(cx);
+                        if shell.overlays.floating_dock.is_visible() {
+                            cx.notify();
+                        }
                         still_playing
                     })
                     .unwrap_or(false);
@@ -4036,7 +4167,8 @@ impl AppShell {
         .detach();
     }
 
-    /// Launches a `MiniGameRuntime` session inside `ContentHubWorkspace` (or `BotAttachWebView` for `MiniAppHtml`).
+    /// Launches a `MiniGameRuntime` session inside `ContentHubWorkspace` (and registers it in the
+    /// Global Floating Dock so players can fold/resume globally across tabs).
     pub fn launch_game_session_in_hub(
         &mut self,
         creation: UserCreationDto,
@@ -4051,6 +4183,33 @@ impl AppShell {
             ok
         });
         if launched {
+            let subtitle = if !creation.author_display_name.trim().is_empty() {
+                creation.author_display_name.clone()
+            } else {
+                "Fabushi Game".to_string()
+            };
+            let target_mode = if self.overlays.floating_dock.is_full_view()
+                && self.overlays.floating_dock.kind == Some(GlobalFloatingMediaKind::Game)
+            {
+                GlobalFloatingDockMode::FullView
+            } else {
+                GlobalFloatingDockMode::EdgeButton
+            };
+            self.activate_floating_game_session(
+                creation.creation_id.clone(),
+                creation.title.clone(),
+                subtitle,
+                creation.cover.icon_emoji.clone(),
+                creation.cover.gradient_start_hex.clone(),
+                creation.cover.gradient_end_hex.clone(),
+                creation.cover.accent_hex.clone(),
+                creation.cover.thumbnail_data_url.clone(),
+                FloatingGameTarget::LegacyCreation {
+                    creation_id: creation.creation_id.clone(),
+                },
+                target_mode,
+                cx,
+            );
             self.start_game_tick_loop_if_needed(cx);
         }
         cx.notify();
@@ -4114,6 +4273,12 @@ impl AppShell {
                         }
                         if let Some((cid, req)) = emit_score {
                             shell.submit_game_score_fenced(cid, req, cx);
+                        }
+                        if shell.overlays.floating_dock.is_full_view()
+                            && shell.overlays.floating_dock.kind
+                                == Some(GlobalFloatingMediaKind::Game)
+                        {
+                            cx.notify();
                         }
                         still_running
                     })

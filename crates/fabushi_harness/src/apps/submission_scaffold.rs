@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
+use super::category::{is_game_miniapp_category, normalize_miniapp_category};
+use super::game_template::{render_game_starter_html, render_game_starter_ui_schema};
 use super::manifest::{
     AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind, AppEntrypointsSpec,
     AppNetworkPolicy, AppPlatform, AppSourceTrack, AppStoreListingSpec, AppTrustTier,
@@ -157,11 +159,8 @@ pub fn scaffold_miniapp_project(
         vec!["theme.read".to_string()]
     };
 
-    let category = if req.category.trim().is_empty() {
-        "productivity".to_string()
-    } else {
-        req.category.trim().to_ascii_lowercase()
-    };
+    let category = normalize_miniapp_category(&req.category);
+    let is_game = is_game_miniapp_category(&category);
     let author_name = if req.author_name.trim().is_empty() {
         "Fabushi Developer".to_string()
     } else {
@@ -172,7 +171,7 @@ pub fn scaffold_miniapp_project(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("✨")
+        .unwrap_or(if is_game { "🎮" } else { "✨" })
         .to_string();
 
     let manifest = FabushiAppManifestV1 {
@@ -251,8 +250,16 @@ pub fn scaffold_miniapp_project(
     fs::create_dir_all(project_dir.join("assets"))?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let html_content = render_starter_html(&manifest, req.template);
-    let ui_schema_content = render_starter_ui_schema(&manifest);
+    let html_content = if is_game {
+        render_game_starter_html(&manifest, req.template)
+    } else {
+        render_starter_html(&manifest, req.template)
+    };
+    let ui_schema_content = if is_game {
+        render_game_starter_ui_schema(&manifest)
+    } else {
+        render_starter_ui_schema(&manifest)
+    };
     let svg_icon = render_starter_svg_icon(&manifest);
     let readme_content = render_starter_readme(&manifest);
 
@@ -333,7 +340,8 @@ pub fn pack_miniapp_project_for_store(
 fn load_project_manifest(project_dir: &Path) -> Result<FabushiAppManifestV1, SubmissionError> {
     let manifest_path = project_dir.join(MANIFEST_PATH);
     let raw = fs::read(&manifest_path)?;
-    let manifest: FabushiAppManifestV1 = serde_json::from_slice(&raw)?;
+    let mut manifest: FabushiAppManifestV1 = serde_json::from_slice(&raw)?;
+    manifest.category = normalize_miniapp_category(&manifest.category);
     Ok(manifest)
 }
 

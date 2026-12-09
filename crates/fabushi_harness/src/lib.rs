@@ -135,6 +135,11 @@ pub mod runtime_core {
     }
 }
 
+pub use apps::{
+    CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,
+    miniapp_category_display_label, miniapp_category_matches_filter, normalize_miniapp_category,
+    render_game_starter_html, render_game_starter_ui_schema,
+};
 pub use atomic_io::{
     floor_char_boundary, harden_sqlite_permissions, truncate_utf8_bytes, write_file_atomic,
 };
@@ -152,20 +157,28 @@ pub use engine::{
 };
 pub use feed::{
     AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS, CreateFeedPostInput,
-    DEFAULT_COVER_PRESET, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES,
-    FabushiFeedService, FeedActionKind, FeedAuthorIdentity, FeedAuthorKind, FeedBrief,
-    FeedBriefUpdateResult, FeedContextGatherRequest, FeedDriverError, FeedEngagement,
-    FeedEngagementKind, FeedError, FeedEvent, FeedExternalContext, FeedExternalSnippet,
-    FeedGenerationDriver, FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn,
-    FeedMomentComment, FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPost,
-    FeedPostOrigin, FeedPreviewCard, FeedRankedItem, FeedScheduleState, FeedSnapshot,
-    FeedSourceLink, FeedTasteProfile, FeedToolSpec, FeedTriggerKind, MAX_MOMENT_BODY_CHARS,
-    MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS, MAX_MOMENT_TITLE_CHARS,
-    MOMENT_TOOL_NAMES, MomentActorIdentity, MomentToolSpec, MomentsListFilter, PublishMomentInput,
-    RECENT_WINDOW_MS, UpdateFeedPostPatch, execute_feed_tool, execute_feed_tool_with_author,
-    execute_moment_tool, fabushi_feed_tool_specs, is_feed_tool, is_moment_tool, moment_tool_specs,
-    register_feed_and_moment_tools_into_catalog, register_feed_tools_into_catalog,
-    register_moment_tools_into_catalog,
+    DEFAULT_COVER_PRESET, DEFAULT_FEED_BRIEF, DEFAULT_GOODS_CATEGORY, DEFAULT_GOODS_CURRENCY,
+    FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES, FabushiFeedService, FeedActionKind,
+    FeedAuthorIdentity, FeedAuthorKind, FeedBrief, FeedBriefUpdateResult,
+    FeedContextGatherRequest, FeedDriverError, FeedEngagement, FeedEngagementKind, FeedError,
+    FeedEvent, FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver,
+    FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedMomentComment,
+    FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPost, FeedPostOrigin,
+    FeedPreviewCard, FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink,
+    FeedTasteProfile, FeedToolSpec, FeedTriggerKind, GOODS_SCENE_NAME, GOODS_TOOL_NAMES,
+    GoodsCreateArgs, GoodsDeleteArgs, GoodsListArgs, GoodsToolSpec, GoodsUpdateArgs,
+    MAX_GOODS_CATEGORY_CHARS, MAX_GOODS_DESCRIPTION_CHARS, MAX_GOODS_IMAGES,
+    MAX_GOODS_LIST_LIMIT, MAX_GOODS_PRICE_CENTS, MAX_GOODS_STOCK, MAX_GOODS_TITLE_CHARS,
+    MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
+    MAX_MOMENT_TITLE_CHARS, MOMENT_TOOL_NAMES, MomentActorIdentity, MomentToolSpec,
+    MomentsListFilter, ParsedGoodsToolCall, PublishMomentInput, RECENT_WINDOW_MS,
+    UpdateFeedPostPatch, execute_feed_tool, execute_feed_tool_with_author, execute_moment_tool,
+    fabushi_feed_tool_specs, goods_tool_specs, is_feed_tool, is_goods_tool, is_moment_tool,
+    moment_tool_specs, normalize_goods_status, parse_goods_create_args, parse_goods_delete_args,
+    parse_goods_list_args, parse_goods_price_to_cents, parse_goods_tool_call,
+    parse_goods_update_args, register_feed_and_moment_tools_into_catalog,
+    register_feed_tools_into_catalog, register_goods_tools_into_catalog,
+    register_moment_tools_into_catalog, validate_goods_image_url,
 };
 pub use mcp::{
     BotRelayGrant, FabushiMcpHub, LoopbackToolRelay, LoopbackToolRelayConfig,

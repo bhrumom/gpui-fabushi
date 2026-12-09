@@ -4,6 +4,7 @@
 //! Sidebar + Stage/Composer + Inspector, lazy `SettingsRouter`, and `shell_overlays_render` overlays.
 
 pub use crate::views::app_shell::shell_state::{
+    FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingDockState, GlobalFloatingMediaKind,
     ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
     ShellRemoteHostRuntime, ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState,
     reconcile_stage_message_list, should_switch_to_chats_on_sidebar_selection,
@@ -6755,6 +6756,10 @@ impl Render for AppShell {
                         cx.stop_propagation();
                         return;
                     }
+                    if this.floating_dock_handle_escape(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.active_panel == ActiveWorkspacePanel::RemoteComputers
                         && this.overlays.computer_overlay.is_none()
                     {
@@ -7441,6 +7446,7 @@ impl Render for AppShell {
             .when(self.active_panel == ActiveWorkspacePanel::Settings, |el| el.child(self.settings_router.clone().into_any_element()))
             .when(self.active_panel == ActiveWorkspacePanel::TaskCenter, |el| el.child(self.render_task_center_modal_overlay(cx)))
             .when(self.active_panel == ActiveWorkspacePanel::McpTools, |el| el.child(self.render_mcp_tools_modal_overlay(cx)))
+            .when_some(self.render_global_floating_dock_overlay(cx), |el, ov| el.child(ov))
             .when(rail_more_open, |el| el.child(self.render_rail_more_menu_overlay(vp_h, cx)))
             .when(rail_help_open, |el| el.child(self.render_rail_help_menu_overlay(cx)))
             .when(account_popover_open, |el| el.child(self.render_account_popover_overlay(cx)))

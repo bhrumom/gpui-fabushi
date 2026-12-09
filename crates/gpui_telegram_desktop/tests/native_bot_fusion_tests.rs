@@ -188,17 +188,21 @@ fn test_composer_dollar_trigger_skills_routines_workflows() {
 
 #[test]
 fn test_apple_sidebar_stays_converged_and_workflow_graph_validates() {
-    // AppleAppSidebar has only native Fabushi destinations (no parallel OpenBot/Orca top-level apps)
-    let all_sections = [
+    // AppleAppSidebar has only native Fabushi destinations (no parallel OpenBot/Orca top-level apps),
+    // and standalone Books/Music/Games are non-pinnable (consolidated into Moments & MiniApps).
+    let primary_sections = [
         AppleSidebarSection::Chats,
+        AppleSidebarSection::Workflows,
         AppleSidebarSection::Community,
-        AppleSidebarSection::Books,
-        AppleSidebarSection::Music,
-        AppleSidebarSection::Games,
-        AppleSidebarSection::AppStore,
+        AppleSidebarSection::RemoteComputer,
+        AppleSidebarSection::Marketplace,
         AppleSidebarSection::MyCreations,
     ];
-    assert_eq!(all_sections.len(), 7);
+    assert_eq!(primary_sections.len(), 6);
+    assert!(!AppleSidebarSection::Books.is_pinnable());
+    assert!(!AppleSidebarSection::Music.is_pinnable());
+    assert!(!AppleSidebarSection::Games.is_pinnable());
+    assert!(!AppleSidebarSection::AppStore.is_pinnable());
     assert_eq!(
         sanitize_openbot_skill_slug("Code Review (PR)!"),
         "code-review-pr"

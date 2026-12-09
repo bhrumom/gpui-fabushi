@@ -1,5 +1,5 @@
 //! State model & pure catalog filtering for the unified OpenBot 1:1 Marketplace
-//! (`应用 / 助手 / 技能` + separated `小程序应用 / 图书 / 游戏` entries below `技能`).
+//! (`应用 / 助手 / 技能` + separated `小程序应用` entry below `技能`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,8 +24,9 @@ use crate::views::content_hub::EditableFieldState;
 /// Top-level Marketplace navigation entries in the left `260px` sidebar.
 ///
 /// The primary three (`Apps`, `Agents`, `Skills`) mirror OpenBot's `MARKETPLACE_TABS` 1:1.
-/// Below `Skills`, `MiniApps`, `Books`, and `Games` live as separate entries so Mini-App Store
-/// apps are cleanly distinguished from Connector Apps (`Apps`).
+/// Below `Skills`, `MiniApps` (`小程序应用`) is the unified Apps / Mini-Apps storefront (including
+/// `game`-category MiniApps). Legacy `Books` and `Games` variants are kept only for internal
+/// compatibility while standalone media verticals live inside Moments (`动态`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MarketplaceNavTab {
     #[default]
@@ -39,7 +40,7 @@ pub enum MarketplaceNavTab {
 
 impl MarketplaceNavTab {
     pub const PRIMARY_TABS: [Self; 3] = [Self::Apps, Self::Agents, Self::Skills];
-    pub const MEDIA_STORE_TABS: [Self; 3] = [Self::MiniApps, Self::Books, Self::Games];
+    pub const MEDIA_STORE_TABS: [Self; 1] = [Self::MiniApps];
 
     pub const fn slug(self) -> &'static str {
         match self {

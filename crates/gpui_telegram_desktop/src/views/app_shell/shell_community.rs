@@ -12,19 +12,41 @@ use gpui::{
     ParentElement, Styled, WeakEntity, div, px,
 };
 use gpui_telegram_client::{ClientDomainEvent, TelegramBotSyncInput, TelegramHumanSyncInput};
+use gpui_telegram_media::media::audio::MusicPlaybackState;
 use gpui_telegram_proto::contracts::CreateChatRequest;
+use gpui_telegram_proto::creations::{
+    BookChapter, BookPage, BookPayload, BookRichBlock, BookUserState, ChordEvent, CoverArtwork,
+    CreateCreationRequest, CreationKind, CreationPayload, CreationReviewStatus, CreationVisibility,
+    InstrumentSpec, MusicPayload, MusicTrack, MusicUserState, NoteEvent, SyncedLyricLine,
+    SynthWaveform, UserCreationDto,
+};
+use gpui_telegram_proto::fabushi_shop_contracts::{
+    CreateShopGoodsRequest, DEFAULT_SHOP_CURRENCY, DEFAULT_SHOP_GOODS_CATEGORY,
+    DEFAULT_SHOP_SELLER_KIND, FabushiShopGoodsDto, FabushiShopGoodsStatus, ShopGoodsListQuery,
+    UpdateShopGoodsRequest,
+};
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppDistributionKind, is_game_miniapp_category, normalize_miniapp_category,
+};
 
 use crate::i18n::tr_str;
 use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
+use crate::views::app_shell::shell_floating_dock::catalog_item_to_temp_creation;
+use crate::views::app_shell::shell_state::{
+    FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingMediaKind,
+};
 use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
     ActiveCommunityInput, CommunityRoute, CommunityWorkspace, CommunityWorkspaceAction,
-    EditorialBotProfile, EditorialFeedDisplayMode, MomentsEntryContext, MomentsFeedTab,
-    MomentsIdentityOption, MomentsProfileTab, MomentsSubView, clean_moment_handle,
+    EditorialBotProfile, EditorialFeedDisplayMode, MomentsBookItem, MomentsEntryContext,
+    MomentsFeedTab, MomentsGameItem, MomentsGameSource, MomentsIdentityOption,
+    MomentsMusicAlbumItem, MomentsMusicTrackItem, MomentsProfileTab, MomentsSubView,
+    clean_moment_handle,
 };
-use crate::views::content_hub::{ContentHubInputTarget, MarketplaceNavTab};
+use crate::views::content_hub::apple_primitives::parse_hex_color;
+use crate::views::content_hub::{ContentHubInputTarget, ContentHubSection, MarketplaceNavTab};
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::SidePanelPaneKind;
 use crate::views::settings::sections::BillingCenterTab;
@@ -267,6 +289,7 @@ impl AppShell {
                 w.sync_theme_and_locale(*pal, lang_owned, wcx);
                 w.sync_moments_identities_and_context(human, identities, entry_ctx, bound_bot, wcx);
             });
+            self.sync_moments_vertical_snapshots(cx);
         }
         div()
             .id("openbot-sp-feed-body")
@@ -781,9 +804,728 @@ impl AppShell {
         });
 
         self.sync_community_identities(cx);
+        self.sync_moments_vertical_snapshots(cx);
+        if self.content_hub_state.shop_goods_cache.is_empty() {
+            self.refresh_moments_shop_goods(cx);
+        }
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
         cw
+    }
+
+    /// Opens Moments (`动态`) directly on a vertical tab (`Music`, `Books`, `Games`, or `Shop`),
+    /// immediately syncing cached snapshots and triggering background network refresh.
+    pub fn open_moments_vertical_tab(
+        &mut self,
+        tab: MomentsFeedTab,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommunityWorkspace> {
+        let cw = self.open_community_workspace(cx);
+        cw.update(cx, |w, wcx| {
+            w.open_moments_tab(tab, wcx);
+        });
+        self.sync_moments_vertical_snapshots(cx);
+        match tab {
+            MomentsFeedTab::Music => {
+                self.refresh_my_creations(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Music, cx);
+            }
+            MomentsFeedTab::Books => {
+                self.refresh_my_creations(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Books, cx);
+            }
+            MomentsFeedTab::Games => {
+                self.sync_fapp_contributions(cx);
+                self.sync_local_miniapps_to_content_hub(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Games, cx);
+            }
+            MomentsFeedTab::Shop => {
+                self.refresh_moments_shop_goods(cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+        cw
+    }
+
+    /// Pushes live playing Music / active reading Book / active Game IDs into `CommunityWorkspace`
+    /// so Moments tab badges & equalizer dots stay synchronized with the Global Floating Dock.
+    pub fn sync_moments_active_media_status(&mut self, cx: &mut Context<Self>) {
+        let Some(cw) = self.community_workspace.clone() else {
+            return;
+        };
+        let (active_music_cid, active_music_tid, is_music_playing, active_book_cid, active_game_id) = {
+            let h = self.content_hub.read(cx);
+            let tr = h.music_engine.current_track();
+            let music_cid = tr
+                .and_then(|t| t.creation_id.clone())
+                .or_else(|| h.music_now_playing_creation_id.clone())
+                .or_else(|| {
+                    (self.overlays.floating_dock.kind == Some(GlobalFloatingMediaKind::Music)
+                        && self.overlays.floating_dock.is_visible())
+                    .then(|| self.overlays.floating_dock.active_item_id.clone())
+                    .flatten()
+                });
+            let music_tid = tr.map(|t| t.track_id.clone()).or_else(|| {
+                (self.overlays.floating_dock.kind == Some(GlobalFloatingMediaKind::Music)
+                    && self.overlays.floating_dock.is_visible())
+                .then(|| self.overlays.floating_dock.active_track_id.clone())
+                .flatten()
+            });
+            let playing = h.music_engine.state() == MusicPlaybackState::Playing;
+            let book_cid = if self.overlays.floating_dock.kind
+                == Some(GlobalFloatingMediaKind::Book)
+                && self.overlays.floating_dock.is_visible()
+            {
+                self.overlays.floating_dock.active_item_id.clone()
+            } else {
+                h.book_reader.as_ref().map(|r| r.creation_id.clone())
+            };
+            let game_id = if self.overlays.floating_dock.kind
+                == Some(GlobalFloatingMediaKind::Game)
+                && self.overlays.floating_dock.is_visible()
+            {
+                self.overlays.floating_dock.active_item_id.clone()
+            } else {
+                h.active_game.as_ref().map(|g| g.creation_id.clone())
+            };
+            (music_cid, music_tid, playing, book_cid, game_id)
+        };
+
+        cw.update(cx, |w, wcx| {
+            w.sync_moments_music_playback_state(
+                active_music_cid,
+                active_music_tid,
+                is_music_playing,
+                wcx,
+            );
+            w.sync_moments_active_book(active_book_cid, wcx);
+            w.sync_moments_active_game(active_game_id, wcx);
+        });
+    }
+
+    /// Merges live `my_creations` + `public_catalog` + MiniApp Game registries + cached Shop goods
+    /// and pushes unified snapshots into `CommunityWorkspace` (`MomentsUiState`).
+    pub fn sync_moments_vertical_snapshots(&mut self, cx: &mut Context<Self>) {
+        let Some(cw) = self.community_workspace.clone() else {
+            return;
+        };
+        let lang = self.active_lang_id().to_string();
+        let viewer_uid = self.session_sync.user_id.map(|u| u as i64);
+
+        let (music_tracks, music_albums, books, games) = {
+            let h = self.content_hub.read(cx);
+            let mut music_tracks: Vec<MomentsMusicTrackItem> = Vec::new();
+            let mut music_albums: Vec<MomentsMusicAlbumItem> = Vec::new();
+            let mut seen_music_cids: HashSet<String> = HashSet::new();
+            let mut my_music_ids: HashSet<String> = HashSet::new();
+
+            for c in &h.my_creations {
+                if c.deleted_at_ms.is_none() && c.kind == CreationKind::Music {
+                    my_music_ids.insert(c.creation_id.clone());
+                }
+            }
+
+            let mut push_music_creation = |c: &UserCreationDto, is_mine: bool, catalog_plays: u64| {
+                if !seen_music_cids.insert(c.creation_id.clone()) {
+                    return;
+                }
+                let st_opt = h.my_creation_states.get(&c.creation_id);
+                let loved = st_opt.is_some_and(|s| s.favorite);
+                let local_plays = st_opt
+                    .and_then(|s| serde_json::from_value::<MusicUserState>(s.state_json.clone()).ok())
+                    .map(|m| m.play_count as u64)
+                    .unwrap_or(0);
+                let play_count = local_plays.max(catalog_plays);
+                let cover_accent_hex = parse_hex_color(&c.cover.accent_hex, 0x07C160);
+                let cover_emoji = if c.cover.icon_emoji.trim().is_empty() {
+                    "♪".to_string()
+                } else {
+                    c.cover.icon_emoji.clone()
+                };
+                let cover_image_url = c
+                    .cover
+                    .media_file_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|fid| self.client.http_client.media_stream_url(fid))
+                    .or_else(|| c.cover.thumbnail_data_url.clone());
+                let status_label = if is_mine {
+                    match c.review_status {
+                        CreationReviewStatus::Draft => Some(tr_str(&lang, "草稿", "Draft").to_string()),
+                        CreationReviewStatus::PendingReview => {
+                            Some(tr_str(&lang, "审核中", "Pending").to_string())
+                        }
+                        CreationReviewStatus::Published => None,
+                        CreationReviewStatus::Rejected => {
+                            Some(tr_str(&lang, "未通过", "Rejected").to_string())
+                        }
+                        CreationReviewStatus::Unpublished => {
+                            Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let CreationPayload::Music(ref mp) = c.payload {
+                    let artist = if !mp.artist.trim().is_empty() {
+                        mp.artist.clone()
+                    } else {
+                        c.author_display_name.clone()
+                    };
+                    let album_title = if !mp.album_title.trim().is_empty() {
+                        mp.album_title.clone()
+                    } else {
+                        c.title.clone()
+                    };
+                    let release_year = if mp.release_year > 0 {
+                        mp.release_year
+                    } else {
+                        2026
+                    };
+                    let genre = if !mp.primary_genre.trim().is_empty() {
+                        mp.primary_genre.clone()
+                    } else {
+                        c.genres.first().cloned().unwrap_or_default()
+                    };
+
+                    if mp.tracks.is_empty() {
+                        let fallback_tid = format!("{}_tr_1", c.creation_id);
+                        music_tracks.push(MomentsMusicTrackItem {
+                            creation_id: c.creation_id.clone(),
+                            track_id: fallback_tid.clone(),
+                            title: c.title.clone(),
+                            artist: artist.clone(),
+                            album_title: album_title.clone(),
+                            duration_secs: mp.total_duration_secs.max(30),
+                            play_count,
+                            release_year,
+                            genre,
+                            cover_image_url: cover_image_url.clone(),
+                            cover_emoji: cover_emoji.clone(),
+                            cover_accent_hex,
+                            is_mine,
+                            status_label,
+                            loved,
+                            creator_name: c.author_display_name.clone(),
+                        });
+                        music_albums.push(MomentsMusicAlbumItem {
+                            creation_id: c.creation_id.clone(),
+                            album_title,
+                            artist,
+                            release_year,
+                            play_count,
+                            track_count: 1,
+                            first_track_id: Some(fallback_tid),
+                            cover_image_url,
+                            cover_emoji,
+                            cover_accent_hex,
+                            is_mine,
+                        });
+                    } else {
+                        let first_tid = mp.tracks.first().map(|t| t.track_id.clone());
+                        for tr in &mp.tracks {
+                            music_tracks.push(MomentsMusicTrackItem {
+                                creation_id: c.creation_id.clone(),
+                                track_id: tr.track_id.clone(),
+                                title: if tr.title.trim().is_empty() {
+                                    c.title.clone()
+                                } else {
+                                    tr.title.clone()
+                                },
+                                artist: artist.clone(),
+                                album_title: album_title.clone(),
+                                duration_secs: tr.duration_secs.max(15),
+                                play_count,
+                                release_year,
+                                genre: genre.clone(),
+                                cover_image_url: cover_image_url.clone(),
+                                cover_emoji: cover_emoji.clone(),
+                                cover_accent_hex,
+                                is_mine,
+                                status_label: status_label.clone(),
+                                loved,
+                                creator_name: c.author_display_name.clone(),
+                            });
+                        }
+                        music_albums.push(MomentsMusicAlbumItem {
+                            creation_id: c.creation_id.clone(),
+                            album_title,
+                            artist,
+                            release_year,
+                            play_count,
+                            track_count: mp.tracks.len(),
+                            first_track_id: first_tid,
+                            cover_image_url,
+                            cover_emoji,
+                            cover_accent_hex,
+                            is_mine,
+                        });
+                    }
+                } else {
+                    let fallback_tid = format!("{}_tr_1", c.creation_id);
+                    music_tracks.push(MomentsMusicTrackItem {
+                        creation_id: c.creation_id.clone(),
+                        track_id: fallback_tid.clone(),
+                        title: c.title.clone(),
+                        artist: c.author_display_name.clone(),
+                        album_title: c.title.clone(),
+                        duration_secs: 45,
+                        play_count,
+                        release_year: 2026,
+                        genre: c.genres.first().cloned().unwrap_or_default(),
+                        cover_image_url: cover_image_url.clone(),
+                        cover_emoji: cover_emoji.clone(),
+                        cover_accent_hex,
+                        is_mine,
+                        status_label,
+                        loved,
+                        creator_name: c.author_display_name.clone(),
+                    });
+                    music_albums.push(MomentsMusicAlbumItem {
+                        creation_id: c.creation_id.clone(),
+                        album_title: c.title.clone(),
+                        artist: c.author_display_name.clone(),
+                        release_year: 2026,
+                        play_count,
+                        track_count: 1,
+                        first_track_id: Some(fallback_tid),
+                        cover_image_url,
+                        cover_emoji,
+                        cover_accent_hex,
+                        is_mine,
+                    });
+                }
+            };
+
+            for c in &h.my_creations {
+                if c.deleted_at_ms.is_none() && c.kind == CreationKind::Music {
+                    let cat_plays = h
+                        .music_catalog
+                        .iter()
+                        .find(|m| m.creation_id == c.creation_id)
+                        .map(|m| m.engagement_count.max(0) as u64)
+                        .unwrap_or(0);
+                    push_music_creation(c, true, cat_plays);
+                }
+            }
+            for item in &h.music_catalog {
+                let tmp = catalog_item_to_temp_creation(item);
+                let is_mine = my_music_ids.contains(&item.creation_id)
+                    || viewer_uid.is_some_and(|u| u == item.owner_user_id);
+                push_music_creation(&tmp, is_mine, item.engagement_count.max(0) as u64);
+            }
+
+            // ── Books (my_creations + books_catalog, deduplicated by creation_id) ──
+            let mut books: Vec<MomentsBookItem> = Vec::new();
+            let mut seen_book_cids: HashSet<String> = HashSet::new();
+            let mut my_book_ids: HashSet<String> = HashSet::new();
+            for c in &h.my_creations {
+                if c.deleted_at_ms.is_none() && c.kind == CreationKind::Book {
+                    my_book_ids.insert(c.creation_id.clone());
+                }
+            }
+
+            let mut push_book_creation = |c: &UserCreationDto, is_mine: bool, read_count: u64| {
+                if !seen_book_cids.insert(c.creation_id.clone()) {
+                    return;
+                }
+                let active_reader = h
+                    .book_reader
+                    .as_ref()
+                    .filter(|r| r.creation_id == c.creation_id);
+                let st_opt = h.my_creation_states.get(&c.creation_id);
+                let book_st = st_opt
+                    .and_then(|s| serde_json::from_value::<BookUserState>(s.state_json.clone()).ok());
+                let (progress_percent, finished) = if let Some(r) = active_reader {
+                    (r.progress_percent().round().clamp(0.0, 100.0) as u8, r.finished)
+                } else if let Some(ref bs) = book_st {
+                    (bs.progress_percent.round().clamp(0.0, 100.0) as u8, bs.finished)
+                } else if let Some(st) = st_opt {
+                    (st.progress_percent.round().clamp(0.0, 100.0) as u8, st.progress_percent >= 99.5)
+                } else {
+                    (0, false)
+                };
+                let (author, chapter_count, word_count, estimated_read_mins) = match &c.payload {
+                    CreationPayload::Book(bp) => (
+                        if bp.author.trim().is_empty() {
+                            c.author_display_name.clone()
+                        } else {
+                            bp.author.clone()
+                        },
+                        bp.chapters.len().max(1),
+                        bp.word_count,
+                        bp.estimated_read_mins.max(1),
+                    ),
+                    _ => (c.author_display_name.clone(), 1, 0, 5),
+                };
+                let cover_image_url = c
+                    .cover
+                    .media_file_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|fid| self.client.http_client.media_stream_url(fid))
+                    .or_else(|| c.cover.thumbnail_data_url.clone());
+                let status_label = if is_mine {
+                    match c.review_status {
+                        CreationReviewStatus::Draft => Some(tr_str(&lang, "草稿", "Draft").to_string()),
+                        CreationReviewStatus::PendingReview => {
+                            Some(tr_str(&lang, "审核中", "Pending").to_string())
+                        }
+                        CreationReviewStatus::Published => None,
+                        CreationReviewStatus::Rejected => {
+                            Some(tr_str(&lang, "未通过", "Rejected").to_string())
+                        }
+                        CreationReviewStatus::Unpublished => {
+                            Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                books.push(MomentsBookItem {
+                    creation_id: c.creation_id.clone(),
+                    title: c.title.clone(),
+                    author,
+                    summary: c.summary.clone(),
+                    chapter_count,
+                    word_count,
+                    estimated_read_mins,
+                    progress_percent,
+                    finished,
+                    cover_image_url,
+                    cover_emoji: if c.cover.icon_emoji.trim().is_empty() {
+                        "📖".to_string()
+                    } else {
+                        c.cover.icon_emoji.clone()
+                    },
+                    cover_accent_hex: parse_hex_color(&c.cover.accent_hex, 0xD97706),
+                    is_mine,
+                    status_label,
+                    creator_name: c.author_display_name.clone(),
+                    read_count,
+                });
+            };
+
+            for c in &h.my_creations {
+                if c.deleted_at_ms.is_none() && c.kind == CreationKind::Book {
+                    let reads = h
+                        .books_catalog
+                        .iter()
+                        .find(|b| b.creation_id == c.creation_id)
+                        .map(|b| b.engagement_count.max(0) as u64)
+                        .unwrap_or(0);
+                    push_book_creation(c, true, reads);
+                }
+            }
+            for item in &h.books_catalog {
+                let tmp = catalog_item_to_temp_creation(item);
+                let is_mine = my_book_ids.contains(&item.creation_id)
+                    || viewer_uid.is_some_and(|u| u == item.owner_user_id);
+                push_book_creation(&tmp, is_mine, item.engagement_count.max(0) as u64);
+            }
+
+            // ── Games (Unified category=="game" MiniApps + legacy CreationKind::Game) ──
+            let mut games: Vec<MomentsGameItem> = Vec::new();
+            let mut seen_game_ids: HashSet<String> = HashSet::new();
+
+            for rec in &h.installed_fapp_records {
+                if !is_game_miniapp_category(&rec.manifest.category) {
+                    continue;
+                }
+                let key = rec.app_id.trim().to_ascii_lowercase();
+                if !seen_game_ids.insert(key) {
+                    continue;
+                }
+                games.push(MomentsGameItem {
+                    id: rec.app_id.clone(),
+                    title: rec.name.clone(),
+                    developer: if rec.manifest.author.name.trim().is_empty() {
+                        tr_str(&lang, "本地游戏小程序", "Local Game MiniApp").to_string()
+                    } else {
+                        rec.manifest.author.name.clone()
+                    },
+                    description: rec.manifest.description.clone(),
+                    category: normalize_miniapp_category(&rec.manifest.category),
+                    source: MomentsGameSource::InstalledMiniApp,
+                    app_id: Some(rec.app_id.clone()),
+                    creation_id: None,
+                    launch_url: None,
+                    local_path: None,
+                    icon_url: None,
+                    icon_emoji: rec
+                        .manifest
+                        .icon_emoji
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "🎮".to_string()),
+                    accent_hex: 0x6366F1,
+                    is_installed: true,
+                    play_count: 0,
+                });
+            }
+
+            for rec in &h.installed_hosted_records {
+                if !is_game_miniapp_category(&rec.manifest.category) {
+                    continue;
+                }
+                let key = rec.app_id.trim().to_ascii_lowercase();
+                if !seen_game_ids.insert(key) {
+                    continue;
+                }
+                games.push(MomentsGameItem {
+                    id: rec.app_id.clone(),
+                    title: rec.name.clone(),
+                    developer: if rec.manifest.author.name.trim().is_empty() {
+                        rec.canonical_origin.clone()
+                    } else {
+                        rec.manifest.author.name.clone()
+                    },
+                    description: rec.manifest.description.clone(),
+                    category: normalize_miniapp_category(&rec.manifest.category),
+                    source: MomentsGameSource::HostedMiniApp,
+                    app_id: Some(rec.app_id.clone()),
+                    creation_id: None,
+                    launch_url: Some(rec.launch_url.clone()),
+                    local_path: None,
+                    icon_url: None,
+                    icon_emoji: rec
+                        .manifest
+                        .icon_emoji
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "🎮".to_string()),
+                    accent_hex: 0x6366F1,
+                    is_installed: true,
+                    play_count: 0,
+                });
+            }
+
+            for item in h.available_fapp_catalog() {
+                if !is_game_miniapp_category(&item.category) {
+                    continue;
+                }
+                let key = item.id.trim().to_ascii_lowercase();
+                if !seen_game_ids.insert(key) {
+                    continue;
+                }
+                let launch_url = item
+                    .hosted_web
+                    .as_ref()
+                    .map(|hw| hw.launch_url.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let icon_url = item
+                    .hosted_web
+                    .as_ref()
+                    .and_then(|hw| hw.icon_url.clone().or_else(|| hw.cover_image_url.clone()));
+                let developer = item
+                    .manifest
+                    .as_ref()
+                    .map(|m| m.author.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tr_str(&lang, "应用商店", "App Store").to_string());
+                let source = match item.distribution_kind {
+                    AppDistributionKind::HostedUrl => MomentsGameSource::HostedMiniApp,
+                    AppDistributionKind::FappBundle => MomentsGameSource::StoreMiniApp,
+                };
+                games.push(MomentsGameItem {
+                    id: item.id.clone(),
+                    title: item.name.clone(),
+                    developer,
+                    description: item.description.clone(),
+                    category: normalize_miniapp_category(&item.category),
+                    source,
+                    app_id: Some(item.id.clone()),
+                    creation_id: None,
+                    launch_url,
+                    local_path: None,
+                    icon_url,
+                    icon_emoji: item
+                        .icon_emoji
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "🎮".to_string()),
+                    accent_hex: 0x6366F1,
+                    is_installed: false,
+                    play_count: item.install_count,
+                });
+            }
+
+            for m in self
+                .miniapps
+                .installed_miniapps
+                .iter()
+                .chain(self.miniapps.catalog_miniapps.iter())
+            {
+                if !is_game_miniapp_category(&m.category) {
+                    continue;
+                }
+                let id_str = format!(
+                    "{}/{}",
+                    m.bot_username.trim().trim_start_matches('@'),
+                    m.short_name.trim()
+                );
+                let key = id_str.to_ascii_lowercase();
+                if key == "/" || !seen_game_ids.insert(key) {
+                    continue;
+                }
+                games.push(MomentsGameItem {
+                    id: id_str,
+                    title: m.title.clone(),
+                    developer: if m.bot_display_name.trim().is_empty() {
+                        format!("@{}", m.bot_username.trim_start_matches('@'))
+                    } else {
+                        m.bot_display_name.clone()
+                    },
+                    description: m.description.clone(),
+                    category: normalize_miniapp_category(&m.category),
+                    source: MomentsGameSource::HostedMiniApp,
+                    app_id: (!m.app_id.trim().is_empty()).then(|| m.app_id.clone()),
+                    creation_id: None,
+                    launch_url: (!m.web_url.trim().is_empty()).then(|| m.web_url.clone()),
+                    local_path: None,
+                    icon_url: None,
+                    icon_emoji: if m.icon_emoji.trim().is_empty() {
+                        "🎮".to_string()
+                    } else {
+                        m.icon_emoji.clone()
+                    },
+                    accent_hex: 0x6366F1,
+                    is_installed: m.is_installed,
+                    play_count: m.install_count.max(0) as u64,
+                });
+            }
+
+            for c in &h.my_creations {
+                if c.deleted_at_ms.is_none() && c.kind == CreationKind::Game {
+                    let key = c.creation_id.trim().to_ascii_lowercase();
+                    if seen_game_ids.insert(key) {
+                        games.push(MomentsGameItem {
+                            id: c.creation_id.clone(),
+                            title: c.title.clone(),
+                            developer: c.author_display_name.clone(),
+                            description: c.summary.clone(),
+                            category: "game".to_string(),
+                            source: MomentsGameSource::LegacyCatalogGame,
+                            app_id: None,
+                            creation_id: Some(c.creation_id.clone()),
+                            launch_url: None,
+                            local_path: None,
+                            icon_url: c.cover.thumbnail_data_url.clone(),
+                            icon_emoji: if c.cover.icon_emoji.trim().is_empty() {
+                                "🎮".to_string()
+                            } else {
+                                c.cover.icon_emoji.clone()
+                            },
+                            accent_hex: parse_hex_color(&c.cover.accent_hex, 0x6366F1),
+                            is_installed: true,
+                            play_count: 0,
+                        });
+                    }
+                }
+            }
+            for item in &h.games_catalog {
+                let key = item.creation_id.trim().to_ascii_lowercase();
+                if seen_game_ids.insert(key) {
+                    games.push(MomentsGameItem {
+                        id: item.creation_id.clone(),
+                        title: item.title.clone(),
+                        developer: item.author_display_name.clone(),
+                        description: item.summary.clone(),
+                        category: "game".to_string(),
+                        source: MomentsGameSource::LegacyCatalogGame,
+                        app_id: None,
+                        creation_id: Some(item.creation_id.clone()),
+                        launch_url: None,
+                        local_path: None,
+                        icon_url: item.cover.thumbnail_data_url.clone(),
+                        icon_emoji: if item.cover.icon_emoji.trim().is_empty() {
+                            "🎮".to_string()
+                        } else {
+                            item.cover.icon_emoji.clone()
+                        },
+                        accent_hex: parse_hex_color(&item.cover.accent_hex, 0x6366F1),
+                        is_installed: true,
+                        play_count: item.engagement_count.max(0) as u64,
+                    });
+                }
+            }
+
+            (music_tracks, music_albums, books, games)
+        };
+
+        let cached_shop = self.content_hub_state.shop_goods_cache.clone();
+        cw.update(cx, |w, wcx| {
+            w.sync_moments_music_snapshot(music_tracks, music_albums, wcx);
+            w.sync_moments_books_snapshot(books, wcx);
+            w.sync_moments_games_snapshot(games, wcx);
+            if w.state.moments.shop_goods.is_empty() && !cached_shop.is_empty() {
+                w.sync_moments_shop_goods(cached_shop, viewer_uid, None, wcx);
+            } else if w.state.moments.viewer_user_id != viewer_uid {
+                w.state.moments.viewer_user_id = viewer_uid;
+                wcx.notify();
+            }
+        });
+        self.sync_moments_active_media_status(cx);
+    }
+
+    /// Fetches the WeChat-Shop-style goods list via `ShopClient` and hydrates Moments `商品`.
+    pub fn refresh_moments_shop_goods(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated || self.overlays.is_passcode_locked {
+            return;
+        }
+        let req_gen = self.content_hub_state.bump_shop_goods_gen();
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let viewer_uid = self.session_sync.user_id.map(|u| u as i64);
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| w.set_moments_shop_loading(true, wcx));
+        }
+        let query = ShopGoodsListQuery::default();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let res = fence.client.shop().list_goods(&fence.token, &query).await;
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell)
+                    || shell.content_hub_state.shop_goods_request_gen != req_gen
+                {
+                    return;
+                }
+                match res {
+                    Ok(resp) => {
+                        shell.content_hub_state.shop_goods_cache = resp.goods.clone();
+                        if let Some(cw) = shell.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| {
+                                w.sync_moments_shop_goods(resp.goods, viewer_uid, None, wcx);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let fallback = shell.content_hub_state.shop_goods_cache.clone();
+                        if let Some(cw) = shell.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| {
+                                w.sync_moments_shop_goods(
+                                    fallback,
+                                    viewer_uid,
+                                    Some(err.to_string()),
+                                    wcx,
+                                );
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn community_workspace(&self) -> Option<&Entity<CommunityWorkspace>> {
@@ -1210,7 +1952,39 @@ impl AppShell {
             return;
         }
         // Validate JSON leniently so malformed frames never panic.
-        let _ = serde_json::from_str::<serde_json::Value>(&payload_json).ok();
+        let parsed_payload = serde_json::from_str::<serde_json::Value>(&payload_json).ok();
+
+        if trimmed_kind.eq_ignore_ascii_case("creation_changed") {
+            let cached = self.client.load_cached_my_creations(None, None);
+            if !cached.is_empty() {
+                self.content_hub.update(cx, |h, hcx| {
+                    h.set_my_creations(cached);
+                    hcx.notify();
+                });
+            }
+            self.sync_apple_sidebar_badges(cx);
+            self.sync_moments_vertical_snapshots(cx);
+            self.refresh_my_creations(cx);
+            let kind_str = parsed_payload
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if kind_str.eq_ignore_ascii_case("music") {
+                self.refresh_content_hub_catalog(ContentHubSection::Music, cx);
+            } else if kind_str.eq_ignore_ascii_case("book") {
+                self.refresh_content_hub_catalog(ContentHubSection::Books, cx);
+            } else if kind_str.eq_ignore_ascii_case("game") {
+                self.refresh_content_hub_catalog(ContentHubSection::Games, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if trimmed_kind.eq_ignore_ascii_case("shop_goods_changed") {
+            self.refresh_moments_shop_goods(cx);
+            cx.notify();
+            return;
+        }
 
         let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
         let is_shell_self = self.is_shell_owned_community_actor(actor_id.as_deref());
@@ -1762,6 +2536,692 @@ impl AppShell {
                 }
                 cx.notify();
             }
+            CommunityWorkspaceAction::PlayMomentsMusic {
+                creation_id,
+                track_id,
+                open_full_view,
+            } => {
+                let target_mode = if open_full_view
+                    || (self
+                        .overlays
+                        .floating_dock
+                        .is_same_active_session(GlobalFloatingMediaKind::Music, &creation_id)
+                        && track_id.as_deref().is_none_or(|tid| {
+                            self.overlays.floating_dock.active_track_id.as_deref() == Some(tid)
+                        }))
+                {
+                    GlobalFloatingDockMode::FullView
+                } else {
+                    GlobalFloatingDockMode::EdgeButton
+                };
+
+                let found = {
+                    let h = self.content_hub.read(cx);
+                    h.find_my_creation(&creation_id).cloned().or_else(|| {
+                        h.find_catalog_item(&creation_id)
+                            .map(catalog_item_to_temp_creation)
+                    })
+                };
+                if let Some(creation) = found {
+                    let track_idx = match (&creation.payload, track_id.as_deref()) {
+                        (CreationPayload::Music(mp), Some(tid)) => mp
+                            .tracks
+                            .iter()
+                            .position(|t| t.track_id == tid)
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    self.play_music_creation_with_mode(creation, track_idx, false, target_mode, cx);
+                } else {
+                    self.content_hub.update(cx, |h, hcx| {
+                        h.selected_creation_id = Some(creation_id.clone());
+                        h.active_action_hint = Some("play".to_string());
+                        hcx.notify();
+                    });
+                    self.fetch_creation_detail_fenced(creation_id, cx);
+                }
+            }
+            CommunityWorkspaceAction::PlayMomentsMusicAlbum { creation_id } => {
+                let found = {
+                    let h = self.content_hub.read(cx);
+                    h.find_my_creation(&creation_id).cloned().or_else(|| {
+                        h.find_catalog_item(&creation_id)
+                            .map(catalog_item_to_temp_creation)
+                    })
+                };
+                if let Some(creation) = found {
+                    self.play_music_creation_with_mode(
+                        creation,
+                        0,
+                        false,
+                        GlobalFloatingDockMode::EdgeButton,
+                        cx,
+                    );
+                } else {
+                    self.content_hub.update(cx, |h, hcx| {
+                        h.selected_creation_id = Some(creation_id.clone());
+                        h.active_action_hint = Some("play".to_string());
+                        hcx.notify();
+                    });
+                    self.fetch_creation_detail_fenced(creation_id, cx);
+                }
+            }
+            CommunityWorkspaceAction::PublishMomentsMusic {
+                title,
+                artist,
+                album_title,
+                genre,
+                lyrics_or_style,
+            } => {
+                let lang_owned = lang.to_string();
+                let author_name = if !artist.trim().is_empty() {
+                    artist.trim().to_string()
+                } else {
+                    self.session_sync
+                        .username
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| tr_str(&lang_owned, "我", "Me").to_string())
+                };
+                let req = build_moments_music_creation_request(
+                    &title,
+                    &author_name,
+                    &album_title,
+                    &genre,
+                    &lyrics_or_style,
+                    &lang_owned,
+                );
+                let Some(fence) = self.capture_client_fence() else {
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| {
+                            w.finish_moments_music_publish(
+                                Some(
+                                    tr_str(&lang_owned, "请先登录后发表音乐", "Sign in first")
+                                        .to_string(),
+                                ),
+                                wcx,
+                            );
+                        });
+                    }
+                    return;
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let created_res = fence.client.create_creation(&req).await;
+                    let final_res = match created_res {
+                        Ok(created) => {
+                            let submitted = fence
+                                .client
+                                .submit_creation_for_review(&created.creation_id, None)
+                                .await
+                                .ok()
+                                .map(|r| r.creation)
+                                .unwrap_or(created);
+                            Ok(submitted)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match final_res {
+                            Ok(dto) => {
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.upsert_my_creation(dto);
+                                    hcx.notify();
+                                });
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.finish_moments_music_publish(None, wcx);
+                                    });
+                                }
+                                shell.sync_moments_vertical_snapshots(cx);
+                                shell.refresh_my_creations(cx);
+                                shell.refresh_content_hub_catalog(ContentHubSection::Music, cx);
+                                shell.show_non_chat_toast(
+                                    tr_str(&lang_owned, "音乐作品已发表", "Music published"),
+                                    2400,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.finish_moments_music_publish(Some(err.clone()), wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(err, 3200, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommunityWorkspaceAction::RefreshMomentsMusic => {
+                self.refresh_my_creations(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Music, cx);
+                self.sync_moments_vertical_snapshots(cx);
+            }
+            CommunityWorkspaceAction::OpenMomentsBook {
+                creation_id,
+                open_full_view,
+            } => {
+                let target_mode = if open_full_view
+                    || self
+                        .overlays
+                        .floating_dock
+                        .is_same_active_session(GlobalFloatingMediaKind::Book, &creation_id)
+                {
+                    GlobalFloatingDockMode::FullView
+                } else {
+                    GlobalFloatingDockMode::EdgeButton
+                };
+                let found = {
+                    let h = self.content_hub.read(cx);
+                    h.find_my_creation(&creation_id).cloned().or_else(|| {
+                        h.find_catalog_item(&creation_id)
+                            .map(catalog_item_to_temp_creation)
+                    })
+                };
+                if let Some(creation) = found {
+                    let opened = self.activate_floating_book_session(&creation, target_mode, cx);
+                    if !opened {
+                        self.content_hub.update(cx, |h, hcx| {
+                            h.selected_creation_id = Some(creation_id.clone());
+                            h.active_action_hint = Some("read".to_string());
+                            hcx.notify();
+                        });
+                        self.fetch_creation_detail_fenced(creation_id, cx);
+                    }
+                } else {
+                    self.content_hub.update(cx, |h, hcx| {
+                        h.selected_creation_id = Some(creation_id.clone());
+                        h.active_action_hint = Some("read".to_string());
+                        hcx.notify();
+                    });
+                    self.fetch_creation_detail_fenced(creation_id, cx);
+                }
+            }
+            CommunityWorkspaceAction::PublishMomentsBook {
+                title,
+                author,
+                summary,
+                chapter_title,
+                chapter_content,
+            } => {
+                let lang_owned = lang.to_string();
+                let author_name = if !author.trim().is_empty() {
+                    author.trim().to_string()
+                } else {
+                    self.session_sync
+                        .username
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| tr_str(&lang_owned, "我", "Me").to_string())
+                };
+                let req = build_moments_book_creation_request(
+                    &title,
+                    &author_name,
+                    &summary,
+                    &chapter_title,
+                    &chapter_content,
+                    &lang_owned,
+                );
+                let Some(fence) = self.capture_client_fence() else {
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| {
+                            w.finish_moments_book_publish(
+                                Some(
+                                    tr_str(&lang_owned, "请先登录后发表图书", "Sign in first")
+                                        .to_string(),
+                                ),
+                                wcx,
+                            );
+                        });
+                    }
+                    return;
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let created_res = fence.client.create_creation(&req).await;
+                    let final_res = match created_res {
+                        Ok(created) => {
+                            let submitted = fence
+                                .client
+                                .submit_creation_for_review(&created.creation_id, None)
+                                .await
+                                .ok()
+                                .map(|r| r.creation)
+                                .unwrap_or(created);
+                            Ok(submitted)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match final_res {
+                            Ok(dto) => {
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.upsert_my_creation(dto);
+                                    hcx.notify();
+                                });
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.finish_moments_book_publish(None, wcx);
+                                    });
+                                }
+                                shell.sync_moments_vertical_snapshots(cx);
+                                shell.refresh_my_creations(cx);
+                                shell.refresh_content_hub_catalog(ContentHubSection::Books, cx);
+                                shell.show_non_chat_toast(
+                                    tr_str(&lang_owned, "图书作品已发表", "Book published"),
+                                    2400,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.finish_moments_book_publish(Some(err.clone()), wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(err, 3200, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommunityWorkspaceAction::RefreshMomentsBooks => {
+                self.refresh_my_creations(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Books, cx);
+                self.sync_moments_vertical_snapshots(cx);
+            }
+            CommunityWorkspaceAction::LaunchMomentsGame {
+                game_id,
+                title,
+                source,
+                app_id,
+                creation_id,
+                launch_url,
+                local_path: _,
+                open_full_view,
+            } => {
+                let target_mode = if open_full_view
+                    || self
+                        .overlays
+                        .floating_dock
+                        .is_same_active_session(GlobalFloatingMediaKind::Game, &game_id)
+                {
+                    GlobalFloatingDockMode::FullView
+                } else {
+                    GlobalFloatingDockMode::EdgeButton
+                };
+
+                let (subtitle, target) = match source {
+                    MomentsGameSource::InstalledMiniApp => {
+                        let resolved_id = app_id.unwrap_or_else(|| game_id.clone());
+                        (
+                            tr_str(lang, "小程序 · 游戏", "MiniApp · Game").to_string(),
+                            FloatingGameTarget::InstalledFapp {
+                                app_id: resolved_id,
+                                version: None,
+                            },
+                        )
+                    }
+                    MomentsGameSource::HostedMiniApp => {
+                        if let Some((bot_un, short_n)) = game_id.split_once('/') {
+                            (
+                                format!("@{bot_un}"),
+                                FloatingGameTarget::OnlineMiniApp {
+                                    bot_username: bot_un.to_string(),
+                                    short_name: short_n.to_string(),
+                                    web_url: launch_url,
+                                },
+                            )
+                        } else {
+                            let resolved_id = app_id.unwrap_or_else(|| game_id.clone());
+                            (
+                                tr_str(lang, "网页游戏小程序", "Hosted Game MiniApp").to_string(),
+                                FloatingGameTarget::HostedUrl {
+                                    app_id: resolved_id,
+                                    launch_url: launch_url.unwrap_or_default(),
+                                },
+                            )
+                        }
+                    }
+                    MomentsGameSource::StoreMiniApp => {
+                        let resolved_id = app_id.unwrap_or_else(|| game_id.clone());
+                        let catalog_match = self
+                            .content_hub
+                            .read(cx)
+                            .available_fapp_catalog()
+                            .into_iter()
+                            .find(|it| it.id == resolved_id);
+                        let (version, is_hosted, resolved_url) = if let Some(it) = catalog_match {
+                            let is_h = it.distribution_kind == AppDistributionKind::HostedUrl;
+                            let url = it
+                                .hosted_web
+                                .as_ref()
+                                .map(|hw| hw.launch_url.clone())
+                                .or(launch_url);
+                            (it.version, is_h, url)
+                        } else {
+                            (String::new(), launch_url.is_some(), launch_url)
+                        };
+                        (
+                            tr_str(lang, "应用商店 · 游戏", "Store · Game").to_string(),
+                            FloatingGameTarget::RemoteStoreApp {
+                                app_id: resolved_id,
+                                version,
+                                is_hosted_url: is_hosted,
+                                launch_url: resolved_url,
+                            },
+                        )
+                    }
+                    MomentsGameSource::LegacyCatalogGame => {
+                        let cid = creation_id.unwrap_or_else(|| game_id.clone());
+                        if target_mode == GlobalFloatingDockMode::EdgeButton {
+                            let found = {
+                                let h = self.content_hub.read(cx);
+                                h.find_my_creation(&cid).cloned().or_else(|| {
+                                    h.find_catalog_item(&cid).map(catalog_item_to_temp_creation)
+                                })
+                            };
+                            if let Some(c) = found {
+                                let seed =
+                                    (chrono::Utc::now().timestamp_millis() as u64).wrapping_add(1337);
+                                self.content_hub.update(cx, |h, hcx| {
+                                    let _ = h.launch_game_for_creation(&c, seed);
+                                    hcx.notify();
+                                });
+                            }
+                        }
+                        (
+                            tr_str(lang, "互动小游戏", "Interactive Game").to_string(),
+                            FloatingGameTarget::LegacyCreation { creation_id: cid },
+                        )
+                    }
+                };
+
+                self.activate_floating_game_session(
+                    game_id,
+                    title,
+                    subtitle,
+                    "🎮".to_string(),
+                    "#6366F1".to_string(),
+                    "#111827".to_string(),
+                    "#818CF8".to_string(),
+                    None,
+                    target,
+                    target_mode,
+                    cx,
+                );
+            }
+            CommunityWorkspaceAction::CreateGameMiniApp => {
+                self.miniapp_studio_open_game_creation_flow(cx);
+            }
+            CommunityWorkspaceAction::OpenMiniAppStoreGames => {
+                self.open_marketplace_tab(MarketplaceNavTab::MiniApps, cx);
+                self.content_hub.update(cx, |h, hcx| {
+                    h.selected_genre_filter = Some("game".to_string());
+                    h.selected_creation_id = None;
+                    h.selected_catalog_item = None;
+                    h.selected_detail_creation = None;
+                    hcx.notify();
+                });
+                cx.notify();
+            }
+            CommunityWorkspaceAction::RefreshMomentsGames => {
+                self.sync_fapp_contributions(cx);
+                self.sync_local_miniapps_to_content_hub(cx);
+                self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                self.refresh_content_hub_catalog(ContentHubSection::Games, cx);
+                self.sync_moments_vertical_snapshots(cx);
+            }
+            CommunityWorkspaceAction::CreateShopGoods { request } => {
+                let lang_owned = lang.to_string();
+                let viewer_uid = self.session_sync.user_id.unwrap_or(0) as i64;
+                let default_seller = self
+                    .session_sync
+                    .username
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tr_str(&lang_owned, "我", "Me").to_string());
+                let Some(fence) = self.capture_client_fence() else {
+                    let local = build_local_fallback_shop_goods(&request, viewer_uid, &default_seller);
+                    self.content_hub_state.shop_goods_cache.insert(0, local.clone());
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| {
+                            w.upsert_moments_shop_goods_item(local, wcx);
+                            w.finish_moments_shop_mutation(None, wcx);
+                        });
+                    }
+                    cx.notify();
+                    return;
+                };
+                let req_clone = request.clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .shop()
+                        .create_goods(&fence.token, &req_clone)
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match res {
+                            Ok(resp) => {
+                                upsert_shop_goods_cache(
+                                    &mut shell.content_hub_state.shop_goods_cache,
+                                    resp.goods.clone(),
+                                );
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.upsert_moments_shop_goods_item(resp.goods, wcx);
+                                        w.finish_moments_shop_mutation(None, wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(
+                                    tr_str(&lang_owned, "商品已上架", "Product listed"),
+                                    2200,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                // Offline/network graceful fallback so local authoring stays responsive.
+                                let local = build_local_fallback_shop_goods(
+                                    &req_clone,
+                                    viewer_uid,
+                                    &default_seller,
+                                );
+                                upsert_shop_goods_cache(
+                                    &mut shell.content_hub_state.shop_goods_cache,
+                                    local.clone(),
+                                );
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.upsert_moments_shop_goods_item(local, wcx);
+                                        w.finish_moments_shop_mutation(None, wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(
+                                    format!(
+                                        "{} ({})",
+                                        tr_str(&lang_owned, "已本地暂存商品", "Saved locally"),
+                                        err
+                                    ),
+                                    3000,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommunityWorkspaceAction::UpdateShopGoods { goods_id, request } => {
+                let lang_owned = lang.to_string();
+                if goods_id.starts_with("local_goods_") {
+                    if let Some(existing) = self
+                        .content_hub_state
+                        .shop_goods_cache
+                        .iter_mut()
+                        .find(|g| g.id == goods_id)
+                    {
+                        apply_shop_goods_patch_local(existing, &request);
+                        let updated = existing.clone();
+                        if let Some(cw) = self.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| {
+                                w.upsert_moments_shop_goods_item(updated, wcx);
+                                w.finish_moments_shop_mutation(None, wcx);
+                            });
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(fence) = self.capture_client_fence() else {
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| {
+                            w.finish_moments_shop_mutation(
+                                Some(tr_str(&lang_owned, "请先登录", "Sign in first").to_string()),
+                                wcx,
+                            );
+                        });
+                    }
+                    return;
+                };
+                let req_clone = request.clone();
+                let gid_clone = goods_id.clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .shop()
+                        .update_goods(&fence.token, &gid_clone, &req_clone)
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match res {
+                            Ok(resp) => {
+                                upsert_shop_goods_cache(
+                                    &mut shell.content_hub_state.shop_goods_cache,
+                                    resp.goods.clone(),
+                                );
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.upsert_moments_shop_goods_item(resp.goods, wcx);
+                                        w.finish_moments_shop_mutation(None, wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(
+                                    tr_str(&lang_owned, "商品已更新", "Product updated"),
+                                    2200,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.finish_moments_shop_mutation(Some(err.to_string()), wcx);
+                                    });
+                                }
+                                shell.show_non_chat_toast(err.to_string(), 3000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommunityWorkspaceAction::DeleteShopGoods { goods_id } => {
+                let lang_owned = lang.to_string();
+                let removed_backup = self
+                    .content_hub_state
+                    .shop_goods_cache
+                    .iter()
+                    .find(|g| g.id == goods_id)
+                    .cloned();
+                self.content_hub_state
+                    .shop_goods_cache
+                    .retain(|g| g.id != goods_id);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| {
+                        w.remove_moments_shop_goods_item(&goods_id, wcx);
+                    });
+                }
+                if goods_id.starts_with("local_goods_") {
+                    cx.notify();
+                    return;
+                }
+                let Some(fence) = self.capture_client_fence() else {
+                    cx.notify();
+                    return;
+                };
+                let gid_clone = goods_id.clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .shop()
+                        .delete_goods(&fence.token, &gid_clone)
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match res {
+                            Ok(_) => {
+                                shell.show_non_chat_toast(
+                                    tr_str(&lang_owned, "商品已删除", "Product deleted"),
+                                    2200,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(backup) = removed_backup {
+                                    upsert_shop_goods_cache(
+                                        &mut shell.content_hub_state.shop_goods_cache,
+                                        backup.clone(),
+                                    );
+                                    if let Some(cw) = shell.community_workspace.clone() {
+                                        cw.update(cx, |w, wcx| {
+                                            w.upsert_moments_shop_goods_item(backup, wcx);
+                                        });
+                                    }
+                                }
+                                shell.show_non_chat_toast(err.to_string(), 3000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CommunityWorkspaceAction::RefreshShopGoods => {
+                self.refresh_moments_shop_goods(cx);
+            }
         }
     }
 
@@ -2136,3 +3596,404 @@ impl AppShell {
         let _ = self.open_community_workspace(cx);
     }
 }
+
+fn build_moments_music_creation_request(
+    raw_title: &str,
+    author_name: &str,
+    raw_album: &str,
+    raw_genre: &str,
+    raw_lyrics_or_style: &str,
+    lang: &str,
+) -> CreateCreationRequest {
+    let title = {
+        let t = raw_title.trim();
+        if t.is_empty() {
+            tr_str(lang, "未命名旋律", "Untitled Melody").to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let album_title = {
+        let a = raw_album.trim();
+        if a.is_empty() {
+            title.clone()
+        } else {
+            a.to_string()
+        }
+    };
+    let genre = {
+        let g = raw_genre.trim();
+        if g.is_empty() {
+            "Ambient Pop".to_string()
+        } else {
+            g.to_string()
+        }
+    };
+    let lyrics: Vec<SyncedLyricLine> = raw_lyrics_or_style
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+        .map(|(i, line)| SyncedLyricLine {
+            timestamp_ms: (i as u32) * 3_500,
+            text: line.to_string(),
+        })
+        .collect();
+
+    let instruments = vec![
+        InstrumentSpec {
+            channel: 0,
+            name: "Lead Piano".to_string(),
+            waveform: SynthWaveform::Piano,
+            gain: 0.78,
+            pan: -0.1,
+        },
+        InstrumentSpec {
+            channel: 1,
+            name: "Warm Pad".to_string(),
+            waveform: SynthWaveform::Pad,
+            gain: 0.45,
+            pan: 0.15,
+        },
+        InstrumentSpec {
+            channel: 2,
+            name: "Sub Bass".to_string(),
+            waveform: SynthWaveform::Bass,
+            gain: 0.55,
+            pan: 0.0,
+        },
+    ];
+    let melody_pitches: [u8; 16] = [
+        60, 64, 67, 72, 71, 67, 64, 62, 60, 64, 69, 67, 64, 62, 64, 60,
+    ];
+    let melody_notes: Vec<NoteEvent> = melody_pitches
+        .iter()
+        .enumerate()
+        .map(|(idx, &midi)| NoteEvent {
+            midi_note: midi,
+            start_beat: (idx as f32) * 2.0,
+            duration_beats: 1.75,
+            velocity: 92,
+            channel: 0,
+        })
+        .collect();
+    let chord_progression = vec![
+        ChordEvent {
+            symbol: "C".to_string(),
+            start_beat: 0.0,
+            duration_beats: 8.0,
+            velocity: 74,
+            channel: Some(1),
+        },
+        ChordEvent {
+            symbol: "G".to_string(),
+            start_beat: 8.0,
+            duration_beats: 8.0,
+            velocity: 74,
+            channel: Some(1),
+        },
+        ChordEvent {
+            symbol: "Am".to_string(),
+            start_beat: 16.0,
+            duration_beats: 8.0,
+            velocity: 74,
+            channel: Some(1),
+        },
+        ChordEvent {
+            symbol: "F".to_string(),
+            start_beat: 24.0,
+            duration_beats: 8.0,
+            velocity: 74,
+            channel: Some(1),
+        },
+    ];
+    let track = MusicTrack {
+        track_id: format!("tr_{}", chrono::Utc::now().timestamp_millis()),
+        track_number: 1,
+        title: title.clone(),
+        duration_secs: 24,
+        bpm: 96,
+        musical_key: "C major".to_string(),
+        instruments,
+        melody_notes,
+        chord_progression,
+        lyrics,
+        audio_media_file_id: None,
+        waveform_5bit: vec![
+            8, 12, 18, 22, 19, 25, 28, 24, 17, 21, 26, 30, 25, 20, 16, 12,
+        ],
+    };
+    let summary = if !raw_lyrics_or_style.trim().is_empty() {
+        raw_lyrics_or_style.trim().chars().take(180).collect()
+    } else {
+        format!("{author_name} · {album_title} ({genre})")
+    };
+    CreateCreationRequest {
+        kind: CreationKind::Music,
+        title,
+        subtitle: album_title.clone(),
+        summary,
+        author_display_name: author_name.to_string(),
+        language: if lang.starts_with("zh") {
+            "zh-CN".to_string()
+        } else {
+            "en-US".to_string()
+        },
+        genres: vec![genre.clone()],
+        tags: vec!["moments".to_string(), genre.clone()],
+        cover: CoverArtwork {
+            gradient_start_hex: "#07C160".to_string(),
+            gradient_end_hex: "#0F172A".to_string(),
+            accent_hex: "#22C55E".to_string(),
+            icon_emoji: "♪".to_string(),
+            media_file_id: None,
+            thumbnail_data_url: None,
+        },
+        age_rating: "4+".to_string(),
+        visibility: CreationVisibility::Public,
+        creator_bot_user_id: None,
+        creator_chat_id: None,
+        payload: CreationPayload::Music(MusicPayload {
+            artist: author_name.to_string(),
+            album_title,
+            release_year: 2026,
+            primary_genre: genre,
+            mood_tags: vec!["melodic".to_string()],
+            bpm: 96,
+            musical_key: "C major".to_string(),
+            time_signature: "4/4".to_string(),
+            total_duration_secs: 24,
+            tracks: vec![track],
+        }),
+    }
+}
+
+fn build_moments_book_creation_request(
+    raw_title: &str,
+    author_name: &str,
+    raw_summary: &str,
+    raw_chapter_title: &str,
+    raw_chapter_content: &str,
+    lang: &str,
+) -> CreateCreationRequest {
+    let title = {
+        let t = raw_title.trim();
+        if t.is_empty() {
+            tr_str(lang, "未命名新书", "Untitled Book").to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let chapter_title = {
+        let c = raw_chapter_title.trim();
+        if c.is_empty() {
+            tr_str(lang, "第一章", "Chapter 1").to_string()
+        } else {
+            c.to_string()
+        }
+    };
+    let mut paragraphs: Vec<String> = raw_chapter_content
+        .split('\n')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if paragraphs.is_empty() && !raw_summary.trim().is_empty() {
+        paragraphs.push(raw_summary.trim().to_string());
+    }
+    let char_total: usize = paragraphs.iter().map(|p| p.chars().count()).sum();
+    if char_total < 60 {
+        paragraphs.push(if lang.starts_with("zh") {
+            format!(
+                "《{title}》由 {author_name} 创作并发布于 Fabushi 动态图书专栏。本书围绕核心主题娓娓道来，适合在碎片时间或安静午后沉浸阅读。"
+            )
+        } else {
+            format!(
+                "\"{title}\" is authored by {author_name} and published on Fabushi Moments Books, exploring its core narrative with thoughtful detail."
+            )
+        });
+    }
+    let blocks: Vec<BookRichBlock> = paragraphs
+        .iter()
+        .map(|p| BookRichBlock::Paragraph { text: p.clone() })
+        .collect();
+    let word_count: u32 = paragraphs
+        .iter()
+        .map(|p| p.chars().count() as u32)
+        .sum::<u32>()
+        .max(1);
+    let estimated_read_mins = (word_count / 350).max(1);
+    let summary = if !raw_summary.trim().is_empty() {
+        raw_summary.trim().to_string()
+    } else {
+        paragraphs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| title.clone())
+            .chars()
+            .take(180)
+            .collect()
+    };
+
+    CreateCreationRequest {
+        kind: CreationKind::Book,
+        title,
+        subtitle: chapter_title.clone(),
+        summary: summary.clone(),
+        author_display_name: author_name.to_string(),
+        language: if lang.starts_with("zh") {
+            "zh-CN".to_string()
+        } else {
+            "en-US".to_string()
+        },
+        genres: vec!["Reading".to_string()],
+        tags: vec!["moments".to_string(), "book".to_string()],
+        cover: CoverArtwork {
+            gradient_start_hex: "#D97706".to_string(),
+            gradient_end_hex: "#1C1917".to_string(),
+            accent_hex: "#F59E0B".to_string(),
+            icon_emoji: "📖".to_string(),
+            media_file_id: None,
+            thumbnail_data_url: None,
+        },
+        age_rating: "4+".to_string(),
+        visibility: CreationVisibility::Public,
+        creator_bot_user_id: None,
+        creator_chat_id: None,
+        payload: CreationPayload::Book(BookPayload {
+            author: author_name.to_string(),
+            series_name: None,
+            series_index: None,
+            blurb: summary,
+            estimated_read_mins,
+            word_count,
+            chapters: vec![BookChapter {
+                chapter_id: "ch_1".to_string(),
+                chapter_number: 1,
+                title: chapter_title,
+                subtitle: None,
+                pages: vec![BookPage {
+                    page_number: 1,
+                    blocks,
+                }],
+            }],
+        }),
+    }
+}
+
+fn upsert_shop_goods_cache(cache: &mut Vec<FabushiShopGoodsDto>, item: FabushiShopGoodsDto) {
+    if let Some(slot) = cache.iter_mut().find(|g| g.id == item.id) {
+        *slot = item;
+    } else {
+        cache.insert(0, item);
+    }
+}
+
+fn build_local_fallback_shop_goods(
+    req: &CreateShopGoodsRequest,
+    owner_user_id: i64,
+    default_seller_name: &str,
+) -> FabushiShopGoodsDto {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seller_kind = req
+        .seller_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SHOP_SELLER_KIND)
+        .to_string();
+    let seller_actor_id = if seller_kind.eq_ignore_ascii_case("bot") {
+        if let Some(ref bid) = req.seller_bot_id {
+            format!("bot:{bid}")
+        } else {
+            format!("user:{owner_user_id}")
+        }
+    } else {
+        format!("user:{owner_user_id}")
+    };
+    let seller_name = req
+        .seller_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_seller_name)
+        .to_string();
+    let currency = if req.currency.trim().is_empty() {
+        DEFAULT_SHOP_CURRENCY.to_string()
+    } else {
+        req.currency.trim().to_ascii_uppercase()
+    };
+    let category = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SHOP_GOODS_CATEGORY)
+        .to_string();
+    FabushiShopGoodsDto {
+        id: format!("local_goods_{now_ms}"),
+        owner_user_id,
+        seller_actor_id,
+        seller_kind,
+        seller_bot_id: req.seller_bot_id.clone(),
+        seller_name,
+        seller_avatar_url: req.seller_avatar_url.clone(),
+        title: req.title.trim().to_string(),
+        description: req.description.trim().to_string(),
+        price_cents: req.price_cents.max(0),
+        currency,
+        stock: req.stock.max(0),
+        status: req.status.unwrap_or(FabushiShopGoodsStatus::OnSale),
+        category,
+        cover_image_url: req.cover_image_url.clone(),
+        images: req.images.clone(),
+        sales_count: 0,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+fn apply_shop_goods_patch_local(
+    target: &mut FabushiShopGoodsDto,
+    req: &UpdateShopGoodsRequest,
+) {
+    if let Some(ref t) = req.title {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            target.title = trimmed.to_string();
+        }
+    }
+    if let Some(ref d) = req.description {
+        target.description = d.trim().to_string();
+    }
+    if let Some(p) = req.price_cents {
+        target.price_cents = p.max(0);
+    }
+    if let Some(ref cur) = req.currency {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            target.currency = trimmed.to_ascii_uppercase();
+        }
+    }
+    if let Some(s) = req.stock {
+        target.stock = s.max(0);
+    }
+    if let Some(st) = req.status {
+        target.status = st;
+    }
+    if let Some(ref cat) = req.category {
+        let trimmed = cat.trim();
+        if !trimmed.is_empty() {
+            target.category = trimmed.to_string();
+        }
+    }
+    if let Some(ref img) = req.cover_image_url {
+        let trimmed = img.trim();
+        target.cover_image_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ref imgs) = req.images {
+        target.images = imgs.clone();
+    }
+    target.updated_at_ms = chrono::Utc::now().timestamp_millis();
+}
+

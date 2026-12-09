@@ -127,6 +127,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             62,
             crate::db::moments_store::MIGRATION_V62_FABUSHI_MOMENTS,
         ),
+        (63, crate::db::shop_store::MIGRATION_V63_FABUSHI_SHOP),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

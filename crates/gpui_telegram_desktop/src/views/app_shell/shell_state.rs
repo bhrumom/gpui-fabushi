@@ -727,12 +727,250 @@ pub fn passcode_backoff_seconds(bad_tries: u32) -> u64 {
     (5u64 << exp).min(300)
 }
 
+/// Media/experience kind managed by the Global 3-State Floating Dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalFloatingMediaKind {
+    Music,
+    Book,
+    Game,
+}
+
+/// Three-state display progression of the Global Floating Dock:
+/// `Hidden` -> `EdgeButton` (right-edge floating button)
+///          -> `ExpandedBar` (floating horizontal control bar)
+///          -> `FullView` (full Music Player / Book Reader / Game overlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GlobalFloatingDockMode {
+    #[default]
+    Hidden,
+    EdgeButton,
+    ExpandedBar,
+    FullView,
+}
+
+/// Launch/resume target descriptor for a Game hosted inside the Global Floating Dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloatingGameTarget {
+    /// Installed offline `.fapp` MiniApp (`category == "game"`).
+    InstalledFapp {
+        app_id: String,
+        version: Option<String>,
+    },
+    /// Hosted URL MiniApp (`hostedUrl` distribution track).
+    HostedUrl {
+        app_id: String,
+        launch_url: String,
+    },
+    /// Remote App Store MiniApp item (downloaded/installed on demand).
+    RemoteStoreApp {
+        app_id: String,
+        version: String,
+        is_hosted_url: bool,
+        launch_url: Option<String>,
+    },
+    /// Online bot-backed MiniApp.
+    OnlineMiniApp {
+        bot_username: String,
+        short_name: String,
+        web_url: Option<String>,
+    },
+    /// Legacy `CreationKind::Game` driven by `ActiveGameSession` (`MiniGameRuntime`).
+    LegacyCreation { creation_id: String },
+}
+
+/// Session metadata, UI toggles, and active WebView handle for the Global 3-State Floating Dock.
+/// Persists globally across ALL workspace panels/tabs (`Chats`, `Community`, `ContentHub`, etc.).
+#[derive(Clone)]
+pub struct GlobalFloatingDockState {
+    pub mode: GlobalFloatingDockMode,
+    pub kind: Option<GlobalFloatingMediaKind>,
+    /// Active item identifier (`creation_id` for Music/Book/LegacyGame or `app_id`/`bot/short` for Game MiniApp).
+    pub active_item_id: Option<String>,
+    /// Active track ID when `kind == Some(GlobalFloatingMediaKind::Music)`.
+    pub active_track_id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_emoji: String,
+    pub cover_start_hex: String,
+    pub cover_end_hex: String,
+    pub cover_accent_hex: String,
+    pub cover_image_url: Option<String>,
+    pub is_playing_or_active: bool,
+    pub music_lyrics_open: bool,
+    pub music_queue_open: bool,
+    pub game_target: Option<FloatingGameTarget>,
+    /// Dedicated embedded `BotAttachWebView` rendering MiniApp Games inside `FullView`.
+    pub game_webview: Option<Entity<BotAttachWebView>>,
+    /// Identifier currently loaded inside `game_webview` so reopening resumes live state.
+    pub game_webview_loaded_id: Option<String>,
+    /// Status notice while installing/loading a remote game MiniApp.
+    pub game_status_notice: Option<String>,
+}
+
+impl Default for GlobalFloatingDockState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlobalFloatingDockState {
+    pub fn new() -> Self {
+        Self {
+            mode: GlobalFloatingDockMode::Hidden,
+            kind: None,
+            active_item_id: None,
+            active_track_id: None,
+            title: String::new(),
+            subtitle: String::new(),
+            cover_emoji: String::new(),
+            cover_start_hex: "#16A34A".to_string(),
+            cover_end_hex: "#0F172A".to_string(),
+            cover_accent_hex: "#22C55E".to_string(),
+            cover_image_url: None,
+            is_playing_or_active: false,
+            music_lyrics_open: false,
+            music_queue_open: false,
+            game_target: None,
+            game_webview: None,
+            game_webview_loaded_id: None,
+            game_status_notice: None,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.mode != GlobalFloatingDockMode::Hidden && self.kind.is_some()
+    }
+
+    pub fn is_edge_button(&self) -> bool {
+        self.mode == GlobalFloatingDockMode::EdgeButton && self.kind.is_some()
+    }
+
+    pub fn is_expanded_bar(&self) -> bool {
+        self.mode == GlobalFloatingDockMode::ExpandedBar && self.kind.is_some()
+    }
+
+    pub fn is_full_view(&self) -> bool {
+        self.mode == GlobalFloatingDockMode::FullView && self.kind.is_some()
+    }
+
+    pub fn is_same_active_session(&self, kind: GlobalFloatingMediaKind, item_id: &str) -> bool {
+        self.is_visible()
+            && self.kind == Some(kind)
+            && self.active_item_id.as_deref() == Some(item_id)
+    }
+
+    /// Activates (or switches) the global floating dock session to `kind` and enters `initial_mode`
+    /// (`EdgeButton`, `ExpandedBar`, or `FullView`). Passing `Hidden` defaults to `EdgeButton`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_session(
+        &mut self,
+        kind: GlobalFloatingMediaKind,
+        item_id: impl Into<String>,
+        track_id: Option<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        cover_emoji: impl Into<String>,
+        cover_start_hex: impl Into<String>,
+        cover_end_hex: impl Into<String>,
+        cover_accent_hex: impl Into<String>,
+        cover_image_url: Option<String>,
+        initial_mode: GlobalFloatingDockMode,
+    ) {
+        let switched_kind = self.kind != Some(kind);
+        self.kind = Some(kind);
+        self.active_item_id = Some(item_id.into());
+        self.active_track_id = track_id;
+        self.title = title.into();
+        self.subtitle = subtitle.into();
+        self.cover_emoji = cover_emoji.into();
+        self.cover_start_hex = cover_start_hex.into();
+        self.cover_end_hex = cover_end_hex.into();
+        self.cover_accent_hex = cover_accent_hex.into();
+        self.cover_image_url = cover_image_url;
+        self.is_playing_or_active = true;
+        self.mode = match initial_mode {
+            GlobalFloatingDockMode::Hidden => GlobalFloatingDockMode::EdgeButton,
+            other => other,
+        };
+        if switched_kind {
+            self.music_lyrics_open = false;
+            self.music_queue_open = false;
+            self.game_status_notice = None;
+        }
+    }
+
+    /// Transitions `EdgeButton -> ExpandedBar`. Returns `true` when state changed.
+    pub fn expand_from_edge(&mut self) -> bool {
+        if self.kind.is_some() && self.mode == GlobalFloatingDockMode::EdgeButton {
+            self.mode = GlobalFloatingDockMode::ExpandedBar;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions `EdgeButton | ExpandedBar -> FullView`. Returns `true` when state changed.
+    pub fn open_full_view(&mut self) -> bool {
+        if self.kind.is_some()
+            && matches!(
+                self.mode,
+                GlobalFloatingDockMode::EdgeButton | GlobalFloatingDockMode::ExpandedBar
+            )
+        {
+            self.mode = GlobalFloatingDockMode::FullView;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions `FullView | ExpandedBar -> EdgeButton`. Returns `true` when state changed.
+    pub fn collapse_to_edge(&mut self) -> bool {
+        if self.kind.is_some()
+            && matches!(
+                self.mode,
+                GlobalFloatingDockMode::FullView | GlobalFloatingDockMode::ExpandedBar
+            )
+        {
+            self.mode = GlobalFloatingDockMode::EdgeButton;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles `Escape`: folds `FullView -> EdgeButton` or `ExpandedBar -> EdgeButton`.
+    pub fn handle_escape(&mut self) -> bool {
+        self.collapse_to_edge()
+    }
+
+    /// Clears the floating dock back to `Hidden` and returns any mounted game WebView for cleanup.
+    pub fn dismiss(&mut self) -> Option<Entity<BotAttachWebView>> {
+        self.mode = GlobalFloatingDockMode::Hidden;
+        self.kind = None;
+        self.active_item_id = None;
+        self.active_track_id = None;
+        self.title.clear();
+        self.subtitle.clear();
+        self.cover_emoji.clear();
+        self.cover_image_url = None;
+        self.is_playing_or_active = false;
+        self.music_lyrics_open = false;
+        self.music_queue_open = false;
+        self.game_target = None;
+        self.game_webview_loaded_id = None;
+        self.game_status_notice = None;
+        self.game_webview.take()
+    }
+}
+
 /// Floating fullscreen/lightbox overlays, passcode lock state, and sidebar/viewport revision watermarks.
 pub struct ShellOverlayState {
     pub computer_overlay: Option<Entity<ComputerWorkbench>>,
     pub media_viewer_overlay: Option<Entity<MediaViewer>>,
     pub iv_viewer_overlay: Option<Entity<IvViewer>>,
     pub video_pip_state: Option<crate::views::media_viewer::VideoPipState>,
+    pub floating_dock: GlobalFloatingDockState,
     pub pending_media_editor_source: Option<(String, bool, Option<String>)>,
     pub stashed_pending_media: Option<StashedPendingMedia>,
     pub download_controls:
@@ -771,6 +1009,7 @@ impl ShellOverlayState {
             media_viewer_overlay: None,
             iv_viewer_overlay: None,
             video_pip_state: None,
+            floating_dock: GlobalFloatingDockState::new(),
             pending_media_editor_source: None,
             stashed_pending_media: None,
             download_controls: std::collections::HashMap::new(),
@@ -795,7 +1034,7 @@ impl ShellOverlayState {
         }
     }
 
-    /// Dismisses remote computer, media lightbox, instant-view, video PiP, and passcode lock overlays.
+    /// Dismisses remote computer, media lightbox, instant-view, video PiP, global floating dock, and passcode lock overlays.
     pub fn clear_overlays(&mut self) {
         self.computer_overlay = None;
         self.media_viewer_overlay = None;
@@ -803,6 +1042,7 @@ impl ShellOverlayState {
         if let Some(mut pip) = self.video_pip_state.take() {
             pip.audio_player.stop();
         }
+        let _ = self.floating_dock.dismiss();
         self.pending_media_editor_source = None;
         self.stashed_pending_media = None;
         for ctrl in self.download_controls.values() {

@@ -1,10 +1,10 @@
 //! Unified OpenBot 1:1 Marketplace View (`市场`):
 //! - Left `260px` sidebar with OpenBot's 3 primary tabs (`应用`, `助手`, `技能`),
-//!   separated `小程序应用`, `图书`, `游戏` entries below `技能`, and live `你的应用` list.
+//!   separated `小程序应用` entry below `技能`, and live `你的应用` list.
 //! - Right `880px`-max centered canvas supporting full connector/plugin browse (266 apps),
 //!   category drill-down (`查看全部 ›`), connector/plugin auth setup (`open`/`key`/`link`/`local`/native),
 //!   `+ 添加自定义项` STDIO/HTTP MCP server form, 29 production agents with 3D Plush avatars,
-//!   40 production skills with `SKILL.md`, and embedded Mini Apps / Books / Games hubs.
+//!   40 production skills with `SKILL.md`, and the embedded Mini Apps storefront (with Games as a category).
 
 use std::collections::BTreeMap;
 
@@ -32,8 +32,7 @@ use crate::views::content_hub::marketplace_state::{
     McpOAuthPhase, category_localized_label,
 };
 use crate::views::content_hub::{
-    ContentHubEvent, ContentHubInputTarget, ContentHubWorkspace, app_store_view, books_view,
-    games_view,
+    ContentHubEvent, ContentHubInputTarget, ContentHubWorkspace, app_store_view,
 };
 
 const APP_GROUP_LIMIT: usize = 6;
@@ -5292,7 +5291,7 @@ pub fn render_marketplace_hub_view(
         }
     };
 
-    // Left 256px Marketplace Navigation Sidebar (1:1 OpenBot + Mini Apps / Books / Games below Skills)
+    // Left 256px Marketplace Navigation Sidebar (1:1 OpenBot + Mini Apps below Skills)
     let mut left_sidebar = div()
         .id("openbot-marketplace-left-nav")
         .w(px(MARKETPLACE_SIDEBAR_WIDTH))
@@ -5352,7 +5351,7 @@ pub fn render_marketplace_hub_view(
         );
     }
 
-    // 2. Separated section below `技能`: 小程序应用 (Mini Apps), 图书 (Books), 游戏 (Games)
+    // 2. Separated section below `技能`: 小程序应用 (Mini Apps, with Games integrated as a category)
     left_sidebar = left_sidebar
         .child(
             div()
@@ -5368,7 +5367,7 @@ pub fn render_marketplace_hub_view(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ob.text_muted())
-                .child(tr_str(&lang, "小程序与内容", "Mini Apps & Media")),
+                .child(tr_str(&lang, "小程序", "Mini Apps")),
         );
 
     let miniapp_total_count = ws.remote_fapp_catalog.len()
@@ -5376,22 +5375,13 @@ pub fn render_marketplace_hub_view(
         + ws.installed_hosted_records.len();
 
     for tab in MarketplaceNavTab::MEDIA_STORE_TABS {
-        let icon = match tab {
-            MarketplaceNavTab::MiniApps => IconName::HubAppStore,
-            MarketplaceNavTab::Books => IconName::HubBooks,
-            MarketplaceNavTab::Games => IconName::HubGames,
-            _ => IconName::HubAppStore,
-        };
         let active = active_tab == tab;
-        let badge = if tab == MarketplaceNavTab::MiniApps && miniapp_total_count > 0 {
-            Some(miniapp_total_count.to_string())
-        } else {
-            None
-        };
+        let badge = (tab == MarketplaceNavTab::MiniApps && miniapp_total_count > 0)
+            .then(|| miniapp_total_count.to_string());
         left_sidebar = left_sidebar.child(
             render_nav_row(
                 SharedString::from(format!("mkt-nav-{}", tab.slug())),
-                icon,
+                IconName::HubAppStore,
                 tab.localized_label(&lang),
                 active,
                 badge,
@@ -5794,9 +5784,9 @@ pub fn render_marketplace_hub_view(
             }
             _ => render_skills_browse(ws, pal, &lang, cx),
         },
-        MarketplaceNavTab::MiniApps => app_store_view::render_app_store_embedded_body(ws, cx),
-        MarketplaceNavTab::Books => books_view::render_books_embedded_body(ws, cx),
-        MarketplaceNavTab::Games => games_view::render_games_embedded_body(ws, cx),
+        MarketplaceNavTab::MiniApps
+        | MarketplaceNavTab::Books
+        | MarketplaceNavTab::Games => app_store_view::render_app_store_embedded_body(ws, cx),
     };
 
     let wizard_open = ws.marketplace.wizard_modal.is_some();

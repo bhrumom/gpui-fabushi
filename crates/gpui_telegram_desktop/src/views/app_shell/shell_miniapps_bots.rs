@@ -901,6 +901,16 @@ impl AppShell {
         for act in actions {
             match act {
                 BotWebViewPendingAction::Close => {
+                    if self
+                        .overlays
+                        .floating_dock
+                        .game_webview
+                        .as_ref()
+                        .is_some_and(|w| w.entity_id() == overlay.entity_id())
+                    {
+                        self.floating_dock_close_session(cx);
+                        continue;
+                    }
                     let (closed_bot, closed_short, closed_chat, closed_bot_uid, closed_snap) = {
                         let w = overlay.read(cx);
                         (
@@ -950,6 +960,16 @@ impl AppShell {
                     self.sync_local_miniapp_bridge_snapshot(cx);
                 }
                 BotWebViewPendingAction::Minimize => {
+                    if self
+                        .overlays
+                        .floating_dock
+                        .game_webview
+                        .as_ref()
+                        .is_some_and(|w| w.entity_id() == overlay.entity_id())
+                    {
+                        self.floating_dock_collapse_to_edge(cx);
+                        continue;
+                    }
                     let mode = overlay.read(cx).presentation_mode;
                     match mode {
                         MiniAppPresentationMode::FloatingWindow => {

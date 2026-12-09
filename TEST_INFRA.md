@@ -4297,3 +4297,42 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-09 — Fabushi v2.29.0: Unified Moments (`动态`) Music/Books/Games/Shop Tabs, Global 3-State Floating Dock, MiniApp-Unified Games & End-to-End Bot Creation (Append-Only)
+
+- **Scope & Key Changes**:
+  - **Unified Moments (`动态`) Horizontal Tabs & Navigation Cleanup (`crates/gpui_telegram_desktop/src/views/{apple_sidebar.rs, community/*, content_hub/{marketplace_state.rs, marketplace_view.rs, app_store_view.rs, miniapp_publish_modal.rs, mod.rs}, app_shell/{shell_community.rs, shell_content_hub.rs}}`)**:
+    - Integrated `Music` (`音乐`), `Books` (`图书`), `Games` (`游戏`), and WeChat Shop-style `Shop` (`商品`) directly into the Moments horizontal scrollable tab strip (`moments_state.rs`, `moments_header.rs`, `moments_view.rs`, `moments_sync.rs`, plus dedicated `moments_{music,books,games,shop}_tab.rs`).
+    - Removed standalone Music, Books, and Games entries from the left nav rail (`apple_sidebar.rs`), Marketplace (`marketplace_state.rs`, `marketplace_view.rs`), and App Store cross-vertical jump tiles (`app_store_view.rs`), while preserving the `game` (`游戏`) category inside Apps/MiniApps and redirecting legacy Books/Music/Games routes and deep links to `open_moments_vertical_tab`.
+  - **Global 3-State Floating Dock (`crates/gpui_telegram_desktop/src/views/{shell.rs, app_shell/{mod.rs, shell_state.rs, shell_floating_dock.rs, shell_overlays_render.rs, shell_miniapp_studio.rs, shell_miniapps_bots.rs}}`)**:
+    - Implemented persistent 3-state `GlobalFloatingDockState` (`EdgeButton -> ExpandedBar -> FullView` + `Escape` folding + logout reset + native WebView Z-order occlusion) across Music Player, Book Reader, and MiniApp/interactive Game views.
+    - Enabled real OS audio playback (`MusicTransportEngine::set_os_audio_enabled(true)` outside headless/test runtime), preserved active reading/game sessions across navigation switches, and gated embedded duplicate music bars via `suppress_embedded_music_bar`.
+  - **Unified MiniApps & Games (`category = "game"`) + Shop Goods Backend (`crates/gpui_telegram_proto/src/{fabushi_shop_contracts.rs, miniapp_package_contracts.rs}`, `crates/fabushi_harness/src/apps/{category.rs, game_template.rs, submission_scaffold.rs, submission.rs}`, `crates/fabushi_harness/src/feed/goods_tools.rs`, `crates/gpui_telegram_server/src/{db/{migrations.rs, shop_store.rs, miniapp_store.rs}, routes/{fabushi_shop.rs, fapp_apps.rs, creations.rs}}`, `crates/gpui_telegram_client/src/{client.rs, net/{shop_client.rs, api_fapp_apps.rs}}`)**:
+    - Added canonical MiniApp category normalization & alias-aware filtering (`game`/`games`/`gaming`/`游戏`/`小游戏` -> `game`, `tool`/`tools`/`utilities`/`工具` -> `tool`), HTML5 Canvas game starter template (`game_template.rs` with strict Unicode JS escaping), and quick `游戏` category selection in Desktop publish modal.
+    - Added additive SQLite Migration V63 (`fabushi_shop_goods` in `shop_store.rs`), `/api/v1/fabushi/shop/goods` CRUD routes (`fabushi_shop.rs`) with host-verified Human/owned-Bot seller attribution and exact cent pricing, and `ShopClient` (`shop_client.rs`).
+    - Added server WAV auto-synthesis on `POST /api/v1/creations` for Music tracks and smooth validated owner/bot publish flow for Books & Music.
+  - **End-to-End Bot Creation Pipelines (`crates/gpui_telegram_agent/src/{fabushi_bot/mod.rs, hermes/{toolsets.rs, miniapp_studio_tools.rs, context.rs, skills.rs}}`, `crates/gpui_telegram_desktop/src/views/app_shell/{desktop_platform_im_bridge.rs, local_miniapp_bridge.rs}`, `crates/gpui_telegram_server/src/hermes_im_bridge.rs`)**:
+    - Preserved `ToolsetId::File` & `Skills` for Book/Music/Game/Goods prompts in `adaptive_turn_profile`, added CN/EN progressive scene promotion and BM25 discovery tags, guided game creation onto MiniApp Studio (`category = "game"`), and wired `fabushi_goods_{create,update,list,delete}` tools across harness, Desktop bridge, and Server bridge.
+    - Fixed Desktop `create_book` (`paragraphs` + rich fallback meeting `MIN_BOOK_READABLE_CHARS = 50`) and Desktop/Server `create_music` (lenient `tracks` parsing + real melody/chords/lyrics + DSP WAV/waveform synthesis), switched Desktop bridge mutations to `self.client.*` for instant `local_store` sync, and emitted live `creation_changed` / `shop_goods_changed` Moments refresh events.
+- **Automated Verification (`CARGO_BUILD_JOBS=2 --offline --locked -- --test-threads=2`)**:
+  - `cargo test -p gpui_telegram_proto --lib`: **35 / 35 PASS**.
+  - `cargo test -p fabushi_harness --lib`: **284 / 284 PASS**.
+  - `cargo test -p gpui_telegram_client --lib` (`shop_client` 3 + `api_fapp_apps` 6): **9 / 9 PASS**.
+  - `cargo test -p gpui_telegram_agent --lib`: **113 / 113 PASS**.
+  - `cargo test -p gpui_telegram_server --lib` (`shop_store` 2 + `fabushi_shop` 3 + `fapp_apps` 9 + `miniapp_store` 1 + `creations` 1 + `hermes_im_bridge` 5): **21 / 21 PASS**.
+  - `cargo test -p gpui_telegram_desktop --lib` (`shell_floating_dock` 4 + `moments` 10 + `desktop_platform_im_bridge`/`local_miniapp_bridge` 6): **20 / 20 PASS**.
+  - `cargo test -p gpui_telegram_desktop --test openbot_marketplace_alignment_tests`: **5 / 5 PASS**.
+  - `cargo test -p gpui_telegram_desktop --test openbot_avatar_theme_tests`: **10 / 10 headless PASS** (`throttled_window_frame_animation_loop_does_not_panic_and_repaints` requires X11/GPU device unavailable on headless Linux VM).
+  - `cargo test -p gpui_telegram_desktop --test native_bot_fusion_tests`: **7 / 7 PASS**.
+  - `cargo test -p gpui_telegram_desktop --test account_isolation_e2e`: **3 / 3 PASS**.
+  - `cargo test -p gpui_telegram_cli --lib`: **25 / 25 PASS**.
+  - Post-bump `v2.29.0` checks: `cargo check --offline --locked --workspace --lib --bins` (**PASS**, 0 errors); `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests test_whats_new_releases_v2_20_0_present_and_branded_fabushi` (**1 / 1 PASS** + strict schema check across all 129 `whats_new_releases.json` entries); `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests` (**5 / 5 PASS**).
+  - **Total Verified: 538 / 538 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.29.0` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.5 -> 2.29.0`, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (129 entries, `2.29.0` at index `0`, strict `Fabushi` branding).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 E2E Python files).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.

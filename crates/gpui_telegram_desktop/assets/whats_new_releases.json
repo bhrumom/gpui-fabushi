@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.29.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.29.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "「动态」页面全面整合「音乐」「图书」「游戏」「商品」横向标签页，并精简左侧导航与集市入口：在动态顶部横向标签栏直接切换全部、图文、音乐、图书、游戏、商品等板块，彻底移除左侧导航栏与集市中的独立音乐/图书/游戏入口；「音乐」展示曲目清单与专辑网格，「图书」展示书架、合集与阅读进度，「游戏」统一展示小程序体系下的游戏类目作品，「商品」提供微信小店风格的橱窗列表与上架/编辑表单（支持定价、库存、状态、封面与中文输入法）。",
+            "上线全局三态悬浮球（悬浮按钮 → 悬浮横条 → 完整界面）：点击播放音乐、打开图书或启动游戏后，在窗口右侧边缘常驻轻量悬浮按钮（跨页面与标签切换不中断）；单击展开悬浮横条，支持快捷播放/暂停、继续阅读/进入游戏与关闭；点击横条即可打开完整音乐播放器（含真实系统音频播放、进度拖动、歌词与队列）、图书阅读器（目录、四套主题、字号与云端进度同步）或全屏游戏界面，随时一键或按 `Esc` 收回悬浮球。",
+            "全面统一「游戏」与「应用 / 小程序」体系并上线商店商品后端接口：建立规范化小程序分类体系（自动兼容 `game` / `games` / `游戏` / `tool` / `工具` 等别名），内置 HTML5 Canvas 游戏启动模板与发布页快捷游戏分类选择，确保在「应用 / 小程序」与「动态 → 游戏」间完全打通；新增 `/api/v1/fabushi/shop/goods` 商品接口与 SQLite V63 持久化存储，严格基于宿主校验的账号/Bot 归属与精确分值定价。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面升级 Fabushi Bot 端到端创作能力：修复并增强 Bot 创作图书（完整保留多章节与段落内容并自动补全可读正文）、创作音乐（支持简化曲目参数并自动生成可播放旋律、和弦、歌词与真实 DSP 音频波形/WAV）、按小程序流程创建 `category = \"game\"` 游戏以及管理商店商品（`fabushi_goods_*` 工具集），创作完成后实时写入本地缓存并立即刷新「动态」对应标签页。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Unified Music, Books, Games, and WeChat Shop-style Goods directly inside the Moments horizontal tab strip and removed standalone Music, Books, and Games entries from the left navigation rail and Marketplace: switch cleanly across All, Media, Music (track list & albums grid), Books (shelf, collections & reading progress), Games (unified game-category MiniApps), and Shop (goods catalog with price, stock, status, cover & IME-ready publishing/editing).",
+            "Launched the persistent Global 3-State Floating Dock (Edge Button → Horizontal Bar → Full View) across the entire Fabushi desktop app: playing music, reading a book, or launching a game anchors a compact edge button that survives tab and page switches; clicking expands a horizontal control bar (quick play/pause, resume, collapse, close), and clicking the bar opens the full Music Player (with real OS audio playback, interactive seek, lyrics & queue), Book Reader (TOC, 4 themes, typography & synced progress), or Game View with one-click / `Esc` fold-back.",
+            "Unified Games with the Apps / MiniApps pipeline and added native Shop Goods persistence: introduced canonical MiniApp category normalization and alias-aware filtering (`game` / `games` / `游戏`, `tool` / `工具`) across proto, harness, server, client, App Store, and Moments Games, paired with an HTML5 Canvas game starter template and quick Game category selection; added `/api/v1/fabushi/shop/goods` APIs backed by SQLite V63 storage with host-verified seller ownership and exact cent pricing."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded end-to-end Fabushi Bot creation workflows: strengthened Bot publishing for multi-chapter Books (preserving `paragraphs` and enriching readable text), playable Music (lenient track parsing with real melody/chord/lyrics arrangement and DSP WAV/waveform synthesis), `category = \"game\"` MiniApp games (preserving file-editing toolsets & CN/EN discovery tags), and Shop Goods (`fabushi_goods_*` tools) with instant local cache sync and live Moments tab refresh."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.5",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.5",

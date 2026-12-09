@@ -697,6 +697,34 @@ impl super::workspace::CommunityWorkspace {
                 candidate_urls.push(u.as_str());
             }
         }
+        for track in &self.state.moments.music_tracks {
+            if let Some(ref u) = track.cover_image_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        for album in &self.state.moments.music_albums {
+            if let Some(ref u) = album.cover_image_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        for book in &self.state.moments.books {
+            if let Some(ref u) = book.cover_image_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        for game in &self.state.moments.games {
+            if let Some(ref u) = game.icon_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        for goods in &self.state.moments.shop_goods {
+            if let Some(ref u) = goods.cover_image_url {
+                candidate_urls.push(u.as_str());
+            }
+            if let Some(ref u) = goods.seller_avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
 
         const MAX_PREFETCH_BATCH: usize = 64;
         let mut to_fetch: Vec<String> = Vec::new();
@@ -935,10 +963,42 @@ impl super::workspace::CommunityWorkspace {
         tab: super::moments_state::MomentsFeedTab,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.state.moments.feed_tab != tab {
+        let changed = self.state.moments.feed_tab != tab;
+        if changed {
             self.state.moments.feed_tab = tab;
             self.state.moments.close_transient_popovers();
+            if self.has_active_editorial_input() {
+                self.state.blur_input();
+            }
+            self.emit_vertical_tab_refresh(tab, cx);
             cx.notify();
+        }
+    }
+
+    fn emit_vertical_tab_refresh(
+        &mut self,
+        tab: super::moments_state::MomentsFeedTab,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use super::moments_state::MomentsFeedTab;
+        use super::state::CommunityWorkspaceAction;
+        match tab {
+            MomentsFeedTab::Music => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsMusic, cx);
+            }
+            MomentsFeedTab::Books => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsBooks, cx);
+            }
+            MomentsFeedTab::Games => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsGames, cx);
+            }
+            MomentsFeedTab::Shop => {
+                self.emit_action(CommunityWorkspaceAction::RefreshShopGoods, cx);
+            }
+            MomentsFeedTab::All
+            | MomentsFeedTab::Media
+            | MomentsFeedTab::ActorPosts
+            | MomentsFeedTab::Liked => {}
         }
     }
 
@@ -1573,6 +1633,709 @@ impl super::workspace::CommunityWorkspace {
         }
         cx.notify();
     }
+
+    // ── Integrated Moments Vertical Tabs (Music / Books / Games / Shop) Shell Bridge ──
+
+    /// Navigates directly to a specific `MomentsFeedTab` (e.g. from deep links or `OpenCreationDetail`).
+    pub fn open_moments_tab(
+        &mut self,
+        tab: super::moments_state::MomentsFeedTab,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.editorial.legacy_community_mode = false;
+        self.state.route = super::state::CommunityRoute::Feed;
+        self.state.moments.sub_view = super::moments_state::MomentsSubView::Feed;
+        self.state.moments.feed_tab = tab;
+        self.state.moments.editing_bio = false;
+        self.state.moments.close_transient_popovers();
+        if self.has_active_editorial_input() {
+            self.state.blur_input();
+        }
+        self.emit_vertical_tab_refresh(tab, cx);
+        cx.notify();
+    }
+
+    /// Pushes merged Music tracks & albums snapshots from `AppShell` into the Moments `音乐` tab.
+    pub fn sync_moments_music_snapshot(
+        &mut self,
+        tracks: Vec<super::moments_state::MomentsMusicTrackItem>,
+        albums: Vec<super::moments_state::MomentsMusicAlbumItem>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let changed =
+            self.state.moments.music_tracks != tracks || self.state.moments.music_albums != albums;
+        if changed {
+            self.state.moments.music_tracks = tracks;
+            self.state.moments.music_albums = albums;
+            self.prefetch_visible_moment_media(cx);
+            cx.notify();
+        }
+    }
+
+    /// Pushes live playback state from the Global Floating Dock / `MusicTransportEngine`.
+    pub fn sync_moments_music_playback_state(
+        &mut self,
+        active_creation_id: Option<String>,
+        active_track_id: Option<String>,
+        is_playing: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.active_music_creation_id != active_creation_id
+            || self.state.moments.active_music_track_id != active_track_id
+            || self.state.moments.is_music_playing != is_playing
+        {
+            self.state.moments.active_music_creation_id = active_creation_id;
+            self.state.moments.active_music_track_id = active_track_id;
+            self.state.moments.is_music_playing = is_playing;
+            cx.notify();
+        }
+    }
+
+    /// Completes an in-flight inline `发表音乐` submission (`error == None` clears & closes form).
+    pub fn finish_moments_music_publish(
+        &mut self,
+        error: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.music_publish_draft.submitting = false;
+        if let Some(err) = error {
+            self.state.moments.music_publish_draft.error = Some(err);
+        } else {
+            self.state.moments.music_publish_draft = Default::default();
+            self.state.moments.music_publish_open = false;
+            if matches!(
+                self.state.active_input,
+                super::state::ActiveCommunityInput::MomentMusicTitle
+                    | super::state::ActiveCommunityInput::MomentMusicArtist
+                    | super::state::ActiveCommunityInput::MomentMusicAlbum
+                    | super::state::ActiveCommunityInput::MomentMusicGenre
+                    | super::state::ActiveCommunityInput::MomentMusicLyrics
+            ) {
+                self.state.blur_input();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pushes merged Books catalog & reading progress snapshots into the Moments `图书` tab.
+    pub fn sync_moments_books_snapshot(
+        &mut self,
+        books: Vec<super::moments_state::MomentsBookItem>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.books != books {
+            self.state.moments.books = books;
+            self.prefetch_visible_moment_media(cx);
+            cx.notify();
+        }
+    }
+
+    /// Pushes the active reading book creation ID from the Global Floating Dock.
+    pub fn sync_moments_active_book(
+        &mut self,
+        active_creation_id: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.active_book_creation_id != active_creation_id {
+            self.state.moments.active_book_creation_id = active_creation_id;
+            cx.notify();
+        }
+    }
+
+    /// Completes an in-flight inline `发表图书` submission (`error == None` clears & closes form).
+    pub fn finish_moments_book_publish(
+        &mut self,
+        error: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.book_publish_draft.submitting = false;
+        if let Some(err) = error {
+            self.state.moments.book_publish_draft.error = Some(err);
+        } else {
+            self.state.moments.book_publish_draft = Default::default();
+            self.state.moments.book_publish_open = false;
+            if matches!(
+                self.state.active_input,
+                super::state::ActiveCommunityInput::MomentBookTitle
+                    | super::state::ActiveCommunityInput::MomentBookAuthor
+                    | super::state::ActiveCommunityInput::MomentBookSummary
+                    | super::state::ActiveCommunityInput::MomentBookChapterTitle
+                    | super::state::ActiveCommunityInput::MomentBookChapterContent
+            ) {
+                self.state.blur_input();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pushes unified game MiniApps (`category = "game"`) & legacy games into the Moments `游戏` tab.
+    pub fn sync_moments_games_snapshot(
+        &mut self,
+        games: Vec<super::moments_state::MomentsGameItem>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.games != games {
+            self.state.moments.games = games;
+            self.prefetch_visible_moment_media(cx);
+            cx.notify();
+        }
+    }
+
+    /// Pushes the currently running game ID from the Global Floating Dock.
+    pub fn sync_moments_active_game(
+        &mut self,
+        active_game_id: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.active_game_id != active_game_id {
+            self.state.moments.active_game_id = active_game_id;
+            cx.notify();
+        }
+    }
+
+    /// Pushes synced WeChat-Shop-style goods listings into the Moments `商品` tab.
+    pub fn sync_moments_shop_goods(
+        &mut self,
+        goods: Vec<gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsDto>,
+        viewer_user_id: Option<i64>,
+        error: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.shop_loading = false;
+        self.state.moments.shop_error = error;
+        if viewer_user_id.is_some() {
+            self.state.moments.viewer_user_id = viewer_user_id;
+        }
+        if self.state.moments.shop_goods != goods {
+            self.state.moments.shop_goods = goods;
+            self.prefetch_visible_moment_media(cx);
+        }
+        cx.notify();
+    }
+
+    /// Optimistically or authoritatively inserts/updates a single goods listing in the Shop tab.
+    pub fn upsert_moments_shop_goods_item(
+        &mut self,
+        item: gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsDto,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .state
+            .moments
+            .shop_goods
+            .iter_mut()
+            .find(|g| g.id == item.id)
+        {
+            *existing = item;
+        } else {
+            self.state.moments.shop_goods.insert(0, item);
+        }
+        self.state.moments.shop_error = None;
+        self.prefetch_visible_moment_media(cx);
+        cx.notify();
+    }
+
+    /// Removes a deleted goods listing from the Moments `商品` tab immediately.
+    pub fn remove_moments_shop_goods_item(
+        &mut self,
+        goods_id: &str,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let before = self.state.moments.shop_goods.len();
+        self.state.moments.shop_goods.retain(|g| g.id != goods_id);
+        if self.state.moments.shop_editor.editing_goods_id.as_deref() == Some(goods_id) {
+            self.close_moments_shop_editor(cx);
+            return;
+        }
+        if self.state.moments.shop_goods.len() != before {
+            cx.notify();
+        }
+    }
+
+    /// Completes an in-flight Shop create/update mutation (`error == None` closes & resets editor).
+    pub fn finish_moments_shop_mutation(
+        &mut self,
+        error: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.shop_editor.submitting = false;
+        if let Some(err) = error {
+            self.state.moments.shop_editor.error = Some(err);
+            cx.notify();
+        } else {
+            self.close_moments_shop_editor(cx);
+        }
+    }
+
+    /// Toggles the loading indicator on the Moments `商品` tab.
+    pub fn set_moments_shop_loading(&mut self, loading: bool, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.shop_loading != loading {
+            self.state.moments.shop_loading = loading;
+            cx.notify();
+        }
+    }
+
+    // ── Inline Publish / Shop Editor Actions ──
+
+    pub(super) fn toggle_moments_music_publish_form(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.music_publish_open {
+            self.close_moments_music_publish_form(cx);
+            return;
+        }
+        let is_zh = self.language_id.starts_with("zh");
+        let active = self.state.moments.active_identity(is_zh);
+        if self.state.moments.music_publish_draft.artist.trim().is_empty() {
+            self.state.moments.music_publish_draft.artist = active.display_name;
+        }
+        self.state.moments.music_publish_draft.error = None;
+        self.state.moments.music_publish_open = true;
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentMusicTitle);
+        cx.notify();
+    }
+
+    pub(super) fn close_moments_music_publish_form(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.music_publish_open = false;
+        self.state.moments.music_publish_draft.error = None;
+        self.state.moments.music_publish_draft.submitting = false;
+        if matches!(
+            self.state.active_input,
+            super::state::ActiveCommunityInput::MomentMusicTitle
+                | super::state::ActiveCommunityInput::MomentMusicArtist
+                | super::state::ActiveCommunityInput::MomentMusicAlbum
+                | super::state::ActiveCommunityInput::MomentMusicGenre
+                | super::state::ActiveCommunityInput::MomentMusicLyrics
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_moments_music_publish(&mut self, cx: &mut gpui::Context<Self>) {
+        let lang = self.language_id.as_str();
+        let is_zh = lang.starts_with("zh");
+        let title = self.state.moments.music_publish_draft.title.trim().to_string();
+        if title.is_empty() {
+            self.state.moments.music_publish_draft.error = Some(
+                crate::i18n::tr_str(lang, "请输入歌曲名称", "Please enter a track title")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let artist_raw = self.state.moments.music_publish_draft.artist.trim();
+        let artist = if artist_raw.is_empty() {
+            self.state.moments.active_identity(is_zh).display_name
+        } else {
+            artist_raw.to_string()
+        };
+        let album_raw = self.state.moments.music_publish_draft.album_title.trim();
+        let album_title = if album_raw.is_empty() {
+            title.clone()
+        } else {
+            album_raw.to_string()
+        };
+        let genre_raw = self.state.moments.music_publish_draft.genre.trim();
+        let genre = if genre_raw.is_empty() {
+            if is_zh {
+                "流行".to_string()
+            } else {
+                "Pop".to_string()
+            }
+        } else {
+            genre_raw.to_string()
+        };
+        let lyrics_or_style = self
+            .state
+            .moments
+            .music_publish_draft
+            .lyrics_or_style
+            .trim()
+            .to_string();
+
+        self.state.moments.music_publish_draft.error = None;
+        self.state.moments.music_publish_draft.submitting = true;
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::PublishMomentsMusic {
+                title,
+                artist,
+                album_title,
+                genre,
+                lyrics_or_style,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_moments_book_publish_form(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.book_publish_open {
+            self.close_moments_book_publish_form(cx);
+            return;
+        }
+        let is_zh = self.language_id.starts_with("zh");
+        let active = self.state.moments.active_identity(is_zh);
+        if self.state.moments.book_publish_draft.author.trim().is_empty() {
+            self.state.moments.book_publish_draft.author = active.display_name;
+        }
+        if self
+            .state
+            .moments
+            .book_publish_draft
+            .chapter_title
+            .trim()
+            .is_empty()
+        {
+            self.state.moments.book_publish_draft.chapter_title = if is_zh {
+                "第一章".to_string()
+            } else {
+                "Chapter 1".to_string()
+            };
+        }
+        self.state.moments.book_publish_draft.error = None;
+        self.state.moments.book_publish_open = true;
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentBookTitle);
+        cx.notify();
+    }
+
+    pub(super) fn close_moments_book_publish_form(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.book_publish_open = false;
+        self.state.moments.book_publish_draft.error = None;
+        self.state.moments.book_publish_draft.submitting = false;
+        if matches!(
+            self.state.active_input,
+            super::state::ActiveCommunityInput::MomentBookTitle
+                | super::state::ActiveCommunityInput::MomentBookAuthor
+                | super::state::ActiveCommunityInput::MomentBookSummary
+                | super::state::ActiveCommunityInput::MomentBookChapterTitle
+                | super::state::ActiveCommunityInput::MomentBookChapterContent
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_moments_book_publish(&mut self, cx: &mut gpui::Context<Self>) {
+        let lang = self.language_id.as_str();
+        let is_zh = lang.starts_with("zh");
+        let title = self.state.moments.book_publish_draft.title.trim().to_string();
+        if title.is_empty() {
+            self.state.moments.book_publish_draft.error = Some(
+                crate::i18n::tr_str(lang, "请输入图书标题", "Please enter a book title")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let chapter_content = self
+            .state
+            .moments
+            .book_publish_draft
+            .chapter_content
+            .trim()
+            .to_string();
+        if chapter_content.chars().count() < 20 {
+            self.state.moments.book_publish_draft.error = Some(
+                crate::i18n::tr_str(
+                    lang,
+                    "章节正文至少需要 20 个字",
+                    "Chapter content needs at least 20 characters",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let author_raw = self.state.moments.book_publish_draft.author.trim();
+        let author = if author_raw.is_empty() {
+            self.state.moments.active_identity(is_zh).display_name
+        } else {
+            author_raw.to_string()
+        };
+        let summary_raw = self.state.moments.book_publish_draft.summary.trim();
+        let summary = if summary_raw.is_empty() {
+            chapter_content.chars().take(120).collect()
+        } else {
+            summary_raw.to_string()
+        };
+        let chapter_title_raw = self.state.moments.book_publish_draft.chapter_title.trim();
+        let chapter_title = if chapter_title_raw.is_empty() {
+            if is_zh {
+                "第一章".to_string()
+            } else {
+                "Chapter 1".to_string()
+            }
+        } else {
+            chapter_title_raw.to_string()
+        };
+
+        self.state.moments.book_publish_draft.error = None;
+        self.state.moments.book_publish_draft.submitting = true;
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::PublishMomentsBook {
+                title,
+                author,
+                summary,
+                chapter_title,
+                chapter_content,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn open_moments_shop_create_editor(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.shop_editor.open
+            && self.state.moments.shop_editor.editing_goods_id.is_none()
+        {
+            self.close_moments_shop_editor(cx);
+            return;
+        }
+        self.state.moments.shop_editor.reset_for_create();
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentShopTitle);
+        cx.notify();
+    }
+
+    pub(super) fn open_moments_shop_edit_editor(
+        &mut self,
+        goods: gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsDto,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.shop_editor.load_from_goods(&goods);
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentShopTitle);
+        cx.notify();
+    }
+
+    pub(super) fn close_moments_shop_editor(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.shop_editor = Default::default();
+        if matches!(
+            self.state.active_input,
+            super::state::ActiveCommunityInput::MomentShopTitle
+                | super::state::ActiveCommunityInput::MomentShopPriceYuan
+                | super::state::ActiveCommunityInput::MomentShopStock
+                | super::state::ActiveCommunityInput::MomentShopCategory
+                | super::state::ActiveCommunityInput::MomentShopCoverUrl
+                | super::state::ActiveCommunityInput::MomentShopDescription
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_moments_shop_editor(&mut self, cx: &mut gpui::Context<Self>) {
+        use gpui_telegram_proto::fabushi_shop_contracts::{
+            CreateShopGoodsRequest, DEFAULT_SHOP_CURRENCY, DEFAULT_SHOP_GOODS_CATEGORY,
+            MAX_SHOP_GOODS_DESCRIPTION_CHARS, MAX_SHOP_GOODS_TITLE_CHARS, UpdateShopGoodsRequest,
+            parse_price_to_cents,
+        };
+
+        let lang_owned = self.language_id.clone();
+        let lang = lang_owned.as_str();
+        let is_zh = lang.starts_with("zh");
+        let ed = self.state.moments.shop_editor.clone();
+
+        let title = ed.title.trim().to_string();
+        if title.is_empty() {
+            self.state.moments.shop_editor.error = Some(
+                crate::i18n::tr_str(lang, "请输入商品名称", "Please enter a product title")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if title.chars().count() > MAX_SHOP_GOODS_TITLE_CHARS {
+            self.state.moments.shop_editor.error = Some(
+                crate::i18n::tr_str(
+                    lang,
+                    "商品名称不能超过 120 字",
+                    "Product title cannot exceed 120 characters",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let price_raw = ed.price_yuan.trim();
+        let Some(price_cents) = parse_price_to_cents(price_raw) else {
+            self.state.moments.shop_editor.error = Some(
+                crate::i18n::tr_str(
+                    lang,
+                    "请输入有效售价（如 19.90 或 0）",
+                    "Please enter a valid price (e.g. 19.90 or 0)",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let stock_raw = ed.stock.trim();
+        let stock = if stock_raw.is_empty() {
+            1
+        } else {
+            match stock_raw.parse::<i64>() {
+                Ok(n) if n >= 0 => n,
+                _ => {
+                    self.state.moments.shop_editor.error = Some(
+                        crate::i18n::tr_str(
+                            lang,
+                            "库存需为非负整数",
+                            "Stock must be a non-negative integer",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let description = ed.description.trim().to_string();
+        if description.chars().count() > MAX_SHOP_GOODS_DESCRIPTION_CHARS {
+            self.state.moments.shop_editor.error = Some(
+                crate::i18n::tr_str(
+                    lang,
+                    "商品描述不能超过 4000 字",
+                    "Description cannot exceed 4000 characters",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let cover_trimmed = ed.cover_image_url.trim();
+        if !cover_trimmed.is_empty() && !is_valid_shop_image_url(cover_trimmed) {
+            self.state.moments.shop_editor.error = Some(
+                crate::i18n::tr_str(
+                    lang,
+                    "封面链接需为 http(s):// 或 /api/v1/media/ 路径",
+                    "Cover URL must be http(s):// or /api/v1/media/...",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let cover_image_url = (!cover_trimmed.is_empty()).then(|| cover_trimmed.to_string());
+
+        let category_raw = ed.category.trim();
+        let category = if category_raw.is_empty() {
+            DEFAULT_SHOP_GOODS_CATEGORY.to_string()
+        } else {
+            category_raw.to_string()
+        };
+        let status = ed.status;
+        let editing_id = ed.editing_goods_id.clone();
+
+        self.state.moments.shop_editor.error = None;
+        self.state.moments.shop_editor.submitting = true;
+
+        if let Some(goods_id) = editing_id {
+            let request = UpdateShopGoodsRequest {
+                title: Some(title),
+                description: Some(description),
+                price_cents: Some(price_cents),
+                currency: Some(DEFAULT_SHOP_CURRENCY.to_string()),
+                stock: Some(stock),
+                status: Some(status),
+                category: Some(category),
+                cover_image_url,
+                images: None,
+            };
+            self.emit_action(
+                super::state::CommunityWorkspaceAction::UpdateShopGoods { goods_id, request },
+                cx,
+            );
+        } else {
+            let active = self.state.moments.active_identity(is_zh);
+            let (seller_kind, seller_bot_id) = if active.is_bot() && active.bot_id.is_some() {
+                (
+                    Some("bot".to_string()),
+                    active.bot_id.map(|id| id.to_string()),
+                )
+            } else {
+                (Some("human".to_string()), None)
+            };
+            let seller_name = (!active.display_name.trim().is_empty())
+                .then(|| active.display_name.clone());
+            let seller_avatar_url = active
+                .avatar_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| is_valid_shop_image_url(u))
+                .map(ToString::to_string);
+            let images = cover_image_url.iter().cloned().collect();
+            let request = CreateShopGoodsRequest {
+                seller_kind,
+                seller_bot_id,
+                seller_name,
+                seller_avatar_url,
+                title,
+                description,
+                price_cents,
+                currency: DEFAULT_SHOP_CURRENCY.to_string(),
+                stock,
+                status: Some(status),
+                category: Some(category),
+                cover_image_url,
+                images,
+            };
+            self.emit_action(
+                super::state::CommunityWorkspaceAction::CreateShopGoods { request },
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn toggle_moments_shop_goods_status(
+        &mut self,
+        goods_id: String,
+        current_status: gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsStatus,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use gpui_telegram_proto::fabushi_shop_contracts::{
+            FabushiShopGoodsStatus, UpdateShopGoodsRequest,
+        };
+        let next_status = match current_status {
+            FabushiShopGoodsStatus::OnSale => FabushiShopGoodsStatus::OffShelf,
+            FabushiShopGoodsStatus::OffShelf
+            | FabushiShopGoodsStatus::Draft
+            | FabushiShopGoodsStatus::SoldOut => FabushiShopGoodsStatus::OnSale,
+        };
+        let request = UpdateShopGoodsRequest {
+            status: Some(next_status),
+            ..Default::default()
+        };
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::UpdateShopGoods { goods_id, request },
+            cx,
+        );
+    }
+
+    pub(super) fn delete_moments_shop_goods(
+        &mut self,
+        goods_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::DeleteShopGoods { goods_id },
+            cx,
+        );
+    }
+}
+
+fn is_valid_shop_image_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || trimmed.starts_with("/api/v1/media/")
 }
 
 #[cfg(test)]
@@ -1834,5 +2597,42 @@ mod tests {
         let after_unlike = svc.get_post(&created.id).expect("get").expect("present");
         assert!(after_unlike.likes.is_empty());
         assert!(!after_unlike.is_liked);
+    }
+
+    #[test]
+    fn shop_image_url_validation_and_status_filter_behave_safely() {
+        use gpui_telegram_proto::fabushi_shop_contracts::FabushiShopGoodsStatus;
+
+        use super::super::moments_shop_tab::matches_shop_filter;
+        use super::super::moments_state::MomentsShopFilter;
+
+        assert!(is_valid_shop_image_url("https://cdn.example.com/item.png"));
+        assert!(is_valid_shop_image_url("http://example.com/item.jpg"));
+        assert!(is_valid_shop_image_url("/api/v1/media/stream/abc123"));
+        assert!(!is_valid_shop_image_url(""));
+        assert!(!is_valid_shop_image_url("file:///etc/passwd"));
+        assert!(!is_valid_shop_image_url("javascript:alert(1)"));
+        assert!(!is_valid_shop_image_url("https://example.com/bad path.png"));
+
+        assert!(matches_shop_filter(
+            FabushiShopGoodsStatus::OnSale,
+            MomentsShopFilter::OnSale
+        ));
+        assert!(!matches_shop_filter(
+            FabushiShopGoodsStatus::OffShelf,
+            MomentsShopFilter::OnSale
+        ));
+        assert!(matches_shop_filter(
+            FabushiShopGoodsStatus::OffShelf,
+            MomentsShopFilter::OffShelf
+        ));
+        assert!(matches_shop_filter(
+            FabushiShopGoodsStatus::Draft,
+            MomentsShopFilter::OffShelf
+        ));
+        assert!(matches_shop_filter(
+            FabushiShopGoodsStatus::SoldOut,
+            MomentsShopFilter::All
+        ));
     }
 }

@@ -489,6 +489,7 @@ pub struct ContentHubWorkspace {
     pub quick_drawer_open: bool,
     pub marketplace: MarketplaceHubState,
     pub music_engine: MusicTransportEngine,
+    pub suppress_embedded_music_bar: bool,
     pub music_lyrics_open: bool,
     pub music_queue_open: bool,
     pub music_now_playing_creation_id: Option<String>,
@@ -548,13 +549,24 @@ impl ContentHubWorkspace {
         publish_modal.language_id = language_id.clone();
         let mut miniapp_publish_modal = MiniAppPublishModalState::default();
         miniapp_publish_modal.language_id = language_id.clone();
+        let mut music_engine = MusicTransportEngine::new();
+        #[cfg(not(test))]
+        {
+            let is_headless = std::env::var("GPUI_OFFLINE_TEST").ok().as_deref() == Some("1")
+                || std::env::var("GPUI_MINIAPP_HEADLESS_CHILD").ok().as_deref() == Some("1")
+                || std::env::var("FABUSHI_HEADLESS").ok().as_deref() == Some("1");
+            if !is_headless {
+                music_engine.set_os_audio_enabled(true);
+            }
+        }
         Self {
             active_section: ContentHubSection::Marketplace,
             active_sub_tab: ContentHubSection::Marketplace.default_sub_tab().to_string(),
             active_action_hint: None,
             quick_drawer_open: false,
             marketplace: MarketplaceHubState::new(),
-            music_engine: MusicTransportEngine::new(),
+            music_engine,
+            suppress_embedded_music_bar: false,
             music_lyrics_open: false,
             music_queue_open: false,
             music_now_playing_creation_id: None,
@@ -636,8 +648,8 @@ impl ContentHubWorkspace {
             self.selected_catalog_item = None;
             self.selected_detail_creation = None;
             self.selected_genre_filter = None;
-            self.book_reader = None;
-            self.active_game = None;
+            // Preserve `book_reader` and `active_game` so active reading/gaming sessions
+            // remain alive in the Global Floating Dock across workspace/section switches.
             self.active_reviews.clear();
             self.active_leaderboard.clear();
             self.review_status_notice = None;
@@ -1455,6 +1467,7 @@ impl ContentHubWorkspace {
     pub fn reset_for_logout_or_account_switch(&mut self) {
         self.music_engine.stop();
         self.music_engine.clear_queue();
+        self.suppress_embedded_music_bar = false;
         self.music_lyrics_open = false;
         self.music_queue_open = false;
         self.music_now_playing_creation_id = None;
@@ -1912,14 +1925,16 @@ impl Render for ContentHubWorkspace {
             &shell_layout.canvas_hex,
             0x1A1A1A,
         ));
-        let show_music_bar = self.music_engine.current_track().is_some()
-            || (self.active_section == ContentHubSection::Music
-                && self.active_game.is_none()
-                && self.book_reader.is_none());
+        let show_embedded_controls = !self.suppress_embedded_music_bar;
+        let show_music_bar = show_embedded_controls
+            && (self.music_engine.current_track().is_some()
+                || (self.active_section == ContentHubSection::Music
+                    && self.active_game.is_none()
+                    && self.book_reader.is_none()));
 
-        let body = if self.active_game.is_some() {
+        let body = if show_embedded_controls && self.active_game.is_some() {
             game_runtime_sheet::render_game_runtime_sheet(self, cx)
-        } else if self.book_reader.is_some() {
+        } else if show_embedded_controls && self.book_reader.is_some() {
             book_reader::render_book_reader(self, cx)
         } else {
             match self.active_section {

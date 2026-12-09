@@ -15,6 +15,10 @@ use gpui_telegram_proto::community_contracts::{
     TrendingTopicDto, VoteResponse,
 };
 
+use gpui_telegram_proto::fabushi_shop_contracts::{
+    CreateShopGoodsRequest, UpdateShopGoodsRequest,
+};
+
 use crate::views::composer::formatting_bar::TextStyleKind;
 
 use super::bookmarks_lists_view::{
@@ -27,7 +31,7 @@ use super::editorial_feed_controls::EditorialFeedUiState;
 use super::mod_queue_view::{
     BskyOzoneConsoleState, BskyReportDialogState, BskyUserModerationPrefsState,
 };
-use super::moments_state::MomentsUiState;
+use super::moments_state::{MomentsGameSource, MomentsUiState};
 
 /// Active route inside the Community workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,6 +97,59 @@ pub enum CommunityWorkspaceAction {
         chat_id: Option<u64>,
         bot_name: String,
     },
+    // ── Integrated Moments Vertical Tabs (Music / Books / Games / Shop) ──
+    PlayMomentsMusic {
+        creation_id: String,
+        track_id: Option<String>,
+        open_full_view: bool,
+    },
+    PlayMomentsMusicAlbum {
+        creation_id: String,
+    },
+    PublishMomentsMusic {
+        title: String,
+        artist: String,
+        album_title: String,
+        genre: String,
+        lyrics_or_style: String,
+    },
+    RefreshMomentsMusic,
+    OpenMomentsBook {
+        creation_id: String,
+        open_full_view: bool,
+    },
+    PublishMomentsBook {
+        title: String,
+        author: String,
+        summary: String,
+        chapter_title: String,
+        chapter_content: String,
+    },
+    RefreshMomentsBooks,
+    LaunchMomentsGame {
+        game_id: String,
+        title: String,
+        source: MomentsGameSource,
+        app_id: Option<String>,
+        creation_id: Option<String>,
+        launch_url: Option<String>,
+        local_path: Option<String>,
+        open_full_view: bool,
+    },
+    CreateGameMiniApp,
+    OpenMiniAppStoreGames,
+    RefreshMomentsGames,
+    CreateShopGoods {
+        request: CreateShopGoodsRequest,
+    },
+    UpdateShopGoods {
+        goods_id: String,
+        request: UpdateShopGoodsRequest,
+    },
+    DeleteShopGoods {
+        goods_id: String,
+    },
+    RefreshShopGoods,
 }
 
 /// Focused text input field inside Community for centralized English + CJK IME routing.
@@ -213,6 +270,25 @@ pub enum ActiveCommunityInput {
     MomentComposerTags,
     MomentCommentInput,
     MomentProfileBio,
+    // Moments Music inline publish form inputs
+    MomentMusicTitle,
+    MomentMusicArtist,
+    MomentMusicAlbum,
+    MomentMusicGenre,
+    MomentMusicLyrics,
+    // Moments Book inline publish form inputs
+    MomentBookTitle,
+    MomentBookAuthor,
+    MomentBookSummary,
+    MomentBookChapterTitle,
+    MomentBookChapterContent,
+    // Moments Shop / Goods inline editor inputs
+    MomentShopTitle,
+    MomentShopPriceYuan,
+    MomentShopStock,
+    MomentShopCategory,
+    MomentShopCoverUrl,
+    MomentShopDescription,
 }
 
 impl ActiveCommunityInput {
@@ -232,6 +308,22 @@ impl ActiveCommunityInput {
                 | Self::MomentComposerTags
                 | Self::MomentCommentInput
                 | Self::MomentProfileBio
+                | Self::MomentMusicTitle
+                | Self::MomentMusicArtist
+                | Self::MomentMusicAlbum
+                | Self::MomentMusicGenre
+                | Self::MomentMusicLyrics
+                | Self::MomentBookTitle
+                | Self::MomentBookAuthor
+                | Self::MomentBookSummary
+                | Self::MomentBookChapterTitle
+                | Self::MomentBookChapterContent
+                | Self::MomentShopTitle
+                | Self::MomentShopPriceYuan
+                | Self::MomentShopStock
+                | Self::MomentShopCategory
+                | Self::MomentShopCoverUrl
+                | Self::MomentShopDescription
         )
     }
 
@@ -265,6 +357,10 @@ impl ActiveCommunityInput {
                 | Self::EditorialManualBody
                 | Self::EditorialEditBody
                 | Self::MomentComposerBody
+                | Self::MomentMusicLyrics
+                | Self::MomentBookSummary
+                | Self::MomentBookChapterContent
+                | Self::MomentShopDescription
         )
     }
 
@@ -2508,6 +2604,28 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::MomentComposerTags => &self.moments.composer_tags_draft,
             ActiveCommunityInput::MomentCommentInput => &self.moments.comment_draft,
             ActiveCommunityInput::MomentProfileBio => &self.moments.bio_draft,
+            ActiveCommunityInput::MomentMusicTitle => &self.moments.music_publish_draft.title,
+            ActiveCommunityInput::MomentMusicArtist => &self.moments.music_publish_draft.artist,
+            ActiveCommunityInput::MomentMusicAlbum => &self.moments.music_publish_draft.album_title,
+            ActiveCommunityInput::MomentMusicGenre => &self.moments.music_publish_draft.genre,
+            ActiveCommunityInput::MomentMusicLyrics => {
+                &self.moments.music_publish_draft.lyrics_or_style
+            }
+            ActiveCommunityInput::MomentBookTitle => &self.moments.book_publish_draft.title,
+            ActiveCommunityInput::MomentBookAuthor => &self.moments.book_publish_draft.author,
+            ActiveCommunityInput::MomentBookSummary => &self.moments.book_publish_draft.summary,
+            ActiveCommunityInput::MomentBookChapterTitle => {
+                &self.moments.book_publish_draft.chapter_title
+            }
+            ActiveCommunityInput::MomentBookChapterContent => {
+                &self.moments.book_publish_draft.chapter_content
+            }
+            ActiveCommunityInput::MomentShopTitle => &self.moments.shop_editor.title,
+            ActiveCommunityInput::MomentShopPriceYuan => &self.moments.shop_editor.price_yuan,
+            ActiveCommunityInput::MomentShopStock => &self.moments.shop_editor.stock,
+            ActiveCommunityInput::MomentShopCategory => &self.moments.shop_editor.category,
+            ActiveCommunityInput::MomentShopCoverUrl => &self.moments.shop_editor.cover_image_url,
+            ActiveCommunityInput::MomentShopDescription => &self.moments.shop_editor.description,
         }
     }
 
@@ -2664,6 +2782,48 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::MomentComposerTags => Some(&mut self.moments.composer_tags_draft),
             ActiveCommunityInput::MomentCommentInput => Some(&mut self.moments.comment_draft),
             ActiveCommunityInput::MomentProfileBio => Some(&mut self.moments.bio_draft),
+            ActiveCommunityInput::MomentMusicTitle => {
+                Some(&mut self.moments.music_publish_draft.title)
+            }
+            ActiveCommunityInput::MomentMusicArtist => {
+                Some(&mut self.moments.music_publish_draft.artist)
+            }
+            ActiveCommunityInput::MomentMusicAlbum => {
+                Some(&mut self.moments.music_publish_draft.album_title)
+            }
+            ActiveCommunityInput::MomentMusicGenre => {
+                Some(&mut self.moments.music_publish_draft.genre)
+            }
+            ActiveCommunityInput::MomentMusicLyrics => {
+                Some(&mut self.moments.music_publish_draft.lyrics_or_style)
+            }
+            ActiveCommunityInput::MomentBookTitle => {
+                Some(&mut self.moments.book_publish_draft.title)
+            }
+            ActiveCommunityInput::MomentBookAuthor => {
+                Some(&mut self.moments.book_publish_draft.author)
+            }
+            ActiveCommunityInput::MomentBookSummary => {
+                Some(&mut self.moments.book_publish_draft.summary)
+            }
+            ActiveCommunityInput::MomentBookChapterTitle => {
+                Some(&mut self.moments.book_publish_draft.chapter_title)
+            }
+            ActiveCommunityInput::MomentBookChapterContent => {
+                Some(&mut self.moments.book_publish_draft.chapter_content)
+            }
+            ActiveCommunityInput::MomentShopTitle => Some(&mut self.moments.shop_editor.title),
+            ActiveCommunityInput::MomentShopPriceYuan => {
+                Some(&mut self.moments.shop_editor.price_yuan)
+            }
+            ActiveCommunityInput::MomentShopStock => Some(&mut self.moments.shop_editor.stock),
+            ActiveCommunityInput::MomentShopCategory => Some(&mut self.moments.shop_editor.category),
+            ActiveCommunityInput::MomentShopCoverUrl => {
+                Some(&mut self.moments.shop_editor.cover_image_url)
+            }
+            ActiveCommunityInput::MomentShopDescription => {
+                Some(&mut self.moments.shop_editor.description)
+            }
         }
     }
 

@@ -7,7 +7,7 @@ use crate::net::http_helpers::{decode_json_response, extract_api_error, percent_
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppPlatform, AppSyncDeltaBatch, AppTrustTier,
     FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PublishAppPackageResponse,
-    UpsertInstalledAppsRequest,
+    UpsertInstalledAppsRequest, normalize_miniapp_category,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
     ManageSubmissionStatusRequest, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
@@ -143,6 +143,45 @@ pub(crate) fn parse_expected_package_sha256(
     Ok(Some(normalized))
 }
 
+pub(crate) fn normalize_catalog_category_filter(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_lowercase();
+    if matches!(lowered.as_str(), "all" | "全部") {
+        return None;
+    }
+    Some(normalize_miniapp_category(trimmed))
+}
+
+pub(crate) fn build_fapp_catalog_path(
+    query: &FappCatalogQuery,
+    distribution_kind: Option<&str>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("q={}", percent_encode_rfc3986(q)));
+    }
+    if let Some(cat) = normalize_catalog_category_filter(query.category.as_deref()) {
+        params.push(format!("category={}", percent_encode_rfc3986(&cat)));
+    }
+    if let Some(platform) = query.platform {
+        params.push(format!("platform={}", platform.as_str()));
+    }
+    if let Some(tier) = query.trust_tier {
+        params.push(format!("trustTier={}", tier.as_str()));
+    }
+    if let Some(kind) = distribution_kind.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("distributionKind={}", percent_encode_rfc3986(kind)));
+    }
+    if params.is_empty() {
+        "/api/v1/fabushi/apps/catalog".to_string()
+    } else {
+        format!("/api/v1/fabushi/apps/catalog?{}", params.join("&"))
+    }
+}
+
 impl HttpClient {
     /// Lists installable `.fapp` catalog entries via `GET /api/v1/fabushi/apps/catalog`.
     pub async fn list_fapp_catalog(
@@ -161,32 +200,7 @@ impl HttpClient {
         query: &FappCatalogQuery,
         distribution_kind: Option<&str>,
     ) -> Result<AppCatalogResponse, HttpClientError> {
-        let mut params = Vec::new();
-        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(format!("q={}", percent_encode_rfc3986(q)));
-        }
-        if let Some(cat) = query
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            params.push(format!("category={}", percent_encode_rfc3986(cat)));
-        }
-        if let Some(platform) = query.platform {
-            params.push(format!("platform={}", platform.as_str()));
-        }
-        if let Some(tier) = query.trust_tier {
-            params.push(format!("trustTier={}", tier.as_str()));
-        }
-        if let Some(kind) = distribution_kind.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(format!("distributionKind={}", percent_encode_rfc3986(kind)));
-        }
-        let path = if params.is_empty() {
-            "/api/v1/fabushi/apps/catalog".to_string()
-        } else {
-            format!("/api/v1/fabushi/apps/catalog?{}", params.join("&"))
-        };
+        let path = build_fapp_catalog_path(query, distribution_kind);
         self.request_json(Method::GET, &path, token, None::<&()>)
             .await
     }
@@ -1334,5 +1348,77 @@ mod tests {
             other => panic!("expected 400 on malformed app_id, got {other:?}"),
         }
     }
-}
 
+    #[test]
+    fn fapp_catalog_query_normalizes_category_and_skips_all() {
+        for omitted in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("all"),
+            Some("ALL"),
+            Some("全部"),
+            Some(" 全部 "),
+        ] {
+            assert_eq!(
+                normalize_catalog_category_filter(omitted),
+                None,
+                "expected category `{omitted:?}` to be omitted"
+            );
+            let path = build_fapp_catalog_path(
+                &FappCatalogQuery {
+                    category: omitted.map(str::to_string),
+                    ..FappCatalogQuery::default()
+                },
+                None,
+            );
+            assert_eq!(path, "/api/v1/fabushi/apps/catalog");
+        }
+
+        for (raw, canonical) in [
+            ("game", "game"),
+            ("Games", "game"),
+            (" gaming ", "game"),
+            ("游戏", "game"),
+            ("小游戏", "game"),
+            ("arcade", "game"),
+            ("puzzle", "game"),
+            ("Utilities", "tool"),
+            ("工具", "tool"),
+            ("AI 助手", "ai"),
+            ("Productivity", "productivity"),
+            ("wellness", "wellness"),
+        ] {
+            assert_eq!(
+                normalize_catalog_category_filter(Some(raw)).as_deref(),
+                Some(canonical),
+                "expected `{raw}` to normalize to `{canonical}`"
+            );
+            let path = build_fapp_catalog_path(
+                &FappCatalogQuery {
+                    category: Some(raw.to_string()),
+                    ..FappCatalogQuery::default()
+                },
+                None,
+            );
+            assert_eq!(
+                path,
+                format!("/api/v1/fabushi/apps/catalog?category={canonical}")
+            );
+        }
+
+        let combined = build_fapp_catalog_path(
+            &FappCatalogQuery {
+                q: Some("snake game".to_string()),
+                category: Some("小游戏".to_string()),
+                platform: None,
+                trust_tier: Some(AppTrustTier::Community),
+            },
+            Some("fappBundle"),
+        );
+        assert_eq!(
+            combined,
+            "/api/v1/fabushi/apps/catalog?q=snake%20game&category=game&trustTier=community&distributionKind=fappBundle"
+        );
+    }
+}

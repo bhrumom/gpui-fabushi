@@ -299,6 +299,16 @@ pub(crate) fn resolve_agent_js_dialog(
         .answer_agent_js_dialog(accept, prompt_text.as_deref())
     {
         Some(dialog) => {
+            let _ = out_tx.send(EngineMsg::CdpEvent {
+                tab_id,
+                method: "Page.javascriptDialogClosed".into(),
+                params: json!({
+                    "id": dialog.id,
+                    "result": accept,
+                    "userInput": prompt_text.as_deref().unwrap_or(""),
+                }),
+                session_id: None,
+            });
             let _ = out_tx.send(EngineMsg::PageDiagnostic {
                 tab_id,
                 level: "info".into(),
@@ -1523,5 +1533,26 @@ mod tests {
         assert!(!parsed_reply.has_method);
         assert_eq!(parsed_reply.id, Some(42));
         assert!(parsed_reply.has_session_id);
+    }
+
+    #[test]
+    fn runtime_requested_tracks_suppression_roundtrip_consistently() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+        assert!(!ledger.is_runtime_enabled(None));
+        assert!(!ledger.is_runtime_requested());
+
+        ledger.mark_runtime_requested();
+        ledger.mark_runtime_enabled(None);
+        assert!(ledger.is_runtime_requested());
+        assert!(ledger.is_runtime_enabled(None));
+
+        // Human takeover disables Runtime cleanly when requested+enabled.
+        let suppress = ledger.set_runtime_suppressed(true);
+        assert!(
+            suppress.iter().any(|m| m.contains("Runtime.disable")),
+            "expected Runtime.disable on human takeover, got {suppress:?}"
+        );
+        assert!(!ledger.is_runtime_enabled(None));
     }
 }

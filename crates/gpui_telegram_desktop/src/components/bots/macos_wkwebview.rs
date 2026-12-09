@@ -17,13 +17,23 @@ use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use bot_browser::{
-    ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserPerformanceMetrics,
-    BrowserSessionBackend, BrowserSnapshot, BrowserTransientEvent, DomNodeSnapshot, ElementRect,
-    FABUSHI_OBSERVER_BOOT_JS, KeyEventKind, KeyInputEvent, NavigationResult, NormalizedOrigin,
-    PointerButton, PointerEventKind, PointerInputEvent, SameSitePolicy, SemanticLocator,
-    StepTimingMetric, ViewportMetrics,
+    ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserHealthReport, BrowserHealthState,
+    BrowserPerformanceMetrics, BrowserSessionBackend, BrowserSnapshot, BrowserTransientEvent,
+    DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS, KeyInputEvent,
+    NavigationResult, NormalizedOrigin, PointerButton, PointerEventKind, PointerInputEvent,
+    SameSitePolicy, SemanticLocator, SnapshotCaptureOptions, SnapshotScope, StepTimingMetric,
+    ViewportMetrics, build_capture_snapshot_js_with_options, resolve_key_chord,
 };
 use bot_browser::types::BotBrowserError;
+use super::wkwebview_automation::{
+    NS_EVENT_TYPE_KEY_DOWN, NS_EVENT_TYPE_KEY_UP, WkFallbackKeyResult, WkJsDialogKind,
+    WkJsDialogQueue, WkKeyProbeResult, WkNativeKeyParams, WkPendingDialogInfo,
+    apply_wk_snapshot_v2_fields, build_native_key_params, build_wk_dispatch_single_key_event_js,
+    build_wk_fallback_press_key_js, build_wk_install_key_probe_js, build_wk_locator_action_js_core,
+    build_wk_read_key_probe_js, build_wk_refocus_for_key_js,
+    should_blur_wkwebview_dom_on_focus_yield, should_queue_js_dialog_non_blocking,
+    should_skip_wk_key_fallback_after_native,
+};
 use chrono::Utc;
 use gpui::{Bounds, Pixels, Window};
 use objc::declare::ClassDecl;
@@ -1004,10 +1014,91 @@ pub struct WkWebViewBgraSnapshot {
     pub bgra: Vec<u8>,
 }
 
+/// Owned heap-copied ObjC completion block for a queued `WKUIDelegate` JS dialog.
+///
+/// Always completed and released on the AppKit main thread via [`Self::complete_on_main_thread`]
+/// (or defensively in [`Drop`]) so WebKit never raises an uncalled-completion-handler exception.
+pub struct MacOsDialogCompletion {
+    kind: WkJsDialogKind,
+    block_ptr: usize,
+    default_text: Option<String>,
+}
+
+impl MacOsDialogCompletion {
+    /// Invokes the copied ObjC completion handler once on the AppKit main thread and releases it.
+    unsafe fn complete_on_main_thread(&mut self, accept: bool, prompt_text: Option<&str>) {
+        let raw_ptr = std::mem::replace(&mut self.block_ptr, 0);
+        if raw_ptr == 0 {
+            return;
+        }
+        let blk = raw_ptr as *mut ObjcBlockLayout;
+        unsafe {
+            match self.kind {
+                WkJsDialogKind::Alert => {
+                    let f: unsafe extern "C" fn(*mut ObjcBlockLayout) =
+                        std::mem::transmute((*blk).invoke);
+                    f(blk);
+                }
+                WkJsDialogKind::Confirm => {
+                    let f: unsafe extern "C" fn(*mut ObjcBlockLayout, BOOL) =
+                        std::mem::transmute((*blk).invoke);
+                    f(blk, if accept { YES } else { NO });
+                }
+                WkJsDialogKind::Prompt => {
+                    let mut result_ns: *mut Object = ptr::null_mut();
+                    let mut should_release = false;
+                    if accept {
+                        let chosen = prompt_text
+                            .or(self.default_text.as_deref())
+                            .unwrap_or("");
+                        result_ns = alloc_nsstring(chosen);
+                        should_release = !result_ns.is_null();
+                    }
+                    let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                        std::mem::transmute((*blk).invoke);
+                    f(blk, result_ns);
+                    if should_release {
+                        let _: () = msg_send![result_ns, release];
+                    }
+                }
+            }
+            _Block_release(blk as *const c_void);
+        }
+    }
+
+    /// Releases our extra `_Block_copy` retain without invoking the block (used ONLY when the
+    /// caller will immediately invoke the original `completion_handler` on the same thread).
+    unsafe fn release_without_invoking_on_main_thread(&mut self) {
+        let raw_ptr = std::mem::replace(&mut self.block_ptr, 0);
+        if raw_ptr != 0 {
+            unsafe {
+                _Block_release(raw_ptr as *const c_void);
+            }
+        }
+    }
+}
+
+impl Drop for MacOsDialogCompletion {
+    fn drop(&mut self) {
+        let raw_ptr = std::mem::replace(&mut self.block_ptr, 0);
+        if raw_ptr != 0 {
+            let mut cleanup = Self {
+                kind: self.kind,
+                block_ptr: raw_ptr,
+                default_text: self.default_text.take(),
+            };
+            run_on_main_thread(move || unsafe {
+                cleanup.complete_on_main_thread(false, None);
+            });
+        }
+    }
+}
+
 pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
     pub is_miniapp_surface: bool,
+    pub ai_controlling: AtomicBool,
     pub current_url: RwLock<String>,
     pub page_title: RwLock<String>,
     pub is_loading: AtomicBool,
@@ -1030,6 +1121,7 @@ pub struct SharedWebViewState {
     pub became_first_responder: AtomicBool,
     pub snapshot_in_flight: AtomicBool,
     pub pending_bgra_snapshot: Mutex<Option<WkWebViewBgraSnapshot>>,
+    pub pending_dialogs: Mutex<WkJsDialogQueue<MacOsDialogCompletion>>,
     pub downloads_dir: RwLock<Option<PathBuf>>,
     pub pinned_fapp_id: RwLock<Option<String>>,
     pub allowed_nav_origins: RwLock<Vec<String>>,
@@ -1043,6 +1135,7 @@ impl SharedWebViewState {
             id,
             alive: AtomicBool::new(true),
             is_miniapp_surface: config.inject_telegram_proxy || config.require_isolated_data_store,
+            ai_controlling: AtomicBool::new(false),
             current_url: RwLock::new(String::new()),
             page_title: RwLock::new(String::new()),
             is_loading: AtomicBool::new(false),
@@ -1067,6 +1160,7 @@ impl SharedWebViewState {
             became_first_responder: AtomicBool::new(false),
             snapshot_in_flight: AtomicBool::new(false),
             pending_bgra_snapshot: Mutex::new(None),
+            pending_dialogs: Mutex::new(WkJsDialogQueue::new()),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
             pinned_fapp_id: RwLock::new(None),
             allowed_nav_origins: RwLock::new(config.allowed_nav_origins.clone()),
@@ -3403,7 +3497,7 @@ extern "C" fn ui_create_webview_for_popup(
 }
 
 extern "C" fn ui_run_open_panel(
-    _this: &Object,
+    this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
     parameters: *mut Object,
@@ -3411,8 +3505,10 @@ extern "C" fn ui_run_open_panel(
     completion_handler: *mut c_void,
 ) {
     unsafe {
+        let ai_automated = get_shared_from_ivar(this)
+            .is_some_and(|s| s.ai_controlling.load(Ordering::Acquire));
         let mut selected_urls: *mut Object = ptr::null_mut();
-        if !is_headless_or_offline_test_env() {
+        if !is_headless_or_offline_test_env() && !ai_automated {
             let panel: *mut Object = msg_send![class!(NSOpenPanel), openPanel];
             if !panel.is_null() {
                 let mut allow_multi: BOOL = NO;
@@ -3463,8 +3559,93 @@ extern "C" fn ui_request_media_capture_permission(
     }
 }
 
+unsafe fn queue_js_dialog_non_blocking_if_automated(
+    this: &Object,
+    kind: WkJsDialogKind,
+    message: String,
+    default_text: Option<String>,
+    completion_handler: *mut c_void,
+) -> bool {
+    if completion_handler.is_null() {
+        return false;
+    }
+    let Some(shared) = (unsafe { get_shared_from_ivar(this) }) else {
+        return false;
+    };
+    let headless = is_headless_or_offline_test_env();
+    let ai_automated = shared.ai_controlling.load(Ordering::Acquire);
+    if headless || !should_queue_js_dialog_non_blocking(ai_automated, false) {
+        return false;
+    }
+    if !shared.alive.load(Ordering::Acquire) {
+        return false;
+    }
+    let copied = unsafe { _Block_copy(completion_handler as *const c_void) };
+    if copied.is_null() {
+        return false;
+    }
+    let info = WkPendingDialogInfo {
+        kind,
+        message,
+        default_text: default_text.clone(),
+    };
+    let handle = MacOsDialogCompletion {
+        kind,
+        block_ptr: copied as usize,
+        default_text,
+    };
+
+    enum QueueOutcome {
+        Queued(Option<MacOsDialogCompletion>),
+        ClosedDismiss(MacOsDialogCompletion),
+        NotAutomatedFallback(MacOsDialogCompletion),
+    }
+
+    // Re-check `alive` and `ai_controlling` strictly under the `pending_dialogs` mutex so
+    // `close()`/`destroy()`/`set_ai_controlling(false)` cannot race past our enqueue, and
+    // always drop the mutex guard BEFORE invoking any ObjC completion handler (prevents
+    // main-thread re-entrancy deadlock if WebKit fires a nested dialog inside the callback).
+    let outcome = {
+        let mut q = shared
+            .pending_dialogs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !shared.alive.load(Ordering::Acquire) {
+            QueueOutcome::ClosedDismiss(handle)
+        } else if !should_queue_js_dialog_non_blocking(
+            shared.ai_controlling.load(Ordering::Acquire),
+            false,
+        ) {
+            QueueOutcome::NotAutomatedFallback(handle)
+        } else {
+            let displaced = q.push(info, handle).map(|(_, old_h)| old_h);
+            QueueOutcome::Queued(displaced)
+        }
+    };
+
+    match outcome {
+        QueueOutcome::Queued(displaced) => {
+            if let Some(mut old_handle) = displaced {
+                unsafe { old_handle.complete_on_main_thread(false, None) };
+            }
+            let _ = shared.wakeup_tx.send(());
+            true
+        }
+        QueueOutcome::ClosedDismiss(mut h) => {
+            unsafe { h.complete_on_main_thread(false, None) };
+            true
+        }
+        QueueOutcome::NotAutomatedFallback(mut h) => {
+            // Release our extra `_Block_copy` without calling the block so the delegate falls
+            // back cleanly to human `NSAlert` + original `completion_handler`.
+            unsafe { h.release_without_invoking_on_main_thread() };
+            false
+        }
+    }
+}
+
 extern "C" fn ui_run_js_alert(
-    _this: &Object,
+    this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
     message: *mut Object,
@@ -3472,10 +3653,19 @@ extern "C" fn ui_run_js_alert(
     completion_handler: *mut c_void,
 ) {
     unsafe {
+        let text = nsstring_to_rust(message);
+        if queue_js_dialog_non_blocking_if_automated(
+            this,
+            WkJsDialogKind::Alert,
+            text.clone(),
+            None,
+            completion_handler,
+        ) {
+            return;
+        }
         if !is_headless_or_offline_test_env() {
             let alert: *mut Object = msg_send![class!(NSAlert), new];
             if !alert.is_null() {
-                let text = nsstring_to_rust(message);
                 let title = alloc_nsstring("Fabushi Browser");
                 let body = alloc_nsstring(&text);
                 let ok_btn = alloc_nsstring("OK");
@@ -3499,7 +3689,7 @@ extern "C" fn ui_run_js_alert(
 }
 
 extern "C" fn ui_run_js_confirm(
-    _this: &Object,
+    this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
     message: *mut Object,
@@ -3507,11 +3697,20 @@ extern "C" fn ui_run_js_confirm(
     completion_handler: *mut c_void,
 ) {
     unsafe {
+        let text = nsstring_to_rust(message);
+        if queue_js_dialog_non_blocking_if_automated(
+            this,
+            WkJsDialogKind::Confirm,
+            text.clone(),
+            None,
+            completion_handler,
+        ) {
+            return;
+        }
         let mut confirmed = NO;
         if !is_headless_or_offline_test_env() {
             let alert: *mut Object = msg_send![class!(NSAlert), new];
             if !alert.is_null() {
-                let text = nsstring_to_rust(message);
                 let title = alloc_nsstring("Fabushi Browser");
                 let body = alloc_nsstring(&text);
                 let ok_btn = alloc_nsstring("OK");
@@ -3541,7 +3740,7 @@ extern "C" fn ui_run_js_confirm(
 }
 
 extern "C" fn ui_run_js_prompt(
-    _this: &Object,
+    this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
     prompt: *mut Object,
@@ -3550,13 +3749,22 @@ extern "C" fn ui_run_js_prompt(
     completion_handler: *mut c_void,
 ) {
     unsafe {
+        let text = nsstring_to_rust(prompt);
+        let def = nsstring_to_rust(default_text);
+        if queue_js_dialog_non_blocking_if_automated(
+            this,
+            WkJsDialogKind::Prompt,
+            text.clone(),
+            Some(def.clone()),
+            completion_handler,
+        ) {
+            return;
+        }
         let mut result_ns: *mut Object = ptr::null_mut();
         let mut release_result = false;
         if !is_headless_or_offline_test_env() {
             let alert: *mut Object = msg_send![class!(NSAlert), new];
             if !alert.is_null() {
-                let text = nsstring_to_rust(prompt);
-                let def = nsstring_to_rust(default_text);
                 let title = alloc_nsstring("Fabushi Browser");
                 let body = alloc_nsstring(&text);
                 let ok_btn = alloc_nsstring("OK");
@@ -4124,6 +4332,366 @@ async fn eval_js_with_shared(
         Err(_) => Err(BotBrowserError::Cdp(
             "WKWebView evaluateJavaScript timed out".to_string(),
         )),
+    }
+}
+
+/// RAII handle returned by [`send_native_key_event_with_shared`] so `NSWindow.firstResponder`
+/// and passthrough flags are restored AFTER the 35ms WebProcess IPC hop (preventing synchronous
+/// `resignFirstResponder` from racing ahead of async `keyDown:` delivery) and guaranteed to
+/// release any retained `prev_fr` even if the caller's future is cancelled.
+struct NativeKeyFocusRestore {
+    webview_id: u64,
+    shared: Arc<SharedWebViewState>,
+    prev_allow: bool,
+    prev_granted: bool,
+    prev_became: bool,
+    prev_ignore_hit: bool,
+    prev_drag_pass: bool,
+    prev_popover_pass: bool,
+    prev_fr_ptr: usize,
+    changed_fr: bool,
+    restored: bool,
+}
+
+impl NativeKeyFocusRestore {
+    fn restore_on_main_thread_parts(
+        webview_id: u64,
+        shared: &Arc<SharedWebViewState>,
+        prev_allow: bool,
+        prev_granted: bool,
+        prev_became: bool,
+        prev_ignore_hit: bool,
+        prev_drag_pass: bool,
+        prev_popover_pass: bool,
+        prev_fr_ptr: usize,
+        changed_fr: bool,
+    ) {
+        let prev_fr = prev_fr_ptr as *mut Object;
+        let webview = WEBVIEW_REGISTRY.with(|reg| {
+            reg.borrow()
+                .get(&webview_id)
+                .map(|h| h.webview)
+                .unwrap_or(ptr::null_mut())
+        });
+        autoreleasepool(|| unsafe {
+            if !webview.is_null() {
+                let _: *mut Object = msg_send![webview, retain];
+            }
+            if changed_fr && !webview.is_null() {
+                let win: *mut Object = msg_send![webview, window];
+                if !win.is_null() {
+                    if !prev_fr.is_null() {
+                        let _: BOOL = msg_send![win, makeFirstResponder: prev_fr];
+                    } else {
+                        restore_superview_first_responder_for_webview(webview);
+                    }
+                }
+            }
+            if !webview.is_null() {
+                let _: () = msg_send![webview, release];
+            }
+            if !prev_fr.is_null() {
+                let _: () = msg_send![prev_fr, release];
+            }
+        });
+        shared
+            .ignore_hit_test
+            .store(prev_ignore_hit, Ordering::Release);
+        shared
+            .drag_passthrough
+            .store(prev_drag_pass, Ordering::Release);
+        shared
+            .popover_passthrough
+            .store(prev_popover_pass, Ordering::Release);
+        shared
+            .allow_first_responder
+            .store(prev_allow, Ordering::Release);
+        shared
+            .keyboard_focus_granted
+            .store(prev_granted, Ordering::Release);
+        if !prev_became {
+            shared
+                .became_first_responder
+                .store(false, Ordering::Release);
+            if let Ok(mut q) = shared.event_queue.lock() {
+                q.retain(|ev| !matches!(ev, WkWebViewEvent::BecameFirstResponder));
+            }
+        }
+    }
+
+    async fn restore_now(mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        let webview_id = self.webview_id;
+        let shared = Arc::clone(&self.shared);
+        let prev_allow = self.prev_allow;
+        let prev_granted = self.prev_granted;
+        let prev_became = self.prev_became;
+        let prev_ignore_hit = self.prev_ignore_hit;
+        let prev_drag_pass = self.prev_drag_pass;
+        let prev_popover_pass = self.prev_popover_pass;
+        let prev_fr_ptr = std::mem::replace(&mut self.prev_fr_ptr, 0);
+        let changed_fr = self.changed_fr;
+        let (tx, rx) = oneshot::channel::<()>();
+        run_on_main_thread(move || {
+            Self::restore_on_main_thread_parts(
+                webview_id,
+                &shared,
+                prev_allow,
+                prev_granted,
+                prev_became,
+                prev_ignore_hit,
+                prev_drag_pass,
+                prev_popover_pass,
+                prev_fr_ptr,
+                changed_fr,
+            );
+            let _ = tx.send(());
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+    }
+}
+
+impl Drop for NativeKeyFocusRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        let webview_id = self.webview_id;
+        let shared = Arc::clone(&self.shared);
+        let prev_allow = self.prev_allow;
+        let prev_granted = self.prev_granted;
+        let prev_became = self.prev_became;
+        let prev_ignore_hit = self.prev_ignore_hit;
+        let prev_drag_pass = self.prev_drag_pass;
+        let prev_popover_pass = self.prev_popover_pass;
+        let prev_fr_ptr = std::mem::replace(&mut self.prev_fr_ptr, 0);
+        let changed_fr = self.changed_fr;
+        run_on_main_thread(move || {
+            Self::restore_on_main_thread_parts(
+                webview_id,
+                &shared,
+                prev_allow,
+                prev_granted,
+                prev_became,
+                prev_ignore_hit,
+                prev_drag_pass,
+                prev_popover_pass,
+                prev_fr_ptr,
+                changed_fr,
+            );
+        });
+    }
+}
+
+/// Synthesizes and delivers a genuine macOS AppKit `NSEvent` (`NSEventTypeKeyDown` +
+/// `NSEventTypeKeyUp`) directly to the attached `WKWebView` on the main thread so WebKit produces
+/// `isTrusted: true` keyboard events and native form/combobox submission (e.g. Google Wiz/Closure).
+///
+/// Temporarily clears passthrough flags so `can_wkwebview_claim_first_responder` accepts AI focus
+/// even when popovers are open, validates non-null `NSString` allocations, and returns a
+/// [`NativeKeyFocusRestore`] guard so `NSWindow.firstResponder` is restored AFTER the WebProcess
+/// IPC hop (WITHOUT calling `blur_active_dom_element()`).
+async fn send_native_key_event_with_shared(
+    shared: &Arc<SharedWebViewState>,
+    params: WkNativeKeyParams,
+) -> Option<NativeKeyFocusRestore> {
+    if is_headless_or_offline_test_env() || !shared.alive.load(Ordering::Acquire) {
+        return None;
+    }
+    let id = shared.id;
+    let shared_clone = Arc::clone(shared);
+    let (tx, rx) = oneshot::channel::<Option<NativeKeyFocusRestore>>();
+
+    run_on_main_thread(move || {
+        if !shared_clone.alive.load(Ordering::Acquire) {
+            let _ = tx.send(None);
+            return;
+        }
+        let webview = WEBVIEW_REGISTRY.with(|reg| {
+            reg.borrow()
+                .get(&id)
+                .map(|h| h.webview)
+                .unwrap_or(ptr::null_mut())
+        });
+        if webview.is_null() {
+            let _ = tx.send(None);
+            return;
+        }
+        let restore_opt = autoreleasepool(|| unsafe {
+            let _: *mut Object = msg_send![webview, retain];
+            let res = (|| unsafe {
+                let is_hidden: BOOL = msg_send![webview, isHidden];
+                if is_hidden != NO {
+                    return None;
+                }
+                let win: *mut Object = msg_send![webview, window];
+                if win.is_null() {
+                    return None;
+                }
+                let prev_ignore_hit = shared_clone
+                    .ignore_hit_test
+                    .swap(false, Ordering::AcqRel);
+                let prev_drag_pass = shared_clone
+                    .drag_passthrough
+                    .swap(false, Ordering::AcqRel);
+                let prev_popover_pass = shared_clone
+                    .popover_passthrough
+                    .swap(false, Ordering::AcqRel);
+                let prev_allow = shared_clone
+                    .allow_first_responder
+                    .swap(true, Ordering::AcqRel);
+                let prev_granted = shared_clone
+                    .keyboard_focus_granted
+                    .swap(true, Ordering::AcqRel);
+                let prev_became = shared_clone
+                    .became_first_responder
+                    .load(Ordering::Acquire);
+                let prev_fr: *mut Object = msg_send![win, firstResponder];
+                let already_owns = if prev_fr == webview {
+                    true
+                } else if !prev_fr.is_null() {
+                    let is_view: BOOL = msg_send![prev_fr, isKindOfClass: class!(NSView)];
+                    if is_view != NO {
+                        let is_desc: BOOL = msg_send![prev_fr, isDescendantOf: webview];
+                        is_desc != NO
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let retained_prev_fr_ptr = if !already_owns && !prev_fr.is_null() {
+                    let _: *mut Object = msg_send![prev_fr, retain];
+                    prev_fr as usize
+                } else {
+                    0
+                };
+                let mut changed_fr = false;
+                if !already_owns {
+                    let made: BOOL = msg_send![win, makeFirstResponder: webview];
+                    changed_fr = made != NO;
+                }
+
+                let proc_info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+                let uptime: f64 = if !proc_info.is_null() {
+                    msg_send![proc_info, systemUptime]
+                } else {
+                    0.0
+                };
+                let win_num: isize = msg_send![win, windowNumber];
+                let loc = CgPoint { x: 0.0, y: 0.0 };
+                let ns_chars = alloc_nsstring(&params.characters);
+                let ns_chars_unmod = alloc_nsstring(&params.characters_ignoring_modifiers);
+
+                let mut dispatched = false;
+                if !ns_chars.is_null() && !ns_chars_unmod.is_null() {
+                    let down_ev: *mut Object = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: NS_EVENT_TYPE_KEY_DOWN
+                        location: loc
+                        modifierFlags: params.modifier_flags
+                        timestamp: uptime
+                        windowNumber: win_num
+                        context: ptr::null_mut::<Object>()
+                        characters: ns_chars
+                        charactersIgnoringModifiers: ns_chars_unmod
+                        isARepeat: NO
+                        keyCode: params.mac_key_code
+                    ];
+                    let up_ev: *mut Object = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: NS_EVENT_TYPE_KEY_UP
+                        location: loc
+                        modifierFlags: params.modifier_flags
+                        timestamp: uptime + 0.001
+                        windowNumber: win_num
+                        context: ptr::null_mut::<Object>()
+                        characters: ns_chars
+                        charactersIgnoringModifiers: ns_chars_unmod
+                        isARepeat: NO
+                        keyCode: params.mac_key_code
+                    ];
+
+                    if !down_ev.is_null() {
+                        let _: () = msg_send![webview, keyDown: down_ev];
+                        dispatched = true;
+                    }
+                    if !up_ev.is_null() {
+                        let _: () = msg_send![webview, keyUp: up_ev];
+                    }
+                }
+
+                if !ns_chars.is_null() {
+                    let _: () = msg_send![ns_chars, release];
+                }
+                if !ns_chars_unmod.is_null() {
+                    let _: () = msg_send![ns_chars_unmod, release];
+                }
+
+                if dispatched {
+                    Some(NativeKeyFocusRestore {
+                        webview_id: id,
+                        shared: Arc::clone(&shared_clone),
+                        prev_allow,
+                        prev_granted,
+                        prev_became,
+                        prev_ignore_hit,
+                        prev_drag_pass,
+                        prev_popover_pass,
+                        prev_fr_ptr: retained_prev_fr_ptr,
+                        changed_fr,
+                        restored: false,
+                    })
+                } else {
+                    if changed_fr {
+                        if retained_prev_fr_ptr != 0 {
+                            let _: BOOL = msg_send![win, makeFirstResponder: retained_prev_fr_ptr as *mut Object];
+                        } else {
+                            restore_superview_first_responder_for_webview(webview);
+                        }
+                    }
+                    if retained_prev_fr_ptr != 0 {
+                        let _: () = msg_send![retained_prev_fr_ptr as *mut Object, release];
+                    }
+                    shared_clone
+                        .ignore_hit_test
+                        .store(prev_ignore_hit, Ordering::Release);
+                    shared_clone
+                        .drag_passthrough
+                        .store(prev_drag_pass, Ordering::Release);
+                    shared_clone
+                        .popover_passthrough
+                        .store(prev_popover_pass, Ordering::Release);
+                    shared_clone
+                        .allow_first_responder
+                        .store(prev_allow, Ordering::Release);
+                    shared_clone
+                        .keyboard_focus_granted
+                        .store(prev_granted, Ordering::Release);
+                    if !prev_became {
+                        shared_clone
+                            .became_first_responder
+                            .store(false, Ordering::Release);
+                        if let Ok(mut q) = shared_clone.event_queue.lock() {
+                            q.retain(|ev| !matches!(ev, WkWebViewEvent::BecameFirstResponder));
+                        }
+                    }
+                    None
+                }
+            })();
+            let _: () = msg_send![webview, release];
+            res
+        });
+        let _ = tx.send(restore_opt);
+    });
+
+    match tokio::time::timeout(Duration::from_secs(3), rx).await {
+        Ok(Ok(opt)) => opt,
+        _ => None,
     }
 }
 
@@ -5257,6 +5825,35 @@ impl EmbeddedWkWebView {
         }
     }
 
+    pub fn set_ai_controlling(&self, active: bool) {
+        let prev = self.shared.ai_controlling.swap(active, Ordering::AcqRel);
+        if prev && !active {
+            let pending = {
+                let mut q = self
+                    .shared
+                    .pending_dialogs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.drain_all()
+            };
+            if !pending.is_empty() {
+                run_on_main_thread(move || {
+                    for (_, mut handle) in pending {
+                        unsafe {
+                            handle.complete_on_main_thread(false, None);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn has_keyboard_focus(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+            && !self.is_hidden
+            && self.shared.keyboard_focus_granted.load(Ordering::Acquire)
+    }
+
     pub fn blur_active_dom_element(&self) {
         if self.is_miniapp {
             let js = super::fapp_host::build_fabushi_host_focus_js(false, "host_blur");
@@ -5278,7 +5875,10 @@ impl EmbeddedWkWebView {
                 .swap(false, Ordering::AcqRel);
             self.clear_became_first_responder();
             if prev || was_granted {
-                self.blur_active_dom_element();
+                let ai_ctrl = self.shared.ai_controlling.load(Ordering::Acquire);
+                if self.is_miniapp || should_blur_wkwebview_dom_on_focus_yield(ai_ctrl) {
+                    self.blur_active_dom_element();
+                }
                 self.last_host_focused_notified = Some(false);
             }
             self.restore_parent_first_responder();
@@ -5307,7 +5907,8 @@ impl EmbeddedWkWebView {
     /// Yields keyboard focus from this `WKWebView` back to host GPUI:
     /// revokes `keyboard_focus_granted`, purges queued `BecameFirstResponder` events,
     /// deep-blurs active DOM/shadow/iframe inputs (without injecting bridge globals into
-    /// isolated third-party `hostedUrl` pages), notifies `host.focusChanged(false)` on Mini Apps,
+    /// isolated third-party `hostedUrl` pages, and preserving bot DOM `activeElement` while
+    /// `ai_controlling` is active), notifies `host.focusChanged(false)` on Mini Apps,
     /// and restores `NSWindow.firstResponder` to `parent_ns_view`.
     pub fn yield_keyboard_focus_to_host(&mut self, reason: &str) -> bool {
         if let Some(ev_num) = unsafe { current_app_mouse_down_event_number() } {
@@ -5338,7 +5939,9 @@ impl EmbeddedWkWebView {
             if self.is_miniapp {
                 let js = super::fapp_host::build_fabushi_host_focus_js(false, reason);
                 self.evaluate_js(&js);
-            } else {
+            } else if should_blur_wkwebview_dom_on_focus_yield(
+                self.shared.ai_controlling.load(Ordering::Acquire),
+            ) {
                 self.evaluate_js(super::fapp_host::build_dom_only_blur_js());
             }
             self.last_host_focused_notified = Some(false);
@@ -5437,7 +6040,10 @@ impl EmbeddedWkWebView {
             self.shared.ignore_hit_test.store(true, Ordering::Release);
             self.clear_became_first_responder();
             if was_allowed || was_granted {
-                self.blur_active_dom_element();
+                let ai_ctrl = self.shared.ai_controlling.load(Ordering::Acquire);
+                if self.is_miniapp || should_blur_wkwebview_dom_on_focus_yield(ai_ctrl) {
+                    self.blur_active_dom_element();
+                }
                 self.last_host_focused_notified = Some(false);
             }
             self.restore_parent_first_responder();
@@ -5733,6 +6339,7 @@ impl EmbeddedWkWebView {
 
     pub fn destroy(&mut self) {
         self.shared.alive.store(false, Ordering::Release);
+        self.shared.ai_controlling.store(false, Ordering::Release);
         self.shared
             .allow_first_responder
             .store(false, Ordering::Release);
@@ -5745,6 +6352,19 @@ impl EmbeddedWkWebView {
         self.shared.ignore_hit_test.store(true, Ordering::Release);
         self.clear_became_first_responder();
         self.shared.nav_notify.notify_waiters();
+        let pending_dialogs = {
+            let mut q = self
+                .shared
+                .pending_dialogs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.drain_all()
+        };
+        for (_, mut handle) in pending_dialogs {
+            unsafe {
+                handle.complete_on_main_thread(false, None);
+            }
+        }
         if self.webview.is_null() {
             return;
         }
@@ -6267,6 +6887,12 @@ struct ResolvedWkLocator {
     acted: bool,
     #[serde(default)]
     refused_sensitive: bool,
+    #[serde(default)]
+    refused_disabled: bool,
+    #[serde(default)]
+    refused_readonly: bool,
+    #[serde(default)]
+    visible: bool,
 }
 
 #[derive(Deserialize)]
@@ -6314,6 +6940,8 @@ struct RawWkDomNode {
     selected: Option<bool>,
     #[serde(default)]
     options: Vec<String>,
+    #[serde(default)]
+    stable_locator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -6340,6 +6968,12 @@ struct RawWkSnapshot {
     active_dialog: Option<String>,
     #[serde(default)]
     observer_seq: u64,
+    #[serde(default)]
+    snapshot_rev: u64,
+    #[serde(default)]
+    scroll_y: Option<f64>,
+    #[serde(default)]
+    page_height: Option<f64>,
 }
 
 fn parse_wk_json_value<T: for<'de> Deserialize<'de>>(
@@ -6455,6 +7089,7 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
             expanded: node.expanded,
             selected: node.selected,
             options: if sensitive { Vec::new() } else { node.options },
+            stable_locator: if sensitive { None } else { node.stable_locator },
             ..Default::default()
         });
     }
@@ -6477,6 +7112,7 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
         inline_errors,
         active_dialog: raw.active_dialog,
         observer_seq: raw.observer_seq,
+        snapshot_rev: raw.snapshot_rev,
         ..Default::default()
     }
 }
@@ -6498,691 +7134,23 @@ pub fn build_wk_locator_action_js(
     focus: bool,
     action: WkLocatorAction<'_>,
 ) -> Result<String, BotBrowserError> {
-    let loc_json = serde_json::to_string(locator)
-        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing SemanticLocator: {e}")))?
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    let scroll_flag = if scroll_into_view { "true" } else { "false" };
-    let focus_flag = if focus { "true" } else { "false" };
-    let (action_kind, fill_val_lit, allow_sensitive_flag) = match action {
-        WkLocatorAction::Resolve => ("\"resolve\"", "null".to_string(), "false"),
-        WkLocatorAction::Click => ("\"click\"", "null".to_string(), "false"),
-        WkLocatorAction::Hover => ("\"hover\"", "null".to_string(), "false"),
+    let (action_kind, fill_val, allow_sensitive) = match action {
+        WkLocatorAction::Resolve => ("resolve", None, false),
+        WkLocatorAction::Click => ("click", None, false),
+        WkLocatorAction::Hover => ("hover", None, false),
         WkLocatorAction::Fill {
             value,
             allow_sensitive,
-        } => {
-            let val_lit = serde_json::to_string(value)
-                .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fill value: {e}")))?
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029");
-            (
-                "\"fill\"",
-                val_lit,
-                if allow_sensitive { "true" } else { "false" },
-            )
-        }
+        } => ("fill", Some(value), allow_sensitive),
     };
-
-    let template = r####"(() => {
-  const loc = __LOC_JSON__;
-  const shouldScroll = __SCROLL_FLAG__;
-  const shouldFocus = __FOCUS_FLAG__;
-  const actionKind = __ACTION_KIND__;
-  const fillVal = __FILL_VAL__;
-  const allowSensitive = __ALLOW_SENSITIVE__;
-  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
-  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
-
-  const CONTAINER_ROLES = new Set([
-    "menu", "menubar", "listbox", "dialog", "alertdialog", "region", "group", "list",
-    "navigation", "main", "tabpanel", "toolbar", "tree", "grid", "table", "application",
-    "presentation", "none", "form", "document", "banner", "contentinfo", "complementary",
-    "feed", "directory", "status", "log", "marquee", "timer", "note", "article", "section",
-    "rowgroup", "row"
-  ]);
-  const ACTIONABLE_ROLES = new Set([
-    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "option", "tab",
-    "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "treeitem",
-    "slider", "spinbutton"
-  ]);
-
-  function isVisible(el) {
-    if (!el || el.nodeType !== 1) return false;
-    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
-    try {
-      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-      const style = win.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0")) {
-        return false;
-      }
-    } catch (_) {}
-    if (typeof el.getBoundingClientRect === "function") {
-      const r = el.getBoundingClientRect();
-      if (r && (r.width > 0 || r.height > 0)) return true;
-    }
-    return (el.offsetWidth || 0) > 0 || (el.offsetHeight || 0) > 0;
-  }
-
-  const OVERLAY_CONTAINER_MATCH =
-    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
-
-  const ENTERPRISE_ITEM_MATCH =
-    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
-
-  function isInActiveOverlay(el) {
-    let cur = el;
-    let depth = 0;
-    while (cur && cur.nodeType === 1 && depth < 14) {
-      const role = String(cur.getAttribute("role") || "").toLowerCase();
-      if (role === "menu" || role === "menubar" || role === "listbox" || role === "dialog" || role === "alertdialog") {
-        return true;
-      }
-      if (cur.getAttribute("aria-modal") === "true") return true;
-      const tag = String(cur.tagName || "").toLowerCase();
-      if (tag === "dialog" && cur.hasAttribute("open")) return true;
-      try {
-        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) {
-          return true;
-        }
-      } catch (_) {}
-      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-      depth++;
-    }
-    return false;
-  }
-
-  function isInViewport(el, ox, oy) {
-    if (vw <= 0 || vh <= 0 || typeof el.getBoundingClientRect !== "function") return true;
-    const r = el.getBoundingClientRect();
-    if (!r) return false;
-    const x = Number(r.x || 0) + ox;
-    const y = Number(r.y || 0) + oy;
-    return (x + Number(r.width || 0) > 0) && (x < vw) && (y + Number(r.height || 0) > 0) && (y < vh);
-  }
-
-  function isDecorativeIconNode(node) {
-    if (!node || node.nodeType !== 1) return false;
-    const tag = String(node.tagName || "").toLowerCase();
-    if (tag === "mat-icon" || tag === "svg" || tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
-      return true;
-    }
-    if (node.hidden || (typeof node.getAttribute === "function" && node.getAttribute("aria-hidden") === "true")) {
-      return true;
-    }
-    const cls = typeof node.className === "string" ? node.className : "";
-    if (cls && /(?:^|\s)(?:material-icons|material-symbols(?:-outlined|-rounded|-sharp)?|mat-icon|google-symbols|fa-[a-z0-9-]+)(?:\s|$)/.test(cls)) {
-      return true;
-    }
-    return false;
-  }
-
-  function elementText(el) {
-    if (!el || el.nodeType !== 1) return "";
-    const parts = [];
-    const stack = [el];
-    let guard = 0;
-    while (stack.length > 0 && guard < 256) {
-      guard++;
-      const cur = stack.pop();
-      if (!cur) continue;
-      if (cur.nodeType === 3) {
-        const s = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
-        if (s) parts.push(s);
-        continue;
-      }
-      if (cur.nodeType !== 1) continue;
-      if (cur !== el && isDecorativeIconNode(cur)) continue;
-      if (cur.shadowRoot && cur.shadowRoot.childNodes) {
-        for (let i = cur.shadowRoot.childNodes.length - 1; i >= 0; i--) {
-          stack.push(cur.shadowRoot.childNodes[i]);
-        }
-      }
-      if (cur.childNodes) {
-        for (let i = cur.childNodes.length - 1; i >= 0; i--) {
-          stack.push(cur.childNodes[i]);
-        }
-      }
-    }
-    const joined = parts.join(" ").replace(/\s+/g, " ").trim();
-    if (joined) return joined;
-    return String(
-      el.getAttribute("aria-label") ||
-      el.getAttribute("title") ||
-      el.getAttribute("placeholder") ||
-      el.getAttribute("alt") ||
-      ""
-    ).replace(/\s+/g, " ").trim();
-  }
-
-  function isActionableInteractive(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = String(el.tagName || "").toLowerCase();
-    const role = String(el.getAttribute("role") || "").toLowerCase();
-    if (tag === "button" || tag === "a" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary" || tag === "label") {
-      return true;
-    }
-    const ce = el.getAttribute("contenteditable");
-    if (ce !== null && ce !== "false") return true;
-    if (ACTIONABLE_ROLES.has(role)) return true;
-    try {
-      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) return true;
-    } catch (_) {}
-    if (role && CONTAINER_ROLES.has(role)) return false;
-    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded") || el.hasAttribute("onclick") || el.hasAttribute("ng-click")) return true;
-    const ti = el.getAttribute("tabindex");
-    if (ti !== null && ti !== "-1") return true;
-    return false;
-  }
-
-  function getFrameOffset(el) {
-    let ox = 0;
-    let oy = 0;
-    let curDoc = el && el.ownerDocument;
-    let guard = 0;
-    while (curDoc && curDoc !== document && guard < 6) {
-      guard++;
-      const win = curDoc.defaultView;
-      const frameEl = win && win.frameElement;
-      if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") break;
-      const fr = frameEl.getBoundingClientRect();
-      ox += Number(fr.x || 0);
-      oy += Number(fr.y || 0);
-      curDoc = frameEl.ownerDocument;
-    }
-    return { ox, oy };
-  }
-
-  function pickPreferred(candidates, anchorLower) {
-    if (!candidates || candidates.length === 0) return null;
-    const scored = candidates.map((el, idx) => {
-      const vis = isVisible(el) ? 1 : 0;
-      const ov = isInActiveOverlay(el) ? 1 : 0;
-      const off = getFrameOffset(el);
-      const vp = isInViewport(el, off.ox, off.oy) ? 1 : 0;
-      const txt = elementText(el);
-      const txtLower = txt.toLowerCase();
-      const exact = anchorLower ? (txtLower === anchorLower ? 1 : 0) : 0;
-      const act = isActionableInteractive(el) ? 1 : 0;
-      const len = txt.length || 9999;
-      return { el, idx, vis, ov, vp, exact, act, len };
-    });
-    scored.sort((a, b) =>
-      (b.vis - a.vis) ||
-      (b.ov - a.ov) ||
-      (b.exact - a.exact) ||
-      (b.act - a.act) ||
-      (b.vp - a.vp) ||
-      (a.len - b.len) ||
-      (a.idx - b.idx)
-    );
-    return scored[0].el;
-  }
-
-  function hasSensitiveMarker(raw) {
-    if (!raw) return false;
-    const spaced = String(raw)
-      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trim();
-    if (!spaced) return false;
-    const compact = spaced.replace(/\s+/g, "");
-    const spacedMarkers = [
-      "password", "passwd", "passcode", "one time code", "totp",
-      "secret", "api key", "private key", "secret key",
-      "access token", "auth token", "session id",
-      "authorization", "credential", "mnemonic", "ct0"
-    ];
-    for (const m of spacedMarkers) {
-      if (spaced.includes(m)) return true;
-    }
-    const compactMarkers = [
-      "apikey", "privatekey", "secretkey", "accesstoken",
-      "authtoken", "sessionid", "onetimecode"
-    ];
-    for (const m of compactMarkers) {
-      if (compact.includes(m)) return true;
-    }
-    const tokens = spaced.split(" ");
-    for (const tok of tokens) {
-      if (tok === "pwd" || tok === "otp" || tok === "token" || tok === "pin" || tok === "cookie" || tok === "seed" || tok === "ct0") {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function isSensitive(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const getAttr = (node, attr) =>
-      node && typeof node.getAttribute === "function" ? node.getAttribute(attr) : null;
-    const t = String(getAttr(el, "type") || el.type || "").toLowerCase();
-    if (t === "password") return true;
-    const ac = String(getAttr(el, "autocomplete") || "").toLowerCase();
-    if (ac.includes("password") || ac === "one-time-code") return true;
-    const ownAttrs = [
-      ac,
-      getAttr(el, "name"),
-      getAttr(el, "id"),
-      getAttr(el, "aria-label"),
-      getAttr(el, "placeholder"),
-      getAttr(el, "data-testid"),
-      getAttr(el, "role")
-    ];
-    for (const a of ownAttrs) {
-      if (hasSensitiveMarker(a)) return true;
-    }
-    const eid = getAttr(el, "id");
-    if (eid && typeof document !== "undefined" && document.querySelectorAll) {
-      const labels = document.querySelectorAll("label[for]");
-      for (const lbl of labels) {
-        if (lbl.getAttribute("for") === eid) {
-          const ltxt = lbl.innerText || lbl.textContent || getAttr(lbl, "aria-label");
-          if (hasSensitiveMarker(ltxt)) return true;
-        }
-      }
-    }
-    const labelledBy = getAttr(el, "aria-labelledby");
-    if (labelledBy && typeof document !== "undefined" && document.getElementById) {
-      for (const refId of String(labelledBy).trim().split(/\s+/)) {
-        if (!refId) continue;
-        const refEl = document.getElementById(refId);
-        if (refEl) {
-          const rtxt = refEl.innerText || refEl.textContent || getAttr(refEl, "aria-label");
-          if (hasSensitiveMarker(rtxt)) return true;
-        }
-      }
-    }
-    let anc = el.parentElement;
-    let depth = 0;
-    while (anc && anc.nodeType === 1 && depth < 6) {
-      const ancTag = String(anc.tagName || "").toLowerCase();
-      if (ancTag === "body" || ancTag === "html") break;
-      const ancAttrs = [
-        getAttr(anc, "data-testid"),
-        getAttr(anc, "aria-label"),
-        getAttr(anc, "id"),
-        getAttr(anc, "name"),
-        getAttr(anc, "role")
-      ];
-      for (const a of ancAttrs) {
-        if (hasSensitiveMarker(a)) return true;
-      }
-      if (ancTag === "label") {
-        const wrapTxt = anc.innerText || anc.textContent;
-        if (hasSensitiveMarker(wrapTxt)) return true;
-      }
-      anc = anc.parentElement;
-      depth++;
-    }
-    return false;
-  }
-
-  function cssEscapeIdent(val) {
-    try {
-      if (window.CSS && typeof CSS.escape === "function") return CSS.escape(val);
-    } catch (_) {}
-    return String(val).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-  }
-
-  function isUniqueSelector(sel, el) {
-    if (!sel || typeof document === "undefined" || !document.querySelectorAll) return false;
-    try {
-      const list = document.querySelectorAll(sel);
-      return list.length === 1 && list[0] === el;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function cssPath(el) {
-    if (!el || el.nodeType !== 1) return "";
-    if (el.id) {
-      const idSel = "#" + cssEscapeIdent(el.id);
-      if (isUniqueSelector(idSel, el)) return idSel;
-    }
-    const tid = el.getAttribute("data-testid");
-    if (tid) {
-      const tidSel = '[data-testid="' + String(tid).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
-      if (isUniqueSelector(tidSel, el)) return tidSel;
-    }
-    const nm = el.getAttribute("name");
-    const tag = (el.tagName || "div").toLowerCase();
-    if (nm) {
-      const nmSel = tag + '[name="' + String(nm).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
-      if (isUniqueSelector(nmSel, el)) return nmSel;
-    }
-    const parts = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 16) {
-      const t = (cur.tagName || "div").toLowerCase();
-      if (cur !== el && cur.id) {
-        const ancIdSel = "#" + cssEscapeIdent(cur.id);
-        if (isUniqueSelector(ancIdSel, cur)) {
-          parts.unshift(ancIdSel);
-          const joinedWithId = parts.join(" > ");
-          if (isUniqueSelector(joinedWithId, el)) return joinedWithId;
-          break;
-        }
-      }
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) idx++;
-        sib = sib.previousElementSibling;
-      }
-      parts.unshift(t + ":nth-of-type(" + idx + ")");
-      const candidate = parts.join(" > ");
-      if (isUniqueSelector(candidate, el)) return candidate;
-      if (t === "html") break;
-      cur = cur.parentElement;
-    }
-    return parts.join(" > ");
-  }
-
-  function implicitRole(el) {
-    const explicit = el.getAttribute("role");
-    if (explicit) return String(explicit).toLowerCase();
-    const tag = String(el.tagName || "").toLowerCase();
-    if (tag === "a" && el.hasAttribute("href")) return "link";
-    if (tag === "button") return "button";
-    if (tag === "textarea") return "textbox";
-    if (tag === "select") return "combobox";
-    if (tag === "summary") return "button";
-    if (tag === "input") {
-      const tp = String(el.getAttribute("type") || "text").toLowerCase();
-      if (tp === "submit" || tp === "button" || tp === "reset") return "button";
-      if (tp === "checkbox") return "checkbox";
-      if (tp === "radio") return "radio";
-      if (tp !== "hidden") return "textbox";
-    }
-    if (/^h[1-6]$/.test(tag)) return "heading";
-    return "";
-  }
-
-  let cachedDeepRoots = null;
-  function getDeepRoots() {
-    if (cachedDeepRoots) return cachedDeepRoots;
-    const roots = [document];
-    const queue = [document];
-    let guard = 0;
-    while (queue.length > 0 && guard < 64) {
-      guard++;
-      const cur = queue.shift();
-      let all = [];
-      try { all = Array.from(cur.querySelectorAll("*")); } catch (_) {}
-      for (const el of all) {
-        if (el.shadowRoot) {
-          roots.push(el.shadowRoot);
-          queue.push(el.shadowRoot);
-        }
-        if (String(el.tagName || "").toLowerCase() === "iframe") {
-          try {
-            if (el.contentDocument) {
-              roots.push(el.contentDocument);
-              queue.push(el.contentDocument);
-            }
-          } catch (_) {}
-        }
-      }
-    }
-    cachedDeepRoots = roots;
-    return roots;
-  }
-
-  function deepQueryAll(sel) {
-    const out = [];
-    for (const r of getDeepRoots()) {
-      try {
-        const list = r.querySelectorAll(sel);
-        for (const el of list) out.push(el);
-      } catch (_) {}
-    }
-    return out;
-  }
-
-  let cachedAllEls = null;
-  function getAllEls() {
-    if (!cachedAllEls) cachedAllEls = deepQueryAll("*");
-    return cachedAllEls;
-  }
-
-  function escapeAttrVal(v) {
-    return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  }
-
-  let matched = null;
-  let strategy = null;
-
-  function normalizeRefId(raw) {
-    if (!raw) return "";
-    const s = String(raw).trim();
-    const m = /^@?(?:el_|e)?(\d+)$/i.exec(s);
-    if (m) return "el_" + m[1];
-    return s;
-  }
-
-  if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
-    const rawRef = String(loc.ref_id).trim();
-    const normRef = normalizeRefId(rawRef);
-    const entry = window.__fabushiSnapshot.refs.get(rawRef) || window.__fabushiSnapshot.refs.get(normRef);
-    if (entry && entry.el && entry.el.isConnected) {
-      matched = entry.el;
-      strategy = "ref_id";
-    }
-  }
-  if (!matched && loc.test_id) {
-    let cands = deepQueryAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]');
-    if (cands.length === 0) cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "test_id";
-  }
-  if (!matched && loc.aria_label) {
-    const roleWant = loc.role ? String(loc.role).toLowerCase() : null;
-    let cands = deepQueryAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]');
-    if (cands.length === 0) {
-      const wantLower = String(loc.aria_label).trim().toLowerCase();
-      cands = getAllEls().filter(el => {
-        const al = el.getAttribute && el.getAttribute("aria-label");
-        return al && String(al).trim().toLowerCase() === wantLower;
-      });
-    }
-    if (roleWant) matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant), null);
-    if (!matched) matched = pickPreferred(cands, null);
-    if (matched) strategy = "aria_label";
-  }
-  if (!matched && loc.name_attr) {
-    let cands = deepQueryAll('[name="' + escapeAttrVal(loc.name_attr) + '"]');
-    if (cands.length === 0) cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "name_attr";
-  }
-  if (!matched && loc.role && loc.text_anchor) {
-    const roleWant = String(loc.role).toLowerCase();
-    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
-    const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
-    const exact = roleCands.filter(el => elementText(el).toLowerCase() === anchor);
-    matched = pickPreferred(exact.length > 0 ? exact : roleCands.filter(el => elementText(el).toLowerCase().includes(anchor)), anchor);
-    if (matched) strategy = "role_and_text";
-  }
-  if (!matched && loc.text_anchor) {
-    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [onclick], [ng-click], [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH);
-    const interactive = rawInteractive.filter(isActionableInteractive);
-    const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
-    const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
-    const leafInteractive = iPart.filter(el => !iPart.some(other => other !== el && el.contains(other)));
-    matched = pickPreferred(leafInteractive.length > 0 ? leafInteractive : iPart, anchor);
-    if (!matched) {
-      const leafCands = getAllEls().filter(el => {
-        const tag = String(el.tagName || "").toLowerCase();
-        if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "svg") return false;
-        const r = String(el.getAttribute("role") || "").toLowerCase();
-        if (r && CONTAINER_ROLES.has(r)) return false;
-        return elementText(el).toLowerCase().includes(anchor);
-      });
-      const deepest = leafCands.filter(el => !leafCands.some(other => other !== el && el.contains(other)));
-      matched = pickPreferred((deepest.length > 0 ? deepest : leafCands).slice(0, 64), anchor);
-    }
-    if (matched) strategy = "text_anchor";
-  }
-  if (!matched && loc.css_selector) {
-    matched = pickPreferred(deepQueryAll(loc.css_selector), null);
-    if (matched) strategy = "css_selector";
-  }
-  if (!matched && loc.role) {
-    const roleWant = String(loc.role).toLowerCase();
-    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
-    matched = pickPreferred(targeted.filter(el => implicitRole(el) === roleWant), null);
-    if (matched) strategy = "role";
-  }
-
-  if (!matched) {
-    return JSON.stringify({ found: false });
-  }
-
-  const sensitive = isSensitive(matched);
-  const tag = String(matched.tagName || "").toLowerCase();
-  const uniqueSel = cssPath(matched);
-
-  if (actionKind === "fill" && !allowSensitive && sensitive) {
-    return JSON.stringify({
-      found: true,
-      strategy,
-      is_sensitive: true,
-      selector: uniqueSel,
-      acted: false,
-      refused_sensitive: true
-    });
-  }
-
-  // Only scroll when outside viewport so open Angular Material / Radix / MUI popups aren't dismissed.
-  if (shouldScroll && typeof matched.scrollIntoView === "function") {
-    const preOff = getFrameOffset(matched);
-    if (!isInViewport(matched, preOff.ox, preOff.oy)) {
-      try { matched.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
-    }
-  }
-  if (shouldFocus && typeof matched.focus === "function") {
-    try { matched.focus(); } catch (_) {}
-  }
-
-  const preRect = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
-  const evCx = preRect ? Number(preRect.x || 0) + Number(preRect.width || 0) / 2 : 0;
-  const evCy = preRect ? Number(preRect.y || 0) + Number(preRect.height || 0) / 2 : 0;
-  const evOpts = { bubbles: true, cancelable: true, composed: true, clientX: evCx, clientY: evCy, button: 0 };
-
-  let acted = false;
-  if (actionKind === "click") {
-    if (tag === "option") {
-      const selParent = matched.closest ? matched.closest("select") : matched.parentElement;
-      if (selParent && String(selParent.tagName || "").toLowerCase() === "select") {
-        matched.selected = true;
-        selParent.value = matched.value;
-        selParent.dispatchEvent(new Event("input", { bubbles: true }));
-        selParent.dispatchEvent(new Event("change", { bubbles: true }));
-        acted = true;
-      }
-    }
-    if (!acted) {
-      try {
-        if (typeof PointerEvent === "function") {
-          matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
-          matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
-          matched.dispatchEvent(new PointerEvent("pointerdown", Object.assign({}, evOpts, { buttons: 1 })));
-        }
-        matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
-        matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
-        matched.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, evOpts, { buttons: 1 })));
-        if (typeof PointerEvent === "function") {
-          matched.dispatchEvent(new PointerEvent("pointerup", evOpts));
-        }
-        matched.dispatchEvent(new MouseEvent("mouseup", evOpts));
-      } catch (_) {}
-      if (typeof matched.click === "function") {
-        matched.click();
-      } else {
-        matched.dispatchEvent(new MouseEvent("click", evOpts));
-      }
-      acted = true;
-    }
-  } else if (actionKind === "hover") {
-    try {
-      if (typeof PointerEvent === "function") {
-        matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
-        matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
-        matched.dispatchEvent(new PointerEvent("pointermove", evOpts));
-      }
-      matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
-      matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
-      matched.dispatchEvent(new MouseEvent("mousemove", evOpts));
-    } catch (_) {}
-    acted = true;
-  } else if (actionKind === "fill") {
-    const val = String(fillVal === null ? "" : fillVal);
-    if (matched.isContentEditable) {
-      try {
-        document.execCommand("selectAll", false, null);
-        if (!document.execCommand("insertText", false, val)) {
-          matched.textContent = val;
-        }
-      } catch (_) {
-        matched.textContent = val;
-      }
-      matched.dispatchEvent(new Event("input", { bubbles: true }));
-      matched.dispatchEvent(new Event("change", { bubbles: true }));
-      acted = true;
-    } else {
-      let proto = null;
-      if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
-      else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
-      else if (tag === "select" && window.HTMLSelectElement) proto = window.HTMLSelectElement.prototype;
-      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-      if (desc && typeof desc.set === "function") {
-        desc.set.call(matched, val);
-      } else {
-        matched.value = val;
-      }
-      matched.dispatchEvent(new Event("input", { bubbles: true }));
-      matched.dispatchEvent(new Event("change", { bubbles: true }));
-      acted = true;
-    }
-  }
-
-  const finalOff = getFrameOffset(matched);
-  const r = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
-  const cx = r && r.width > 0 ? Number(r.x || 0) + finalOff.ox + Number(r.width) / 2 : null;
-  const cy = r && r.height > 0 ? Number(r.y || 0) + finalOff.oy + Number(r.height) / 2 : null;
-  let safeText = "";
-  if (!sensitive) {
-    if ((tag === "input" || tag === "textarea" || tag === "select") && typeof matched.value === "string" && matched.value.length > 0) {
-      safeText = matched.value;
-    } else {
-      safeText = elementText(matched);
-    }
-  }
-  return JSON.stringify({
-    found: true,
-    strategy,
-    is_sensitive: sensitive,
-    selector: uniqueSel,
-    center_x: cx,
-    center_y: cy,
-    text: safeText,
-    acted,
-    refused_sensitive: false
-  });
-})()"####;
-
-    Ok(template
-        .replace("__LOC_JSON__", &loc_json)
-        .replace("__SCROLL_FLAG__", scroll_flag)
-        .replace("__FOCUS_FLAG__", focus_flag)
-        .replace("__ACTION_KIND__", action_kind)
-        .replace("__FILL_VAL__", &fill_val_lit)
-        .replace("__ALLOW_SENSITIVE__", allow_sensitive_flag))
+    build_wk_locator_action_js_core(
+        locator,
+        scroll_into_view,
+        focus,
+        action_kind,
+        fill_val,
+        allow_sensitive,
+    )
 }
 
 pub fn build_wk_resolve_locator_js(
@@ -8021,22 +7989,96 @@ impl BrowserSessionBackend for WkWebViewBackend {
         Self: 'async_trait,
     {
         Box::pin(async move {
-        let started = Instant::now();
-        self.ensure_alive()?;
-        let snapshot_script = format!("{FABUSHI_OBSERVER_BOOT_JS};\n{WK_CAPTURE_SNAPSHOT_JS}");
-        let res = match self.eval_js(&snapshot_script).await {
-            Ok(val) => parse_wk_json_value::<RawWkSnapshot>(val, "snapshot_dom")
-                .map(sanitize_wk_snapshot),
-            Err(e) => Err(e),
-        };
-        self.record_op(
-            "snapshot_dom",
-            "document",
-            started,
-            res.is_ok(),
-            res.as_ref().err().map(ToString::to_string),
-        );
-        res
+            let opts = SnapshotCaptureOptions::full_page();
+            self.snapshot_dom_with_options(&opts).await
+        })
+    }
+
+    fn snapshot_dom_with_options<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        options: &'life1 SnapshotCaptureOptions,
+    ) -> WkBoxFuture<'async_trait, Result<BrowserSnapshot, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let active_dialog = self
+                .shared
+                .pending_dialogs
+                .lock()
+                .ok()
+                .and_then(|q| q.active_summary());
+            if let Some(dialog_summary) = active_dialog.clone() {
+                let url = self.shared.current_url.read().clone();
+                let title = self.shared.page_title.read().clone();
+                let origin = NormalizedOrigin::parse(&url)
+                    .map(|o| o.as_str().to_string())
+                    .unwrap_or_default();
+                let mut snap = BrowserSnapshot {
+                    url,
+                    origin,
+                    title,
+                    text_excerpt: format!(
+                        "Active JavaScript dialog is blocking the page: {dialog_summary}. Call browser_dialog to accept or dismiss it."
+                    ),
+                    active_dialog: Some(dialog_summary),
+                    snapshot_rev: 1,
+                    scope: options.scope.clone(),
+                    ..Default::default()
+                };
+                apply_wk_snapshot_v2_fields(&mut snap, options, 1, None, None, None);
+                self.record_op("snapshot_dom", "dialog_blocked", started, true, None);
+                return Ok(snap);
+            }
+
+            let (root_selector, root_ref, viewport_only) = match &options.scope {
+                SnapshotScope::Viewport => (options.root_selector.as_deref(), None, true),
+                SnapshotScope::FullPage => (options.root_selector.as_deref(), None, false),
+                SnapshotScope::Subtree { root_ref } => (
+                    options.root_selector.as_deref(),
+                    Some(root_ref.as_str()),
+                    false,
+                ),
+            };
+            let capture_js = match build_capture_snapshot_js_with_options(
+                root_selector,
+                root_ref,
+                viewport_only,
+            ) {
+                Ok(js) => js,
+                Err(_) => WK_CAPTURE_SNAPSHOT_JS.to_string(),
+            };
+            let snapshot_script = format!("{FABUSHI_OBSERVER_BOOT_JS};\n{capture_js}");
+            let res = match self.eval_js(&snapshot_script).await {
+                Ok(val) => parse_wk_json_value::<RawWkSnapshot>(val, "snapshot_dom").map(|raw| {
+                    let rev = raw.snapshot_rev;
+                    let scroll_y = raw.scroll_y;
+                    let page_height = raw.page_height;
+                    let mut snap = sanitize_wk_snapshot(raw);
+                    apply_wk_snapshot_v2_fields(
+                        &mut snap,
+                        options,
+                        rev,
+                        scroll_y,
+                        page_height,
+                        active_dialog,
+                    );
+                    snap
+                }),
+                Err(e) => Err(e),
+            };
+            self.record_op(
+                "snapshot_dom",
+                "document",
+                started,
+                res.is_ok(),
+                res.as_ref().err().map(ToString::to_string),
+            );
+            res
         })
     }
 
@@ -8240,8 +8282,26 @@ impl BrowserSessionBackend for WkWebViewBackend {
             return Err(err);
         }
 
+        if resolved.refused_disabled {
+            let err = BotBrowserError::Cdp(format!(
+                "refusing fill into disabled element ({label})"
+            ));
+            self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        if resolved.refused_readonly {
+            let err = BotBrowserError::Cdp(format!(
+                "refusing fill into readonly element ({label}); use browser_select / browser_click instead"
+            ));
+            self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
         if !resolved.acted {
-            let err = BotBrowserError::LocatorNotFound(label.clone());
+            let err = BotBrowserError::Cdp(format!(
+                "target element ({label}) is not an editable input/textarea/contenteditable control"
+            ));
             self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
             return Err(err);
         }
@@ -8274,48 +8334,238 @@ impl BrowserSessionBackend for WkWebViewBackend {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
+        Box::pin(async move { self.press_key_with_options(key, None, 0).await })
+    }
+
+    fn press_key_with_options<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        key: &'life1 str,
+        locator: Option<&'life2 SemanticLocator>,
+        modifiers: u8,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
         Box::pin(async move {
-        let started = Instant::now();
-        self.ensure_alive()?;
-        let res = self
-            .dispatch_key_event(KeyInputEvent {
-                kind: KeyEventKind::KeyDown,
-                key: key.to_string(),
-                code: None,
-                text: None,
-                windows_virtual_key_code: None,
-                modifiers: 0,
-            })
-            .await;
-        let res = match res {
-            Ok(()) => {
-                self.dispatch_key_event(KeyInputEvent {
-                    kind: KeyEventKind::KeyUp,
-                    key: key.to_string(),
-                    code: None,
-                    text: None,
-                    windows_virtual_key_code: None,
-                    modifiers: 0,
-                })
-                .await
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let spec = match resolve_key_chord(key, modifiers) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.record_op("press_key", key, started, false, Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+
+            let mut matched_selector: Option<String> = None;
+            let mut matched_x: Option<f64> = None;
+            let mut matched_y: Option<f64> = None;
+            if let Some(loc) = locator {
+                if !loc.is_empty() {
+                    let focus_js = match build_wk_locator_action_js_core(
+                        loc,
+                        true,
+                        true,
+                        "focus_for_key",
+                        None,
+                        false,
+                    ) {
+                        Ok(js) => js,
+                        Err(e) => {
+                            self.record_op("press_key", key, started, false, Some(e.to_string()));
+                            return Err(e);
+                        }
+                    };
+                    let resolved: ResolvedWkLocator = match self.eval_js(&focus_js).await {
+                        Ok(val) => match parse_wk_json_value(val, "press_key_focus") {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.record_op(
+                                    "press_key",
+                                    key,
+                                    started,
+                                    false,
+                                    Some(e.to_string()),
+                                );
+                                return Err(e);
+                            }
+                        },
+                        Err(e) => {
+                            self.record_op("press_key", key, started, false, Some(e.to_string()));
+                            return Err(e);
+                        }
+                    };
+                    if !resolved.found {
+                        let err = BotBrowserError::LocatorNotFound(loc.display_label());
+                        self.record_op("press_key", key, started, false, Some(err.to_string()));
+                        return Err(err);
+                    }
+                    matched_selector = resolved.selector;
+                    matched_x = resolved.center_x;
+                    matched_y = resolved.center_y;
+                }
+            } else {
+                let _ = self.eval_js(&build_wk_refocus_for_key_js()).await;
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = res {
-            self.record_op("press_key", key, started, false, Some(e.to_string()));
-            return Err(e);
-        }
-        let duration_ms = self.record_op("press_key", key, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "press_key".to_string(),
-            duration_ms,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+
+            // Defense-in-depth Stage 1: deliver a genuine macOS AppKit NSEvent (`keyDown:` +
+            // `keyUp:`) and verify via navigation/dialog deltas + one-shot `window.__fabushiKeyProbe`
+            // whether WebProcess handled the key (never double-dispatch JS on navigation/submit or
+            // hang 15s on a blocking JS dialog!).
+            let mut stage1_strategy: Option<&'static str> = None;
+            let mut active_tag_hint: Option<String> = None;
+            if let Some(native_params) = build_native_key_params(&spec) {
+                let pre_nav_seq = self.shared.nav_seq.load(Ordering::Acquire);
+                let pre_url = self.shared.current_url.read().clone();
+                let pre_loading = self.shared.is_loading.load(Ordering::Acquire);
+                let pre_dialog_len = self
+                    .shared
+                    .pending_dialogs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len();
+                let probe_installed = self
+                    .eval_js(&build_wk_install_key_probe_js())
+                    .await
+                    .is_ok();
+                if probe_installed {
+                    if let Some(focus_restore) =
+                        send_native_key_event_with_shared(&self.shared, native_params).await
+                    {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let post_nav_seq = self.shared.nav_seq.load(Ordering::Acquire);
+                        let post_url = self.shared.current_url.read().clone();
+                        let post_loading = self.shared.is_loading.load(Ordering::Acquire);
+                        let post_dialog_len = self
+                            .shared
+                            .pending_dialogs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .len();
+                        if let Some(early_reason) = should_skip_wk_key_fallback_after_native(
+                            pre_nav_seq,
+                            post_nav_seq,
+                            &pre_url,
+                            &post_url,
+                            pre_loading,
+                            post_loading,
+                            pre_dialog_len,
+                            post_dialog_len,
+                            None,
+                        ) {
+                            focus_restore.restore_now().await;
+                            stage1_strategy = Some(early_reason);
+                        } else {
+                            let probe_opt = match tokio::time::timeout(
+                                Duration::from_millis(800),
+                                self.eval_js(&build_wk_read_key_probe_js()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(probe_val)) => parse_wk_json_value::<WkKeyProbeResult>(
+                                    probe_val,
+                                    "press_key_probe",
+                                )
+                                .ok(),
+                                _ => None,
+                            };
+                            focus_restore.restore_now().await;
+                            let final_nav_seq = self.shared.nav_seq.load(Ordering::Acquire);
+                            let final_url = self.shared.current_url.read().clone();
+                            let final_loading = self.shared.is_loading.load(Ordering::Acquire);
+                            let final_dialog_len = self
+                                .shared
+                                .pending_dialogs
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .len();
+                            if let Some(ref probe) = probe_opt {
+                                active_tag_hint = probe.active_tag.clone();
+                            }
+                            stage1_strategy = should_skip_wk_key_fallback_after_native(
+                                pre_nav_seq,
+                                final_nav_seq,
+                                &pre_url,
+                                &final_url,
+                                pre_loading,
+                                final_loading,
+                                pre_dialog_len,
+                                final_dialog_len,
+                                probe_opt.as_ref(),
+                            );
+                        }
+                    } else {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            self.eval_js(&build_wk_read_key_probe_js()),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            if let Some(strategy_name) = stage1_strategy {
+                let duration_ms = self.record_op(
+                    "press_key",
+                    key,
+                    started,
+                    true,
+                    Some(strategy_name.to_string()),
+                );
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "press_key".to_string(),
+                    duration_ms,
+                    matched_strategy: Some(strategy_name.to_string()),
+                    matched_selector,
+                    x: matched_x,
+                    y: matched_y,
+                    extracted_text: active_tag_hint,
+                });
+            }
+
+            // Defense-in-depth Stage 2: repaired JS KeyboardEvent with full `key`, `code`,
+            // `composed: true`, `Object.defineProperty`-patched `keyCode`/`which`/`charCode`,
+            // `keypress`, and HTML default action fallback (`form.requestSubmit()` / click / edit).
+            let fallback_js = build_wk_fallback_press_key_js(&spec);
+            let fallback_res: WkFallbackKeyResult = match self.eval_js(&fallback_js).await {
+                Ok(val) => match parse_wk_json_value(val, "press_key_fallback") {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.record_op("press_key", key, started, false, Some(e.to_string()));
+                        return Err(e);
+                    }
+                },
+                Err(e) => {
+                    self.record_op("press_key", key, started, false, Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+            if !fallback_res.dispatched {
+                let err = BotBrowserError::Cdp(format!(
+                    "WKWebView press_key('{key}') could not dispatch key event (no target element)"
+                ));
+                self.record_op("press_key", key, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            let strategy = match fallback_res.triggered_default_action {
+                Some(ref action_name) => format!("js_fallback:{action_name}"),
+                None => "js_fallback".to_string(),
+            };
+            let duration_ms = self.record_op("press_key", key, started, true, Some(strategy.clone()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "press_key".to_string(),
+                duration_ms,
+                matched_strategy: Some(strategy),
+                matched_selector,
+                x: matched_x,
+                y: matched_y,
+                extracted_text: fallback_res.active_tag,
+            })
         })
     }
 
@@ -8395,7 +8645,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
             .checked_add(Duration::from_millis(timeout_ms.max(1)));
         loop {
             match self.resolve_locator_internal(locator, false, false).await {
-                Ok(resolved) => {
+                Ok(resolved) if resolved.visible => {
                     let duration_ms =
                         self.record_op("wait_for_locator", &label, started, true, None);
                     return Ok(ActionOutcome {
@@ -8409,10 +8659,10 @@ impl BrowserSessionBackend for WkWebViewBackend {
                         extracted_text: None,
                     });
                 }
-                Err(BotBrowserError::LocatorNotFound(_)) => {
+                Ok(_) | Err(BotBrowserError::LocatorNotFound(_)) => {
                     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         let err = BotBrowserError::LocatorNotFound(format!(
-                            "timed out after {timeout_ms}ms waiting for {label}"
+                            "timed out after {timeout_ms}ms waiting for visible {label}"
                         ));
                         self.record_op(
                             "wait_for_locator",
@@ -8645,55 +8895,297 @@ impl BrowserSessionBackend for WkWebViewBackend {
         Self: 'async_trait,
     {
         Box::pin(async move {
-        self.ensure_alive()?;
-        if event.kind == KeyEventKind::Char {
-            if let Some(ref text) = event.text {
-                let text_lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
-                let js = format!(
-                    r#"(() => {{
-  const el = document.activeElement;
-  if (!el) return false;
-  const txt = {text_lit};
-  if (el.isContentEditable) {{
-    try {{ document.execCommand('insertText', false, txt); }} catch (_) {{ el.textContent = (el.textContent || '') + txt; }}
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    return true;
-  }}
-  if (typeof el.value === 'string') {{
-    el.value = el.value + txt;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    return true;
-  }}
-  return false;
-}})()"#
+            self.ensure_alive()?;
+            let js = build_wk_dispatch_single_key_event_js(&event);
+            self.eval_js(&js).await.map(|_| ())
+        })
+    }
+
+    fn handle_js_dialog<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        accept: bool,
+        prompt_text: Option<&'life1 str>,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let popped = {
+                let mut q = self
+                    .shared
+                    .pending_dialogs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.take_active()
+            };
+            let Some((info, mut handle)) = popped else {
+                let err = BotBrowserError::Cdp(
+                    "No active JavaScript dialog pending on WKWebView".to_string(),
                 );
-                return self.eval_js(&js).await.map(|_| ());
+                self.record_op(
+                    "handle_js_dialog",
+                    if accept { "accept" } else { "dismiss" },
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            };
+            let prompt_owned = prompt_text.map(ToString::to_string);
+            let (tx, rx) = oneshot::channel::<()>();
+            run_on_main_thread(move || {
+                unsafe {
+                    handle.complete_on_main_thread(accept, prompt_owned.as_deref());
+                }
+                let _ = tx.send(());
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            let summary = info.summary();
+            let duration_ms = self.record_op(
+                "handle_js_dialog",
+                if accept { "accept" } else { "dismiss" },
+                started,
+                true,
+                Some(summary.clone()),
+            );
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "handle_js_dialog".to_string(),
+                duration_ms,
+                matched_strategy: Some(info.kind.as_str().to_string()),
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: Some(summary),
+            })
+        })
+    }
+
+    fn health_report<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> WkBoxFuture<'async_trait, BrowserHealthReport>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let url = self.shared.current_url.read().clone();
+            let title = self.shared.page_title.read().clone();
+            if !self.shared.alive.load(Ordering::Acquire) {
+                return BrowserHealthReport {
+                    healthy: false,
+                    state: BrowserHealthState::EngineDisconnected,
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: false,
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: Some("WKWebView session is closed".to_string()),
+                    blocking_dialog: None,
+                    consecutive_cdp_timeouts: 0,
+                    recent_diagnostics: Vec::new(),
+                    suggested_recovery: Some("restart_tab".to_string()),
+                    summary: "WKWebView session is closed or disconnected.".to_string(),
+                };
             }
-        }
-        let kind_str = match event.kind {
-            KeyEventKind::KeyDown => "keydown",
-            KeyEventKind::KeyUp => "keyup",
-            KeyEventKind::Char => "keypress",
-        };
-        let key_lit = serde_json::to_string(&event.key).unwrap_or_else(|_| "\"\"".to_string());
-        let code_lit = serde_json::to_string(event.code.as_deref().unwrap_or(""))
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let alt = (event.modifiers & 1) != 0;
-        let ctrl = (event.modifiers & 2) != 0;
-        let meta = (event.modifiers & 4) != 0;
-        let shift = (event.modifiers & 8) != 0;
-        let js = format!(
-            r#"(() => {{
-  const el = document.activeElement || document.body || document.documentElement;
-  if (!el) return false;
-  el.dispatchEvent(new KeyboardEvent("{kind_str}", {{
-    bubbles: true, cancelable: true, key: {key_lit}, code: {code_lit},
-    altKey: {alt}, ctrlKey: {ctrl}, metaKey: {meta}, shiftKey: {shift}
-  }}));
-  return true;
-}})()"#
-        );
-        self.eval_js(&js).await.map(|_| ())
+            let blocking_dialog = self
+                .shared
+                .pending_dialogs
+                .lock()
+                .ok()
+                .and_then(|q| q.active_summary());
+            if let Some(dialog_summary) = blocking_dialog {
+                return BrowserHealthReport {
+                    healthy: false,
+                    state: BrowserHealthState::DialogBlocked,
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: self.shared.is_loading.load(Ordering::Acquire),
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: None,
+                    blocking_dialog: Some(dialog_summary.clone()),
+                    consecutive_cdp_timeouts: 0,
+                    recent_diagnostics: vec![format!("Pending JS dialog: {dialog_summary}")],
+                    suggested_recovery: Some("dismiss_dialog".to_string()),
+                    summary: format!(
+                        "WKWebView is waiting on JavaScript dialog ({dialog_summary})."
+                    ),
+                };
+            }
+            if let Some(err) = self.shared.last_nav_error.read().clone() {
+                let crashed = err.to_ascii_lowercase().contains("terminated");
+                return BrowserHealthReport {
+                    healthy: false,
+                    state: if crashed {
+                        BrowserHealthState::RendererCrashed
+                    } else {
+                        BrowserHealthState::LoadError
+                    },
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: false,
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: Some(err.clone()),
+                    blocking_dialog: None,
+                    consecutive_cdp_timeouts: 0,
+                    recent_diagnostics: vec![err.clone()],
+                    suggested_recovery: Some(if crashed { "restart_tab" } else { "reload" }.to_string()),
+                    summary: format!("WKWebView reported navigation error: {err}"),
+                };
+            }
+            let is_loading = self.shared.is_loading.load(Ordering::Acquire);
+            let probe = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.eval_js("document.readyState || 'complete'"),
+            )
+            .await;
+            match probe {
+                Ok(Ok(_)) => BrowserHealthReport {
+                    healthy: true,
+                    state: if is_loading {
+                        BrowserHealthState::Loading
+                    } else {
+                        BrowserHealthState::Healthy
+                    },
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: is_loading,
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: None,
+                    blocking_dialog: None,
+                    consecutive_cdp_timeouts: 0,
+                    recent_diagnostics: Vec::new(),
+                    suggested_recovery: None,
+                    summary: if is_loading {
+                        "WKWebView tab is currently loading.".to_string()
+                    } else {
+                        "WKWebView tab is healthy and responsive.".to_string()
+                    },
+                },
+                Ok(Err(e)) => BrowserHealthReport {
+                    healthy: false,
+                    state: BrowserHealthState::EngineHung,
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: is_loading,
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: Some(e.to_string()),
+                    blocking_dialog: None,
+                    consecutive_cdp_timeouts: 1,
+                    recent_diagnostics: vec![e.to_string()],
+                    suggested_recovery: Some("reload".to_string()),
+                    summary: format!("WKWebView JS probe failed: {e}"),
+                },
+                Err(_) => BrowserHealthReport {
+                    healthy: false,
+                    state: BrowserHealthState::EngineHung,
+                    backend: BrowserBackendKind::WkWebView,
+                    url,
+                    title,
+                    loading: is_loading,
+                    loading_ms: None,
+                    frame_age_ms: None,
+                    frame_count: 0,
+                    load_error: Some("WKWebView JS probe timed out".to_string()),
+                    blocking_dialog: None,
+                    consecutive_cdp_timeouts: 1,
+                    recent_diagnostics: vec!["WKWebView JS probe timed out after 3s".to_string()],
+                    suggested_recovery: Some("hard_reload".to_string()),
+                    summary: "WKWebView WebContent process did not respond within 3s.".to_string(),
+                },
+            }
+        })
+    }
+
+    fn recover<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        action: &'life1 str,
+    ) -> WkBoxFuture<'async_trait, Result<String, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            match action.trim().to_ascii_lowercase().as_str() {
+                "inspect" | "" => {
+                    let report = self.health_report().await;
+                    Ok(report.summary)
+                }
+                "dismiss_dialog" => match self.handle_js_dialog(false, None).await {
+                    Ok(outcome) => Ok(format!(
+                        "Dismissed WKWebView JavaScript dialog ({}).",
+                        outcome.extracted_text.unwrap_or_default()
+                    )),
+                    Err(e) => Err(e),
+                },
+                "reload" => {
+                    self.reload().await?;
+                    Ok("Reloaded WKWebView tab.".to_string())
+                }
+                "hard_reload" | "restart_tab" => {
+                    let id = self.shared.id;
+                    let shared_clone = Arc::clone(&self.shared);
+                    let (tx, rx) = oneshot::channel::<Result<(), BotBrowserError>>();
+                    run_on_main_thread(move || {
+                        if !shared_clone.alive.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(BotBrowserError::Cdp(
+                                "WKWebView is closed".to_string(),
+                            )));
+                            return;
+                        }
+                        WEBVIEW_REGISTRY.with(|reg| {
+                            let map = reg.borrow();
+                            let Some(handles) = map.get(&id) else {
+                                let _ = tx.send(Err(BotBrowserError::Cdp(
+                                    "WKWebView handle not registered".to_string(),
+                                )));
+                                return;
+                            };
+                            if handles.webview.is_null() {
+                                let _ = tx.send(Err(BotBrowserError::Cdp(
+                                    "WKWebView is null".to_string(),
+                                )));
+                                return;
+                            }
+                            unsafe {
+                                let _: () = msg_send![handles.webview, stopLoading];
+                                let _: *mut Object = msg_send![handles.webview, reloadFromOrigin];
+                            }
+                            let _ = tx.send(Ok(()));
+                        });
+                    });
+                    match rx.await {
+                        Ok(Ok(())) => Ok("Hard-reloaded WKWebView tab from origin.".to_string()),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(BotBrowserError::Cdp(
+                            "WKWebView hard_reload channel closed".to_string(),
+                        )),
+                    }
+                }
+                other => Err(BotBrowserError::Cdp(format!(
+                    "recovery action '{other}' is not supported by WkWebView backend"
+                ))),
+            }
         })
     }
 
@@ -8715,9 +9207,27 @@ impl BrowserSessionBackend for WkWebViewBackend {
         Self: 'async_trait,
     {
         Box::pin(async move {
-        self.shared.alive.store(false, Ordering::Release);
-        self.shared.nav_notify.notify_waiters();
-        Ok(())
+            self.shared.alive.store(false, Ordering::Release);
+            self.shared.ai_controlling.store(false, Ordering::Release);
+            self.shared.nav_notify.notify_waiters();
+            let pending = {
+                let mut q = self
+                    .shared
+                    .pending_dialogs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.drain_all()
+            };
+            if !pending.is_empty() {
+                run_on_main_thread(move || {
+                    for (_, mut handle) in pending {
+                        unsafe {
+                            handle.complete_on_main_thread(false, None);
+                        }
+                    }
+                });
+            }
+            Ok(())
         })
     }
 }

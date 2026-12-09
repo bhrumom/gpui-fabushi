@@ -83,30 +83,60 @@ impl BrowserRunEngine {
                 }
             }
 
-            // 2. Conditional `if_visible` check.
+            // 2. Conditional `if_visible` check — only skip on `LocatorNotFound`; fatal errors
+            //    (`ControlCancelled`, `StaleRef`, `OriginDenied`, transport disconnect) MUST propagate!
             if let Some(ref cond_locator) = step.if_visible {
-                if backend.wait_for_locator(cond_locator, 150).await.is_err() {
-                    quarantine.push_log(format!(
-                        "step[{step_index}] {step_name}: skipped (if_visible not present)"
-                    ));
-                    quarantine.push_receipt(ActionReceipt {
-                        step_index,
-                        action: step_name.to_string(),
-                        ok: true,
-                        duration_ms: 0,
-                        url: backend.current_url().await.ok(),
-                        detail: Some("skipped_if_visible".to_string()),
-                        saved_var: None,
-                        value: None,
-                        popups: Vec::new(),
-                        dialog: None,
-                        transient_events: Vec::new(),
-                    });
-                    completed_steps += 1;
-                    continue;
+                match backend.wait_for_locator(cond_locator, 150).await {
+                    Ok(_) => {}
+                    Err(BotBrowserError::LocatorNotFound(_)) => {
+                        quarantine.push_log(format!(
+                            "step[{step_index}] {step_name}: skipped (if_visible not present)"
+                        ));
+                        quarantine.push_receipt(ActionReceipt {
+                            step_index,
+                            action: step_name.to_string(),
+                            ok: true,
+                            duration_ms: 0,
+                            url: backend.current_url().await.ok(),
+                            detail: Some("skipped_if_visible".to_string()),
+                            saved_var: None,
+                            value: None,
+                            popups: Vec::new(),
+                            dialog: None,
+                            transient_events: Vec::new(),
+                        });
+                        completed_steps += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        if let Some(hs) = error_to_hard_stop(&err, step_index, step_name) {
+                            quarantine.mark_hard_stop(hs);
+                            break;
+                        }
+                        let msg = err.to_string();
+                        quarantine.push_log(format!(
+                            "step[{step_index}] {step_name}: if_visible fatal error: {msg}"
+                        ));
+                        quarantine.push_receipt(ActionReceipt {
+                            step_index,
+                            action: step_name.to_string(),
+                            ok: false,
+                            duration_ms: 0,
+                            url: backend.current_url().await.ok(),
+                            detail: Some(msg.clone()),
+                            saved_var: None,
+                            value: None,
+                            popups: Vec::new(),
+                            dialog: None,
+                            transient_events: Vec::new(),
+                        });
+                        fatal_error = Some(msg);
+                        break;
+                    }
                 }
             }
 
+            let url_before = backend.current_url().await.ok();
             guard.on_action_status(step_index, &status_label, None, None).await;
 
             // 3. Execute step (with optional RetryOnce on retryable failures).
@@ -119,6 +149,7 @@ impl BrowserRunEngine {
                 attempt += 1;
                 let res = execute_single_step(
                     backend,
+                    guard,
                     step_index,
                     step,
                     &variables,
@@ -188,12 +219,20 @@ impl BrowserRunEngine {
                         );
                     }
 
+                    let url_changed = match (url_before.as_deref(), exec.receipt.url.as_deref()) {
+                        (Some(before), Some(after)) => {
+                            !before.is_empty() && !after.is_empty() && before != after
+                        }
+                        _ => false,
+                    };
+                    let effective_is_navigation = is_navigation || url_changed;
+
                     // 4. Post-step security & takeover guard.
                     match guard
                         .after_step(
                             step_index,
                             step,
-                            is_navigation,
+                            effective_is_navigation,
                             is_mutating,
                             &exec.receipt,
                         )
@@ -262,11 +301,16 @@ impl BrowserRunEngine {
                 recorded_trace: None,
                 error: None,
             }),
-            QuarantineOutput::Completed { logs, receipts } => {
+            QuarantineOutput::Completed { mut logs, receipts } => {
                 if fatal_error.is_none() {
                     if let Some(ref opts) = request.final_snapshot {
-                        if let Ok(snap) = backend.snapshot_dom_with_options(opts).await {
-                            last_snapshot = Some(snap);
+                        match backend.snapshot_dom_with_options(opts).await {
+                            Ok(snap) => {
+                                last_snapshot = Some(snap);
+                            }
+                            Err(snap_err) => {
+                                logs.push(format!("final_snapshot warning: {snap_err}"));
+                            }
                         }
                     }
                 }
@@ -367,6 +411,7 @@ fn interpolate_vars(template: &str, vars: &BTreeMap<String, Value>) -> String {
 
 async fn execute_single_step(
     backend: &dyn BrowserSessionBackend,
+    guard: &dyn BrowserRunGuard,
     step_index: usize,
     step: &BrowserRunStep,
     vars: &BTreeMap<String, Value>,
@@ -470,9 +515,38 @@ async fn execute_single_step(
             cursor_y = out.y;
             detail = out.matched_selector;
         }
-        BrowserRunStepAction::PressKey { key } => {
-            let _ = backend.press_key(key).await?;
-            recorded_action = Some(RecordedActionKind::PressKey { key: key.clone() });
+        BrowserRunStepAction::PressKey {
+            key,
+            locator,
+            modifiers,
+        } => {
+            let mod_mask = crate::backend::parse_modifier_names(modifiers)?;
+            let spec = crate::backend::resolve_key_chord(key, mod_mask)?;
+            let pre_baseline = if spec.is_enter
+                && backend.backend_kind() != crate::types::BrowserBackendKind::MockCdp
+            {
+                Some(crate::observer::capture_pre_action_baseline(backend).await)
+            } else {
+                None
+            };
+            let out = backend
+                .press_key_with_options(key, locator.as_ref(), mod_mask)
+                .await?;
+            cursor_x = out.x;
+            cursor_y = out.y;
+            detail = out.matched_selector.or(out.extracted_text);
+            if let Some(ref baseline) = pre_baseline {
+                let _ = crate::observer::adaptive_post_action_probe_with_baseline(
+                    backend,
+                    baseline,
+                    50,
+                    250,
+                    800,
+                )
+                .await;
+            }
+            let recorded_key = crate::backend::format_key_chord_with_modifiers(&spec);
+            recorded_action = Some(RecordedActionKind::PressKey { key: recorded_key });
         }
         BrowserRunStepAction::Scroll {
             delta_x,
@@ -534,6 +608,11 @@ async fn execute_single_step(
             let t = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).min(30_000);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(t.max(1));
             loop {
+                if guard.is_cancelled().await {
+                    return Err(BotBrowserError::ControlCancelled(format!(
+                        "cancelled during wait_for_url at step {step_index}"
+                    )));
+                }
                 let cur = backend.current_url().await.unwrap_or_default();
                 if cur.contains(&want) {
                     url = Some(cur.clone());
@@ -563,8 +642,28 @@ async fn execute_single_step(
             let idle = idle_ms.unwrap_or(DEFAULT_NETWORK_IDLE_MS).clamp(100, 10_000);
             let t = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).min(30_000);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(t.max(1));
+            let is_ws_real = backend
+                .cdp_bridge()
+                .is_some_and(|b| b.transport().is_real_browser_transport());
             let mut quiet_since: Option<Instant> = None;
+            let mut poll_iter: u32 = 0;
             loop {
+                if guard.is_cancelled().await {
+                    return Err(BotBrowserError::ControlCancelled(format!(
+                        "cancelled during wait_for_network_idle at step {step_index}"
+                    )));
+                }
+                // On request-driven WebSocket CDP transports without a background reader loop,
+                // issue a lightweight frame-tree probe every few ticks so queued `Network.*`
+                // events (`requestWillBeSent` / `loadingFinished`) are drained into the tracker.
+                if is_ws_real && poll_iter % 3 == 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        backend.current_url(),
+                    )
+                    .await;
+                }
+                poll_iter = poll_iter.wrapping_add(1);
                 let inflight = backend.inflight_network_count();
                 if inflight == 0 {
                     let qs = *quiet_since.get_or_insert_with(Instant::now);

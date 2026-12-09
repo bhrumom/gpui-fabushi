@@ -4425,3 +4425,39 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+
+### 2026-12-09 — Fabushi v2.30.2: Built-In Browser `Enter` & Full-Stack Automation Root-Cause Fixes (`ENGINE_REVISION = 9` / `156.0.26.9`, Append-Only)
+
+- **Root Cause & Scope (`41` core files across `apps/browser-engine/src/**`, `crates/bot-browser/**`, `crates/gpui_telegram_agent/src/hermes/**`, `crates/gpui_telegram_desktop/src/{components/bots,views/browser}/**`)**:
+  - **macOS `WKWebView` Defense-in-Depth Key Dispatch & Non-Blurring Focus Handoff**:
+    - Added pure-Rust cross-platform `crates/gpui_telegram_desktop/src/components/bots/wkwebview_automation.rs` and upgraded `macos_wkwebview.rs`, `cdp_surface.rs`, and `workspace.rs`.
+    - Upgraded `WkWebViewBackend::press_key_with_options` / `press_key` / `dispatch_key_event` to a 2-stage pipeline: Stage 1 sends real AppKit `NSEvent` (`keyDown:`/`keyUp:`) to `WKWebView` with a one-shot capture sentinel (`isTrusted=true`, zero double-dispatch); Stage 2 falls back to WebKit-safe JS with `Object.defineProperty`-patched `keyCode`/`which`/`charCode`, `composed: true`, `keypress`, and HTML submit/default-action fallback (`form.requestSubmit()`).
+    - Added `ai_controlling: AtomicBool` on `SharedWebViewState` synced from `BrowserWorkspace` so releasing `NSWindow.firstResponder` back to GPUI during `AiControlling` no longer calls `document.activeElement.blur()`.
+    - Made `WKUIDelegate` JS alert/confirm/prompt/open-panel callbacks non-blocking during `AiControlling` via `WkJsDialogQueue` (`_Block_copy`/`_Block_release`), normalized GPUI keystrokes in `CdpViewportSurface`, and forwarded v2 backend methods through `SingleFlightNavBackend`.
+  - **CEF 156 Browser Engine Upgrade (`ENGINE_REVISION = 9` / `156.0.26.9`) & Bridge Fixes**:
+    - Fixed `apps/browser-engine/src/{keys.rs, handlers.rs}` to resolve named/control keys BEFORE `text` (fixing `Enter` + `text="\r"` degrading to `0/KeyA`), introduced `MAC_KEY_CODE_UNKNOWN = 0xFFFF` (eliminating macOS `0 == kVK_ANSI_A` collisions), suppressed `KEYEVENT_CHAR` on `Ctrl`/`Cmd` chords, and preserved printable `KeyUp`.
+    - Hardened `input_guard.rs`, `frame_authority.rs`, `engine.rs`, `engine/{lifecycle,extensions,picks,frames}.rs`, `prompts.rs`, `cdp_ledger.rs`, and `lib.rs`: enforced `host.set_focus(1)` immediately before verified `InputGuard` dispatch and on background `agent_driven` wake/key-down, preserved OSR focus while `agent_driven`/`input_guard.is_busy()`, relaxed `Verify2` smooth-scroll check for `mouseWheel` while keeping strict click stability, stopped same-origin SPA `Page.navigatedWithinDocument` from bumping `frame_rev`, returned immediate `tab_not_found` RPC errors on missing/closed tabs, emitted agent JS dialog CDP events, and scheduled immediate main-loop pumps on CDP calls.
+    - Bumped `crates/bot-browser/src/engine/installer.rs::ENGINE_REVISION` `8 -> 9`, wired `CefTabObserverBuffer` + `EngineMsg::CdpEvent` / `AuthAgentRequired` / `FileChooserBlocked` in `host.rs`, fixed `set_device_emulation` (`device.fit` vs Retina DPR), and routed `CefEngineBackend` input/scroll cleanly through `cdp_delegate` with real error propagation and `#fragment` nav handling.
+  - **`bot-browser` & Agent Tool Observability Hardening**:
+    - Unified canonical key/chord parsing (`resolve_key_chord`, `parse_modifier_names`, case-insensitive aliases, `\r`/`\n`, `Control+a`/`Meta+a`/`Shift+Enter`, accurate US-ANSI VK & macOS `kVK_*` codes) and hardware-equivalent `rawKeyDown` + `char` + `keyUp` Enter dispatch with optional target locator + modifiers across `CdpBrowserBackend`, `ExtensionBridgeBackend`, `browser_press_key`, `browser_batch`, and `browser_run`.
+    - Fixed `PageRefRegistry` ↔ `window.__fabushiSnapshot` ref desync after snapshot #2 and added CDP `backendNodeId` resolution (`DOM.scrollIntoViewIfNeeded`/`DOM.describeNode`/`DOM.getContentQuads`/`DOM.focus` with sensitivity checks).
+    - Upgraded `fill_locator` & `CLEAR_FOCUSED_INPUT_JS` to unwrap `label`/`combobox` wrappers, pierce Shadow DOM/same-origin iframes, avoid premature `change` before `insertText`, and fail honestly on `disabled`/`readOnly`/persistent `Unchanged`/`Appended`.
+    - Cached isolated-world `executionContextId` in `WsCdpTransport`, separated JS/host observer sequence numbers, surfaced `active_element_*`/`document_has_focus` + no-op submit warnings, normalized volatile millisecond/rev tokens in `ToolGuardrailTracker`, and aligned `PROGRESSIVE_BROWSER_SCENE_TOOLS` & subagent allowlist hints.
+- **Automated & Live Verification (`--offline --locked`, `CARGO_BUILD_JOBS=2`, `-- --test-threads=2`)**:
+  - `bot-browser` full crate (`--lib` + all 10 integration suites): **171 / 171 PASS**.
+  - `fabushi_harness` (`--lib` + `gateway_gemini_thinking_tests`): **296 / 296 PASS**.
+  - `apps/browser-engine` (with CEF `156.0.26` SDK under `CEF_PATH`): **27 / 27 PASS** (`apps/browser-engine/target` cleaned after).
+  - `gpui_telegram_agent` (`browser_v2_tools_tests`: **11 / 11 PASS**; `--lib hermes::{tests, tools_web_media, toolsets, progress}`: **26 / 26 PASS**; post-rebase atop `4dc4317a` `hermes::tests + hermes::toolsets`: **14 / 14 PASS**).
+  - `gpui_telegram_desktop` (`--lib wkwebview_automation cdp_surface`: **11 / 11 PASS**; `browser_sync_and_paste_tests`: **5 / 5 PASS**; `browser_task_spaces_and_overlay_tests`: **9 / 9 PASS**; `desktop_autoupdate_e2e_tests`: **5 / 5 PASS**).
+  - **Live Headless Chrome 158 (`158.0.8127.36`) CDP E2E**: **PASS** (combobox wrapper unwrap, trusted `Enter`/`enter`/`Return`/`Control+a` + blurred target focus, multi-snapshot `el_N` ref stability across rev 1–3, persistent isolated-world observer across consecutive polls).
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** atop `4dc4317a`; `cargo check --offline --locked -p bot-browser` at `v2.30.2`: **PASS**.
+  - **Total Verified: 561 / 561 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.30.2` atop `v2.30.1` (`4dc4317a`) across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.30.1 -> 2.30.2`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, `crates/bot-browser/src/engine/installer.rs` (`ENGINE_REVISION = 9`), and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (133 entries, `2.30.2` at index `0`, `2.30.1` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS** (`apps/browser-engine/target` absent).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 E2E Python files).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

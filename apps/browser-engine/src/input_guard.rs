@@ -130,6 +130,7 @@ enum Stage {
         request_id: u64,
         silent: bool,
         group_id: u64,
+        focus_before_send: bool,
     },
 }
 
@@ -156,6 +157,10 @@ impl Stage {
 
     fn is_probe(&self) -> bool {
         !matches!(self, Self::Dispatched { .. })
+    }
+
+    fn needs_focus(&self) -> bool {
+        matches!(self, Self::Dispatched { focus_before_send: true, .. })
     }
 }
 
@@ -185,6 +190,10 @@ pub(crate) struct InputGuard {
 }
 
 impl InputGuard {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.active.is_some() || self.pending_send.is_some() || !self.queue.is_empty()
+    }
+
     pub(crate) fn alloc_group_id(&mut self) -> u64 {
         self.next_group_id = self.next_group_id.wrapping_add(1).max(1);
         self.next_group_id
@@ -335,7 +344,7 @@ impl InputGuard {
             guard.drop_group(group_id);
         };
         match op.stage {
-            Stage::Dispatched { request_id, silent, group_id } => {
+            Stage::Dispatched { request_id, silent, group_id, .. } => {
                 if !ok {
                     let _ = out_tx.send(EngineMsg::CdpResponse { tab_id, request_id, ok: false, result: val });
                     self.drop_group(group_id);
@@ -530,8 +539,17 @@ impl InputGuard {
                     return !self.queue.is_empty();
                 }
                 let scale2 = read_emulation_scale(emulation_scale);
-                let scroll_ok = m2.is_ok_and(|vp2| vp1.matches(vp2)) && (scale2 - scale1).abs() < 1e-4;
-                let hit2_ok = h2.is_ok_and(|(b2, f2)| b2 == backend_id && f2 == frame_id);
+                let motion_and_hit_ok = verify2_motion_and_hit_ok(
+                    &call.method,
+                    &call.params,
+                    vp1,
+                    m2,
+                    scale1,
+                    scale2,
+                    backend_id,
+                    &frame_id,
+                    h2,
+                );
                 let (ledger_ok, granted) = {
                     let l = ledger.lock().unwrap();
                     let ok = !l.is_unprepared()
@@ -550,7 +568,7 @@ impl InputGuard {
                 }
                 let surface_ok = classify_surface(browser, is_popup, snap, prompts, ledger) != Surface::WholeTab;
                 let main_ok = browser_main_input_ok(browser, ledger);
-                if !scroll_ok || !hit2_ok || !ledger_ok || !surface_ok || !main_ok {
+                if !motion_and_hit_ok || !ledger_ok || !surface_ok || !main_ok {
                     fail(self, call.request_id, call.group_id, CHANGED);
                     return !self.queue.is_empty();
                 }
@@ -564,6 +582,7 @@ impl InputGuard {
                         request_id: call.request_id,
                         silent: call.silent,
                         group_id: call.group_id,
+                        focus_before_send: true,
                     },
                 });
                 true
@@ -630,8 +649,9 @@ pub(crate) fn pump(
                 let msg_ids: Vec<i32> = batch.messages.iter().map(|(id, _)| *id).collect();
                 let req_id = batch.stage.request_id();
                 let gid = batch.stage.group_id();
+                let focus_before_send = batch.stage.needs_focus();
                 g.active = Some(ActiveOp { msg_ids, started_at: Instant::now(), stage: batch.stage });
-                Some((req_id, gid, batch.messages))
+                Some((req_id, gid, focus_before_send, batch.messages))
             } else if g.active.is_some() {
                 return;
             } else {
@@ -653,8 +673,9 @@ pub(crate) fn pump(
                         let msg_ids: Vec<i32> = batch.messages.iter().map(|(id, _)| *id).collect();
                         let req_id = batch.stage.request_id();
                         let gid = batch.stage.group_id();
+                        let focus_before_send = batch.stage.needs_focus();
                         g.active = Some(ActiveOp { msg_ids, started_at: Instant::now(), stage: batch.stage });
-                        Some((req_id, gid, batch.messages))
+                        Some((req_id, gid, focus_before_send, batch.messages))
                     }
                     Err(msg) => {
                         let req_id = call.request_id;
@@ -672,7 +693,15 @@ pub(crate) fn pump(
                 }
             }
         };
-        if let Some((request_id, group_id, messages)) = next {
+        if let Some((request_id, group_id, focus_before_send, messages)) = next {
+            // Windowless CEF OSR has no native host window focus; Blink's `FocusController`
+            // remains blurred (`document.hasFocus() == false`) unless `set_focus(1)` has been
+            // asserted on the `CefBrowserHost`. Ensure OSR focus immediately before dispatching
+            // verified bot mouse/key/text input so focus-gated controls (e.g. Google Wiz/Material
+            // comboboxes) process Enter and keyboard events reliably.
+            if focus_before_send {
+                host.set_focus(1);
+            }
             {
                 let mut map = cdp_id_map.lock().unwrap();
                 for (mid, _) in &messages {
@@ -731,11 +760,11 @@ fn prepare_call(
     if classify_surface(Some(browser), is_popup, snap, prompts, ledger) == Surface::WholeTab {
         return Err(WHOLE_TAB);
     }
-    let (unprepared, start_excl_rev, whole_tab_granted) = {
+    let (unprepared, start_excl_rev, whole_tab_granted, has_excluded) = {
         let l = ledger.lock().unwrap();
         let g = is_grant_gated(isolated, is_preview, prompts)
             && l.granted_origin(&Reach::WholeTab, &|o| permissions.has_inherited_default_grant(o)).is_some();
-        (l.is_unprepared(), l.exclusion_revision, g)
+        (l.is_unprepared(), l.exclusion_revision, g, l.has_excluded())
     };
     if whole_tab_granted {
         return Err(INHERITED_PERMISSION_MSG);
@@ -755,6 +784,25 @@ fn prepare_call(
                 return Err(CHANGED);
             };
             let (rx, ry) = (x.round(), y.round());
+            // Never strand a mouse button stuck down when `mousedown` mutated layout/DOM on a
+            // clean web tab (no excluded/pending extension subframes; WholeTab/covered/grants
+            // already verified above). When extension subframes exist, still run the full probe.
+            let has_ext_risk = has_excluded || prompts.has_any_pending_ext_subframe();
+            if !has_ext_risk && is_mouse_release(&call.method, &call.params) {
+                set_rounded_coords(&mut call.params, rx, ry);
+                prompts.agent_input();
+                let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
+                let raw = json!({ "id": id, "method": call.method, "params": call.params }).to_string();
+                return Ok(QueuedBatch {
+                    messages: vec![(id, raw)],
+                    stage: Stage::Dispatched {
+                        request_id: call.request_id,
+                        silent: call.silent,
+                        group_id: call.group_id,
+                        focus_before_send: true,
+                    },
+                });
+            }
             let scale1 = read_emulation_scale(emulation_scale);
             let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
             let raw = json!({ "id": id, "method": "Page.getLayoutMetrics", "params": {} }).to_string();
@@ -781,6 +829,7 @@ fn prepare_call(
                     request_id: call.request_id,
                     silent: call.silent,
                     group_id: call.group_id,
+                    focus_before_send: true,
                 },
             })
         }
@@ -793,11 +842,48 @@ fn prepare_call(
                     request_id: call.request_id,
                     silent: call.silent,
                     group_id: call.group_id,
+                    focus_before_send: false,
                 },
             })
         }
         _ => Err(UNSUPPORTED_INPUT),
     }
+}
+
+fn is_mouse_release(method: &str, params: &Value) -> bool {
+    method == "Input.dispatchMouseEvent"
+        && params.get("type").and_then(Value::as_str) == Some("mouseReleased")
+}
+
+fn is_mouse_wheel(method: &str, params: &Value) -> bool {
+    method == "Input.dispatchMouseEvent"
+        && params.get("type").and_then(Value::as_str) == Some("mouseWheel")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify2_motion_and_hit_ok(
+    method: &str,
+    params: &Value,
+    vp1: ViewportMetrics,
+    m2: Result<ViewportMetrics, ()>,
+    scale1: f64,
+    scale2: f64,
+    backend_id: i64,
+    frame_id: &str,
+    h2: Result<(i64, String), ()>,
+) -> bool {
+    let scale_ok = (scale2 - scale1).abs() < 1e-4;
+    if is_mouse_wheel(method, params) {
+        // Active smooth scrolling legitimately shifts viewport scroll offset and the DOM node under
+        // the cursor between probe 1 and probe 2; verify scale and that the same clean frame still
+        // receives the wheel event.
+        return m2.is_ok()
+            && scale_ok
+            && h2.is_ok_and(|(_, f2)| f2 == frame_id);
+    }
+    let scroll_ok = m2.is_ok_and(|vp2| vp1.matches(vp2)) && scale_ok;
+    let hit2_ok = h2.is_ok_and(|(b2, f2)| b2 == backend_id && f2 == frame_id);
+    scroll_ok && hit2_ok
 }
 
 fn is_grant_gated(isolated: bool, is_preview: bool, prompts: &TabPrompts) -> bool {
@@ -834,10 +920,20 @@ fn is_ambiguous_focused_url(url: &str) -> bool {
     lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("blob:null/")
 }
 
-/// Walks `browser.focused_frame()` through `frame.parent()` to `browser.main_frame()`, checking
-/// every ancestor's `url()` with `input_document` AND consulting `EngineCdpLedger`/`TabPrompts` so
-/// `about:blank`/`about:srcdoc` (including `?`/`#`) frames that inherited a `chrome-extension://`
-/// origin fail closed (`chromium.ts:1121-1124, 2552`; READER-12 #444 Blocker #4 & Round-2 #2).
+/// Whether `check_focused_frame` may fall back to `browser.main_frame()` when CEF OSR reports
+/// `browser.focused_frame() == None`: permitted ONLY when there is zero extension subframe risk.
+/// If any excluded/pending `chrome-extension://` subframe exists, a `None` focused frame could
+/// indicate focus inside or transitioning to an extension OOPIF and MUST fail closed.
+fn allow_main_frame_fallback_when_unfocused(has_ext_risk: bool) -> bool {
+    !has_ext_risk
+}
+
+/// Walks `browser.focused_frame()` (falling back to `browser.main_frame()` ONLY when CEF OSR has
+/// no explicit subframe focus yet AND there is zero extension risk) through `frame.parent()` to
+/// `browser.main_frame()`, checking every ancestor's `url()` with `input_document` AND consulting
+/// `EngineCdpLedger`/`TabPrompts` so `about:blank`/`about:srcdoc` (including `?`/`#`) frames that
+/// inherited a `chrome-extension://` origin fail closed (`chromium.ts:1121-1124, 2552`; READER-12
+/// #444 Blocker #4 & Round-2 #2).
 fn check_focused_frame(
     browser: &Browser,
     ledger: &Mutex<EngineCdpLedger>,
@@ -845,25 +941,39 @@ fn check_focused_frame(
 ) -> Result<(), &'static str> {
     let Some(main) = browser.main_frame() else { return Err(CHANGED) };
     let main_id = CefString::from(&main.identifier()).to_string();
-    let Some(mut cur) = browser.focused_frame() else { return Err(CHANGED) };
-    let has_ext_risk = ledger.lock().unwrap().has_excluded() || prompts.has_any_pending_ext_subframe();
+    let (has_ext_risk, ledger_main_ok) = {
+        let l = ledger.lock().unwrap();
+        (l.has_excluded() || prompts.has_any_pending_ext_subframe(), l.main_frame_input_ok())
+    };
+    let mut cur = match browser.focused_frame() {
+        Some(frame) => frame,
+        None if allow_main_frame_fallback_when_unfocused(has_ext_risk) => main.clone(),
+        None => return Err(CHANGED),
+    };
     for _ in 0..MAX_FRAME_DEPTH {
         if cur.is_valid() != 1 {
             return Err(CHANGED);
         }
+        let cur_id = CefString::from(&cur.identifier()).to_string();
         let url = CefString::from(&cur.url()).to_string();
-        if !input_document(&url, "") {
-            return Err(CHANGED);
-        }
-        if is_ambiguous_focused_url(&url) && has_ext_risk {
-            return Err(CHANGED);
+        if url.trim().is_empty() {
+            // Only tolerate a transient empty URL on the main frame itself when there is zero
+            // extension risk and the CDP ledger confirms the main frame is a valid input document.
+            if cur_id != main_id || has_ext_risk || !ledger_main_ok {
+                return Err(CHANGED);
+            }
+        } else {
+            if !input_document(&url, "") {
+                return Err(CHANGED);
+            }
+            if is_ambiguous_focused_url(&url) && has_ext_risk {
+                return Err(CHANGED);
+            }
         }
         match cur.parent() {
             Some(parent) => cur = parent,
             None => {
-                return (CefString::from(&cur.identifier()).to_string() == main_id)
-                    .then_some(())
-                    .ok_or(CHANGED);
+                return (cur_id == main_id).then_some(()).ok_or(CHANGED);
             }
         }
     }
@@ -883,5 +993,151 @@ fn set_rounded_coords(params: &mut Value, rx: f64, ry: f64) {
     if let Some(obj) = params.as_object_mut() {
         obj.insert("x".into(), json!(rx));
         obj.insert("y".into(), json!(ry));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_event_subtype_classification_matches_release_and_wheel() {
+        assert!(is_mouse_release(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseReleased", "x": 10, "y": 20 })
+        ));
+        assert!(!is_mouse_release(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 })
+        ));
+        assert!(!is_mouse_release(
+            "Input.dispatchDragEvent",
+            &json!({ "type": "mouseReleased" })
+        ));
+        assert!(is_mouse_wheel(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseWheel", "x": 10, "y": 20, "deltaY": 120 })
+        ));
+        assert!(!is_mouse_wheel(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseMoved", "x": 10, "y": 20 })
+        ));
+    }
+
+    #[test]
+    fn verify2_allows_smooth_scroll_on_wheel_but_keeps_strict_click_stability() {
+        let vp1 = ViewportMetrics { page_x: 0.0, page_y: 100.0, offset_x: 0.0, offset_y: 0.0 };
+        let vp2_scrolled = ViewportMetrics { page_x: 0.0, page_y: 148.0, offset_x: 0.0, offset_y: 0.0 };
+
+        // Smooth scroll shifts pageY and scrolled node under cursor -> wheel succeeds on same frame.
+        assert!(verify2_motion_and_hit_ok(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseWheel", "deltaY": 120 }),
+            vp1,
+            Ok(vp2_scrolled),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((202, "frame-main".into())),
+        ));
+        // Wheel still fails closed if frame changed or emulation scale shifted.
+        assert!(!verify2_motion_and_hit_ok(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseWheel", "deltaY": 120 }),
+            vp1,
+            Ok(vp2_scrolled),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((202, "frame-other".into())),
+        ));
+        assert!(!verify2_motion_and_hit_ok(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseWheel", "deltaY": 120 }),
+            vp1,
+            Ok(vp2_scrolled),
+            1.0,
+            1.5,
+            101,
+            "frame-main",
+            Ok((101, "frame-main".into())),
+        ));
+
+        // mousePressed remains strictly guarded against both scroll shift and node swap.
+        assert!(!verify2_motion_and_hit_ok(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp2_scrolled),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((101, "frame-main".into())),
+        ));
+        assert!(verify2_motion_and_hit_ok(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp1),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((101, "frame-main".into())),
+        ));
+    }
+
+    #[test]
+    fn reset_all_drains_queued_and_active_requests_and_clears_busy_flag() {
+        let (out_tx, mut out_rx) = Output::channel();
+        let mut guard = InputGuard::default();
+        assert!(!guard.is_busy());
+        guard
+            .enqueue(InputCall::single(
+                11,
+                "Input.dispatchKeyEvent".into(),
+                json!({ "type": "rawKeyDown", "key": "Enter" }),
+            ))
+            .unwrap();
+        guard
+            .enqueue(InputCall::single(
+                12,
+                "Input.dispatchKeyEvent".into(),
+                json!({ "type": "keyUp", "key": "Enter" }),
+            ))
+            .unwrap();
+        assert!(guard.is_busy());
+
+        guard.reset_all(7, &out_tx, "tab closed");
+        assert!(!guard.is_busy());
+        drop(out_tx);
+        let replies: Vec<_> = out_rx.by_ref().map(|(m, _)| m).collect();
+        assert_eq!(replies.len(), 2);
+        for (idx, expected_req) in [11u64, 12u64].into_iter().enumerate() {
+            match &replies[idx] {
+                EngineMsg::CdpResponse { tab_id, request_id, ok, result } => {
+                    assert_eq!(*tab_id, 7);
+                    assert_eq!(*request_id, expected_req);
+                    assert!(!ok);
+                    assert_eq!(result["message"], "tab closed");
+                }
+                other => panic!("expected CdpResponse, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unfocused_main_frame_fallback_fails_closed_when_extension_risk_present() {
+        assert!(
+            allow_main_frame_fallback_when_unfocused(false),
+            "clean tab with zero extension risk may fall back to main_frame when focused_frame is None"
+        );
+        assert!(
+            !allow_main_frame_fallback_when_unfocused(true),
+            "tab with excluded/pending extension subframe MUST fail closed when focused_frame is None"
+        );
     }
 }

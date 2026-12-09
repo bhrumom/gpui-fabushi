@@ -2049,7 +2049,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             ToolsetId::Browser,
             "Execute a composable multi-step Fabushi Browser v2 workflow in ONE sandboxed round-trip (navigate, fill, click, hover, drag, select_option, press_key, scroll, paste_rich, handle_dialog, wait_for_selector, wait_for_url, wait_for_text, wait_for_network_idle, extract_text, page_fetch, assert_visible, assert_text, snapshot, screenshot; with optional `if_visible`, `on_error`, and `save_as`). Enforces per-step protected-page/SSRF/origin guards and HardStopQuarantine (discarding partial logs on human takeover) and records a BrowserActionTrace for 0-token script distillation.",
             serde_json::from_str(
-                r#"{"type":"object","properties":{"session_id":{"type":"string"},"cdp_url":{"type":"string"},"steps":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["navigate","fill","click","hover","drag","select_option","press_key","scroll","paste_rich","handle_dialog","wait_for_selector","wait_for_url","wait_for_text","wait_for_network_idle","extract_text","page_fetch","assert_visible","assert_text","snapshot","screenshot"]},"type":{"type":"string","description":"Alias for action"},"label":{"type":"string"},"url":{"type":"string"},"locator":{"type":"object"},"source":{"type":"object"},"target":{"type":"object"},"ref_id":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"expected":{"type":"string"},"exact":{"type":"boolean"},"pattern":{"type":"string"},"html":{"type":"string"},"key":{"type":"string"},"option":{"type":"string"},"index":{"type":"integer"},"accept":{"type":"boolean"},"prompt_text":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"idle_ms":{"type":"integer"},"timeout_ms":{"type":"integer","minimum":50,"maximum":30000},"scope":{"type":"string","enum":["viewport","full_page","subtree"]},"root_ref":{"type":"string"},"full_page":{"type":"boolean"},"if_visible":{"type":"object"},"on_error":{"type":"string","enum":["abort","continue","retry_once"]},"save_as":{"type":"string"}}}},"include_final_snapshot":{"type":"boolean","description":"Attach a trailing viewport snapshot at end of run (default true)"},"snapshot_scope":{"type":"string","enum":["viewport","full_page","subtree"],"description":"Scope for trailing snapshot (default 'viewport')"},"record_trace":{"type":"boolean","description":"Record executed steps into session BrowserActionTrace for distill_browser_script_app (default true)"},"wait_for_takeover":{"type":"boolean","description":"Default true: suspend on protected page takeover and return quarantined receipt; set false to emit immediate non-blocking HardStop receipt"}},"required":["steps"]}"#,
+                r#"{"type":"object","properties":{"session_id":{"type":"string"},"cdp_url":{"type":"string"},"steps":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["navigate","fill","click","hover","drag","select_option","press_key","scroll","paste_rich","handle_dialog","wait_for_selector","wait_for_url","wait_for_text","wait_for_network_idle","extract_text","page_fetch","assert_visible","assert_text","snapshot","screenshot"]},"type":{"type":"string","description":"Alias for action"},"label":{"type":"string"},"url":{"type":"string"},"locator":{"type":"object"},"source":{"type":"object"},"target":{"type":"object"},"ref_id":{"type":"string"},"selector":{"type":"string"},"text_anchor":{"type":"string"},"aria_label":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"name_attr":{"type":"string"},"test_id":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"expected":{"type":"string"},"exact":{"type":"boolean"},"pattern":{"type":"string"},"html":{"type":"string"},"key":{"type":"string"},"modifiers":{"type":"array","items":{"type":"string"},"description":"Optional modifier keys for press_key (e.g. ['Control'], ['Meta', 'Shift'])"},"option":{"type":"string"},"index":{"type":"integer"},"accept":{"type":"boolean"},"prompt_text":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"idle_ms":{"type":"integer"},"timeout_ms":{"type":"integer","minimum":50,"maximum":30000},"scope":{"type":"string","enum":["viewport","full_page","subtree"]},"root_ref":{"type":"string"},"full_page":{"type":"boolean"},"if_visible":{"type":"object"},"on_error":{"type":"string","enum":["abort","continue","retry_once"]},"save_as":{"type":"string"}}}},"include_final_snapshot":{"type":"boolean","description":"Attach a trailing viewport snapshot at end of run (default true)"},"snapshot_scope":{"type":"string","enum":["viewport","full_page","subtree"],"description":"Scope for trailing snapshot (default 'viewport')"},"record_trace":{"type":"boolean","description":"Record executed steps into session BrowserActionTrace for distill_browser_script_app (default true)"},"wait_for_takeover":{"type":"boolean","description":"Default true: suspend on protected page takeover and return quarantined receipt; set false to emit immediate non-blocking HardStop receipt"}},"required":["steps"]}"#,
             )
             .unwrap_or_else(|_| json!({"type": "object", "required": ["steps"]})),
             ToolRiskLevel::Medium,
@@ -2123,7 +2123,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_batch",
             ToolsetId::Browser,
             "Execute up to 15 ordered browser UI actions (`click`, `type`, `select`, `press_key`, `hover`, `scroll`, `wait`) in ONE fast round-trip (ideal for filling multi-field forms and clicking Save). Enforces protected-page pre/post guards with HardStopQuarantine on human takeover, micro-settles between steps, stops early on step failure, transient error/warning toast (`stop_on_toast_error`, default true), or URL navigation (`stop_on_navigation`, default true), and returns per-step results, all captured transient toast/alert messages, and a refreshed compact snapshot.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "actions": {"type": "array", "minItems": 1, "maxItems": 15, "items": {"type": "object", "properties": {"action": {"type": "string", "enum": ["click", "type", "select", "press_key", "hover", "scroll", "wait"]}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "text": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer"}, "key": {"type": "string"}, "submit": {"type": "boolean"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "ms": {"type": "integer", "minimum": 10, "maximum": 3000}}, "required": ["action"]}}, "stop_on_toast_error": {"type": "boolean", "description": "Abort remaining steps immediately if a transient error/warning toast appears (default true)"}, "stop_on_navigation": {"type": "boolean", "description": "Abort remaining steps if page URL changes mid-batch (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot at end (default true)"}, "cdp_url": {"type": "string"}}, "required": ["actions"]}),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "actions": {"type": "array", "minItems": 1, "maxItems": 15, "items": {"type": "object", "properties": {"action": {"type": "string", "enum": ["click", "type", "select", "press_key", "hover", "scroll", "wait"]}, "locator": {"type": "object"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "text": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer"}, "key": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Optional modifier keys for press_key (e.g. ['Control'], ['Meta', 'Shift'])"}, "submit": {"type": "boolean"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "ms": {"type": "integer", "minimum": 10, "maximum": 3000}}, "required": ["action"]}}, "stop_on_toast_error": {"type": "boolean", "description": "Abort remaining steps immediately if a transient error/warning toast appears (default true)"}, "stop_on_navigation": {"type": "boolean", "description": "Abort remaining steps if page URL changes mid-batch (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot at end (default true)"}, "cdp_url": {"type": "string"}}, "required": ["actions"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2147,8 +2147,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_press_key",
             ToolsetId::Browser,
-            "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown) in the active browser session, returning transient alerts and a refreshed compact snapshot inline.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "key": {"type": "string"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["key"]}),
+            "Press a keyboard key or key chord (e.g. 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Control+a', 'Shift+Enter') in the active browser session. Optionally pass `ref_id`, `selector`, or semantic locator fields (`text_anchor`, `aria_label`, `role`, `name`, `name_attr`, `test_id`) to focus that target before pressing, and optional `modifiers` (e.g. `[\"Control\"]`, `[\"Meta\", \"Shift\"]`). Returns active-element focus telemetry, transient alerts, and a refreshed compact snapshot inline.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "key": {"type": "string", "description": "Key name or chord (e.g. 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Control+a', 'Shift+Enter')"}, "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Optional modifier keys held during press (e.g. ['Control'], ['Meta', 'Shift'], ['Alt'])"}, "locator": {"type": "object", "description": "Optional nested semantic locator to focus before pressing the key"}, "ref_id": {"type": "string", "description": "Optional element reference from latest snapshot to focus before pressing the key"}, "selector": {"type": "string", "description": "Optional CSS selector to focus before pressing the key"}, "text_anchor": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "test_id": {"type": "string"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["key"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2246,7 +2246,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_select",
             ToolsetId::Browser,
             "Select an option from a native `<select>` or custom dropdown by `ref_id` / semantic locator and `option`/`label`/`value`/`index`.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer", "minimum": 0}, "include_snapshot": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer", "minimum": 0}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2254,7 +2254,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_wait",
             ToolsetId::Browser,
             "Wait briefly (up to 30s) for a DOM locator or UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_changed_from`).",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -4009,6 +4009,9 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_click",
     "browser_hover",
     "browser_type",
+    "browser_press_key",
+    "browser_scroll",
+    "browser_screenshot",
     "browser_select_option",
     "browser_wait_for",
     "browser_dialog",
@@ -7923,5 +7926,90 @@ mod tests {
                 scenes
             );
         }
+    }
+
+    #[test]
+    fn test_browser_press_key_and_scene_allowlist_alignment() {
+        let press_spec = find_tool_spec_ref("browser_press_key").expect("browser_press_key spec");
+        let props = press_spec.parameters_schema["properties"]
+            .as_object()
+            .expect("browser_press_key properties");
+        for field in [
+            "key",
+            "modifiers",
+            "locator",
+            "ref_id",
+            "selector",
+            "text_anchor",
+            "aria_label",
+            "role",
+            "name",
+            "name_attr",
+            "test_id",
+        ] {
+            assert!(
+                props.contains_key(field),
+                "browser_press_key schema must expose '{field}'"
+            );
+        }
+
+        let batch_spec = find_tool_spec_ref("browser_batch").expect("browser_batch spec");
+        let batch_item_props = batch_spec.parameters_schema["properties"]["actions"]["items"]
+            ["properties"]
+            .as_object()
+            .expect("browser_batch item properties");
+        assert!(batch_item_props.contains_key("modifiers"));
+        assert!(batch_item_props.contains_key("locator"));
+        assert!(batch_item_props.contains_key("name"));
+
+        let run_spec = find_tool_spec_ref("browser_run").expect("browser_run spec");
+        let run_item_props = run_spec.parameters_schema["properties"]["steps"]["items"]
+            ["properties"]
+            .as_object()
+            .expect("browser_run step properties");
+        for field in [
+            "modifiers",
+            "ref_id",
+            "selector",
+            "text_anchor",
+            "aria_label",
+            "role",
+            "name",
+            "name_attr",
+            "test_id",
+        ] {
+            assert!(
+                run_item_props.contains_key(field),
+                "browser_run step schema must expose '{field}'"
+            );
+        }
+
+        for tool_name in ["browser_press_key", "browser_scroll", "browser_screenshot"] {
+            assert!(
+                PROGRESSIVE_BROWSER_SCENE_TOOLS.contains(&tool_name),
+                "expected '{tool_name}' in PROGRESSIVE_BROWSER_SCENE_TOOLS"
+            );
+            let spec = find_tool_spec_ref(tool_name).expect("builtin browser tool spec");
+            assert_eq!(
+                classify_tool_exposure_tier(spec),
+                ToolExposureTier::DirectScene {
+                    scene: "browser".to_string()
+                }
+            );
+        }
+
+        let policy = LockedToolPolicy::for_browser_subagent();
+        for allowed in [
+            "browser_select",
+            "browser_wait",
+            "browser_press_key",
+            "browser_scroll",
+            "browser_screenshot",
+        ] {
+            assert!(BROWSER_SUBAGENT_ALLOWED_TOOLS.contains(&allowed));
+            assert!(policy.is_tool_permitted(allowed, Some(ToolsetId::Browser)));
+        }
+        assert!(!policy.is_tool_permitted("browser_evaluate", Some(ToolsetId::Browser)));
+        assert!(!policy.is_tool_permitted("sleep_and_watch", Some(ToolsetId::Core)));
     }
 }

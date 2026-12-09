@@ -320,6 +320,26 @@ impl PageRefRegistry {
         (new_rev, raw_to_public)
     }
 
+    /// Allocates a fresh monotonic public ref ID (`el_N`) on `target_id` without inserting a
+    /// `backend_node_id <= 0` record, preventing ref ID collisions between AX-backed nodes and
+    /// DOM-only nodes inside the same snapshot.
+    pub fn allocate_ephemeral_ref(&mut self, target_id: &str) -> String {
+        let state = self.states.entry(target_id.to_string()).or_default();
+        let candidate_num = state.next_ref.max(1);
+        state.next_ref = candidate_num.saturating_add(1);
+        format!("el_{candidate_num}")
+    }
+
+    /// Advances `target_id`'s tracked `snapshot_rev` to at least `min_rev` so `PageRefRegistry`,
+    /// `BrowserSnapshot.snapshot_rev`, and `window.__fabushiSnapshot.rev` stay strictly aligned.
+    pub fn sync_snapshot_rev(&mut self, target_id: &str, min_rev: u64) -> u64 {
+        let state = self.states.entry(target_id.to_string()).or_default();
+        if min_rev > state.snapshot_rev {
+            state.snapshot_rev = min_rev;
+        }
+        state.snapshot_rev
+    }
+
     /// Marks every ref on `target_id` as invalidated (e.g. after full-page navigation or reload)
     /// and advances `snapshot_rev`.
     pub fn invalidate_all(&mut self, target_id: &str) {

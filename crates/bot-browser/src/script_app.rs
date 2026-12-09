@@ -1843,7 +1843,9 @@ impl DeterministicScriptRunner {
                         ))
                     }
                     ScriptStep::PressKey { key } => {
-                        if options.dry_run && key.trim().eq_ignore_ascii_case("enter") {
+                        let is_enter_key = crate::backend::resolve_key_chord(key, 0)
+                            .is_ok_and(|spec| spec.is_enter);
+                        if options.dry_run && is_enter_key {
                             return Ok(StepExecResult::skipped_dry_run(json!({
                                 "dry_run_skipped": true,
                                 "reason": "enter_submit_skipped_in_dry_run",
@@ -2075,7 +2077,16 @@ impl DeterministicScriptRunner {
                         }
                     }
                     ScriptStep::Screenshot { name, full_page } => {
-                        let png = backend.capture_screenshot().await?;
+                        let want_full = full_page.unwrap_or(false);
+                        let png = if want_full {
+                            if let Some(bridge) = backend.cdp_bridge() {
+                                bridge.capture_screenshot_png(true).await?
+                            } else {
+                                backend.capture_screenshot().await?
+                            }
+                        } else {
+                            backend.capture_screenshot().await?
+                        };
                         let saved_path = if let Some(ref dir) = options.screenshot_dir {
                             let path = save_screenshot_png(dir, name.as_deref(), idx, &png)?;
                             facts.set_latest_screenshot_path(Some(path.clone()));
@@ -2087,7 +2098,7 @@ impl DeterministicScriptRunner {
                             status: ScriptStepStatus::Completed,
                             output: Some(json!({
                                 "bytes": png.len(),
-                                "full_page": full_page.unwrap_or(false),
+                                "full_page": want_full,
                                 "screenshot_path": saved_path.as_ref().map(|p| p.display().to_string()),
                             })),
                             screenshot_path: saved_path,

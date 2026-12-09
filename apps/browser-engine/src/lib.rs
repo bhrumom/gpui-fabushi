@@ -475,6 +475,10 @@ pub fn run_browser(
                             | HostMsg::MouseMove { .. }
                             | HostMsg::MouseButton { .. }
                             | HostMsg::Key { .. }
+                            | HostMsg::CdpCall { .. }
+                            | HostMsg::TypedCdpCall { .. }
+                            | HostMsg::UploadFiles { .. }
+                            | HostMsg::DropFiles { .. }
                     ) {
                         pump_at = Some(now);
                     }

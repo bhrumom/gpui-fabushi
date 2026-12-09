@@ -1442,6 +1442,11 @@ pub fn wheel_delta(dx: f32, dy: f32) -> (f32, f32) {
     (units(dx, SPI_GETWHEELSCROLLCHARS), units(dy, SPI_GETWHEELSCROLLLINES))
 }
 
+/// Sentinel macOS virtual key code for characters without a US-layout hardware key.
+/// `0` is `kVK_ANSI_A` (`KeyA`) on macOS and must NEVER be used as an unknown fallback;
+/// `0xFFFF` matches Chromium's `InvalidNativeKeycode()` (`DomCode::NONE`).
+pub const MAC_KEY_CODE_UNKNOWN: i32 = 0xFFFF;
+
 /// The key's `native_key_code`: a macOS virtual key code, or on Windows the `WM_KEYDOWN`
 /// `lParam` with the key's scan code, which gives the page its `KeyboardEvent.code`.
 #[cfg(target_os = "macos")]
@@ -1464,7 +1469,7 @@ pub fn native_key_code(vk: i32, _mac: i32) -> i32 {
         0xdb => 34, 0xdd => 35, 0x0d => 36, 0xba => 47, 0xde => 48, 0xc0 => 49,
         0xdc => 51, 0xbc => 59, 0xbe => 60, 0xbf => 61, 0x20 => 65,
         0x24 => 110, 0x26 => 111, 0x21 => 112, 0x25 => 113, 0x27 => 114,
-        0x23 => 115, 0x28 => 116, 0x22 => 117, 0x2e => 119,
+        0x23 => 115, 0x28 => 116, 0x22 => 117, 0x2d => 118, 0x2e => 119,
         0x70..=0x79 => 67 + (vk - 0x70), 0x7a => 95, 0x7b => 96,
         _ => 0,
     }
@@ -1510,38 +1515,71 @@ pub fn mac_key_code(ch: char) -> i32 {
         'o' => 31, 'u' => 32, '[' | '{' => 33, 'i' => 34, 'p' => 35, 'l' => 37, 'j' => 38,
         '\'' | '"' => 39, 'k' => 40, ';' | ':' => 41, '\\' | '|' => 42, ',' | '<' => 43,
         '/' | '?' => 44, 'n' => 45, 'm' => 46, '.' | '>' => 47, ' ' => 49, '`' | '~' => 50,
-        _ => 0,
+        _ => MAC_KEY_CODE_UNKNOWN,
+    }
+}
+
+/// Resolves non-printable/control named keys (`Enter`/`Return`/`Tab`/`Escape`/navigation/function
+/// keys) case-insensitively. Checked before `text` in `keys::send_key` so keys carrying control
+/// text such as `Enter` + `text: Some("\r")` never fall through to `ascii_vk('\r') == 0`.
+pub fn named_control_codes(name: &str) -> Option<(i32, i32, Option<u16>)> {
+    if name == "\r" || name == "\n" || name == "\r\n" {
+        return Some((0x0D, 36, Some('\r' as u16)));
+    }
+    if name == "\t" {
+        return Some((0x09, 48, None));
+    }
+    match name.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" | "numpadenter" => Some((0x0D, 36, Some('\r' as u16))),
+        "backspace" => Some((0x08, 51, None)),
+        "delete" | "del" => Some((0x2E, 117, None)),
+        "insert" | "ins" => Some((0x2D, 114, None)),
+        "tab" => Some((0x09, 48, None)),
+        "escape" | "esc" => Some((0x1B, 53, None)),
+        "arrowleft" | "left" => Some((0x25, 123, None)),
+        "arrowright" | "right" => Some((0x27, 124, None)),
+        "arrowdown" | "down" => Some((0x28, 125, None)),
+        "arrowup" | "up" => Some((0x26, 126, None)),
+        "home" => Some((0x24, 115, None)),
+        "end" => Some((0x23, 119, None)),
+        "pageup" => Some((0x21, 116, None)),
+        "pagedown" => Some((0x22, 121, None)),
+        // Windows virtual-key codes 0x70..0x7B; macOS key codes (`kVK_F1`..`kVK_F12`).
+        "f1" => Some((0x70, 122, None)),
+        "f2" => Some((0x71, 120, None)),
+        "f3" => Some((0x72, 99, None)),
+        "f4" => Some((0x73, 118, None)),
+        "f5" => Some((0x74, 96, None)),
+        "f6" => Some((0x75, 97, None)),
+        "f7" => Some((0x76, 98, None)),
+        "f8" => Some((0x77, 100, None)),
+        "f9" => Some((0x78, 101, None)),
+        "f10" => Some((0x79, 109, None)),
+        "f11" => Some((0x7A, 103, None)),
+        "f12" => Some((0x7B, 111, None)),
+        _ => None,
     }
 }
 
 pub fn named_codes(name: &str) -> Option<(i32, i32, Option<u16>)> {
-    match name {
-        "Enter" => Some((0x0D, 36, Some('\r' as u16))),
-        "Backspace" => Some((0x08, 51, None)),
-        "Delete" => Some((0x2E, 117, None)),
-        "Tab" => Some((0x09, 48, None)),
-        "Escape" => Some((0x1B, 53, None)),
-        "ArrowLeft" => Some((0x25, 123, None)),
-        "ArrowRight" => Some((0x27, 124, None)),
-        "ArrowDown" => Some((0x28, 125, None)),
-        "ArrowUp" => Some((0x26, 126, None)),
-        "Home" => Some((0x24, 115, None)),
-        "End" => Some((0x23, 119, None)),
-        "PageUp" => Some((0x21, 116, None)),
-        "PageDown" => Some((0x22, 121, None)),
-        // Windows virtual-key codes 0x70..0x7B; macOS key codes (`kVK_F1`..`kVK_F12`).
-        "F1" => Some((0x70, 122, None)),
-        "F2" => Some((0x71, 120, None)),
-        "F3" => Some((0x72, 99, None)),
-        "F4" => Some((0x73, 118, None)),
-        "F5" => Some((0x74, 96, None)),
-        "F6" => Some((0x75, 97, None)),
-        "F7" => Some((0x76, 98, None)),
-        "F8" => Some((0x77, 100, None)),
-        "F9" => Some((0x78, 101, None)),
-        "F10" => Some((0x79, 109, None)),
-        "F11" => Some((0x7A, 103, None)),
-        "F12" => Some((0x7B, 111, None)),
-        _ => None,
+    if let Some(ctrl) = named_control_codes(name) {
+        return Some(ctrl);
     }
+    if name == " " {
+        return Some((0x20, 49, Some(' ' as u16)));
+    }
+    let lowered = name.trim().to_ascii_lowercase();
+    if matches!(lowered.as_str(), "space" | "spacebar") {
+        return Some((0x20, 49, Some(' ' as u16)));
+    }
+    // Single printable ASCII character (needed for KeyUp events where `text` is `None` and `named`
+    // carries the key letter/digit/symbol, e.g. `"a"`, `"1"`, `"-"`).
+    let mut chars = name.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        let vk = ascii_vk(ch);
+        if vk != 0 {
+            return Some((vk, mac_key_code(ch), Some(ch as u16)));
+        }
+    }
+    None
 }

@@ -669,7 +669,7 @@ fn parse_semantic_locator(args: &Value, allow_text_field: bool) -> SemanticLocat
         role: get_opt("role"),
         text_anchor,
         css_selector,
-        name_attr: get_opt("name_attr"),
+        name_attr: get_opt("name_attr").or_else(|| get_opt("name")),
     };
     if loc.is_empty() {
         if let Some(raw_stable) = get_opt("loc").or_else(|| get_opt("stable_locator")) {
@@ -694,6 +694,231 @@ fn has_non_css_semantic_fields(locator: &SemanticLocator) -> bool {
         || locator.role.is_some()
         || locator.text_anchor.is_some()
         || locator.name_attr.is_some()
+}
+
+fn parse_modifiers_list(args: &Value) -> Result<Vec<String>, String> {
+    let Some(raw) = args.get("modifiers") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Some(arr) = raw.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err(
+                    "Each entry in 'modifiers' must be a string (e.g. 'Control', 'Meta', 'Alt', 'Shift')"
+                        .to_string(),
+                );
+            };
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(s) = raw.as_str() {
+        return Ok(s
+            .split(|c| c == '+' || c == ',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string)
+            .collect());
+    }
+    Err(
+        "'modifiers' must be an array of modifier names (e.g. [\"Control\"], [\"Meta\", \"Shift\"])"
+            .to_string(),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPressKeyArgs {
+    dispatch_key: String,
+    display_chord: String,
+    locator: Option<SemanticLocator>,
+    modifier_mask: u8,
+    resolved: bot_browser::ResolvedKeySpec,
+}
+
+fn normalize_raw_key_input(raw_key: &str) -> Option<&str> {
+    if matches!(raw_key, " " | "\r" | "\n" | "\r\n" | "\t") {
+        return Some(raw_key);
+    }
+    if raw_key.contains('+')
+        && (raw_key.ends_with('\n')
+            || raw_key.ends_with('\r')
+            || raw_key.ends_with('\t')
+            || raw_key.ends_with("+ "))
+    {
+        return Some(raw_key);
+    }
+    let trimmed = raw_key.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_press_key_args(args: &Value) -> Result<ParsedPressKeyArgs, String> {
+    let raw_key = args
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required 'key'".to_string())?;
+    let Some(key) = normalize_raw_key_input(raw_key) else {
+        return Err("Missing required 'key'".to_string());
+    };
+    let locator = parse_step_locator(args, false);
+    let modifiers = parse_modifiers_list(args)?;
+    let extra_mask =
+        bot_browser::parse_modifier_names(&modifiers).map_err(|e| e.to_string())?;
+    let resolved = bot_browser::resolve_key_chord(key, extra_mask).map_err(|e| e.to_string())?;
+    let display_chord = bot_browser::format_key_chord_with_modifiers(&resolved);
+    let dispatch_key = if resolved.code == "NumpadEnter" {
+        "NumpadEnter".to_string()
+    } else {
+        resolved.key.clone()
+    };
+    let modifier_mask = resolved.modifiers;
+    Ok(ParsedPressKeyArgs {
+        dispatch_key,
+        display_chord,
+        locator: (!locator.is_empty()).then_some(locator),
+        modifier_mask,
+        resolved,
+    })
+}
+
+fn split_type_text_and_submit(raw_text: &str, explicit_submit: bool) -> (&str, bool) {
+    if let Some(stripped) = raw_text.strip_suffix("\r\n") {
+        (stripped, true)
+    } else if let Some(stripped) = raw_text.strip_suffix('\n') {
+        (stripped, true)
+    } else if let Some(stripped) = raw_text.strip_suffix('\r') {
+        (stripped, true)
+    } else {
+        (raw_text, explicit_submit)
+    }
+}
+
+const CLEAR_FOCUSED_EDITABLE_JS: &str = r#"(() => {
+  try {
+    function isSensitive(node) {
+      if (!node || node.nodeType !== 1) return false;
+      const inputType = String(node.getAttribute('type') || node.type || '').toLowerCase();
+      const ac = String(node.getAttribute('autocomplete') || '').toLowerCase();
+      const nm = String(node.getAttribute('name') || '').toLowerCase();
+      const eid = String(node.getAttribute('id') || '').toLowerCase();
+      const aria = String(node.getAttribute('aria-label') || '').toLowerCase();
+      const ph = String(node.getAttribute('placeholder') || '').toLowerCase();
+      const tid = String(node.getAttribute('data-testid') || '').toLowerCase();
+      const hay = [ac, nm, eid, aria, ph, tid].join(' ');
+      if (
+        inputType === 'password' ||
+        ac.includes('password') ||
+        ac === 'one-time-code' ||
+        ac.includes('cc-number') ||
+        ac.includes('cc-csc') ||
+        hay.includes('password') ||
+        hay.includes('passwd') ||
+        hay.includes('passcode') ||
+        hay.includes('totp') ||
+        hay.includes('one-time-code') ||
+        hay.includes('secret') ||
+        hay.includes('api_key') ||
+        hay.includes('apikey') ||
+        hay.includes('auth_token') ||
+        hay.includes('access_token') ||
+        hay.includes('private_key') ||
+        hay.includes('secret_key') ||
+        hay.includes('credential') ||
+        hay.includes('mnemonic') ||
+        hay.includes('cardnumber') ||
+        hay.includes('ct0')
+      ) {
+        return true;
+      }
+      return /(?:^|[^a-z0-9])(otp|pin|pwd|token|cvv|cvc|csc)(?:[^a-z0-9]|$)/.test(hay);
+    }
+
+    let doc = document;
+    let el = doc.activeElement;
+    for (let depth = 0; depth < 8 && el; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if ((el.tagName === 'IFRAME' || el.tagName === 'FRAME') && el.contentDocument && el.contentDocument.activeElement) {
+        doc = el.contentDocument;
+        el = doc.activeElement;
+        continue;
+      }
+      break;
+    }
+    if (!el) return { cleared: false, reason: 'no_active_element' };
+    const tag = (el.tagName || '').toLowerCase();
+    if (isSensitive(el)) {
+      return { cleared: false, reason: 'sensitive', tag };
+    }
+    if (tag === 'input' || tag === 'textarea') {
+      if (el.readOnly || el.disabled) {
+        return { cleared: false, reason: el.disabled ? 'disabled' : 'readonly', tag };
+      }
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const proto = tag === 'textarea'
+        ? (win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype)
+        : (win.HTMLInputElement && win.HTMLInputElement.prototype);
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') {
+        desc.set.call(el, '');
+      } else {
+        el.value = '';
+      }
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
+      } catch (_) {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      return { cleared: true, tag };
+    }
+    if (el.isContentEditable) {
+      el.textContent = '';
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
+      } catch (_) {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      return { cleared: true, tag };
+    }
+    return { cleared: false, reason: 'not_editable', tag };
+  } catch (e) {
+    return { cleared: false, error: String(e) };
+  }
+})()"#;
+
+fn check_clear_focused_editable_result(val: &Value) -> Result<(), BotBrowserError> {
+    let payload = val
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .unwrap_or(val);
+    let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
+    let tag = payload
+        .get("tag")
+        .and_then(Value::as_str)
+        .unwrap_or("element");
+    match reason {
+        "sensitive" => Err(BotBrowserError::PermissionDenied(
+            "Refusing to type into password/OTP/token field via browser_type; use vault_request_card / vault_fill.".to_string(),
+        )),
+        "readonly" => Err(BotBrowserError::Cdp(format!(
+            "Focused element (<{tag}>) is readOnly and cannot be typed into; use browser_select if it is a dropdown/combobox."
+        ))),
+        "disabled" => Err(BotBrowserError::Cdp(format!(
+            "Focused element (<{tag}>) is disabled and cannot be typed into."
+        ))),
+        "not_editable" | "no_active_element" => Err(BotBrowserError::Cdp(format!(
+            "Focused element (<{tag}>) is not an editable input/textarea/contenteditable; pass a target ref_id/selector to browser_type."
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Best-effort live frame broadcaster used to keep the Chat Browser Action Card,
@@ -1066,7 +1291,7 @@ fn format_snapshot_inner(
     let total = snapshot.interactive_elements.len();
     let shown = total.min(max_elements);
     out.push_str(&format!(
-        "Interactive controls ({shown}/{total}; prefer `ref_id` or `loc=` with browser_run / browser_click / browser_hover / browser_type / browser_select_option):\n"
+        "Interactive controls ({shown}/{total}; prefer `ref_id` or `loc=` with browser_run / browser_click / browser_hover / browser_type / browser_press_key / browser_select):\n"
     ));
     for el in snapshot.interactive_elements.iter().take(shown) {
         out.push_str("- [");
@@ -1285,6 +1510,7 @@ struct PostActionConfig {
     max_elements: usize,
     max_text_chars: usize,
     typed_text: Option<String>,
+    submit_key: Option<String>,
 }
 
 struct PostActionFeedback {
@@ -1294,6 +1520,113 @@ struct PostActionFeedback {
     title: Option<String>,
 }
 
+fn format_active_element_summary(probe: &PostActionProbe) -> Option<String> {
+    let tag = probe
+        .active_element_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = probe
+        .active_element_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let role = probe
+        .active_element_role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if tag.is_none()
+        && id.is_none()
+        && role.is_none()
+        && probe.active_element_editable.is_none()
+        && probe.document_has_focus.is_none()
+    {
+        return None;
+    }
+    let mut desc = String::new();
+    desc.push('<');
+    desc.push_str(tag.unwrap_or("none"));
+    if let Some(el_id) = id {
+        desc.push('#');
+        desc.push_str(el_id);
+    }
+    desc.push('>');
+    let mut attrs: Vec<String> = Vec::new();
+    if let Some(el_role) = role {
+        attrs.push(format!("role={el_role:?}"));
+    }
+    if let Some(editable) = probe.active_element_editable {
+        attrs.push(format!("editable={editable}"));
+    }
+    if probe.active_element_readonly {
+        attrs.push("readonly=true".to_string());
+    }
+    if let Some(has_focus) = probe.document_has_focus {
+        attrs.push(format!("document_has_focus={has_focus}"));
+    }
+    if attrs.is_empty() {
+        Some(desc)
+    } else {
+        Some(format!("{desc} ({})", attrs.join(", ")))
+    }
+}
+
+fn evaluate_noop_submit_warning(
+    baseline: &PreActionBaseline,
+    probe: &PostActionProbe,
+    submit_key: &str,
+    has_merged_events: bool,
+    has_merged_inline_errors: bool,
+    has_active_dialog: bool,
+) -> Option<String> {
+    let url_changed =
+        !baseline.url.is_empty() && !probe.url.is_empty() && probe.url != baseline.url;
+    let overlay_changed = probe.overlay_count != baseline.overlay_count;
+    let text_changed = !baseline.text_hash.is_empty()
+        && !probe.text_hash.is_empty()
+        && probe.text_hash != baseline.text_hash;
+    let has_new_events = has_merged_events || !probe.events.is_empty();
+    let has_inline_errors = has_merged_inline_errors || !probe.inline_errors.is_empty();
+
+    if url_changed
+        || text_changed
+        || overlay_changed
+        || has_new_events
+        || has_inline_errors
+        || has_active_dialog
+        || probe.pending_requests > 0
+    {
+        return None;
+    }
+
+    let tag_lower = probe
+        .active_element_tag
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_body_or_root = tag_lower.is_empty() || matches!(tag_lower.as_str(), "body" | "html");
+    let doc_unfocused = probe.document_has_focus == Some(false);
+    let non_editable = probe.active_element_editable == Some(false);
+    let focus_desc =
+        format_active_element_summary(probe).unwrap_or_else(|| "<unknown>".to_string());
+
+    let guidance = if doc_unfocused {
+        "Document did not have focus (document_has_focus=false). Pass the target control's `ref_id`/`selector` directly to `browser_press_key` or click an explicit submit/search control via `browser_click` instead of repeating bare Enter."
+    } else if is_body_or_root {
+        "Focus was on `<body>`/document root rather than an input or interactive control. Re-target the input by passing its `ref_id`/`selector` to `browser_press_key`, or click an explicit submit/search/autocomplete item with `browser_click`."
+    } else if non_editable {
+        "Focused element is non-editable. Try `browser_click` on the intended submit button or autocomplete option, or pass the editable input's `ref_id`/`selector` directly to `browser_press_key`."
+    } else {
+        "Do NOT repeat the exact same Enter press. Try clicking an explicit submit/search button or open dropdown suggestion via `browser_click`, or select an autocomplete item with `ArrowDown` + `Enter` / `browser_select`."
+    };
+
+    Some(format!(
+        "⚠️ Key '{submit_key}' produced no observable URL/DOM/overlay/network change (active_element={focus_desc}). {guidance}"
+    ))
+}
+
 async fn observe_after_browser_action(
     backend: &Arc<dyn BrowserSessionBackend>,
     action_summary: &str,
@@ -1301,10 +1634,9 @@ async fn observe_after_browser_action(
     cfg: PostActionConfig,
     mut base_structured: Value,
 ) -> PostActionFeedback {
-    let mut probe = adaptive_post_action_probe(
+    let mut probe = bot_browser::adaptive_post_action_probe_with_baseline(
         backend.as_ref(),
-        baseline.seq,
-        &baseline.url,
+        baseline,
         cfg.initial_wait_ms,
         cfg.settle_budget_ms,
         cfg.pending_request_cap_ms,
@@ -1325,6 +1657,7 @@ async fn observe_after_browser_action(
             && !p.text_hash.is_empty()
             && p.text_hash != baseline.text_hash
     });
+    let dom_changed = text_changed || overlay_changed;
     let has_new_events = probe.as_ref().is_some_and(|p| !p.events.is_empty());
     let has_inline_errors = probe.as_ref().is_some_and(|p| !p.inline_errors.is_empty());
 
@@ -1336,10 +1669,11 @@ async fn observe_after_browser_action(
                 || overlay_changed
                 || text_changed));
 
+    let viewport_opts = bot_browser::SnapshotCaptureOptions::viewport();
     let mut snapshot_opt: Option<BrowserSnapshot> = if want_snapshot {
         match tokio::time::timeout(
             std::time::Duration::from_millis(4000),
-            backend.snapshot_dom(),
+            backend.snapshot_dom_with_options(&viewport_opts),
         )
         .await
         {
@@ -1419,6 +1753,14 @@ async fn observe_after_browser_action(
     }
     out.push('\n');
 
+    if let Some(ref p) = probe {
+        if cfg.submit_key.is_some() || cfg.typed_text.is_some() {
+            if let Some(focus_desc) = format_active_element_summary(p) {
+                out.push_str(&format!("Active focus: {focus_desc}\n"));
+            }
+        }
+    }
+
     if let Some(ref dlg) = active_dialog {
         out.push_str(&format!("⚠️ Active Browser Dialog: {dlg}\n"));
     }
@@ -1440,7 +1782,7 @@ async fn observe_after_browser_action(
     if let (Some(expected_text), Some(p)) = (&cfg.typed_text, &probe) {
         if p.active_element_readonly {
             input_warning = Some(format!(
-                "⚠️ Active element (<{}>) is READONLY (current value={:?}). If this is a dropdown/combobox, use browser_select_option instead of browser_type.",
+                "⚠️ Active element (<{}>) is READONLY (current value={:?}). If this is a dropdown/combobox, use browser_select instead of browser_type.",
                 p.active_element_tag.as_deref().unwrap_or("input"),
                 p.active_element_value.as_deref().unwrap_or("")
             ));
@@ -1451,13 +1793,31 @@ async fn observe_after_browser_action(
                 && !looks_like_secret_value(expected_text)
             {
                 input_warning = Some(format!(
-                    "⚠️ Field value after typing is {:?} (expected {:?}). Verify formatting or use browser_select_option if this is a selector.",
+                    "⚠️ Field value after typing is {:?} (expected {:?}). Verify formatting or use browser_select if this is a selector.",
                     cur_val, expected_text
                 ));
             }
         }
     }
     if let Some(ref warn) = input_warning {
+        out.push_str(warn);
+        out.push('\n');
+    }
+
+    // For Enter / submit actions, warn explicitly when zero observable change occurred so the model
+    // never misreads a silent no-op Enter as success and loops indefinitely.
+    let noop_submit_warning = match (&cfg.submit_key, &probe) {
+        (Some(submit_key), Some(p)) => evaluate_noop_submit_warning(
+            baseline,
+            p,
+            submit_key,
+            !merged_events.is_empty(),
+            !merged_inline_errors.is_empty(),
+            active_dialog.is_some(),
+        ),
+        _ => None,
+    };
+    if let Some(ref warn) = noop_submit_warning {
         out.push_str(warn);
         out.push('\n');
     }
@@ -1488,6 +1848,21 @@ async fn observe_after_browser_action(
     }
 
     if let Value::Object(ref mut map) = base_structured {
+        map.insert("url_changed".to_string(), json!(url_changed));
+        map.insert("dom_changed".to_string(), json!(dom_changed));
+        if let Some(ref p) = probe {
+            map.insert("active_element_tag".to_string(), json!(p.active_element_tag));
+            map.insert("document_has_focus".to_string(), json!(p.document_has_focus));
+            if let Some(ref id) = p.active_element_id {
+                map.insert("active_element_id".to_string(), json!(id));
+            }
+            if let Some(ref role) = p.active_element_role {
+                map.insert("active_element_role".to_string(), json!(role));
+            }
+            if let Some(editable) = p.active_element_editable {
+                map.insert("active_element_editable".to_string(), json!(editable));
+            }
+        }
         if !merged_events.is_empty() {
             if let Ok(ev_json) = serde_json::to_value(&merged_events) {
                 map.insert("transient_events".to_string(), ev_json);
@@ -1501,6 +1876,10 @@ async fn observe_after_browser_action(
         }
         if let Some(ref warn) = input_warning {
             map.insert("input_warning".to_string(), json!(warn));
+        }
+        if let Some(ref warn) = noop_submit_warning {
+            map.insert("noop_submit".to_string(), json!(true));
+            map.insert("noop_warning".to_string(), json!(warn));
         }
         if let Some(ref u) = observed_url {
             if !map.contains_key("url") {
@@ -2238,6 +2617,7 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                             max_elements: 100,
                             max_text_chars: 2400,
                             typed_text: None,
+                        submit_key: None,
                         },
                         json!({ "ok": true, "action": nav_action, "duration_ms": elapsed_ms }),
                     )
@@ -2410,6 +2790,7 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                         max_elements: 100,
                         max_text_chars: 2400,
                         typed_text: None,
+                        submit_key: None,
                     },
                     base_val,
                 )
@@ -2795,6 +3176,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                         max_elements: 80,
                         max_text_chars: 1800,
                         typed_text: None,
+                        submit_key: None,
                     },
                     val,
                 )
@@ -2981,6 +3363,7 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
                         max_elements: 80,
                         max_text_chars: 1200,
                         typed_text: None,
+                        submit_key: None,
                     },
                     val,
                 )
@@ -3062,7 +3445,7 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
 }
 
 async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
+    let Some(raw_text) = args.get("text").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("browser_type", "Missing required 'text'");
     };
     let selector = args
@@ -3072,10 +3455,12 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         .filter(|s| !s.is_empty());
     let locator = parse_semantic_locator(&args, false);
     let effective_selector = selector.or(locator.css_selector.as_deref());
-    let submit = args
+    let explicit_submit = args
         .get("submit")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let (text, submit) = split_type_text_and_submit(raw_text, explicit_submit);
+    let newline_only_submit = text.is_empty() && !raw_text.is_empty() && submit;
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -3151,7 +3536,16 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
             && !has_non_css_semantic_fields(&locator);
 
-        let type_res: Result<Value, BotBrowserError> = if use_orch {
+        let type_res: Result<Value, BotBrowserError> = if newline_only_submit {
+            match backend
+                .press_key_with_options("Enter", opt_loc.as_ref(), 0)
+                .await
+            {
+                Ok(outcome) => serde_json::to_value(&outcome)
+                    .map_err(|e| BotBrowserError::Cdp(e.to_string())),
+                Err(e) => Err(e),
+            }
+        } else if use_orch {
             match sess.source() {
                 SessionBackendSource::Orchestrator { orchestrator, .. } => orchestrator
                     .browser_type(sess.session_id(), effective_selector, text, submit)
@@ -3165,37 +3559,78 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             match backend.fill_locator(&locator, text, false).await {
                 Ok(outcome) => {
                     if submit {
-                        let _ = backend.press_key("Enter").await;
+                        // Pass `None` locator: `fill_locator` already focused the target and
+                        // recorded `window.__fabushiLastResolved`; re-resolving/re-clicking can
+                        // fail if filling mutated `text_anchor`/DOM or dismiss an autocomplete popup.
+                        match backend.press_key_with_options("Enter", None, 0).await {
+                            Ok(_) => serde_json::to_value(&outcome)
+                                .map_err(|e| BotBrowserError::Cdp(e.to_string())),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        serde_json::to_value(&outcome)
+                            .map_err(|e| BotBrowserError::Cdp(e.to_string()))
                     }
-                    serde_json::to_value(&outcome).map_err(|e| BotBrowserError::Cdp(e.to_string()))
                 }
                 Err(e) => Err(e),
             }
         } else {
-            let mut err_opt = None;
-            for ch in text.chars() {
-                if let Err(e) = backend
-                    .dispatch_key_event(KeyInputEvent {
-                        kind: KeyEventKind::Char,
-                        key: ch.to_string(),
-                        code: None,
-                        text: Some(ch.to_string()),
-                        windows_virtual_key_code: None,
-                        modifiers: 0,
-                    })
-                    .await
-                {
-                    err_opt = Some(e);
-                    break;
-                }
-            }
-            if let Some(e) = err_opt {
+            // Keep clear-before-type semantics consistent with fill_locator when typing into
+            // the currently focused element without an explicit locator, while enforcing
+            // sensitivity and readonly/disabled/editable checks before dispatching characters.
+            let clear_guard = match backend.eval_js(CLEAR_FOCUSED_EDITABLE_JS).await {
+                Ok(ref val) => check_clear_focused_editable_result(val),
+                Err(_) => Ok(()),
+            };
+            if let Err(e) = clear_guard {
                 Err(e)
             } else {
-                if submit {
-                    let _ = backend.press_key("Enter").await;
+                let mut err_opt = None;
+                for ch in text.chars() {
+                    let step_err = if ch == '\n' {
+                        backend
+                            .press_key_with_options("Enter", None, 0)
+                            .await
+                            .err()
+                    } else {
+                        let s = ch.to_string();
+                        backend
+                            .dispatch_key_event(KeyInputEvent {
+                                kind: KeyEventKind::Char,
+                                key: "Unidentified".to_string(),
+                                code: None,
+                                text: Some(s.clone()),
+                                unmodified_text: Some(s),
+                                windows_virtual_key_code: None,
+                                native_virtual_key_code: None,
+                                modifiers: 0,
+                            })
+                            .await
+                            .err()
+                    };
+                    if let Some(e) = step_err {
+                        err_opt = Some(e);
+                        break;
+                    }
                 }
-                Ok(json!({"ok": true, "chars_typed": text.chars().count(), "submitted": submit}))
+                if let Some(e) = err_opt {
+                    Err(e)
+                } else if submit {
+                    match backend.press_key_with_options("Enter", None, 0).await {
+                        Ok(_) => Ok(json!({
+                            "ok": true,
+                            "chars_typed": text.chars().count(),
+                            "submitted": true
+                        })),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(json!({
+                        "ok": true,
+                        "chars_typed": text.chars().count(),
+                        "submitted": false
+                    }))
+                }
             }
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -3212,7 +3647,9 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     resolved_x,
                     resolved_y,
                 );
-                let summary = if submit {
+                let summary = if newline_only_submit {
+                    format!("Pressed Enter in {target_desc} ({elapsed_ms}ms)")
+                } else if submit {
                     format!(
                         "Typed {} char(s) into {} and pressed Enter ({elapsed_ms}ms)",
                         text.chars().count(),
@@ -3237,7 +3674,8 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                         auto_snapshot_on_change: true,
                         max_elements: 80,
                         max_text_chars: 1400,
-                        typed_text: Some(text.to_string()),
+                        typed_text: (!newline_only_submit).then(|| text.to_string()),
+                        submit_key: submit.then(|| "Enter".to_string()),
                     },
                     val,
                 )
@@ -3246,16 +3684,18 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     Some(u) if !u.is_empty() => Some(u),
                     _ => backend.current_url().await.ok(),
                 };
-                if let Some(ref rec_loc) = opt_loc {
-                    sess.record_fill(
-                        page_url.clone(),
-                        rec_loc.clone(),
-                        text,
-                        false,
-                        None,
-                        param_hint,
-                        elapsed_ms,
-                    );
+                if !newline_only_submit {
+                    if let Some(ref rec_loc) = opt_loc {
+                        sess.record_fill(
+                            page_url.clone(),
+                            rec_loc.clone(),
+                            text,
+                            false,
+                            None,
+                            param_hint,
+                            elapsed_ms,
+                        );
+                    }
                 }
                 if submit {
                     sess.record_press_key(page_url.clone(), "Enter".to_string(), 0);
@@ -3267,6 +3707,16 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     opt_loc,
                     page_url.clone(),
                 );
+                emit_session_live_frame_with_title(
+                    sess,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                    "浏览器运行中",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
                 let mut final_output = fb.output;
                 match post_action_host_enforce_and_record(
                     "browser_type",
@@ -3335,34 +3785,54 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             return HermesToolResult::err("browser_type", e.to_string());
         }
     }
-    match bridge.insert_text(text).await {
+    if !newline_only_submit {
+        if let Ok(ref val) = bridge.evaluate_script(CLEAR_FOCUSED_EDITABLE_JS).await {
+            if let Err(e) = check_clear_focused_editable_result(val) {
+                return HermesToolResult::err("browser_type", e.to_string());
+            }
+        }
+    }
+    let insert_res = if text.is_empty() {
+        Ok(())
+    } else {
+        bridge.insert_text(text).await.map(|_| ())
+    };
+    match insert_res {
         Ok(_) => {
             if submit {
-                let _ = bridge
-                    .transport()
-                    .send_command(
-                        "Input.dispatchKeyEvent",
-                        json!({
-                            "type": "keyDown",
-                            "key": "Enter",
-                            "code": "Enter",
-                            "text": "\r",
-                            "windowsVirtualKeyCode": 13
-                        }),
-                    )
-                    .await;
-                let _ = bridge
-                    .transport()
-                    .send_command(
-                        "Input.dispatchKeyEvent",
-                        json!({
-                            "type": "keyUp",
-                            "key": "Enter",
-                            "code": "Enter",
-                            "windowsVirtualKeyCode": 13
-                        }),
-                    )
-                    .await;
+                for payload in [
+                    json!({
+                        "type": "rawKeyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13
+                    }),
+                    json!({
+                        "type": "char",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "text": "\r",
+                        "unmodifiedText": "\r",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13
+                    }),
+                    json!({
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13
+                    }),
+                ] {
+                    if let Err(e) = bridge
+                        .transport()
+                        .send_command("Input.dispatchKeyEvent", payload)
+                        .await
+                    {
+                        return HermesToolResult::err("browser_type", e.to_string());
+                    }
+                }
             }
             HermesToolResult::ok(
                 "browser_type",
@@ -3599,13 +4069,9 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
 }
 
 async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(key) = args
-        .get("key")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return HermesToolResult::err("browser_press_key", "Missing required 'key'");
+    let parsed = match parse_press_key_args(&args) {
+        Ok(p) => p,
+        Err(msg) => return HermesToolResult::err("browser_press_key", msg),
     };
     let include_snapshot = args
         .get("include_snapshot")
@@ -3618,13 +4084,22 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
             Err(err_res) => return err_res,
         };
         let sess = acquired.session();
-        let gate_info = match sess.prepare_step("browser_press_key", None, None).await {
+        let gate_info = match sess
+            .prepare_step("browser_press_key", parsed.locator.clone(), None)
+            .await
+        {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_press_key", e.to_string()),
         };
         match pre_action_block_payment_or_captcha("browser_press_key", sess, ctx).await {
             Ok(Some(resumed_snapshot)) => {
-                sess.emit_step_completed(gate_info.step_index, "browser_press_key", 0, None, None);
+                sess.emit_step_completed(
+                    gate_info.step_index,
+                    "browser_press_key",
+                    0,
+                    parsed.locator.clone(),
+                    None,
+                );
                 return attach_resumed_context(
                     HermesToolResult::ok(
                         "browser_press_key",
@@ -3645,19 +4120,44 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = backend.press_key(key).await;
+        let res = backend
+            .press_key_with_options(
+                &parsed.dispatch_key,
+                parsed.locator.as_ref(),
+                parsed.modifier_mask,
+            )
+            .await;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let base_val = serde_json::to_value(&outcome).unwrap_or_else(
-                    |_| json!({ "ok": true, "operation": "press_key", "key": key }),
-                );
-                let is_submit_key = key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return")
-                    || key.eq_ignore_ascii_case("escape");
+                if outcome.x.is_some() || outcome.y.is_some() {
+                    sess.emit_action_status(
+                        format!("Pressing {}", parsed.display_chord),
+                        outcome.x,
+                        outcome.y,
+                    );
+                }
+                let base_val = serde_json::to_value(&outcome).unwrap_or_else(|_| {
+                    json!({
+                        "ok": true,
+                        "operation": "press_key",
+                        "key": parsed.display_chord,
+                        "modifiers": parsed.modifier_mask
+                    })
+                });
+                let is_submit_key = parsed.resolved.is_enter
+                    || parsed.resolved.key.eq_ignore_ascii_case("Escape");
+                let summary = match &parsed.locator {
+                    Some(loc) => format!(
+                        "Pressed key '{}' on {} ({elapsed_ms}ms)",
+                        parsed.display_chord,
+                        loc.display_label()
+                    ),
+                    None => format!("Pressed key '{}' ({elapsed_ms}ms)", parsed.display_chord),
+                };
                 let fb = observe_after_browser_action(
                     &backend,
-                    &format!("Pressed key '{key}' ({elapsed_ms}ms)"),
+                    &summary,
                     &baseline,
                     PostActionConfig {
                         initial_wait_ms: if is_submit_key { 90 } else { 50 },
@@ -3668,6 +4168,10 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                         max_elements: 80,
                         max_text_chars: 1600,
                         typed_text: None,
+                        submit_key: parsed
+                            .resolved
+                            .is_enter
+                            .then(|| parsed.display_chord.clone()),
                     },
                     base_val,
                 )
@@ -3676,12 +4180,12 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     Some(u) if !u.is_empty() => Some(u),
                     _ => backend.current_url().await.ok(),
                 };
-                sess.record_press_key(page_url.clone(), key.to_string(), elapsed_ms);
+                sess.record_press_key(page_url.clone(), parsed.display_chord.clone(), elapsed_ms);
                 sess.emit_step_completed(
                     gate_info.step_index,
                     "browser_press_key",
                     elapsed_ms,
-                    None,
+                    parsed.locator,
                     page_url.clone(),
                 );
                 emit_session_live_frame_with_title(
@@ -3738,7 +4242,14 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
-    match backend.press_key(key).await {
+    match backend
+        .press_key_with_options(
+            &parsed.dispatch_key,
+            parsed.locator.as_ref(),
+            parsed.modifier_mask,
+        )
+        .await
+    {
         Ok(outcome) => serialize_tool_json("browser_press_key", &outcome),
         Err(e) => HermesToolResult::err("browser_press_key", e.to_string()),
     }
@@ -3796,6 +4307,7 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                         max_elements: 80,
                         max_text_chars: 1400,
                         typed_text: None,
+                        submit_key: None,
                     },
                     base_val,
                 )
@@ -3979,6 +4491,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                     max_elements: 80,
                                     max_text_chars: 1800,
                                     typed_text: None,
+                        submit_key: None,
                                 },
                                 json!({"ok": true, "operation": "wait_for_condition", "matched": true, "duration_ms": elapsed_ms, "url": obs.url, }),
                             )
@@ -4045,6 +4558,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                     max_elements: 80,
                                     max_text_chars: 1600,
                                     typed_text: None,
+                        submit_key: None,
                                 },
                                 json!({
                                     "ok": true,
@@ -4123,6 +4637,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                             max_elements: 60,
                             max_text_chars: 1200,
                             typed_text: None,
+                        submit_key: None,
                         },
                         json!({ "ok": false, "timed_out": true, "duration_ms": elapsed_ms }),
                     )
@@ -4191,6 +4706,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         max_elements: 80,
                         max_text_chars: 1600,
                         typed_text: None,
+                        submit_key: None,
                     },
                     base_val,
                 )
@@ -4250,6 +4766,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         max_elements: 0,
                         max_text_chars: 0,
                         typed_text: None,
+                        submit_key: None,
                     },
                     json!({ "ok": false }),
                 )
@@ -4414,6 +4931,7 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                         max_elements: 80,
                         max_text_chars: 1800,
                         typed_text: None,
+                        submit_key: None,
                     },
                     base_val,
                 )
@@ -4892,17 +5410,18 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 }
             }
             "type" | "fill" => {
-                let text = step
+                let raw_text = step
                     .get("text")
                     .or_else(|| step.get("value"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let submit = step
+                let explicit_submit = step
                     .get("submit")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let (text, submit) = split_type_text_and_submit(raw_text, explicit_submit);
                 last_action_was_click_like = submit;
-                let loc = parse_semantic_locator(step, false);
+                let loc = parse_step_locator(step, false);
                 let raw_sel = step.get("selector").and_then(|v| v.as_str());
                 if is_sensitive_locator(&loc, raw_sel) {
                     Err("Refusing to type into sensitive password/OTP/token field in browser_batch; use vault_request_card / vault_fill.".to_string())
@@ -4912,20 +5431,47 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                         Ok(outcome) => {
                             resolved_xy = outcome.x.zip(outcome.y);
                             if submit {
-                                let _ = backend.press_key("Enter").await;
+                                if let Err(e) = backend
+                                    .press_key_with_options("Enter", None, 0)
+                                    .await
+                                {
+                                    Err(e.to_string())
+                                } else {
+                                    if let Some((_, ref sess)) = sess_opt {
+                                        sess.record_fill(
+                                            (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                            loc,
+                                            text,
+                                            false,
+                                            None,
+                                            None,
+                                            step_start.elapsed().as_millis() as u64,
+                                        );
+                                        sess.record_press_key(
+                                            (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                            "Enter".to_string(),
+                                            0,
+                                        );
+                                    }
+                                    Ok(format!(
+                                        "typed {} char(s) and pressed Enter",
+                                        text.chars().count()
+                                    ))
+                                }
+                            } else {
+                                if let Some((_, ref sess)) = sess_opt {
+                                    sess.record_fill(
+                                        (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                        loc,
+                                        text,
+                                        false,
+                                        None,
+                                        None,
+                                        step_start.elapsed().as_millis() as u64,
+                                    );
+                                }
+                                Ok(format!("typed {} char(s)", text.chars().count()))
                             }
-                            if let Some((_, ref sess)) = sess_opt {
-                                sess.record_fill(
-                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
-                                    loc,
-                                    text,
-                                    false,
-                                    None,
-                                    None,
-                                    step_start.elapsed().as_millis() as u64,
-                                );
-                            }
-                            Ok(format!("typed {} char(s)", text.chars().count()))
                         }
                         Err(e) => Err(e.to_string()),
                     }
@@ -4994,34 +5540,42 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     }
                 }
             }
-            "press_key" => {
-                let key = step
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                last_action_was_click_like = key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return")
-                    || key.eq_ignore_ascii_case("escape");
-                if key.is_empty() {
-                    Err("press_key step requires 'key'".to_string())
-                } else {
-                    step_desc = format!("press_key {key}");
-                    match backend.press_key(key).await {
-                        Ok(_) => {
+            "press_key" => match parse_press_key_args(step) {
+                Ok(parsed) => {
+                    last_action_was_click_like = parsed.resolved.is_enter
+                        || parsed.resolved.key.eq_ignore_ascii_case("Escape");
+                    step_desc = match &parsed.locator {
+                        Some(loc) => format!(
+                            "press_key {} on {}",
+                            parsed.display_chord,
+                            loc.display_label()
+                        ),
+                        None => format!("press_key {}", parsed.display_chord),
+                    };
+                    match backend
+                        .press_key_with_options(
+                            &parsed.dispatch_key,
+                            parsed.locator.as_ref(),
+                            parsed.modifier_mask,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            resolved_xy = outcome.x.zip(outcome.y);
                             if let Some((_, ref sess)) = sess_opt {
                                 sess.record_press_key(
                                     (!cur_url.is_empty()).then(|| cur_url.clone()),
-                                    key.to_string(),
+                                    parsed.display_chord.clone(),
                                     step_start.elapsed().as_millis() as u64,
                                 );
                             }
-                            Ok(format!("pressed {key}"))
+                            Ok(format!("pressed {}", parsed.display_chord))
                         }
                         Err(e) => Err(e.to_string()),
                     }
                 }
-            }
+                Err(msg) => Err(format!("press_key step: {msg}")),
+            },
             "hover" => {
                 last_action_was_click_like = false;
                 let loc = parse_semantic_locator(step, true);
@@ -5267,10 +5821,11 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         );
     }
 
+    let viewport_opts = bot_browser::SnapshotCaptureOptions::viewport();
     let snapshot_opt = if include_snapshot {
         match tokio::time::timeout(
             std::time::Duration::from_millis(4000),
-            backend.snapshot_dom(),
+            backend.snapshot_dom_with_options(&viewport_opts),
         )
         .await
         {
@@ -5619,15 +6174,17 @@ fn parse_step_locator(step: &Value, allow_text_field: bool) -> SemanticLocator {
 }
 
 fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::BrowserRunStep, String> {
-    if let Ok(parsed) = serde_json::from_value::<bot_browser::BrowserRunStep>(step.clone()) {
-        return Ok(parsed);
-    }
     let raw_kind = step
         .get("action")
         .or_else(|| step.get("type"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    if raw_kind != "press_key" {
+        if let Ok(parsed) = serde_json::from_value::<bot_browser::BrowserRunStep>(step.clone()) {
+            return Ok(parsed);
+        }
+    }
     let action = match raw_kind.as_str() {
         "navigate" | "goto" => {
             let url = step
@@ -5722,14 +6279,26 @@ fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::Brows
             }
         }
         "press_key" => {
-            let key = step
+            let raw_key = step
                 .get("key")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("step {} (press_key) requires 'key'", idx + 1))?;
+            let Some(key) = normalize_raw_key_input(raw_key) else {
+                return Err(format!("step {} (press_key) requires 'key'", idx + 1));
+            };
+            let loc = parse_step_locator(step, false);
+            let modifiers = parse_modifiers_list(step)
+                .map_err(|e| format!("step {} (press_key): {e}", idx + 1))?;
+            let mod_mask = bot_browser::parse_modifier_names(&modifiers)
+                .map_err(|e| format!("step {} (press_key): {e}", idx + 1))?;
+            if !key.contains("{{") {
+                let _ = bot_browser::resolve_key_chord(key, mod_mask)
+                    .map_err(|e| format!("step {} (press_key): {e}", idx + 1))?;
+            }
             bot_browser::BrowserRunStepAction::PressKey {
                 key: key.to_string(),
+                locator: (!loc.is_empty()).then_some(loc),
+                modifiers,
             }
         }
         "scroll" => {
@@ -6519,6 +7088,7 @@ async fn tool_browser_dialog(args: Value, ctx: &HermesToolContext) -> HermesTool
                     max_elements: 80,
                     max_text_chars: 1800,
                     typed_text: None,
+                        submit_key: None,
                 },
                 base_val,
             )
@@ -6728,6 +7298,7 @@ async fn tool_browser_drag(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     max_elements: 80,
                     max_text_chars: 1800,
                     typed_text: None,
+                        submit_key: None,
                 },
                 base_val,
             )
@@ -6912,6 +7483,7 @@ async fn tool_browser_paste_rich(args: Value, ctx: &HermesToolContext) -> Hermes
                     max_elements: 80,
                     max_text_chars: 1800,
                     typed_text: None,
+                        submit_key: None,
                 },
                 base_val,
             )
@@ -12356,5 +12928,756 @@ mod protected_page_takeover_tests {
 
         // Path traversal filenames are strictly rejected.
         assert!(write_confined_workspace_download(tmp.path(), "../escape.txt", b"x").is_err());
+    }
+
+    #[test]
+    fn test_parse_press_key_args_locator_modifiers_and_chords() {
+        // Explicit modifiers + ref_id locator
+        let parsed = parse_press_key_args(&json!({
+            "key": "a",
+            "ref_id": "el_4",
+            "modifiers": ["Control"]
+        }))
+        .expect("parse Control+a with ref_id");
+        assert_eq!(parsed.dispatch_key, "a");
+        assert_eq!(parsed.modifier_mask, 2);
+        assert_eq!(parsed.display_chord, "Control+a");
+        assert_eq!(
+            parsed.locator.as_ref().and_then(|l| l.ref_id.as_deref()),
+            Some("el_4")
+        );
+
+        // Full semantic locator fields (`selector`, `text_anchor`, `aria_label`, `role`, `name`, `test_id`) + Meta+Shift+Enter
+        let semantic = parse_press_key_args(&json!({
+            "key": "Enter",
+            "selector": "#inspect-input",
+            "text_anchor": "Inspect any URL",
+            "aria_label": "Inspect URL",
+            "role": "combobox",
+            "name": "search_q",
+            "test_id": "gsc-url-bar",
+            "modifiers": ["Meta", "Shift"]
+        }))
+        .expect("parse Meta+Shift+Enter with semantic locator");
+        assert_eq!(semantic.dispatch_key, "Enter");
+        assert_eq!(semantic.modifier_mask, 12);
+        assert!(semantic.resolved.is_enter);
+        let loc = semantic.locator.expect("semantic locator present");
+        assert_eq!(loc.css_selector.as_deref(), Some("#inspect-input"));
+        assert_eq!(loc.text_anchor.as_deref(), Some("Inspect any URL"));
+        assert_eq!(loc.aria_label.as_deref(), Some("Inspect URL"));
+        assert_eq!(loc.role.as_deref(), Some("combobox"));
+        assert_eq!(loc.name_attr.as_deref(), Some("search_q"));
+        assert_eq!(loc.test_id.as_deref(), Some("gsc-url-bar"));
+
+        // Chord string syntax without separate modifiers array
+        let chord_ctrl_a = parse_press_key_args(&json!({ "key": "Control+a" }))
+            .expect("parse Control+a chord");
+        assert_eq!(chord_ctrl_a.dispatch_key, "a");
+        assert_eq!(chord_ctrl_a.modifier_mask, 2);
+
+        let chord_shift_enter = parse_press_key_args(&json!({ "key": "Shift+Enter" }))
+            .expect("parse Shift+Enter chord");
+        assert_eq!(chord_shift_enter.dispatch_key, "Enter");
+        assert_eq!(chord_shift_enter.modifier_mask, 8);
+        assert!(chord_shift_enter.resolved.is_enter);
+
+        // Whitespace control keys (`\n`, `\r`, `\r\n`, `\t`, `" "`) must NOT be trimmed to empty.
+        for raw_enter in ["\n", "\r", "\r\n"] {
+            let parsed_enter = parse_press_key_args(&json!({ "key": raw_enter }))
+                .unwrap_or_else(|e| panic!("expected {raw_enter:?} to parse as Enter, got {e}"));
+            assert_eq!(parsed_enter.dispatch_key, "Enter");
+            assert!(parsed_enter.resolved.is_enter);
+        }
+        let parsed_tab = parse_press_key_args(&json!({ "key": "\t" }))
+            .expect("expected '\\t' to parse as Tab");
+        assert_eq!(parsed_tab.dispatch_key, "Tab");
+        assert_eq!(parsed_tab.resolved.code, "Tab");
+        let parsed_space = parse_press_key_args(&json!({ "key": " " }))
+            .expect("expected ' ' to parse as Space");
+        assert_eq!(parsed_space.dispatch_key, " ");
+        assert_eq!(parsed_space.resolved.code, "Space");
+
+        // Validation errors
+        assert!(
+            parse_press_key_args(&json!({ "key": "Enter", "modifiers": ["HyperBogus"] })).is_err()
+        );
+        assert!(parse_press_key_args(&json!({ "key": "   " })).is_err());
+    }
+
+    #[test]
+    fn test_parse_browser_run_step_press_key_with_locator_and_modifiers() {
+        // Top-level ref_id + modifiers must NOT be dropped by raw serde deserialization.
+        let step1 = parse_browser_run_step(
+            &json!({
+                "action": "press_key",
+                "key": "Enter",
+                "ref_id": "el_3",
+                "modifiers": ["Shift"]
+            }),
+            0,
+        )
+        .expect("parse top-level press_key step");
+        match step1.action {
+            bot_browser::BrowserRunStepAction::PressKey {
+                key,
+                locator,
+                modifiers,
+            } => {
+                assert_eq!(key, "Enter");
+                assert_eq!(
+                    locator.as_ref().and_then(|l| l.ref_id.as_deref()),
+                    Some("el_3")
+                );
+                assert_eq!(modifiers, vec!["Shift".to_string()]);
+            }
+            other => panic!("expected PressKey action, got {other:?}"),
+        }
+
+        // Nested locator with selector + name alias + chord key
+        let step2 = parse_browser_run_step(
+            &json!({
+                "action": "press_key",
+                "key": "Control+a",
+                "locator": {
+                    "selector": "#url-bar",
+                    "name": "inspect_url"
+                }
+            }),
+            1,
+        )
+        .expect("parse nested locator press_key step");
+        match step2.action {
+            bot_browser::BrowserRunStepAction::PressKey {
+                key,
+                locator,
+                modifiers,
+            } => {
+                assert_eq!(key, "Control+a");
+                let loc = locator.expect("nested locator must be parsed");
+                assert_eq!(loc.css_selector.as_deref(), Some("#url-bar"));
+                assert_eq!(loc.name_attr.as_deref(), Some("inspect_url"));
+                assert!(modifiers.is_empty());
+            }
+            other => panic!("expected PressKey action, got {other:?}"),
+        }
+
+        // Whitespace control keys (`\n`, `\r`, `\r\n`, `\t`) must be preserved in browser_run.
+        for raw_key in ["\n", "\r", "\r\n", "\t"] {
+            let step = parse_browser_run_step(
+                &json!({
+                    "action": "press_key",
+                    "key": raw_key
+                }),
+                2,
+            )
+            .unwrap_or_else(|e| panic!("expected browser_run press_key {raw_key:?} to parse: {e}"));
+            match step.action {
+                bot_browser::BrowserRunStepAction::PressKey { key, .. } => {
+                    assert_eq!(key, raw_key);
+                }
+                other => panic!("expected PressKey action, got {other:?}"),
+            }
+        }
+
+        // Unknown modifier must fail cleanly.
+        assert!(
+            parse_browser_run_step(
+                &json!({
+                    "action": "press_key",
+                    "key": "Enter",
+                    "modifiers": ["NotAModifier"]
+                }),
+                3
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_clear_focused_editable_result_blocks_sensitive_readonly_disabled_and_non_editable() {
+        assert!(check_clear_focused_editable_result(&json!({ "cleared": true, "tag": "input" })).is_ok());
+        assert!(check_clear_focused_editable_result(&json!({})).is_ok());
+
+        let sens = check_clear_focused_editable_result(
+            &json!({ "cleared": false, "reason": "sensitive", "tag": "input" }),
+        )
+        .expect_err("sensitive focused input must be rejected");
+        assert!(matches!(sens, BotBrowserError::PermissionDenied(_)));
+
+        let ro = check_clear_focused_editable_result(
+            &json!({ "cleared": false, "reason": "readonly", "tag": "input" }),
+        )
+        .expect_err("readonly focused input must be rejected");
+        assert!(ro.to_string().contains("browser_select"));
+
+        assert!(
+            check_clear_focused_editable_result(
+                &json!({ "cleared": false, "reason": "disabled", "tag": "input" })
+            )
+            .is_err()
+        );
+        assert!(
+            check_clear_focused_editable_result(
+                &json!({ "cleared": false, "reason": "not_editable", "tag": "body" })
+            )
+            .is_err()
+        );
+
+        // Raw CDP `Runtime.evaluate` envelope (`{ "result": { "type": "object", "value": ... } }`)
+        // returned by direct-CDP `bridge.evaluate_script` must also be unwrapped and enforced.
+        let cdp_sens = check_clear_focused_editable_result(&json!({
+            "result": {
+                "type": "object",
+                "value": { "cleared": false, "reason": "sensitive", "tag": "input" }
+            }
+        }))
+        .expect_err("raw CDP envelope with sensitive reason must be rejected");
+        assert!(matches!(cdp_sens, BotBrowserError::PermissionDenied(_)));
+
+        let cdp_ro = check_clear_focused_editable_result(&json!({
+            "result": {
+                "type": "object",
+                "value": { "cleared": false, "reason": "readonly", "tag": "input" }
+            }
+        }))
+        .expect_err("raw CDP envelope with readonly reason must be rejected");
+        assert!(cdp_ro.to_string().contains("<input>"));
+
+        assert!(
+            check_clear_focused_editable_result(&json!({
+                "result": {
+                    "type": "object",
+                    "value": { "cleared": true, "tag": "input" }
+                }
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_split_type_text_and_submit_handles_trailing_newlines() {
+        assert_eq!(
+            split_type_text_and_submit("https://example.com\n", false),
+            ("https://example.com", true)
+        );
+        assert_eq!(
+            split_type_text_and_submit("https://example.com\r\n", false),
+            ("https://example.com", true)
+        );
+        assert_eq!(
+            split_type_text_and_submit("line1\nline2", false),
+            ("line1\nline2", false)
+        );
+        assert_eq!(split_type_text_and_submit("query", true), ("query", true));
+        assert_eq!(split_type_text_and_submit("\n", false), ("", true));
+    }
+
+    #[test]
+    fn test_noop_submit_observation_warning_and_focus_telemetry() {
+        let baseline = PreActionBaseline {
+            seq: 1,
+            url: "https://search.google.com/search-console".to_string(),
+            title: "Search Console".to_string(),
+            overlay_count: 0,
+            text_hash: "h_same".to_string(),
+            ..Default::default()
+        };
+
+        let rich_probe = PostActionProbe {
+            seq: 1,
+            url: baseline.url.clone(),
+            title: baseline.title.clone(),
+            overlay_count: 0,
+            text_hash: baseline.text_hash.clone(),
+            pending_requests: 0,
+            active_element_tag: Some("input".to_string()),
+            active_element_id: Some("url-input".to_string()),
+            active_element_role: Some("combobox".to_string()),
+            active_element_editable: Some(true),
+            document_has_focus: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_active_element_summary(&rich_probe).as_deref(),
+            Some("<input#url-input> (role=\"combobox\", editable=true, document_has_focus=true)")
+        );
+
+        // Unfocused document triggers clear warning mentioning document_has_focus=false.
+        let unfocused_probe = PostActionProbe {
+            document_has_focus: Some(false),
+            ..rich_probe.clone()
+        };
+        let warn_unfocused =
+            evaluate_noop_submit_warning(&baseline, &unfocused_probe, "Enter", false, false, false)
+                .expect("expected warning when document lacks focus");
+        assert!(warn_unfocused.contains("document_has_focus=false"));
+        assert!(warn_unfocused.contains("browser_press_key"));
+
+        // Focus drifted to <body> triggers <body> recovery guidance.
+        let body_probe = PostActionProbe {
+            active_element_tag: Some("body".to_string()),
+            active_element_id: None,
+            active_element_role: None,
+            active_element_editable: Some(false),
+            document_has_focus: Some(true),
+            ..rich_probe.clone()
+        };
+        let warn_body =
+            evaluate_noop_submit_warning(&baseline, &body_probe, "Enter", false, false, false)
+                .expect("expected warning when focus is on <body>");
+        assert!(warn_body.contains("<body>"));
+        assert!(warn_body.contains("browser_press_key"));
+
+        // Non-editable element triggers non-editable guidance.
+        let div_probe = PostActionProbe {
+            active_element_tag: Some("div".to_string()),
+            active_element_editable: Some(false),
+            document_has_focus: Some(true),
+            ..rich_probe.clone()
+        };
+        let warn_div =
+            evaluate_noop_submit_warning(&baseline, &div_probe, "Enter", false, false, false)
+                .expect("expected warning on non-editable element");
+        assert!(warn_div.contains("non-editable"));
+
+        // Any observable change suppresses the no-op warning.
+        let url_changed_probe = PostActionProbe {
+            url: "https://search.google.com/search-console/inspect".to_string(),
+            ..body_probe.clone()
+        };
+        assert!(
+            evaluate_noop_submit_warning(
+                &baseline,
+                &url_changed_probe,
+                "Enter",
+                false,
+                false,
+                false
+            )
+            .is_none()
+        );
+        let pending_probe = PostActionProbe {
+            pending_requests: 1,
+            ..body_probe.clone()
+        };
+        assert!(
+            evaluate_noop_submit_warning(&baseline, &pending_probe, "Enter", false, false, false)
+                .is_none()
+        );
+        assert!(
+            evaluate_noop_submit_warning(&baseline, &body_probe, "Enter", true, false, false)
+                .is_none()
+        );
+
+        // Snapshot formatting hint uses subagent-compatible tool names.
+        let snap = BrowserSnapshot {
+            url: baseline.url.clone(),
+            origin: "https://search.google.com".to_string(),
+            title: baseline.title.clone(),
+            ..Default::default()
+        };
+        let rendered = format_snapshot_for_llm(&snap);
+        assert!(rendered.contains("browser_select"));
+        assert!(rendered.contains("browser_press_key"));
+        assert!(!rendered.contains("browser_select_option"));
+    }
+
+    struct MockKeyObservationBackend {
+        url: String,
+        press_calls: StdMutex<Vec<(String, Option<SemanticLocator>, u8)>>,
+        snapshot_opts: StdMutex<Vec<bot_browser::SnapshotCaptureOptions>>,
+        cleared_focused: AtomicUsize,
+        char_keys: StdMutex<Vec<String>>,
+        fail_enter: StdMutex<bool>,
+    }
+
+    impl MockKeyObservationBackend {
+        fn new(url: &str) -> Self {
+            Self {
+                url: url.to_string(),
+                press_calls: StdMutex::new(Vec::new()),
+                snapshot_opts: StdMutex::new(Vec::new()),
+                cleared_focused: AtomicUsize::new(0),
+                char_keys: StdMutex::new(Vec::new()),
+                fail_enter: StdMutex::new(false),
+            }
+        }
+
+        fn ok_outcome(op: &str) -> ActionOutcome {
+            ActionOutcome {
+                ok: true,
+                operation: op.to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("mock".to_string()),
+                matched_selector: None,
+                x: Some(120.0),
+                y: Some(64.0),
+                extracted_text: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrowserSessionBackend for MockKeyObservationBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::MockCdp
+        }
+
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin: NormalizedOrigin::parse(url)
+                    .map(|o| o.as_str().to_string())
+                    .unwrap_or_default(),
+                title: "Search Console".to_string(),
+                duration_ms: 1,
+                backend: BrowserBackendKind::MockCdp,
+            })
+        }
+
+        async fn go_back(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn go_forward(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn reload(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok(self.url.clone())
+        }
+        async fn page_title(&self) -> Result<String, BotBrowserError> {
+            Ok("Search Console".to_string())
+        }
+
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            self.snapshot_dom_with_options(&bot_browser::SnapshotCaptureOptions::default())
+                .await
+        }
+
+        async fn snapshot_dom_with_options(
+            &self,
+            options: &bot_browser::SnapshotCaptureOptions,
+        ) -> Result<BrowserSnapshot, BotBrowserError> {
+            self.snapshot_opts.lock().unwrap().push(options.clone());
+            Ok(BrowserSnapshot {
+                url: self.url.clone(),
+                origin: NormalizedOrigin::parse(&self.url)
+                    .map(|o| o.as_str().to_string())
+                    .unwrap_or_default(),
+                title: "Search Console".to_string(),
+                scope: options.scope.clone(),
+                snapshot_rev: 2,
+                ..Default::default()
+            })
+        }
+
+        async fn eval_js(&self, script: &str) -> Result<Value, BotBrowserError> {
+            if script.contains("deleteContentBackward") {
+                self.cleared_focused.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!({ "cleared": true }));
+            }
+            Ok(json!({
+                "seq": 1,
+                "url": self.url,
+                "title": "Search Console",
+                "ready_state": "complete",
+                "pending_requests": 0,
+                "ms_since_mutation": 500,
+                "overlay_count": 0,
+                "events": [],
+                "inline_errors": [],
+                "active_element_tag": "body",
+                "active_element_editable": false,
+                "document_has_focus": false,
+                "text_len": 120,
+                "text_hash": "stable_hash_v1"
+            }))
+        }
+
+        async fn click_locator(
+            &self,
+            _locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("click"))
+        }
+
+        async fn fill_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _value: &str,
+            _is_secret: bool,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("fill"))
+        }
+
+        async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            self.press_key_with_options(key, None, 0).await
+        }
+
+        async fn press_key_with_options(
+            &self,
+            key: &str,
+            locator: Option<&SemanticLocator>,
+            modifiers: u8,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            self.press_calls
+                .lock()
+                .unwrap()
+                .push((key.to_string(), locator.cloned(), modifiers));
+            if *self.fail_enter.lock().unwrap() && key.eq_ignore_ascii_case("enter") {
+                return Err(BotBrowserError::Cdp("simulated enter dispatch failure".into()));
+            }
+            Ok(Self::ok_outcome("press_key"))
+        }
+
+        async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("scroll"))
+        }
+
+        async fn wait_for_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _timeout_ms: u64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("wait"))
+        }
+
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(vec![137, 80, 78, 71, 13, 10, 26, 10])
+        }
+
+        async fn export_cookies(
+            &self,
+            _domain_filter: Option<&str>,
+        ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+
+        async fn import_cookies(
+            &self,
+            _cookies: &[BrowserCookie],
+        ) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+
+        async fn dispatch_pointer_event(
+            &self,
+            _event: PointerInputEvent,
+        ) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn dispatch_key_event(&self, event: KeyInputEvent) -> Result<(), BotBrowserError> {
+            if event.kind == KeyEventKind::Char {
+                assert_eq!(
+                    event.key, "Unidentified",
+                    "standalone Char events must use key='Unidentified' for ExtensionBridgeBackend compatibility"
+                );
+                self.char_keys
+                    .lock()
+                    .unwrap()
+                    .push(event.text.unwrap_or_default());
+            }
+            Ok(())
+        }
+
+        async fn health_report(&self) -> BrowserHealthReport {
+            BrowserHealthReport::healthy_minimal(
+                BrowserBackendKind::MockCdp,
+                self.url.clone(),
+                "Search Console".to_string(),
+            )
+        }
+
+        async fn inspect_page_protection_signals(
+            &self,
+        ) -> Result<PageProtectionSignals, BotBrowserError> {
+            Ok(PageProtectionSignals {
+                url: self.url.clone(),
+                origin: NormalizedOrigin::parse(&self.url)
+                    .map(|o| o.as_str().to_string())
+                    .unwrap_or_default(),
+                title: "Search Console".to_string(),
+                visible_text_excerpt: "URL Inspection".to_string(),
+                has_password_input: false,
+                has_otp_input: false,
+                has_card_input: false,
+                iframe_origins: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_browser_press_key_type_and_batch_propagate_enter_errors_and_capture_viewport() {
+        let backend = Arc::new(MockKeyObservationBackend::new(
+            "https://search.google.com/search-console",
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        reg.set_origin_policy(OriginPolicyConfig {
+            allowlist: vec!["search.google.com".to_string()],
+            allow_loopback_dev: true,
+            ..Default::default()
+        });
+        let backend_dyn: Arc<dyn BrowserSessionBackend> = backend.clone();
+        reg.register_active_backend("tab-key", backend_dyn);
+        let facts = Arc::new(HostFactsCollector::new("bsub_key", "tab-key"));
+        let (tx, _rx) = mpsc::channel(32);
+
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.session_id = "tab-key".to_string();
+        ctx.browser_sessions = Some(Arc::clone(&reg));
+        ctx.browser_host_facts = Some(Arc::clone(&facts));
+        ctx.browser_subagent_session_id = Some("bsub_key".to_string());
+        ctx.browser_subagent_tab_session_id = Some("tab-key".to_string());
+        ctx.browser_parent_event_tx = Some(tx);
+
+        // 1. browser_press_key with locator + modifiers calls press_key_with_options, captures
+        //    viewport snapshot_v2, and emits no-op Enter warning + structured focus metadata.
+        let res = execute_web_media_tool(
+            "browser_press_key",
+            json!({
+                "key": "Enter",
+                "ref_id": "el_7",
+                "modifiers": ["Control"]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(res.success, "expected ok press_key, got: {}", res.output);
+        assert!(
+            res.output.contains("produced no observable"),
+            "expected no-op Enter warning in output: {}",
+            res.output
+        );
+        assert!(
+            res.output.contains("document_has_focus=false"),
+            "expected focus telemetry in output: {}",
+            res.output
+        );
+        let structured = res.structured.expect("structured result");
+        assert_eq!(structured.get("url_changed"), Some(&json!(false)));
+        assert_eq!(structured.get("dom_changed"), Some(&json!(false)));
+        assert_eq!(structured.get("active_element_tag"), Some(&json!("body")));
+        assert_eq!(structured.get("document_has_focus"), Some(&json!(false)));
+        assert_eq!(structured.get("noop_submit"), Some(&json!(true)));
+        {
+            let calls = backend.press_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "Enter");
+            assert_eq!(
+                calls[0].1.as_ref().and_then(|l| l.ref_id.as_deref()),
+                Some("el_7")
+            );
+            assert_eq!(calls[0].2, 2);
+        }
+        {
+            let snap_opts = backend.snapshot_opts.lock().unwrap();
+            assert!(!snap_opts.is_empty());
+            assert_eq!(snap_opts[0].scope, bot_browser::SnapshotScope::Viewport);
+        }
+
+        // 2. browser_batch press_key forwards chord + locator via press_key_with_options.
+        let batch_ok = execute_web_media_tool(
+            "browser_batch",
+            json!({
+                "actions": [
+                    { "action": "press_key", "key": "Shift+Enter", "ref_id": "el_2" }
+                ]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(batch_ok.success, "expected batch press_key ok: {}", batch_ok.output);
+        {
+            let calls = backend.press_calls.lock().unwrap();
+            let last = calls.last().expect("recorded batch press_key");
+            assert_eq!(last.0, "Enter");
+            assert_eq!(
+                last.1.as_ref().and_then(|l| l.ref_id.as_deref()),
+                Some("el_2")
+            );
+            assert_eq!(last.2, 8);
+        }
+
+        // 3. When Enter dispatch fails, tool_browser_type (locator & no-locator + trailing '\n')
+        //    and tool_browser_batch MUST propagate the error instead of silently swallowing it,
+        //    and must pass `None` locator to Enter after `fill_locator` (avoiding redundant re-click).
+        *backend.fail_enter.lock().unwrap() = true;
+
+        let type_loc_err = execute_web_media_tool(
+            "browser_type",
+            json!({
+                "ref_id": "el_1",
+                "text": "https://example.com",
+                "submit": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !type_loc_err.success,
+            "browser_type with locator must propagate Enter error"
+        );
+        assert!(type_loc_err.output.contains("simulated enter dispatch failure"));
+        {
+            let calls = backend.press_calls.lock().unwrap();
+            let last = calls.last().expect("recorded Enter after fill_locator");
+            assert_eq!(last.0, "Enter");
+            assert!(
+                last.1.is_none(),
+                "browser_type submit must pass None locator to Enter after fill_locator"
+            );
+            assert_eq!(last.2, 0);
+        }
+
+        let type_focus_err = execute_web_media_tool(
+            "browser_type",
+            json!({ "text": "hi\n" }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !type_focus_err.success,
+            "browser_type without locator + trailing newline must propagate Enter error"
+        );
+        assert_eq!(
+            backend.cleared_focused.load(Ordering::SeqCst),
+            1,
+            "no-locator browser_type must clear focused editable element before typing"
+        );
+        assert_eq!(
+            *backend.char_keys.lock().unwrap(),
+            vec!["h".to_string(), "i".to_string()]
+        );
+
+        let batch_err = execute_web_media_tool(
+            "browser_batch",
+            json!({
+                "actions": [
+                    { "action": "type", "ref_id": "el_1", "text": "abc", "submit": true }
+                ]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            batch_err.output.contains("simulated enter dispatch failure"),
+            "browser_batch type(submit=true) must record Enter failure instead of swallowing it: {}",
+            batch_err.output
+        );
+        {
+            let calls = backend.press_calls.lock().unwrap();
+            let last = calls.last().expect("recorded batch Enter after fill_locator");
+            assert_eq!(last.0, "Enter");
+            assert!(
+                last.1.is_none(),
+                "browser_batch type(submit=true) must pass None locator to Enter after fill_locator"
+            );
+            assert_eq!(last.2, 0);
+        }
     }
 }

@@ -23,7 +23,7 @@ use bot_browser::{
     BrowserSnapshot, ChromeImportOptions, ChromeImportProbe, CredentialVault,
     CredentialVaultSecretResolver, KeyInputEvent, NavigationResult, OffscreenFrameBuffer,
     PointerInputEvent, ScriptAppMetadata, ScriptReplayReport, SemanticLocator,
-    SystemChromeKeyProvider, VaultSecretResolver,
+    SnapshotCaptureOptions, SystemChromeKeyProvider, VaultSecretResolver,
 };
 use chrono::Utc;
 use futures::channel::{mpsc, oneshot};
@@ -43,6 +43,10 @@ use gpui_telegram_proto::automation_apps::{
 };
 use parking_lot::RwLock as SyncRwLock;
 
+#[cfg(target_os = "macos")]
+use crate::components::bots::wkwebview_automation::{
+    should_allow_wkwebview_user_focus, should_blur_wkwebview_dom_on_focus_yield,
+};
 #[cfg(target_os = "macos")]
 use crate::components::bots::{
     EmbeddedWkWebView, RecordedDomEvent, WkWebViewConfig, WkWebViewEvent,
@@ -236,6 +240,26 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.eval_js(script)
     }
 
+    fn eval_observer_js<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        script: &'life1 str,
+    ) -> NavBoxFuture<'async_trait, Result<serde_json::Value, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.eval_observer_js(script)
+    }
+
+    fn host_observer_events_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<bot_browser::BrowserTransientEvent> {
+        self.inner.host_observer_events_since(since_seq, limit)
+    }
+
     fn click_locator<'life0, 'life1, 'async_trait>(
         &'life0 self,
         locator: &'life1 SemanticLocator,
@@ -287,6 +311,21 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.press_key(key)
     }
 
+    fn press_key_with_options<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        key: &'life1 str,
+        locator: Option<&'life2 SemanticLocator>,
+        modifiers: u8,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.press_key_with_options(key, locator, modifiers)
+    }
+
     fn scroll<'life0, 'async_trait>(
         &'life0 self,
         delta_x: f64,
@@ -322,6 +361,38 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         Self: 'async_trait,
     {
         self.inner.extract_text_locator(locator)
+    }
+
+    fn upload_sandboxed_files<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        verified_paths: &'life2 [PathBuf],
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.upload_sandboxed_files(locator, verified_paths)
+    }
+
+    fn select_option_locator<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        option_label: Option<&'life2 str>,
+        option_value: Option<&'life3 str>,
+        option_index: Option<usize>,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner
+            .select_option_locator(locator, option_label, option_value, option_index)
     }
 
     fn capture_screenshot<'life0, 'async_trait>(
@@ -438,6 +509,95 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
             let _guard = self.nav_mutex.lock().await;
             self.inner.recover(action).await
         })
+    }
+
+    fn snapshot_dom_with_options<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        options: &'life1 SnapshotCaptureOptions,
+    ) -> NavBoxFuture<'async_trait, Result<BrowserSnapshot, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.snapshot_dom_with_options(options)
+    }
+
+    fn inflight_network_count(&self) -> usize {
+        self.inner.inflight_network_count()
+    }
+
+    fn last_network_activity_ms(&self) -> i64 {
+        self.inner.last_network_activity_ms()
+    }
+
+    fn handle_js_dialog<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        accept: bool,
+        prompt_text: Option<&'life1 str>,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.handle_js_dialog(accept, prompt_text)
+    }
+
+    fn drag_locator<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        source: &'life1 SemanticLocator,
+        target: &'life2 SemanticLocator,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.drag_locator(source, target)
+    }
+
+    fn drag_coords<'life0, 'async_trait>(
+        &'life0 self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.drag_coords(from_x, from_y, to_x, to_y)
+    }
+
+    fn scroll_target_into_view_or_container<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.scroll_target_into_view_or_container(locator)
+    }
+
+    fn paste_rich_text<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        text: &'life2 str,
+        html: Option<&'life3 str>,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.paste_rich_text(locator, text, html)
     }
 
     fn close<'life0, 'async_trait>(
@@ -1280,8 +1440,12 @@ impl BrowserWorkspace {
     pub fn blur_active_wkwebview(&self) {
         #[cfg(target_os = "macos")]
         if let Some(wv) = self.active_wkwebview() {
+            let ai_ctrl = matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
+            wv.set_ai_controlling(ai_ctrl);
             wv.clear_became_first_responder();
-            wv.blur_active_dom_element();
+            if should_blur_wkwebview_dom_on_focus_yield(ai_ctrl) {
+                wv.blur_active_dom_element();
+            }
             wv.restore_parent_first_responder();
         }
     }
@@ -1698,7 +1862,19 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
+    fn sync_wkwebview_ai_control_state(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let ai_ctrl = matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
+            let active_key = self.active_wkwebview_tab_key();
+            if let Some(wv) = self.wkwebviews.get(&active_key) {
+                wv.set_ai_controlling(ai_ctrl);
+            }
+        }
+    }
+
     fn sync_cdp_surface_interactivity(&self, cx: &mut Context<Self>) {
+        self.sync_wkwebview_ai_control_state();
         let interactive = self.is_cdp_surface_visible()
             && !matches!(self.control_mode(), BrowserControlMode::AiControlling { .. })
             && !(self.design_mode.enabled && self.design_mode.picker_active);
@@ -1789,13 +1965,23 @@ impl BrowserWorkspace {
                 .cdp_surface
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
-            BrowserEngineKind::WkWebView => false,
+            BrowserEngineKind::WkWebView => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.active_wkwebview()
+                        .is_some_and(|wv| wv.has_keyboard_focus())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            }
         }
     }
 
-    /// Returns `true` when the embedded Side Panel browser surface (`CefEngineSurface` or
-    /// `CdpViewportSurface`) holds GPUI window focus so typing into web inputs never leaks into
-    /// the chat composer or loses focus on the next frame.
+    /// Returns `true` when the embedded Side Panel browser surface (`CefEngineSurface`,
+    /// `CdpViewportSurface`, or native macOS `WKWebView`) holds keyboard focus so typing into web
+    /// inputs never leaks into the chat composer or loses focus on the next frame.
     pub fn is_side_panel_surface_focused(&self, window: &Window, cx: &App) -> bool {
         if !self.side_panel_preview_active {
             return false;
@@ -1809,7 +1995,19 @@ impl BrowserWorkspace {
                 .cdp_surface
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)),
-            BrowserEngineKind::WkWebView => false,
+            BrowserEngineKind::WkWebView => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.is_wkwebview_surface_visible()
+                        && self
+                            .active_wkwebview()
+                            .is_some_and(|wv| wv.has_keyboard_focus())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            }
         }
     }
 
@@ -3059,13 +3257,22 @@ impl BrowserWorkspace {
             #[cfg(target_os = "macos")]
             {
                 let show_active = self.is_wkwebview_surface_visible();
+                let ai_ctrl =
+                    matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
                 for (k, wv) in self.wkwebviews.iter_mut() {
                     if *k != trimmed_sid {
+                        let tab_ai = self.session_registry.get_session(k).is_some_and(|s| {
+                            matches!(s.control_mode(), BrowserControlMode::AiControlling { .. })
+                        });
+                        wv.set_ai_controlling(tab_ai);
                         wv.set_allow_first_responder(false);
                         wv.set_hidden(true);
-                    } else if !show_active {
-                        wv.set_allow_first_responder(false);
-                        wv.set_hidden(true);
+                    } else {
+                        wv.set_ai_controlling(ai_ctrl);
+                        if !show_active {
+                            wv.set_allow_first_responder(false);
+                            wv.set_hidden(true);
+                        }
                     }
                 }
             }
@@ -4267,6 +4474,7 @@ impl BrowserWorkspace {
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = true;
         }
+        self.sync_wkwebview_ai_control_state();
         let interactive = self.is_cdp_surface_visible();
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
@@ -4653,6 +4861,7 @@ impl BrowserWorkspace {
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
+        self.sync_wkwebview_ai_control_state();
         let interactive = self.is_cdp_surface_visible();
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, _| s.set_interactive_enabled(interactive));
@@ -7119,10 +7328,15 @@ impl BrowserWorkspace {
             }
         }
         self.drain_wkwebview_events_for_tab(&active_key, cx);
-        let allow_focus = visible
-            && !self.drag_passthrough
-            && !self.popover_passthrough
-            && !self.has_focused_text_input();
+        let ai_controlling =
+            matches!(self.control_mode(), BrowserControlMode::AiControlling { .. });
+        let allow_focus = should_allow_wkwebview_user_focus(
+            visible,
+            self.drag_passthrough,
+            self.popover_passthrough,
+            self.has_focused_text_input(),
+            ai_controlling,
+        );
         const WARM_SNAP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
         let snap_cooldown_elapsed = self
             .wkwebview_last_warm_snap_attempt
@@ -7136,6 +7350,7 @@ impl BrowserWorkspace {
                 .is_some_and(|t| t.preview.image.is_none() && !t.loading);
         let mut requested_warm_snap = false;
         if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
+            wv.set_ai_controlling(ai_controlling);
             wv.set_drag_passthrough(self.drag_passthrough);
             wv.set_popover_passthrough(self.popover_passthrough);
             wv.set_allow_first_responder(allow_focus);
@@ -7211,10 +7426,17 @@ impl BrowserWorkspace {
                 }
             }
             self.drain_wkwebview_events_for_tab(tab_id, cx);
-            let allow_focus = visible
-                && !self.drag_passthrough
-                && !self.popover_passthrough
-                && !self.has_focused_text_input();
+            let tab_ai_controlling = self
+                .session_registry
+                .get_session(tab_id)
+                .is_some_and(|s| matches!(s.control_mode(), BrowserControlMode::AiControlling { .. }));
+            let allow_focus = should_allow_wkwebview_user_focus(
+                visible,
+                self.drag_passthrough,
+                self.popover_passthrough,
+                self.has_focused_text_input(),
+                tab_ai_controlling,
+            );
             const WARM_SNAP_RETRY_COOLDOWN: std::time::Duration =
                 std::time::Duration::from_secs(3);
             let snap_cooldown_elapsed = self
@@ -7229,6 +7451,7 @@ impl BrowserWorkspace {
                     .is_some_and(|t| t.preview.image.is_none() && !t.loading);
             let mut requested_warm_snap = false;
             if let Some(wv) = self.wkwebviews.get_mut(tab_id) {
+                wv.set_ai_controlling(tab_ai_controlling);
                 wv.set_drag_passthrough(self.drag_passthrough);
                 wv.set_popover_passthrough(self.popover_passthrough);
                 wv.set_allow_first_responder(allow_focus);

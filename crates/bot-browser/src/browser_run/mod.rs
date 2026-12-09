@@ -210,6 +210,10 @@ pub enum BrowserRunStepAction {
     },
     PressKey {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<SemanticLocator>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
     },
     Scroll {
         #[serde(default)]
@@ -334,7 +338,13 @@ impl BrowserRunStepAction {
             Self::Hover { .. } => "Hovering element".to_string(),
             Self::Drag { .. } => "Dragging element".to_string(),
             Self::SelectOption { .. } => "Selecting option".to_string(),
-            Self::PressKey { key } => format!("Pressing {key}"),
+            Self::PressKey { key, modifiers, .. } => {
+                if modifiers.is_empty() {
+                    format!("Pressing {key}")
+                } else {
+                    format!("Pressing {}+{key}", modifiers.join("+"))
+                }
+            }
             Self::Scroll { .. } => "Scrolling page".to_string(),
             Self::PasteRich { .. } => "Pasting rich content".to_string(),
             Self::HandleDialog { accept, .. } => {
@@ -453,6 +463,12 @@ pub trait BrowserRunGuard: Send + Sync {
         _x: Option<f64>,
         _y: Option<f64>,
     ) {
+    }
+
+    /// Lightweight cooperative cancellation/user-takeover check polled inside long waits
+    /// (`WaitForUrl`, `WaitForNetworkIdle`). Returns `true` when execution must stop immediately.
+    async fn is_cancelled(&self) -> bool {
+        false
     }
 }
 

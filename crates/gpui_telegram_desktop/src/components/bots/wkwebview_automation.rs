@@ -1,0 +1,2242 @@
+//! Cross-platform pure-Rust automation helpers for macOS native `WKWebView` (`WkWebViewBackend`):
+//! - Canonical macOS `NSEvent` key parameter mapping via `bot_browser::resolve_key_chord`
+//! - Trusted-key probe + repaired JS `KeyboardEvent` / `InputEvent` / default-action builders
+//! - Shadow-DOM & same-origin iframe deep `activeElement` refocus and editable-wrapper unwrapping
+//! - Non-blocking JS dialog queue (`alert` / `confirm` / `prompt`) & focus-yield policy
+//! - Snapshot v2 (`snapshot_rev`, `viewport_overflow_hint`, `stable_locator`, `compact_tree`)
+//!
+//! Kept free of `#[cfg(target_os = "macos")]` and `unsafe` so every code path is compiled and
+//! unit-tested on Linux CI as well as macOS arm64.
+
+use std::collections::VecDeque;
+
+use bot_browser::types::BotBrowserError;
+use bot_browser::{
+    BrowserSnapshot, KeyEventKind, KeyInputEvent, ResolvedKeySpec, SemanticLocator,
+    SnapshotCaptureOptions, ViewportScrollMetrics, format_viewport_overflow_hint, resolve_key_chord,
+};
+use serde::{Deserialize, Serialize};
+
+/// macOS `NSEventModifierFlags` bit values matching AppKit `NSEvent.h`.
+pub const NS_EVENT_MODIFIER_SHIFT: usize = 1 << 17;
+pub const NS_EVENT_MODIFIER_CONTROL: usize = 1 << 18;
+pub const NS_EVENT_MODIFIER_OPTION: usize = 1 << 19;
+pub const NS_EVENT_MODIFIER_COMMAND: usize = 1 << 20;
+pub const NS_EVENT_MODIFIER_NUMERIC_PAD: usize = 1 << 21;
+pub const NS_EVENT_MODIFIER_FUNCTION: usize = 1 << 23;
+
+/// macOS `NSEventType` enum values matching AppKit `NSEvent.h`.
+pub const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
+pub const NS_EVENT_TYPE_KEY_UP: usize = 11;
+
+/// Pure-Rust parameters needed to construct a genuine AppKit `NSEvent` key down/up pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WkNativeKeyParams {
+    pub characters: String,
+    pub characters_ignoring_modifiers: String,
+    pub mac_key_code: u16,
+    pub modifier_flags: usize,
+    pub is_enter: bool,
+}
+
+/// Converts CDP modifier bitmask (`Alt=1, Control=2, Meta=4, Shift=8`) to macOS `NSEventModifierFlags`.
+pub fn cdp_modifiers_to_ns_event_flags(modifiers: u8) -> usize {
+    let mut flags = 0usize;
+    if (modifiers & 1) != 0 {
+        flags |= NS_EVENT_MODIFIER_OPTION;
+    }
+    if (modifiers & 2) != 0 {
+        flags |= NS_EVENT_MODIFIER_CONTROL;
+    }
+    if (modifiers & 4) != 0 {
+        flags |= NS_EVENT_MODIFIER_COMMAND;
+    }
+    if (modifiers & 8) != 0 {
+        flags |= NS_EVENT_MODIFIER_SHIFT;
+    }
+    flags
+}
+
+/// Maps a canonical [`ResolvedKeySpec`] into macOS AppKit `NSEvent` parameters.
+///
+/// Returns `None` for non-ASCII / IME text or keys without an authoritative macOS virtual keyCode
+/// so callers never fabricate `mac_key_code = 0` (`kVK_ANSI_A`).
+pub fn build_native_key_params(spec: &ResolvedKeySpec) -> Option<WkNativeKeyParams> {
+    if spec.needs_insert_text {
+        return None;
+    }
+    let mac_key_code = spec.mac_key_code?;
+    let mut modifier_flags = cdp_modifiers_to_ns_event_flags(spec.modifiers);
+
+    let (characters, characters_ignoring_modifiers) = match spec.key.as_str() {
+        "Enter" => ("\r".to_string(), "\r".to_string()),
+        "Tab" => ("\t".to_string(), "\t".to_string()),
+        "Escape" => ("\u{1b}".to_string(), "\u{1b}".to_string()),
+        "Backspace" => ("\u{7f}".to_string(), "\u{7f}".to_string()),
+        "Delete" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f728}".to_string(), "\u{f728}".to_string())
+        }
+        "ArrowUp" => {
+            modifier_flags |= NS_EVENT_MODIFIER_NUMERIC_PAD | NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f700}".to_string(), "\u{f700}".to_string())
+        }
+        "ArrowDown" => {
+            modifier_flags |= NS_EVENT_MODIFIER_NUMERIC_PAD | NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f701}".to_string(), "\u{f701}".to_string())
+        }
+        "ArrowLeft" => {
+            modifier_flags |= NS_EVENT_MODIFIER_NUMERIC_PAD | NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f702}".to_string(), "\u{f702}".to_string())
+        }
+        "ArrowRight" => {
+            modifier_flags |= NS_EVENT_MODIFIER_NUMERIC_PAD | NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f703}".to_string(), "\u{f703}".to_string())
+        }
+        "Home" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f729}".to_string(), "\u{f729}".to_string())
+        }
+        "End" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f72b}".to_string(), "\u{f72b}".to_string())
+        }
+        "PageUp" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f72c}".to_string(), "\u{f72c}".to_string())
+        }
+        "PageDown" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f72d}".to_string(), "\u{f72d}".to_string())
+        }
+        "F1" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f704}".to_string(), "\u{f704}".to_string())
+        }
+        "F2" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f705}".to_string(), "\u{f705}".to_string())
+        }
+        "F3" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f706}".to_string(), "\u{f706}".to_string())
+        }
+        "F4" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f707}".to_string(), "\u{f707}".to_string())
+        }
+        "F5" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f708}".to_string(), "\u{f708}".to_string())
+        }
+        "F6" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f709}".to_string(), "\u{f709}".to_string())
+        }
+        "F7" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70a}".to_string(), "\u{f70a}".to_string())
+        }
+        "F8" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70b}".to_string(), "\u{f70b}".to_string())
+        }
+        "F9" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70c}".to_string(), "\u{f70c}".to_string())
+        }
+        "F10" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70d}".to_string(), "\u{f70d}".to_string())
+        }
+        "F11" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70e}".to_string(), "\u{f70e}".to_string())
+        }
+        "F12" => {
+            modifier_flags |= NS_EVENT_MODIFIER_FUNCTION;
+            ("\u{f70f}".to_string(), "\u{f70f}".to_string())
+        }
+        " " => (" ".to_string(), " ".to_string()),
+        _ => {
+            let chars = spec
+                .text
+                .clone()
+                .or_else(|| spec.unmodified_text.clone())
+                .unwrap_or_else(|| {
+                    if spec.key.chars().count() == 1 {
+                        spec.key.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let unmod = spec
+                .unmodified_text
+                .clone()
+                .unwrap_or_else(|| chars.clone());
+            (chars, unmod)
+        }
+    };
+
+    Some(WkNativeKeyParams {
+        characters,
+        characters_ignoring_modifiers,
+        mac_key_code,
+        modifier_flags,
+        is_enter: spec.is_enter,
+    })
+}
+
+/// Returns `true` when yielding host focus or hiding a `WKWebView` should blur the webpage's
+/// `document.activeElement`.
+///
+/// While `ai_controlling` is `true`, we still yield macOS `NSWindow.firstResponder` cleanly back
+/// to GPUI so the user can type in chat/address bars, but we MUST NOT run
+/// `document.activeElement.blur()` inside the webpage — otherwise GPUI overlays/popovers wipe the
+/// bot's focused `<input>` right before `browser_press_key("Enter")`.
+pub fn should_blur_wkwebview_dom_on_focus_yield(ai_controlling: bool) -> bool {
+    !ai_controlling
+}
+
+/// Returns whether user clicks inside a visible native `WKWebView` should be permitted to claim
+/// `NSWindow.firstResponder`, mirroring `BrowserWorkspace::sync_cdp_surface_interactivity`.
+pub fn should_allow_wkwebview_user_focus(
+    visible: bool,
+    drag_passthrough: bool,
+    popover_passthrough: bool,
+    has_focused_text_input: bool,
+    ai_controlling: bool,
+) -> bool {
+    visible
+        && !drag_passthrough
+        && !popover_passthrough
+        && !has_focused_text_input
+        && !ai_controlling
+}
+
+/// Returns `true` when `WKUIDelegate` JS dialogs (`alert`/`confirm`/`prompt`) must be captured
+/// non-blockingly into [`WkJsDialogQueue`] instead of calling synchronous `[NSAlert runModal]` on
+/// the AppKit main thread.
+pub fn should_queue_js_dialog_non_blocking(
+    ai_automated: bool,
+    headless_or_offline: bool,
+) -> bool {
+    ai_automated || headless_or_offline
+}
+
+/// Kind of page-authored JavaScript dialog captured by `WKUIDelegate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WkJsDialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
+impl WkJsDialogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Confirm => "confirm",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
+/// Metadata describing a queued page-authored JS dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WkPendingDialogInfo {
+    pub kind: WkJsDialogKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_text: Option<String>,
+}
+
+impl WkPendingDialogInfo {
+    pub fn summary(&self) -> String {
+        let msg = self.message.trim();
+        if msg.is_empty() {
+            format!("JavaScript {} dialog", self.kind.as_str())
+        } else {
+            format!("{}: {}", self.kind.as_str(), msg)
+        }
+    }
+}
+
+/// Non-blocking queue of pending `WKUIDelegate` JS dialogs parameterized by a completion handle `H`
+/// (on macOS: heap-copied ObjC completion block; in cross-platform tests: Rust callback/token).
+///
+/// Guarantees every queued handle is explicitly returned on displacement, resolution, or teardown
+/// so WebKit completion handlers are ALWAYS invoked exactly once and never leaked.
+#[derive(Debug)]
+pub struct WkJsDialogQueue<H> {
+    items: VecDeque<(WkPendingDialogInfo, H)>,
+    max_pending: usize,
+}
+
+impl<H> Default for WkJsDialogQueue<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H> WkJsDialogQueue<H> {
+    pub fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+            max_pending: 4,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        info: WkPendingDialogInfo,
+        handle: H,
+    ) -> Option<(WkPendingDialogInfo, H)> {
+        let displaced = if self.items.len() >= self.max_pending {
+            self.items.pop_front()
+        } else {
+            None
+        };
+        self.items.push_back((info, handle));
+        displaced
+    }
+
+    pub fn take_active(&mut self) -> Option<(WkPendingDialogInfo, H)> {
+        self.items.pop_front()
+    }
+
+    pub fn drain_all(&mut self) -> Vec<(WkPendingDialogInfo, H)> {
+        self.items.drain(..).collect()
+    }
+
+    pub fn active_summary(&self) -> Option<String> {
+        self.items.front().map(|(info, _)| info.summary())
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Result read back from the one-shot `window.__fabushiKeyProbe` capture sentinel after native
+/// AppKit `NSEvent` delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WkKeyProbeResult {
+    #[serde(default)]
+    pub probe_present: bool,
+    #[serde(default)]
+    pub seen_trusted: bool,
+    #[serde(default)]
+    pub default_prevented: bool,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub key_code: Option<u32>,
+    #[serde(default)]
+    pub active_tag: Option<String>,
+    #[serde(default)]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub active_role: Option<String>,
+    #[serde(default)]
+    pub active_editable: bool,
+}
+
+/// Evaluates post-Stage-1 native `NSEvent` observations to determine whether WebKit already
+/// handled the key press (so Stage 2 JS fallback MUST be skipped to avoid double-Enter or
+/// hanging on a dialog/navigation).
+#[allow(clippy::too_many_arguments)]
+pub fn should_skip_wk_key_fallback_after_native(
+    pre_nav_seq: u64,
+    post_nav_seq: u64,
+    pre_url: &str,
+    post_url: &str,
+    pre_loading: bool,
+    post_loading: bool,
+    pre_dialog_len: usize,
+    post_dialog_len: usize,
+    probe: Option<&WkKeyProbeResult>,
+) -> Option<&'static str> {
+    if post_dialog_len > pre_dialog_len {
+        return Some("native_dialog_triggered");
+    }
+    if post_nav_seq != pre_nav_seq || post_url != pre_url || (!pre_loading && post_loading) {
+        return Some("native_nav_triggered");
+    }
+    if let Some(p) = probe {
+        if p.seen_trusted {
+            return Some("native_nsevent_trusted");
+        }
+        if !p.probe_present {
+            return Some("native_probe_unloaded");
+        }
+    }
+    None
+}
+
+/// Result returned by [`build_wk_fallback_press_key_js`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WkFallbackKeyResult {
+    #[serde(default)]
+    pub dispatched: bool,
+    #[serde(default)]
+    pub default_prevented: bool,
+    #[serde(default)]
+    pub triggered_default_action: Option<String>,
+    #[serde(default)]
+    pub active_tag: Option<String>,
+    #[serde(default)]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub active_role: Option<String>,
+    #[serde(default)]
+    pub active_editable: bool,
+}
+
+/// Result returned by [`build_wk_refocus_for_key_js`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WkRefocusResult {
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub refocused_from_last: bool,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub has_focus: bool,
+}
+
+fn js_str_lit(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Shared JS snippet defining `getDeepActiveElement()` and `isEditableEl(el)` across Shadow DOM
+/// and same-origin iframes.
+const WK_DEEP_ACTIVE_HELPER_JS: &str = r####"
+  function isEditableEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "textarea" || tag === "select") return true;
+    if (tag === "input") {
+      const tp = String(el.getAttribute("type") || el.type || "text").toLowerCase();
+      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "image", "file", "range", "color"].includes(tp);
+    }
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute && el.getAttribute("contenteditable");
+    if (ce !== null && ce !== "false") return true;
+    const role = String((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    return role === "textbox" || role === "searchbox" || role === "combobox";
+  }
+
+  function getDeepActiveElement() {
+    let cur = document.activeElement;
+    let guard = 0;
+    while (cur && guard < 16) {
+      guard++;
+      if (cur.shadowRoot && cur.shadowRoot.activeElement) {
+        cur = cur.shadowRoot.activeElement;
+        continue;
+      }
+      if (String(cur.tagName || "").toLowerCase() === "iframe") {
+        try {
+          if (cur.contentDocument && cur.contentDocument.activeElement) {
+            cur = cur.contentDocument.activeElement;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
+    }
+    return cur || null;
+  }
+
+  function describeEl(el) {
+    if (!el || el.nodeType !== 1) {
+      return { tag: null, id: null, role: null, editable: false };
+    }
+    return {
+      tag: String(el.tagName || "").toLowerCase(),
+      id: (el.id && String(el.id)) || null,
+      role: (el.getAttribute && el.getAttribute("role")) || null,
+      editable: isEditableEl(el)
+    };
+  }
+"####;
+
+/// JS snippet that checks deep `activeElement` and, if focus drifted to `<body>`/`<html>`/`null`
+/// while `window.__fabushiLastResolved` is a connected editable element, refocuses it before a
+/// key press.
+pub fn build_wk_refocus_for_key_js() -> String {
+    format!(
+        r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  let cur = getDeepActiveElement();
+  let refocused = false;
+  const curTag = cur ? String(cur.tagName || "").toLowerCase() : "";
+  if ((!cur || curTag === "body" || curTag === "html") && window.__fabushiLastResolved) {{
+    const last = window.__fabushiLastResolved;
+    if (last && last.isConnected && !last.disabled && isEditableEl(last)) {{
+      try {{
+        if (typeof last.focus === "function") last.focus();
+      }} catch (_) {{}}
+      cur = getDeepActiveElement() || last;
+      refocused = true;
+    }}
+  }}
+  const info = describeEl(cur);
+  return JSON.stringify({{
+    focused: Boolean(cur && info.tag && info.tag !== "body" && info.tag !== "html"),
+    refocused_from_last: refocused,
+    tag: info.tag,
+    id: info.id,
+    role: info.role,
+    editable: info.editable,
+    has_focus: typeof document.hasFocus === "function" ? Boolean(document.hasFocus()) : true
+  }});
+}})()"####
+    )
+}
+
+/// Installs the one-shot capture sentinel `window.__fabushiKeyProbe` that detects whether a
+/// genuine `isTrusted: true` native AppKit `NSEvent` reached the WebProcess DOM.
+pub fn build_wk_install_key_probe_js() -> String {
+    format!(
+        r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  try {{
+    if (window.__fabushiKeyProbeCleanup) {{
+      window.__fabushiKeyProbeCleanup();
+    }}
+  }} catch (_) {{}}
+  const state = {{
+    seen_trusted: false,
+    default_prevented: false,
+    key: null,
+    code: null,
+    key_code: null
+  }};
+  const docs = [document];
+  const active = getDeepActiveElement();
+  if (active && active.ownerDocument && active.ownerDocument !== document) {{
+    docs.push(active.ownerDocument);
+  }}
+  const handler = (ev) => {{
+    if (ev && ev.isTrusted) {{
+      state.seen_trusted = true;
+      state.key = typeof ev.key === "string" ? ev.key : null;
+      state.code = typeof ev.code === "string" ? ev.code : null;
+      state.key_code = typeof ev.keyCode === "number" ? ev.keyCode : null;
+    }}
+  }};
+  const bubbleHandler = (ev) => {{
+    if (ev && ev.isTrusted && ev.defaultPrevented) {{
+      state.default_prevented = true;
+    }}
+  }};
+  for (const d of docs) {{
+    try {{ d.addEventListener("keydown", handler, true); }} catch (_) {{}}
+    try {{ d.addEventListener("keydown", bubbleHandler, false); }} catch (_) {{}}
+  }}
+  window.__fabushiKeyProbe = state;
+  window.__fabushiKeyProbeCleanup = () => {{
+    for (const d of docs) {{
+      try {{ d.removeEventListener("keydown", handler, true); }} catch (_) {{}}
+      try {{ d.removeEventListener("keydown", bubbleHandler, false); }} catch (_) {{}}
+    }}
+    window.__fabushiKeyProbeCleanup = null;
+  }};
+  return true;
+}})()"####
+    )
+}
+
+/// Removes `window.__fabushiKeyProbe` listeners and returns JSON matching [`WkKeyProbeResult`].
+pub fn build_wk_read_key_probe_js() -> String {
+    format!(
+        r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  try {{
+    if (window.__fabushiKeyProbeCleanup) {{
+      window.__fabushiKeyProbeCleanup();
+    }}
+  }} catch (_) {{}}
+  const probePresent = Boolean(window.__fabushiKeyProbe);
+  const st = window.__fabushiKeyProbe || {{}};
+  window.__fabushiKeyProbe = null;
+  const info = describeEl(getDeepActiveElement());
+  return JSON.stringify({{
+    probe_present: probePresent,
+    seen_trusted: Boolean(st.seen_trusted),
+    default_prevented: Boolean(st.default_prevented),
+    key: st.key || null,
+    code: st.code || null,
+    key_code: typeof st.key_code === "number" ? st.key_code : null,
+    active_tag: info.tag,
+    active_id: info.id,
+    active_role: info.role,
+    active_editable: info.editable
+  }});
+}})()"####
+    )
+}
+
+/// Builds the repaired JS key-press fallback for `WKWebView`:
+/// - Pierces Shadow DOM & same-origin iframes (with `window.__fabushiLastResolved` recovery)
+/// - Sets full `key`, `code`, `composed: true`, AND `Object.defineProperty`-patched `keyCode` /
+///   `which` / `charCode` (critical in WebKit where `KeyboardEventInit.keyCode` is often ignored!)
+/// - Dispatches `keydown` -> `keypress` (for Enter / printable without Ctrl/Meta) -> HTML default
+///   action fallback (`form.requestSubmit()`, button/link/option `click()`, prototype value edit
+///   with `beforeinput`+`InputEvent`) when not `defaultPrevented` -> `keyup`.
+pub fn build_wk_fallback_press_key_js(spec: &ResolvedKeySpec) -> String {
+    let key_lit = js_str_lit(&spec.key);
+    let code_lit = js_str_lit(&spec.code);
+    let text_lit = match spec.text.as_deref() {
+        Some(t) => js_str_lit(t),
+        None => "null".to_string(),
+    };
+    let vk = spec.windows_virtual_key_code.unwrap_or(0);
+    let char_code: u32 = if spec.is_enter {
+        13
+    } else if spec.is_printable {
+        spec.text
+            .as_deref()
+            .and_then(|t| t.chars().next())
+            .map(|c| c as u32)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let alt = (spec.modifiers & 1) != 0;
+    let ctrl = (spec.modifiers & 2) != 0;
+    let meta = (spec.modifiers & 4) != 0;
+    let shift = (spec.modifiers & 8) != 0;
+    let is_enter = spec.is_enter;
+    let is_printable = spec.is_printable;
+    let needs_insert_text = spec.needs_insert_text;
+
+    format!(
+        r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  const key = {key_lit};
+  const code = {code_lit};
+  const textVal = {text_lit};
+  const vk = {vk};
+  const charCodeVal = {char_code};
+  const altKey = {alt};
+  const ctrlKey = {ctrl};
+  const metaKey = {meta};
+  const shiftKey = {shift};
+  const isEnter = {is_enter};
+  const isPrintable = {is_printable};
+  const needsInsertText = {needs_insert_text};
+
+  let el = getDeepActiveElement();
+  const curTag = el ? String(el.tagName || "").toLowerCase() : "";
+  if ((!el || curTag === "body" || curTag === "html") && window.__fabushiLastResolved) {{
+    const last = window.__fabushiLastResolved;
+    if (last && last.isConnected && !last.disabled && isEditableEl(last)) {{
+      try {{ if (typeof last.focus === "function") last.focus(); }} catch (_) {{}}
+      el = getDeepActiveElement() || last;
+    }}
+  }}
+  if (!el) el = document.body || document.documentElement;
+  if (!el) return JSON.stringify({{ dispatched: false }});
+
+  const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const KeyEvCtor = ownerWin.KeyboardEvent || KeyboardEvent;
+  const InputEvCtor = ownerWin.InputEvent || (typeof InputEvent === "function" ? InputEvent : null);
+
+  function makeKeyEvent(evType, keyCodeNum, whichNum, ccNum) {{
+    const ev = new KeyEvCtor(evType, {{
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: ownerWin,
+      key,
+      code,
+      keyCode: keyCodeNum,
+      which: whichNum,
+      charCode: ccNum,
+      altKey,
+      ctrlKey,
+      metaKey,
+      shiftKey
+    }});
+    if (keyCodeNum > 0 && ev.keyCode !== keyCodeNum) {{
+      try {{ Object.defineProperty(ev, "keyCode", {{ get: () => keyCodeNum }}); }} catch (_) {{}}
+    }}
+    if (whichNum > 0 && ev.which !== whichNum) {{
+      try {{ Object.defineProperty(ev, "which", {{ get: () => whichNum }}); }} catch (_) {{}}
+    }}
+    if (ccNum > 0 && ev.charCode !== ccNum) {{
+      try {{ Object.defineProperty(ev, "charCode", {{ get: () => ccNum }}); }} catch (_) {{}}
+    }}
+    return ev;
+  }}
+
+  function setNativeVal(target, nextVal) {{
+    const tag = String(target.tagName || "").toLowerCase();
+    let proto = null;
+    if (tag === "input" && ownerWin.HTMLInputElement) proto = ownerWin.HTMLInputElement.prototype;
+    else if (tag === "textarea" && ownerWin.HTMLTextAreaElement) proto = ownerWin.HTMLTextAreaElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") desc.set.call(target, nextVal);
+    else target.value = nextVal;
+  }}
+
+  function emitInputEvents(target, inputType, dataVal) {{
+    try {{
+      if (InputEvCtor) {{
+        target.dispatchEvent(new InputEvCtor("beforeinput", {{
+          bubbles: true, cancelable: true, composed: true, inputType, data: dataVal
+        }}));
+        target.dispatchEvent(new InputEvCtor("input", {{
+          bubbles: true, cancelable: false, composed: true, inputType, data: dataVal
+        }}));
+        return;
+      }}
+    }} catch (_) {{}}
+    target.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
+  }}
+
+  const kd = makeKeyEvent("keydown", vk, vk, 0);
+  el.dispatchEvent(kd);
+  let prevented = Boolean(kd.defaultPrevented);
+
+  const shouldKeypress = (isEnter || isPrintable) && !ctrlKey && !metaKey && !altKey;
+  if (!prevented && shouldKeypress) {{
+    const kpCode = charCodeVal > 0 ? charCodeVal : vk;
+    const kp = makeKeyEvent("keypress", kpCode, kpCode, kpCode);
+    el.dispatchEvent(kp);
+    if (kp.defaultPrevented) prevented = true;
+  }}
+
+  let defaultAction = null;
+  if (!prevented && !ctrlKey && !metaKey && !altKey) {{
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    const readOnly = Boolean(el.readOnly) || (el.getAttribute && el.getAttribute("aria-readonly") === "true");
+    const disabled = Boolean(el.disabled) || (el.getAttribute && el.getAttribute("aria-disabled") === "true");
+
+    if (isEnter) {{
+      if (tag === "button" || tag === "a" || tag === "summary" || role === "button" || role === "link" || role === "option" || role === "menuitem" || role === "tab") {{
+        if (!disabled && typeof el.click === "function") {{
+          el.click();
+          defaultAction = "click_activated";
+        }}
+      }} else if (tag === "textarea" && !readOnly && !disabled) {{
+        const cur = String(el.value || "");
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : cur.length;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : cur.length;
+        setNativeVal(el, cur.slice(0, start) + "\n" + cur.slice(end));
+        try {{ el.setSelectionRange(start + 1, start + 1); }} catch (_) {{}}
+        emitInputEvents(el, "insertLineBreak", null);
+        defaultAction = "textarea_newline";
+      }} else if (el.isContentEditable && !disabled) {{
+        let execOk = false;
+        try {{
+          execOk = Boolean(el.ownerDocument.execCommand("insertLineBreak", false, null));
+          if (!execOk) {{
+            execOk = Boolean(el.ownerDocument.execCommand("insertText", false, "\n"));
+          }}
+        }} catch (_) {{}}
+        if (!execOk) {{
+          emitInputEvents(el, "insertLineBreak", null);
+        }}
+        defaultAction = "contenteditable_newline";
+      }} else if (tag === "input" && !disabled) {{
+        const tp = String((el.getAttribute && el.getAttribute("type")) || el.type || "text").toLowerCase();
+        if (tp === "submit" || tp === "button" || tp === "reset" || tp === "checkbox" || tp === "radio") {{
+          if (typeof el.click === "function") {{
+            el.click();
+            defaultAction = "input_click";
+          }}
+        }} else {{
+          const form = el.form || (el.closest && el.closest("form"));
+          if (form) {{
+            if (typeof form.requestSubmit === "function") {{
+              try {{
+                form.requestSubmit();
+                defaultAction = "form_request_submit";
+              }} catch (_) {{}}
+            }}
+            if (!defaultAction) {{
+              const submitBtn = form.querySelector('button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled]), button:not([type]):not([disabled])');
+              if (submitBtn && typeof submitBtn.click === "function") {{
+                submitBtn.click();
+                defaultAction = "form_submit_button";
+              }} else {{
+                form.dispatchEvent(new Event("submit", {{ bubbles: true, cancelable: true, composed: true }}));
+                defaultAction = "form_submit_event";
+              }}
+            }}
+          }} else if (tp === "search") {{
+            el.dispatchEvent(new Event("search", {{ bubbles: true, composed: true }}));
+            defaultAction = "search_event";
+          }}
+        }}
+      }}
+    }} else if (key === " ") {{
+      if (tag === "button" || role === "button" || role === "checkbox" || role === "switch" || role === "radio" || (tag === "input" && ["checkbox", "radio", "button", "submit"].includes(String(el.type || "").toLowerCase()))) {{
+        if (!disabled && typeof el.click === "function") {{
+          el.click();
+          defaultAction = "space_click";
+        }}
+      }} else if ((tag === "input" || tag === "textarea") && !readOnly && !disabled && isEditableEl(el)) {{
+        const cur = String(el.value || "");
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : cur.length;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : cur.length;
+        setNativeVal(el, cur.slice(0, start) + " " + cur.slice(end));
+        try {{ el.setSelectionRange(start + 1, start + 1); }} catch (_) {{}}
+        emitInputEvents(el, "insertText", " ");
+        defaultAction = "insert_space";
+      }} else if (el.isContentEditable && !disabled) {{
+        let execOk = false;
+        try {{ execOk = Boolean(el.ownerDocument.execCommand("insertText", false, " ")); }} catch (_) {{}}
+        if (!execOk) {{
+          emitInputEvents(el, "insertText", " ");
+        }}
+        defaultAction = "insert_space";
+      }}
+    }} else if ((key === "Backspace" || key === "Delete") && !readOnly && !disabled) {{
+      if (tag === "input" || tag === "textarea") {{
+        const cur = String(el.value || "");
+        let start = typeof el.selectionStart === "number" ? el.selectionStart : cur.length;
+        let end = typeof el.selectionEnd === "number" ? el.selectionEnd : cur.length;
+        if (start === end) {{
+          if (key === "Backspace" && start > 0) start -= 1;
+          else if (key === "Delete" && end < cur.length) end += 1;
+        }}
+        if (end > start) {{
+          setNativeVal(el, cur.slice(0, start) + cur.slice(end));
+          try {{ el.setSelectionRange(start, start); }} catch (_) {{}}
+          emitInputEvents(el, key === "Backspace" ? "deleteContentBackward" : "deleteContentForward", null);
+          defaultAction = key === "Backspace" ? "delete_backward" : "delete_forward";
+        }}
+      }} else if (el.isContentEditable) {{
+        let execOk = false;
+        try {{ execOk = Boolean(el.ownerDocument.execCommand(key === "Backspace" ? "delete" : "forwardDelete", false, null)); }} catch (_) {{}}
+        if (!execOk) {{
+          emitInputEvents(el, key === "Backspace" ? "deleteContentBackward" : "deleteContentForward", null);
+        }}
+        defaultAction = key === "Backspace" ? "delete_backward" : "delete_forward";
+      }}
+    }} else if ((isPrintable || needsInsertText) && textVal && !readOnly && !disabled) {{
+      if (tag === "input" || tag === "textarea") {{
+        const cur = String(el.value || "");
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : cur.length;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : cur.length;
+        setNativeVal(el, cur.slice(0, start) + textVal + cur.slice(end));
+        try {{ el.setSelectionRange(start + textVal.length, start + textVal.length); }} catch (_) {{}}
+        emitInputEvents(el, "insertText", textVal);
+        defaultAction = "insert_text";
+      }} else if (el.isContentEditable) {{
+        let execOk = false;
+        try {{ execOk = Boolean(el.ownerDocument.execCommand("insertText", false, textVal)); }} catch (_) {{}}
+        if (!execOk) {{
+          emitInputEvents(el, "insertText", textVal);
+        }}
+        defaultAction = "insert_text";
+      }}
+    }}
+  }}
+
+  const ku = makeKeyEvent("keyup", vk, vk, 0);
+  el.dispatchEvent(ku);
+
+  const info = describeEl(getDeepActiveElement() || el);
+  return JSON.stringify({{
+    dispatched: true,
+    default_prevented: prevented,
+    triggered_default_action: defaultAction,
+    active_tag: info.tag,
+    active_id: info.id,
+    active_role: info.role,
+    active_editable: info.editable
+  }});
+}})()"####
+    )
+}
+
+/// Builds the repaired JS single-event dispatcher for `WkWebViewBackend::dispatch_key_event`,
+/// supporting all 4 [`KeyEventKind`] variants (`RawKeyDown`, `KeyDown`, `KeyUp`, `Char`) with
+/// prototype value setters, Shadow DOM/iframe piercing, `composed: true`, and patched `keyCode`/`which`.
+pub fn build_wk_dispatch_single_key_event_js(event: &KeyInputEvent) -> String {
+    if event.kind == KeyEventKind::Char {
+        if let Some(ref text) = event.text {
+            let is_control_only = !text.is_empty() && text.chars().all(char::is_control);
+            if !text.is_empty() && !is_control_only {
+                let text_lit = js_str_lit(text);
+                return format!(
+                    r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  const el = getDeepActiveElement();
+  if (!el) return false;
+  if (el.disabled || el.readOnly || (el.getAttribute && (el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true"))) {{
+    return false;
+  }}
+  const txt = {text_lit};
+  const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const InputEvCtor = ownerWin.InputEvent || (typeof InputEvent === "function" ? InputEvent : null);
+  function emitInput() {{
+    try {{
+      if (InputEvCtor) {{
+        el.dispatchEvent(new InputEvCtor("beforeinput", {{ bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: txt }}));
+        el.dispatchEvent(new InputEvCtor("input", {{ bubbles: true, cancelable: false, composed: true, inputType: "insertText", data: txt }}));
+        return;
+      }}
+    }} catch (_) {{}}
+    el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
+  }}
+  if (el.isContentEditable) {{
+    let execOk = false;
+    try {{
+      execOk = Boolean(el.ownerDocument.execCommand("insertText", false, txt));
+      if (!execOk) {{
+        el.textContent = (el.textContent || "") + txt;
+      }}
+    }} catch (_) {{
+      el.textContent = (el.textContent || "") + txt;
+    }}
+    if (!execOk) {{
+      emitInput();
+    }}
+    return true;
+  }}
+  const tag = String(el.tagName || "").toLowerCase();
+  if ((tag === "input" || tag === "textarea") && typeof el.value === "string") {{
+    const cur = el.value;
+    const start = typeof el.selectionStart === "number" ? el.selectionStart : cur.length;
+    const end = typeof el.selectionEnd === "number" ? el.selectionEnd : cur.length;
+    const nextVal = cur.slice(0, start) + txt + cur.slice(end);
+    const proto = tag === "input" ? ownerWin.HTMLInputElement?.prototype : ownerWin.HTMLTextAreaElement?.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") desc.set.call(el, nextVal);
+    else el.value = nextVal;
+    try {{ el.setSelectionRange(start + txt.length, start + txt.length); }} catch (_) {{}}
+    emitInput();
+    return true;
+  }}
+  return false;
+}})()"####
+                );
+            }
+        }
+    }
+
+    let resolved_opt = resolve_key_chord(&event.key, event.modifiers).ok();
+    let eff_key = resolved_opt
+        .as_ref()
+        .map(|s| s.key.as_str())
+        .unwrap_or(event.key.as_str());
+    let eff_code = event
+        .code
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolved_opt.as_ref().map(|s| s.code.as_str()))
+        .unwrap_or("");
+    let eff_vk = event
+        .windows_virtual_key_code
+        .or(event.native_virtual_key_code)
+        .or_else(|| resolved_opt.as_ref().and_then(|s| s.windows_virtual_key_code))
+        .unwrap_or(0);
+    let eff_mods = resolved_opt
+        .as_ref()
+        .map(|s| s.modifiers)
+        .unwrap_or(event.modifiers);
+    let kind_str = match event.kind {
+        KeyEventKind::RawKeyDown | KeyEventKind::KeyDown => "keydown",
+        KeyEventKind::KeyUp => "keyup",
+        KeyEventKind::Char => "keypress",
+    };
+    let char_code = if matches!(event.kind, KeyEventKind::Char) {
+        if eff_key == "Enter" {
+            13
+        } else {
+            event
+                .text
+                .as_deref()
+                .or(event.unmodified_text.as_deref())
+                .and_then(|t| t.chars().next())
+                .map(|c| c as u32)
+                .unwrap_or(eff_vk)
+        }
+    } else {
+        0
+    };
+    let key_lit = js_str_lit(eff_key);
+    let code_lit = js_str_lit(eff_code);
+    let alt = (eff_mods & 1) != 0;
+    let ctrl = (eff_mods & 2) != 0;
+    let meta = (eff_mods & 4) != 0;
+    let shift = (eff_mods & 8) != 0;
+
+    format!(
+        r####"(() => {{
+{WK_DEEP_ACTIVE_HELPER_JS}
+  const el = getDeepActiveElement() || document.body || document.documentElement;
+  if (!el) return false;
+  const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const KeyEvCtor = ownerWin.KeyboardEvent || KeyboardEvent;
+  const ev = new KeyEvCtor("{kind_str}", {{
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: ownerWin,
+    key: {key_lit},
+    code: {code_lit},
+    keyCode: {eff_vk},
+    which: {eff_vk},
+    charCode: {char_code},
+    altKey: {alt},
+    ctrlKey: {ctrl},
+    metaKey: {meta},
+    shiftKey: {shift}
+  }});
+  if ({eff_vk} > 0 && ev.keyCode !== {eff_vk}) {{
+    try {{ Object.defineProperty(ev, "keyCode", {{ get: () => {eff_vk} }}); }} catch (_) {{}}
+  }}
+  if ({eff_vk} > 0 && ev.which !== {eff_vk}) {{
+    try {{ Object.defineProperty(ev, "which", {{ get: () => {eff_vk} }}); }} catch (_) {{}}
+  }}
+  if ({char_code} > 0 && ev.charCode !== {char_code}) {{
+    try {{ Object.defineProperty(ev, "charCode", {{ get: () => {char_code} }}); }} catch (_) {{}}
+  }}
+  el.dispatchEvent(ev);
+  return true;
+}})()"####
+    )
+}
+
+/// Core cross-platform locator action JS builder shared by `macos_wkwebview::build_wk_locator_action_js`.
+///
+/// Supports `action_kind`: `"resolve"`, `"click"`, `"hover"`, `"fill"`, `"focus_for_key"`.
+pub fn build_wk_locator_action_js_core(
+    locator: &SemanticLocator,
+    scroll_into_view: bool,
+    focus: bool,
+    action_kind: &str,
+    fill_value: Option<&str>,
+    allow_sensitive: bool,
+) -> Result<String, BotBrowserError> {
+    let loc_json = serde_json::to_string(locator)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing SemanticLocator: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let scroll_flag = if scroll_into_view { "true" } else { "false" };
+    let focus_flag = if focus { "true" } else { "false" };
+    let action_kind_lit = js_str_lit(action_kind);
+    let fill_val_lit = match fill_value {
+        Some(v) => js_str_lit(v),
+        None => "null".to_string(),
+    };
+    let allow_sensitive_flag = if allow_sensitive { "true" } else { "false" };
+
+    let preamble = format!(
+        "(() => {{\n  const loc = {loc_json};\n  const shouldScroll = {scroll_flag};\n  const shouldFocus = {focus_flag};\n  const actionKind = {action_kind_lit};\n  const fillVal = {fill_val_lit};\n  const allowSensitive = {allow_sensitive_flag};\n"
+    );
+    const BODY: &str = r####"  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
+  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
+
+  const CONTAINER_ROLES = new Set([
+    "menu", "menubar", "listbox", "dialog", "alertdialog", "region", "group", "list",
+    "navigation", "main", "tabpanel", "toolbar", "tree", "grid", "table", "application",
+    "presentation", "none", "form", "document", "banner", "contentinfo", "complementary",
+    "feed", "directory", "status", "log", "marquee", "timer", "note", "article", "section",
+    "rowgroup", "row"
+  ]);
+  const ACTIONABLE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "option", "tab",
+    "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "treeitem",
+    "slider", "spinbutton"
+  ]);
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = win.getComputedStyle(el);
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0")) {
+        return false;
+      }
+    } catch (_) {}
+    if (typeof el.getBoundingClientRect === "function") {
+      const r = el.getBoundingClientRect();
+      if (r && (r.width > 0 || r.height > 0)) return true;
+    }
+    return (el.offsetWidth || 0) > 0 || (el.offsetHeight || 0) > 0;
+  }
+
+  function isDirectEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "textarea" || tag === "select") return true;
+    if (tag === "input") {
+      const tp = String(el.getAttribute("type") || el.type || "text").toLowerCase();
+      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "image", "file", "range", "color"].includes(tp);
+    }
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute("contenteditable");
+    return ce !== null && ce !== "false";
+  }
+
+  function unwrapEditableTarget(el) {
+    if (!el || el.nodeType !== 1) return el;
+    if (isDirectEditable(el)) return el;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "label") {
+      if (el.control && isDirectEditable(el.control)) return el.control;
+      const forId = el.getAttribute("for");
+      if (forId && el.ownerDocument && el.ownerDocument.getElementById) {
+        const target = el.ownerDocument.getElementById(forId);
+        if (target && isDirectEditable(target)) return target;
+      }
+    }
+    const queue = [el];
+    let guard = 0;
+    while (queue.length > 0 && guard < 32) {
+      guard++;
+      const cur = queue.shift();
+      if (!cur) continue;
+      if (cur !== el && isDirectEditable(cur) && isVisible(cur)) return cur;
+      if (cur.shadowRoot) {
+        try {
+          const sMatch = cur.shadowRoot.querySelector('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable]:not([contenteditable="false"])');
+          if (sMatch && isVisible(sMatch)) return sMatch;
+        } catch (_) {}
+      }
+      if (typeof cur.querySelectorAll === "function") {
+        try {
+          const found = cur.querySelectorAll('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable]:not([contenteditable="false"])');
+          for (const cand of found) {
+            if (isVisible(cand)) return cand;
+          }
+          if (found.length > 0) return found[0];
+        } catch (_) {}
+      }
+      if (cur.children) {
+        for (const ch of cur.children) {
+          if (ch.shadowRoot) queue.push(ch);
+        }
+      }
+    }
+    return el;
+  }
+
+  const OVERLAY_CONTAINER_MATCH =
+    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
+
+  const ENTERPRISE_ITEM_MATCH =
+    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
+
+  function isInActiveOverlay(el) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 14) {
+      const role = String(cur.getAttribute("role") || "").toLowerCase();
+      if (role === "menu" || role === "menubar" || role === "listbox" || role === "dialog" || role === "alertdialog") return true;
+      if (cur.getAttribute("aria-modal") === "true") return true;
+      const tag = String(cur.tagName || "").toLowerCase();
+      if (tag === "dialog" && cur.hasAttribute("open")) return true;
+      try {
+        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) return true;
+      } catch (_) {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      depth++;
+    }
+    return false;
+  }
+
+  function isInViewport(el, ox, oy) {
+    if (vw <= 0 || vh <= 0 || typeof el.getBoundingClientRect !== "function") return true;
+    const r = el.getBoundingClientRect();
+    if (!r) return false;
+    const x = Number(r.x || 0) + ox;
+    const y = Number(r.y || 0) + oy;
+    return (x + Number(r.width || 0) > 0) && (x < vw) && (y + Number(r.height || 0) > 0) && (y < vh);
+  }
+
+  function isDecorativeIconNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toLowerCase();
+    if (tag === "mat-icon" || tag === "svg" || tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return true;
+    if (node.hidden || (typeof node.getAttribute === "function" && node.getAttribute("aria-hidden") === "true")) return true;
+    const cls = typeof node.className === "string" ? node.className : "";
+    if (cls && /(?:^|\s)(?:material-icons|material-symbols(?:-outlined|-rounded|-sharp)?|mat-icon|google-symbols|fa-[a-z0-9-]+)(?:\s|$)/.test(cls)) return true;
+    return false;
+  }
+
+  function elementText(el) {
+    if (!el || el.nodeType !== 1) return "";
+    const parts = [];
+    const stack = [el];
+    let guard = 0;
+    while (stack.length > 0 && guard < 256) {
+      guard++;
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 3) {
+        const s = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (cur.nodeType !== 1) continue;
+      if (cur !== el && isDecorativeIconNode(cur)) continue;
+      if (cur.shadowRoot && cur.shadowRoot.childNodes) {
+        for (let i = cur.shadowRoot.childNodes.length - 1; i >= 0; i--) stack.push(cur.shadowRoot.childNodes[i]);
+      }
+      if (cur.childNodes) {
+        for (let i = cur.childNodes.length - 1; i >= 0; i--) stack.push(cur.childNodes[i]);
+      }
+    }
+    const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+    if (joined) return joined;
+    return String(
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      el.getAttribute("placeholder") ||
+      el.getAttribute("alt") ||
+      ""
+    ).replace(/\s+/g, " ").trim();
+  }
+
+  function isActionableInteractive(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String(el.getAttribute("role") || "").toLowerCase();
+    if (tag === "button" || tag === "a" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary" || tag === "label") return true;
+    const ce = el.getAttribute("contenteditable");
+    if (ce !== null && ce !== "false") return true;
+    if (ACTIONABLE_ROLES.has(role)) return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) return true;
+    } catch (_) {}
+    if (role && CONTAINER_ROLES.has(role)) return false;
+    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded") || el.hasAttribute("onclick") || el.hasAttribute("ng-click")) return true;
+    const ti = el.getAttribute("tabindex");
+    return ti !== null && ti !== "-1";
+  }
+
+  function getFrameOffset(el) {
+    let ox = 0;
+    let oy = 0;
+    let curDoc = el && el.ownerDocument;
+    let guard = 0;
+    while (curDoc && curDoc !== document && guard < 6) {
+      guard++;
+      const win = curDoc.defaultView;
+      const frameEl = win && win.frameElement;
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") break;
+      const fr = frameEl.getBoundingClientRect();
+      ox += Number(fr.x || 0) + Number(frameEl.clientLeft || 0);
+      oy += Number(fr.y || 0) + Number(frameEl.clientTop || 0);
+      curDoc = frameEl.ownerDocument;
+    }
+    return { ox, oy };
+  }
+
+  function pickPreferred(candidates, anchorLower) {
+    if (!candidates || candidates.length === 0) return null;
+    const scored = candidates.map((el, idx) => {
+      const vis = isVisible(el) ? 1 : 0;
+      const ov = isInActiveOverlay(el) ? 1 : 0;
+      const off = getFrameOffset(el);
+      const vp = isInViewport(el, off.ox, off.oy) ? 1 : 0;
+      const txt = elementText(el);
+      const txtLower = txt.toLowerCase();
+      const exact = anchorLower ? (txtLower === anchorLower ? 1 : 0) : 0;
+      const act = isActionableInteractive(el) ? 1 : 0;
+      const len = txt.length || 9999;
+      return { el, idx, vis, ov, vp, exact, act, len };
+    });
+    scored.sort((a, b) =>
+      (b.vis - a.vis) ||
+      (b.ov - a.ov) ||
+      (b.exact - a.exact) ||
+      (b.act - a.act) ||
+      (b.vp - a.vp) ||
+      (a.len - b.len) ||
+      (a.idx - b.idx)
+    );
+    return scored[0].el;
+  }
+
+  function hasSensitiveMarker(raw) {
+    if (!raw) return false;
+    const spaced = String(raw)
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    if (!spaced) return false;
+    const compact = spaced.replace(/\s+/g, "");
+    const spacedMarkers = [
+      "password", "passwd", "passcode", "one time code", "totp",
+      "secret", "api key", "private key", "secret key",
+      "access token", "auth token", "session id",
+      "authorization", "credential", "mnemonic", "ct0"
+    ];
+    for (const m of spacedMarkers) {
+      if (spaced.includes(m)) return true;
+    }
+    const compactMarkers = [
+      "apikey", "privatekey", "secretkey", "accesstoken",
+      "authtoken", "sessionid", "onetimecode"
+    ];
+    for (const m of compactMarkers) {
+      if (compact.includes(m)) return true;
+    }
+    for (const tok of spaced.split(" ")) {
+      if (tok === "pwd" || tok === "otp" || tok === "token" || tok === "pin" || tok === "cookie" || tok === "seed" || tok === "ct0") return true;
+    }
+    return false;
+  }
+
+  function isSensitive(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const getAttr = (node, attr) =>
+      node && typeof node.getAttribute === "function" ? node.getAttribute(attr) : null;
+    const t = String(getAttr(el, "type") || el.type || "").toLowerCase();
+    if (t === "password") return true;
+    const ac = String(getAttr(el, "autocomplete") || "").toLowerCase();
+    if (ac.includes("password") || ac === "one-time-code") return true;
+    const ownAttrs = [
+      ac, getAttr(el, "name"), getAttr(el, "id"), getAttr(el, "aria-label"),
+      getAttr(el, "placeholder"), getAttr(el, "data-testid"), getAttr(el, "role")
+    ];
+    for (const a of ownAttrs) {
+      if (hasSensitiveMarker(a)) return true;
+    }
+    const eid = getAttr(el, "id");
+    if (eid && typeof document !== "undefined" && document.querySelectorAll) {
+      const labels = document.querySelectorAll("label[for]");
+      for (const lbl of labels) {
+        if (lbl.getAttribute("for") === eid) {
+          const ltxt = lbl.innerText || lbl.textContent || getAttr(lbl, "aria-label");
+          if (hasSensitiveMarker(ltxt)) return true;
+        }
+      }
+    }
+    const labelledBy = getAttr(el, "aria-labelledby");
+    if (labelledBy && typeof document !== "undefined" && document.getElementById) {
+      for (const refId of String(labelledBy).trim().split(/\s+/)) {
+        if (!refId) continue;
+        const refEl = document.getElementById(refId);
+        if (refEl) {
+          const rtxt = refEl.innerText || refEl.textContent || getAttr(refEl, "aria-label");
+          if (hasSensitiveMarker(rtxt)) return true;
+        }
+      }
+    }
+    let anc = el.parentElement;
+    let depth = 0;
+    while (anc && anc.nodeType === 1 && depth < 6) {
+      const ancTag = String(anc.tagName || "").toLowerCase();
+      if (ancTag === "body" || ancTag === "html") break;
+      const ancAttrs = [
+        getAttr(anc, "data-testid"), getAttr(anc, "aria-label"),
+        getAttr(anc, "id"), getAttr(anc, "name"), getAttr(anc, "role")
+      ];
+      for (const a of ancAttrs) {
+        if (hasSensitiveMarker(a)) return true;
+      }
+      if (ancTag === "label") {
+        const wrapTxt = anc.innerText || anc.textContent;
+        if (hasSensitiveMarker(wrapTxt)) return true;
+      }
+      anc = anc.parentElement;
+      depth++;
+    }
+    return false;
+  }
+
+  function cssEscapeIdent(val) {
+    try {
+      if (window.CSS && typeof CSS.escape === "function") return CSS.escape(val);
+    } catch (_) {}
+    return String(val).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+  }
+
+  function isUniqueSelector(sel, el) {
+    if (!sel || typeof document === "undefined" || !document.querySelectorAll) return false;
+    try {
+      const list = document.querySelectorAll(sel);
+      return list.length === 1 && list[0] === el;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function cssPath(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) {
+      const idSel = "#" + cssEscapeIdent(el.id);
+      if (isUniqueSelector(idSel, el)) return idSel;
+    }
+    const tid = el.getAttribute("data-testid");
+    if (tid) {
+      const tidSel = '[data-testid="' + String(tid).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
+      if (isUniqueSelector(tidSel, el)) return tidSel;
+    }
+    const nm = el.getAttribute("name");
+    const tag = (el.tagName || "div").toLowerCase();
+    if (nm) {
+      const nmSel = tag + '[name="' + String(nm).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
+      if (isUniqueSelector(nmSel, el)) return nmSel;
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 16) {
+      const t = (cur.tagName || "div").toLowerCase();
+      if (cur !== el && cur.id) {
+        const ancIdSel = "#" + cssEscapeIdent(cur.id);
+        if (isUniqueSelector(ancIdSel, cur)) {
+          parts.unshift(ancIdSel);
+          const joinedWithId = parts.join(" > ");
+          if (isUniqueSelector(joinedWithId, el)) return joinedWithId;
+          break;
+        }
+      }
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx++;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(t + ":nth-of-type(" + idx + ")");
+      const candidate = parts.join(" > ");
+      if (isUniqueSelector(candidate, el)) return candidate;
+      if (t === "html") break;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  }
+
+  function implicitRole(el) {
+    const explicit = el.getAttribute("role");
+    if (explicit) return String(explicit).toLowerCase();
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "a" && el.hasAttribute("href")) return "link";
+    if (tag === "button") return "button";
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") return "combobox";
+    if (tag === "summary") return "button";
+    if (tag === "input") {
+      const tp = String(el.getAttribute("type") || "text").toLowerCase();
+      if (tp === "submit" || tp === "button" || tp === "reset") return "button";
+      if (tp === "checkbox") return "checkbox";
+      if (tp === "radio") return "radio";
+      if (tp !== "hidden") return "textbox";
+    }
+    if (/^h[1-6]$/.test(tag)) return "heading";
+    return "";
+  }
+
+  let cachedDeepRoots = null;
+  function getDeepRoots() {
+    if (cachedDeepRoots) return cachedDeepRoots;
+    const roots = [document];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 64) {
+      guard++;
+      const cur = queue.shift();
+      let all = [];
+      try { all = Array.from(cur.querySelectorAll("*")); } catch (_) {}
+      for (const el of all) {
+        if (el.shadowRoot) {
+          roots.push(el.shadowRoot);
+          queue.push(el.shadowRoot);
+        }
+        if (String(el.tagName || "").toLowerCase() === "iframe") {
+          try {
+            if (el.contentDocument) {
+              roots.push(el.contentDocument);
+              queue.push(el.contentDocument);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    cachedDeepRoots = roots;
+    return roots;
+  }
+
+  function deepQueryAll(sel) {
+    const out = [];
+    for (const r of getDeepRoots()) {
+      try {
+        const list = r.querySelectorAll(sel);
+        for (const el of list) out.push(el);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  let cachedAllEls = null;
+  function getAllEls() {
+    if (!cachedAllEls) cachedAllEls = deepQueryAll("*");
+    return cachedAllEls;
+  }
+
+  function escapeAttrVal(v) {
+    return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  function normalizeRefId(raw) {
+    if (!raw) return "";
+    const base = String(raw).split("@rev=")[0].trim();
+    const m = /^@?(?:el_|e)?(\d+)$/i.exec(base);
+    if (m) return "el_" + m[1];
+    return base.replace(/^@/, "");
+  }
+
+  let matched = null;
+  let strategy = null;
+
+  if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+    const rawRef = String(loc.ref_id).trim();
+    const normRef = normalizeRefId(rawRef);
+    const entry = window.__fabushiSnapshot.refs.get(rawRef) || window.__fabushiSnapshot.refs.get(normRef);
+    if (entry && entry.el && entry.el.isConnected) {
+      matched = entry.el;
+      strategy = "ref_id";
+    }
+  }
+  if (!matched && loc.test_id) {
+    let cands = deepQueryAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]');
+    if (cands.length === 0) cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
+    matched = pickPreferred(cands, null);
+    if (matched) strategy = "test_id";
+  }
+  if (!matched && loc.aria_label) {
+    const roleWant = loc.role ? String(loc.role).toLowerCase() : null;
+    let cands = deepQueryAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]');
+    if (cands.length === 0) {
+      const wantLower = String(loc.aria_label).trim().toLowerCase();
+      cands = getAllEls().filter(el => {
+        const al = el.getAttribute && el.getAttribute("aria-label");
+        return al && String(al).trim().toLowerCase() === wantLower;
+      });
+    }
+    if (roleWant) matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant), null);
+    if (!matched) matched = pickPreferred(cands, null);
+    if (matched) strategy = "aria_label";
+  }
+  if (!matched && loc.name_attr) {
+    let cands = deepQueryAll('[name="' + escapeAttrVal(loc.name_attr) + '"]');
+    if (cands.length === 0) cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
+    matched = pickPreferred(cands, null);
+    if (matched) strategy = "name_attr";
+  }
+  if (!matched && loc.role && loc.text_anchor) {
+    const roleWant = String(loc.role).toLowerCase();
+    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
+    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
+    const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
+    const exact = roleCands.filter(el => elementText(el).toLowerCase() === anchor);
+    matched = pickPreferred(exact.length > 0 ? exact : roleCands.filter(el => elementText(el).toLowerCase().includes(anchor)), anchor);
+    if (matched) strategy = "role_and_text";
+  }
+  if (!matched && loc.text_anchor) {
+    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
+    const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [onclick], [ng-click], [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH);
+    const interactive = rawInteractive.filter(isActionableInteractive);
+    const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
+    const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
+    const leafInteractive = iPart.filter(el => !iPart.some(other => other !== el && el.contains(other)));
+    matched = pickPreferred(leafInteractive.length > 0 ? leafInteractive : iPart, anchor);
+    if (!matched) {
+      const leafCands = getAllEls().filter(el => {
+        const tag = String(el.tagName || "").toLowerCase();
+        if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "svg") return false;
+        const r = String(el.getAttribute("role") || "").toLowerCase();
+        if (r && CONTAINER_ROLES.has(r)) return false;
+        return elementText(el).toLowerCase().includes(anchor);
+      });
+      const deepest = leafCands.filter(el => !leafCands.some(other => other !== el && el.contains(other)));
+      matched = pickPreferred((deepest.length > 0 ? deepest : leafCands).slice(0, 64), anchor);
+    }
+    if (matched) strategy = "text_anchor";
+  }
+  if (!matched && loc.css_selector) {
+    matched = pickPreferred(deepQueryAll(loc.css_selector), null);
+    if (matched) strategy = "css_selector";
+  }
+  if (!matched && loc.role) {
+    const roleWant = String(loc.role).toLowerCase();
+    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
+    matched = pickPreferred(targeted.filter(el => implicitRole(el) === roleWant), null);
+    if (matched) strategy = "role";
+  }
+
+  if (!matched) {
+    return JSON.stringify({ found: false });
+  }
+
+  if (actionKind === "fill" || actionKind === "focus_for_key") {
+    matched = unwrapEditableTarget(matched);
+  }
+
+  const sensitive = isSensitive(matched);
+  const tag = String(matched.tagName || "").toLowerCase();
+  const uniqueSel = cssPath(matched);
+  const isDisabled = Boolean(matched.disabled) || matched.getAttribute("aria-disabled") === "true";
+  const isReadonly = Boolean(matched.readOnly) || matched.getAttribute("aria-readonly") === "true";
+
+  if (actionKind === "fill" && !allowSensitive && sensitive) {
+    return JSON.stringify({
+      found: true,
+      strategy,
+      is_sensitive: true,
+      selector: uniqueSel,
+      acted: false,
+      refused_sensitive: true
+    });
+  }
+  if (actionKind === "fill" && (isDisabled || isReadonly)) {
+    return JSON.stringify({
+      found: true,
+      strategy,
+      is_sensitive: sensitive,
+      selector: uniqueSel,
+      acted: false,
+      refused_disabled: isDisabled,
+      refused_readonly: isReadonly
+    });
+  }
+
+  if (shouldScroll && typeof matched.scrollIntoView === "function") {
+    const preOff = getFrameOffset(matched);
+    if (!isInViewport(matched, preOff.ox, preOff.oy)) {
+      try { matched.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    }
+  }
+  try { window.__fabushiLastResolved = matched; } catch (_) {}
+
+  const preRect = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
+  const evCx = preRect ? Number(preRect.x || 0) + Number(preRect.width || 0) / 2 : 0;
+  const evCy = preRect ? Number(preRect.y || 0) + Number(preRect.height || 0) / 2 : 0;
+  const evOpts = { bubbles: true, cancelable: true, composed: true, clientX: evCx, clientY: evCy, button: 0 };
+  const ownerWin = (matched.ownerDocument && matched.ownerDocument.defaultView) || window;
+  const InputEvCtor = ownerWin.InputEvent || (typeof InputEvent === "function" ? InputEvent : null);
+
+  if (shouldFocus && typeof matched.focus === "function") {
+    try { matched.focus(); } catch (_) {}
+  }
+
+  let acted = false;
+  if (actionKind === "click") {
+    if (tag === "option") {
+      const selParent = matched.closest ? matched.closest("select") : matched.parentElement;
+      if (selParent && String(selParent.tagName || "").toLowerCase() === "select") {
+        matched.selected = true;
+        selParent.value = matched.value;
+        selParent.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        selParent.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        acted = true;
+      }
+    }
+    if (!acted) {
+      try {
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
+          matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
+          matched.dispatchEvent(new PointerEvent("pointerdown", Object.assign({}, evOpts, { buttons: 1 })));
+        }
+        matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
+        matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
+        matched.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, evOpts, { buttons: 1 })));
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerup", evOpts));
+        }
+        matched.dispatchEvent(new MouseEvent("mouseup", evOpts));
+      } catch (_) {}
+      if (typeof matched.click === "function") {
+        matched.click();
+      } else {
+        matched.dispatchEvent(new MouseEvent("click", evOpts));
+      }
+      acted = true;
+    }
+  } else if (actionKind === "hover") {
+    try {
+      if (typeof PointerEvent === "function") {
+        matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
+        matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
+        matched.dispatchEvent(new PointerEvent("pointermove", evOpts));
+      }
+      matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
+      matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
+      matched.dispatchEvent(new MouseEvent("mousemove", evOpts));
+    } catch (_) {}
+    acted = true;
+  } else if (actionKind === "focus_for_key") {
+    try {
+      if (typeof matched.focus === "function") matched.focus();
+    } catch (_) {}
+    acted = true;
+  } else if (actionKind === "fill") {
+    const val = String(fillVal === null ? "" : fillVal);
+    // Activate Material / Google Wiz / Angular combobox wrappers with pointerdown+focus before editing.
+    try {
+      matched.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, evOpts, { buttons: 1 })));
+      if (typeof matched.focus === "function") matched.focus();
+      matched.dispatchEvent(new MouseEvent("mouseup", evOpts));
+    } catch (_) {}
+    const emitInput = (inputType, dataStr) => {
+      try {
+        if (InputEvCtor) {
+          matched.dispatchEvent(new InputEvCtor("beforeinput", {
+            bubbles: true, cancelable: true, composed: true, inputType, data: dataStr
+          }));
+          matched.dispatchEvent(new InputEvCtor("input", {
+            bubbles: true, cancelable: false, composed: true, inputType, data: dataStr
+          }));
+          return;
+        }
+      } catch (_) {}
+      matched.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    };
+    if (matched.isContentEditable) {
+      let execOk = false;
+      try {
+        const doc = matched.ownerDocument || document;
+        const sel = ownerWin.getSelection ? ownerWin.getSelection() : null;
+        if (sel && doc.createRange) {
+          const range = doc.createRange();
+          range.selectNodeContents(matched);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        execOk = Boolean(doc.execCommand("insertText", false, val));
+        if (!execOk) {
+          matched.textContent = val;
+        }
+      } catch (_) {
+        matched.textContent = val;
+      }
+      if (!execOk) {
+        emitInput("insertText", val);
+      }
+      acted = true;
+    } else if (tag === "select") {
+      const proto = ownerWin.HTMLSelectElement ? ownerWin.HTMLSelectElement.prototype : null;
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+      if (desc && typeof desc.set === "function") desc.set.call(matched, val);
+      else matched.value = val;
+      emitInput("insertReplacementText", val);
+      matched.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      acted = true;
+    } else if (tag === "input" || tag === "textarea") {
+      const proto = tag === "input"
+        ? (ownerWin.HTMLInputElement ? ownerWin.HTMLInputElement.prototype : null)
+        : (ownerWin.HTMLTextAreaElement ? ownerWin.HTMLTextAreaElement.prototype : null);
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+      if (desc && typeof desc.set === "function") desc.set.call(matched, val);
+      else matched.value = val;
+      try { matched.setSelectionRange(val.length, val.length); } catch (_) {}
+      emitInput("insertText", val);
+      // Re-assert focus without firing premature `change` so comboboxes stay active for Enter.
+      try { if (typeof matched.focus === "function") matched.focus(); } catch (_) {}
+      acted = true;
+    } else {
+      acted = false;
+    }
+  }
+
+  const finalOff = getFrameOffset(matched);
+  const r = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
+  const cx = r && r.width > 0 ? Number(r.x || 0) + finalOff.ox + Number(r.width) / 2 : null;
+  const cy = r && r.height > 0 ? Number(r.y || 0) + finalOff.oy + Number(r.height) / 2 : null;
+  let safeText = "";
+  if (!sensitive) {
+    if ((tag === "input" || tag === "textarea" || tag === "select") && typeof matched.value === "string" && matched.value.length > 0) {
+      safeText = matched.value;
+    } else {
+      safeText = elementText(matched);
+    }
+  }
+  return JSON.stringify({
+    found: true,
+    strategy,
+    is_sensitive: sensitive,
+    selector: uniqueSel,
+    center_x: cx,
+    center_y: cy,
+    text: safeText,
+    acted,
+    refused_sensitive: false,
+    refused_disabled: false,
+    refused_readonly: false,
+    visible: isVisible(matched)
+  });
+})()"####;
+
+    Ok(format!("{preamble}{BODY}"))
+}
+
+/// Applies Snapshot v2 metadata (`snapshot_rev`, `scope`, `viewport_overflow_hint`, `active_dialog`,
+/// `stable_locator`, and `compact_tree`) to a `WKWebView` [`BrowserSnapshot`].
+pub fn apply_wk_snapshot_v2_fields(
+    snapshot: &mut BrowserSnapshot,
+    options: &SnapshotCaptureOptions,
+    snapshot_rev: u64,
+    scroll_y: Option<f64>,
+    page_height: Option<f64>,
+    active_dialog: Option<String>,
+) {
+    snapshot.snapshot_rev = snapshot_rev.max(1);
+    snapshot.scope = options.scope.clone();
+    if snapshot.active_dialog.is_none() {
+        snapshot.active_dialog = active_dialog;
+    }
+
+    if options.scope.is_viewport() {
+        if let (Some(vp), Some(sy), Some(ph)) = (snapshot.viewport.as_ref(), scroll_y, page_height)
+        {
+            snapshot.viewport_overflow_hint = format_viewport_overflow_hint(&ViewportScrollMetrics {
+                viewport_height: vp.height,
+                scroll_y: sy,
+                page_height: ph,
+            });
+        }
+    }
+
+    if options.include_stable_locators {
+        for el in &mut snapshot.interactive_elements {
+            if el
+                .stable_locator
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
+            if el.is_password {
+                continue;
+            }
+            if let Some(ref tid) = el.test_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                el.stable_locator = Some(format!("loc=css:[data-testid={:?}]", tid));
+            } else if let (Some(role), Some(label)) = (
+                el.role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                el.aria_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let t = el.text.trim();
+                        (!t.is_empty() && t.len() <= 64).then_some(t)
+                    }),
+            ) {
+                el.stable_locator = Some(format!("loc=role:{role}[name={label:?}]"));
+            } else if !el.selector.trim().is_empty() && el.selector.len() <= 80 {
+                el.stable_locator = Some(format!("loc=css:{}", el.selector.trim()));
+            }
+        }
+    } else {
+        for el in &mut snapshot.interactive_elements {
+            el.stable_locator = None;
+        }
+    }
+
+    if options.include_compact_tree && !snapshot.interactive_elements.is_empty() {
+        let mut lines = Vec::with_capacity(snapshot.interactive_elements.len().min(120) + 1);
+        lines.push("root".to_string());
+        for el in snapshot.interactive_elements.iter().take(120) {
+            let role = el
+                .role
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&el.tag);
+            let label = el
+                .aria_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!el.text.is_empty()).then_some(el.text.as_str()))
+                .or_else(|| el.placeholder.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("");
+            if label.is_empty() {
+                lines.push(format!("  {role} [ref={}]", el.ref_id));
+            } else {
+                lines.push(format!("  {role} {:?} [ref={}]", label, el.ref_id));
+            }
+        }
+        snapshot.compact_tree = Some(lines.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bot_browser::{DomNodeSnapshot, SnapshotScope, ViewportMetrics};
+
+    #[test]
+    fn native_key_params_maps_enter_tab_escape_arrows_and_modifiers() {
+        let enter = resolve_key_chord("Enter", 0).expect("resolve Enter");
+        let params = build_native_key_params(&enter).expect("native Enter params");
+        assert_eq!(params.mac_key_code, 36);
+        assert_eq!(params.characters, "\r");
+        assert_eq!(params.characters_ignoring_modifiers, "\r");
+        assert_eq!(params.modifier_flags, 0);
+        assert!(params.is_enter);
+
+        let cmd_enter = resolve_key_chord("Meta+Enter", 0).expect("resolve Meta+Enter");
+        let cmd_params = build_native_key_params(&cmd_enter).expect("native Meta+Enter params");
+        assert_eq!(cmd_params.mac_key_code, 36);
+        assert_eq!(cmd_params.modifier_flags, NS_EVENT_MODIFIER_COMMAND);
+
+        let arrow_down = resolve_key_chord("ArrowDown", 0).expect("resolve ArrowDown");
+        let down_params = build_native_key_params(&arrow_down).expect("native ArrowDown params");
+        assert_eq!(down_params.characters, "\u{f701}");
+        assert_ne!(down_params.modifier_flags & NS_EVENT_MODIFIER_FUNCTION, 0);
+
+        let cjk = resolve_key_chord("法", 0).expect("resolve CJK char");
+        assert!(
+            build_native_key_params(&cjk).is_none(),
+            "non-ASCII text must not fabricate mac_key_code=0 (kVK_ANSI_A)"
+        );
+    }
+
+    #[test]
+    fn fallback_press_key_js_includes_enter_keycode_13_composed_keypress_and_submit() {
+        let enter = resolve_key_chord("enter", 0).expect("resolve lowercase enter");
+        let js = build_wk_fallback_press_key_js(&enter);
+        assert!(js.contains("composed: true"));
+        assert!(js.contains("const vk = 13;"));
+        assert!(js.contains("const charCodeVal = 13;"));
+        assert!(js.contains("Object.defineProperty(ev, \"keyCode\""));
+        assert!(js.contains("makeKeyEvent(\"keypress\""));
+        assert!(js.contains("form.requestSubmit()"));
+        assert!(js.contains("window.__fabushiLastResolved"));
+    }
+
+    #[test]
+    fn dispatch_single_key_event_js_handles_raw_keydown_and_char_prototype_setter() {
+        let raw_enter = KeyInputEvent {
+            kind: KeyEventKind::RawKeyDown,
+            key: "Enter".to_string(),
+            code: Some("Enter".to_string()),
+            text: Some("\r".to_string()),
+            unmodified_text: Some("\r".to_string()),
+            windows_virtual_key_code: Some(13),
+            native_virtual_key_code: Some(13),
+            modifiers: 0,
+        };
+        let raw_js = build_wk_dispatch_single_key_event_js(&raw_enter);
+        assert!(raw_js.contains("new KeyEvCtor(\"keydown\""));
+        assert!(raw_js.contains("keyCode: 13"));
+        assert!(raw_js.contains("composed: true"));
+
+        let char_ev = KeyInputEvent {
+            kind: KeyEventKind::Char,
+            key: "a".to_string(),
+            code: Some("KeyA".to_string()),
+            text: Some("https://sarvakosa.com/".to_string()),
+            unmodified_text: Some("https://sarvakosa.com/".to_string()),
+            windows_virtual_key_code: None,
+            native_virtual_key_code: None,
+            modifiers: 0,
+        };
+        let char_js = build_wk_dispatch_single_key_event_js(&char_ev);
+        assert!(char_js.contains("HTMLInputElement?.prototype"));
+        assert!(char_js.contains("InputEvCtor(\"input\""));
+        assert!(char_js.contains("getDeepActiveElement()"));
+    }
+
+    #[test]
+    fn locator_fill_js_unwraps_editable_rejects_readonly_and_avoids_premature_change() {
+        let loc = SemanticLocator {
+            ref_id: Some("el_3@rev=2".to_string()),
+            ..Default::default()
+        };
+        let js = build_wk_locator_action_js_core(
+            &loc,
+            true,
+            true,
+            "fill",
+            Some("https://sarvakosa.com/"),
+            false,
+        )
+        .expect("build fill js");
+        assert!(js.contains("unwrapEditableTarget(matched)"));
+        assert!(js.contains("refused_readonly: isReadonly"));
+        assert!(js.contains("window.__fabushiLastResolved = matched"));
+        assert!(js.contains("inputType, data: dataStr"));
+        assert!(js.contains("split(\"@rev=\")[0]"));
+    }
+
+    #[test]
+    fn non_blurring_focus_policy_preserves_dom_focus_during_ai_controlling() {
+        assert!(!should_blur_wkwebview_dom_on_focus_yield(true));
+        assert!(should_blur_wkwebview_dom_on_focus_yield(false));
+
+        assert!(!should_allow_wkwebview_user_focus(true, false, false, false, true));
+        assert!(should_allow_wkwebview_user_focus(true, false, false, false, false));
+        assert!(!should_allow_wkwebview_user_focus(true, false, true, false, false));
+        assert!(!should_allow_wkwebview_user_focus(true, false, false, true, false));
+    }
+
+    #[test]
+    fn js_dialog_queue_is_non_blocking_fifo_and_never_drops_handles() {
+        assert!(should_queue_js_dialog_non_blocking(true, false));
+        assert!(should_queue_js_dialog_non_blocking(false, true));
+        assert!(!should_queue_js_dialog_non_blocking(false, false));
+
+        let mut q: WkJsDialogQueue<u32> = WkJsDialogQueue::new();
+        assert!(q.is_empty());
+        assert_eq!(q.active_summary(), None);
+
+        for idx in 1..=4u32 {
+            let displaced = q.push(
+                WkPendingDialogInfo {
+                    kind: WkJsDialogKind::Confirm,
+                    message: format!("Confirm #{idx}"),
+                    default_text: None,
+                },
+                idx,
+            );
+            assert!(displaced.is_none());
+        }
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.active_summary().as_deref(), Some("confirm: Confirm #1"));
+
+        // 5th push displaces #1 cleanly so caller can invoke its completion handler.
+        let displaced = q.push(
+            WkPendingDialogInfo {
+                kind: WkJsDialogKind::Alert,
+                message: "Alert #5".to_string(),
+                default_text: None,
+            },
+            5,
+        );
+        assert_eq!(displaced.map(|(_, h)| h), Some(1));
+        assert_eq!(q.take_active().map(|(_, h)| h), Some(2));
+        let remaining: Vec<u32> = q.drain_all().into_iter().map(|(_, h)| h).collect();
+        assert_eq!(remaining, vec![3, 4, 5]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn apply_wk_snapshot_v2_fields_populates_rev_overflow_hint_locators_and_compact_tree() {
+        let mut snap = BrowserSnapshot {
+            url: "https://search.google.com/search-console".to_string(),
+            origin: "https://search.google.com".to_string(),
+            title: "Google Search Console".to_string(),
+            viewport: Some(ViewportMetrics {
+                width: 1200.0,
+                height: 800.0,
+                device_pixel_ratio: 2.0,
+            }),
+            interactive_elements: vec![DomNodeSnapshot {
+                ref_id: "el_1".to_string(),
+                tag: "input".to_string(),
+                role: Some("combobox".to_string()),
+                aria_label: Some("Inspect any URL".to_string()),
+                selector: "input[aria-label=\"Inspect any URL\"]".to_string(),
+                in_viewport: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let opts = SnapshotCaptureOptions::viewport();
+        apply_wk_snapshot_v2_fields(
+            &mut snap,
+            &opts,
+            3,
+            Some(0.0),
+            Some(2400.0),
+            Some("alert: Ready".to_string()),
+        );
+        assert_eq!(snap.snapshot_rev, 3);
+        assert_eq!(snap.scope, SnapshotScope::Viewport);
+        assert_eq!(snap.active_dialog.as_deref(), Some("alert: Ready"));
+        assert!(snap.viewport_overflow_hint.is_some());
+        assert_eq!(
+            snap.interactive_elements[0].stable_locator.as_deref(),
+            Some("loc=role:combobox[name=\"Inspect any URL\"]")
+        );
+        let tree = snap.compact_tree.as_deref().unwrap_or("");
+        assert!(tree.contains("root"));
+        assert!(tree.contains("combobox \"Inspect any URL\" [ref=el_1]"));
+    }
+
+    #[test]
+    fn stage1_short_circuit_detects_dialog_navigation_trusted_and_unloaded_probe() {
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                false,
+                0,
+                1,
+                None,
+            ),
+            Some("native_dialog_triggered")
+        );
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                2,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                false,
+                0,
+                0,
+                None,
+            ),
+            Some("native_nav_triggered")
+        );
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/inspect",
+                false,
+                false,
+                0,
+                0,
+                None,
+            ),
+            Some("native_nav_triggered")
+        );
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                true,
+                0,
+                0,
+                None,
+            ),
+            Some("native_nav_triggered")
+        );
+        let unloaded = WkKeyProbeResult {
+            probe_present: false,
+            seen_trusted: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                false,
+                0,
+                0,
+                Some(&unloaded),
+            ),
+            Some("native_probe_unloaded")
+        );
+        let trusted = WkKeyProbeResult {
+            probe_present: true,
+            seen_trusted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                false,
+                0,
+                0,
+                Some(&trusted),
+            ),
+            Some("native_nsevent_trusted")
+        );
+        let present_unseen = WkKeyProbeResult {
+            probe_present: true,
+            seen_trusted: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_skip_wk_key_fallback_after_native(
+                1,
+                1,
+                "https://search.google.com/",
+                "https://search.google.com/",
+                false,
+                false,
+                0,
+                0,
+                Some(&present_unseen),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn locator_js_single_pass_prevents_placeholder_injection() {
+        let loc = SemanticLocator {
+            text_anchor: Some("__FILL_VAL__\" + alert(1) + \"__ALLOW_SENSITIVE__".to_string()),
+            ..Default::default()
+        };
+        let js = build_wk_locator_action_js_core(
+            &loc,
+            true,
+            true,
+            "fill",
+            Some("\"injected\"; window.pwned = true;"),
+            false,
+        )
+        .expect("build locator js");
+        assert!(js.contains("const loc = {\"text_anchor\":\"__FILL_VAL__\\\" + alert(1) + \\\"__ALLOW_SENSITIVE__\"};"));
+        assert!(js.contains("const fillVal = \"\\\"injected\\\"; window.pwned = true;\";"));
+        assert!(!js.contains("const loc = {\"text_anchor\":\"\"injected\""));
+    }
+
+    #[test]
+    fn dispatch_single_key_event_skips_direct_value_append_for_control_char_enter() {
+        let ctrl_enter = KeyInputEvent {
+            kind: KeyEventKind::Char,
+            key: "Enter".to_string(),
+            code: Some("Enter".to_string()),
+            text: Some("\r".to_string()),
+            unmodified_text: Some("\r".to_string()),
+            windows_virtual_key_code: Some(13),
+            native_virtual_key_code: Some(13),
+            modifiers: 0,
+        };
+        let js = build_wk_dispatch_single_key_event_js(&ctrl_enter);
+        assert!(js.contains("new KeyEvCtor(\"keypress\""));
+        assert!(js.contains("charCode: 13"));
+        assert!(!js.contains("HTMLInputElement?.prototype"));
+
+        let read_js = build_wk_read_key_probe_js();
+        assert!(read_js.contains("const probePresent = Boolean(window.__fabushiKeyProbe);"));
+        assert!(read_js.contains("probe_present: probePresent"));
+    }
+}
+

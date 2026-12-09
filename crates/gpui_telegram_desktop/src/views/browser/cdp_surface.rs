@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bot_browser::{
     BrowserSessionBackend, KeyEventKind, KeyInputEvent, PointerButton, PointerEventKind,
-    PointerInputEvent,
+    PointerInputEvent, resolve_key_chord,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -175,6 +175,64 @@ fn gpui_button_to_pointer(btn: MouseButton) -> Option<PointerButton> {
         MouseButton::Middle => Some(PointerButton::Middle),
         MouseButton::Right => Some(PointerButton::Right),
         _ => None,
+    }
+}
+
+/// Normalizes a GPUI keystroke (where GPUI uses lowercase names like `"enter"`, `"up"`,
+/// `"backspace"`, `"space"`) into a canonical W3C/CDP [`KeyInputEvent`] with accurate `key`,
+/// `code`, `text`, `unmodified_text`, `windows_virtual_key_code`, and `native_virtual_key_code`.
+pub(crate) fn build_cdp_key_input_event(
+    kind: KeyEventKind,
+    gpui_key: &str,
+    code_override: Option<String>,
+    text_override: Option<String>,
+    vk_override: Option<u32>,
+    modifiers: u8,
+) -> KeyInputEvent {
+    let clean_text_override = text_override.filter(|s| !s.is_empty());
+    let clean_code_override = code_override.filter(|s| !s.is_empty());
+    match resolve_key_chord(gpui_key, modifiers) {
+        Ok(spec) => {
+            let (text, unmodified_text) = match kind {
+                KeyEventKind::KeyUp => (None, None),
+                KeyEventKind::RawKeyDown | KeyEventKind::KeyDown | KeyEventKind::Char => {
+                    let effective_text = clean_text_override.or(spec.text);
+                    let effective_unmod = spec
+                        .unmodified_text
+                        .or_else(|| effective_text.clone());
+                    (effective_text, effective_unmod)
+                }
+            };
+            let vk = vk_override.or(spec.windows_virtual_key_code);
+            let code = clean_code_override.or_else(|| (!spec.code.is_empty()).then_some(spec.code));
+            KeyInputEvent {
+                kind,
+                key: spec.key,
+                code,
+                text,
+                unmodified_text,
+                windows_virtual_key_code: vk,
+                native_virtual_key_code: vk,
+                modifiers: spec.modifiers,
+            }
+        }
+        Err(_) => {
+            let text = match kind {
+                KeyEventKind::KeyUp => None,
+                _ => clean_text_override,
+            };
+            let unmodified_text = text.clone();
+            KeyInputEvent {
+                kind,
+                key: gpui_key.to_string(),
+                code: clean_code_override,
+                text,
+                unmodified_text,
+                windows_virtual_key_code: vk_override,
+                native_virtual_key_code: vk_override,
+                modifiers,
+            }
+        }
     }
 }
 
@@ -1114,19 +1172,20 @@ impl CdpViewportSurface {
         }
         self.unchanged_frame_streak = 0;
         let key_str = key.into();
+        let event = build_cdp_key_input_event(
+            KeyEventKind::KeyDown,
+            &key_str,
+            code,
+            text,
+            windows_virtual_key_code,
+            modifiers,
+        );
         let backend = Arc::clone(&self.backend);
         let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = run_on_tokio(&handle, async move {
                 backend
-                    .dispatch_key_event(KeyInputEvent {
-                        kind: KeyEventKind::KeyDown,
-                        key: key_str,
-                        code,
-                        text,
-                        windows_virtual_key_code,
-                        modifiers,
-                    })
+                    .dispatch_key_event(event)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -1158,19 +1217,20 @@ impl CdpViewportSurface {
             return;
         }
         let key_str = key.into();
+        let event = build_cdp_key_input_event(
+            KeyEventKind::KeyUp,
+            &key_str,
+            code,
+            None,
+            windows_virtual_key_code,
+            modifiers,
+        );
         let backend = Arc::clone(&self.backend);
         let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = run_on_tokio(&handle, async move {
                 backend
-                    .dispatch_key_event(KeyInputEvent {
-                        kind: KeyEventKind::KeyUp,
-                        key: key_str,
-                        code,
-                        text: None,
-                        windows_virtual_key_code,
-                        modifiers,
-                    })
+                    .dispatch_key_event(event)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -1196,13 +1256,16 @@ impl CdpViewportSurface {
         let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = run_on_tokio(&handle, async move {
+                let unmod = text_str.clone();
                 backend
                     .dispatch_key_event(KeyInputEvent {
                         kind: KeyEventKind::Char,
                         key: "Unidentified".to_string(),
                         code: None,
                         text: Some(text_str),
+                        unmodified_text: Some(unmod),
                         windows_virtual_key_code: None,
+                        native_virtual_key_code: None,
                         modifiers: 0,
                     })
                     .await
@@ -1580,3 +1643,57 @@ impl Render for CdpViewportSurface {
         root.child(content).child(bounds_tracker)
     }
 }
+
+#[cfg(test)]
+mod cdp_surface_key_tests {
+    use super::*;
+
+    #[test]
+    fn cdp_surface_normalizes_gpui_enter_arrows_and_editing_keys() {
+        let enter_down =
+            build_cdp_key_input_event(KeyEventKind::KeyDown, "enter", None, None, None, 0);
+        assert_eq!(enter_down.key, "Enter");
+        assert_eq!(enter_down.code.as_deref(), Some("Enter"));
+        assert_eq!(enter_down.text.as_deref(), Some("\r"));
+        assert_eq!(enter_down.unmodified_text.as_deref(), Some("\r"));
+        assert_eq!(enter_down.windows_virtual_key_code, Some(13));
+        assert_eq!(enter_down.native_virtual_key_code, Some(13));
+
+        let enter_up =
+            build_cdp_key_input_event(KeyEventKind::KeyUp, "enter", None, None, None, 0);
+        assert_eq!(enter_up.key, "Enter");
+        assert_eq!(enter_up.code.as_deref(), Some("Enter"));
+        assert_eq!(enter_up.text, None);
+        assert_eq!(enter_up.unmodified_text, None);
+        assert_eq!(enter_up.windows_virtual_key_code, Some(13));
+
+        let arrow_up =
+            build_cdp_key_input_event(KeyEventKind::KeyDown, "up", None, None, None, 0);
+        assert_eq!(arrow_up.key, "ArrowUp");
+        assert_eq!(arrow_up.code.as_deref(), Some("ArrowUp"));
+        assert_eq!(arrow_up.windows_virtual_key_code, Some(38));
+
+        let backspace =
+            build_cdp_key_input_event(KeyEventKind::KeyDown, "backspace", None, None, None, 0);
+        assert_eq!(backspace.key, "Backspace");
+        assert_eq!(backspace.code.as_deref(), Some("Backspace"));
+        assert_eq!(backspace.windows_virtual_key_code, Some(8));
+
+        let tab = build_cdp_key_input_event(KeyEventKind::KeyDown, "tab", None, None, None, 8);
+        assert_eq!(tab.key, "Tab");
+        assert_eq!(tab.code.as_deref(), Some("Tab"));
+        assert_eq!(tab.windows_virtual_key_code, Some(9));
+        assert_eq!(tab.modifiers, 8);
+
+        let esc = build_cdp_key_input_event(KeyEventKind::KeyDown, "escape", None, None, None, 0);
+        assert_eq!(esc.key, "Escape");
+        assert_eq!(esc.windows_virtual_key_code, Some(27));
+
+        let space = build_cdp_key_input_event(KeyEventKind::KeyDown, "space", None, None, None, 0);
+        assert_eq!(space.key, " ");
+        assert_eq!(space.code.as_deref(), Some("Space"));
+        assert_eq!(space.text.as_deref(), Some(" "));
+        assert_eq!(space.windows_virtual_key_code, Some(32));
+    }
+}
+

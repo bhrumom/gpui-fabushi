@@ -88,6 +88,7 @@ impl EngineManager {
                     // Gate the closing render handler before reopening the same `tab_id` so a late
                     // accelerated paint cannot race against the new BGRA browser.
                     tab.awake.store(false, Ordering::Release);
+                    self.fail_pending_tab_rpcs(tab_id, &tab, "Browser tab reopened after graphics fallback.");
                     self.release_preview(tab_id, tab.preview.as_ref());
                     let was_agent = tab.prompts.agent_driven.load(Ordering::Acquire);
                     self.permissions.on_tab_closed(tab_id);

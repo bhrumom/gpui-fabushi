@@ -289,6 +289,7 @@ impl EngineManager {
                     }
                     if let Some(tab) = self.tabs.remove(&engine_tab_id) {
                         self.on_tab_closed_lifecycle(engine_tab_id);
+                        self.fail_pending_tab_rpcs(engine_tab_id, &tab, "Browser tab was closed by extension.");
                         self.permissions.on_tab_closed(engine_tab_id);
                         tab.menu.cancel_all();
                         tab.prompts.dismiss_all();
@@ -665,6 +666,7 @@ impl EngineManager {
         session_id: Option<String>,
     ) {
         let Some(t) = self.tabs.get(&tab_id) else {
+            self.reply_tab_not_found(tab_id, request_id);
             return;
         };
         if !self.contexts.is_tab_ready(tab_id) {
@@ -733,6 +735,10 @@ impl EngineManager {
             });
             return;
         }
+        if method == "Page.handleJavaScriptDialog" && t.prompts.has_agent_js_dialog() {
+            crate::cdp_ledger::resolve_agent_js_dialog(tab_id, request_id, t, &params, &self.out_tx);
+            return;
+        }
         // Route raw `Input.*` calls through the same serialized `InputGuard` as `TypedCdpCall` so
         // no raw caller can bypass hit-test, frame-owner, focused-frame, or prompt-cover checks.
         if method.starts_with("Input.") {
@@ -746,6 +752,9 @@ impl EngineManager {
                 return;
             }
             t.cdp_ledger.lock().unwrap().app_attached = true;
+            if t.render_mode.is_awake() {
+                crate::input_fps::boost(tab_id, &t.host, t.render_mode.is_visible());
+            }
             if let Err(msg) = t
                 .input_guard
                 .lock()
@@ -779,12 +788,20 @@ impl EngineManager {
             );
             return;
         }
-        // The engine enabled `Runtime` when it armed the tab: disable it first so Chromium
-        // reports the existing contexts to this caller too.
+        // Only disable `Runtime` first if it is already enabled on the root session so Chromium
+        // replays existing execution contexts cleanly while preserving stealth/suppression tracking.
         let disable = {
             let mut ledger = t.cdp_ledger.lock().unwrap();
             ledger.app_attached = true;
-            (method == "Runtime.enable").then(|| ledger.runtime_disable(None))
+            if method == "Runtime.enable" {
+                let was_enabled = ledger.is_runtime_enabled(None);
+                let disable_msg = was_enabled.then(|| ledger.runtime_disable(None));
+                ledger.mark_runtime_requested();
+                ledger.mark_runtime_enabled(None);
+                disable_msg
+            } else {
+                None
+            }
         };
         if let Some(disable) = disable {
             t.host.send_dev_tools_message(Some(disable.as_bytes()));
@@ -818,6 +835,9 @@ impl EngineManager {
         });
         let raw = payload.to_string();
         if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+            if method == "Runtime.enable" {
+                t.cdp_ledger.lock().unwrap().mark_runtime_disabled(None);
+            }
             t.cdp_id_map.lock().unwrap().remove(&msg_id);
             let _ = self.out_tx.send(EngineMsg::CdpResponse {
                 tab_id,

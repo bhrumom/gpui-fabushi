@@ -410,6 +410,7 @@ pub struct EngineCapabilities {
     pub preview: bool,
     pub permission_sync: bool,
     pub frame_authority: bool,
+    pub extensions: bool,
     pub cookies: bool,
     pub agent_files: bool,
     pub menu_extras: bool,

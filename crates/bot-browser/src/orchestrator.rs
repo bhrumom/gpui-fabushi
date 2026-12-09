@@ -14,7 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::backend::{
-    ActionOutcome, BrowserBackendKind, BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig,
+    ActionOutcome, BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig,
     discover_chrome_binary, spawn_chrome_cdp_process, validate_and_canonicalize_navigation_url,
     validate_navigation_dns_ips,
 };
@@ -1119,9 +1119,10 @@ impl BotBrowserOrchestrator {
             .transport_factory
             .create_transport(session_id, &self.config.data_dir, origin_hint, &self.event_tx)
             .await?;
+        let backend_kind = transport.backend_kind_hint();
         let bridge = Arc::new(CdpBridge::new(transport));
         let backend = Arc::new(CdpBrowserBackend::from_bridge(
-            BrowserBackendKind::CefEngine,
+            backend_kind,
             Arc::clone(&bridge),
         ));
         self.sync_backend_security_bindings(session_id, &backend);
@@ -1602,6 +1603,7 @@ impl BotBrowserOrchestrator {
         if let Some(facts) = self.host_facts(session_id) {
             facts.record_origin_observation("navigate", &final_origin, &final_url);
         }
+        backend.invalidate_page_refs("main");
 
         Ok(BrowserNavigateResult {
             session_id: session_id.to_string(),
@@ -1696,20 +1698,24 @@ impl BotBrowserOrchestrator {
             }
         }
         let backend = self.ensure_session_backend(session_id, None).await?;
-        let bridge = backend.bridge();
         if let Some(sel) = cleaned_selector {
-            bridge.click_selector(sel).await?;
-            backend.enforce_post_action_origin_policy("click").await?;
+            let outcome = backend
+                .click_locator(&SemanticLocator::from_css(sel))
+                .await?;
             return Ok(BrowserClickResult {
                 session_id: session_id.to_string(),
                 clicked_selector: Some(sel.to_string()),
-                x: None,
-                y: None,
+                x: outcome.x,
+                y: outcome.y,
             });
         }
         if let (Some(px), Some(py)) = (x, y) {
-            bridge.click_coords(px, py).await?;
-            backend.enforce_post_action_origin_policy("click").await?;
+            let pre_url = backend.bridge().authoritative_main_frame_url().await.ok();
+            backend.bridge().click_coords(px, py).await?;
+            let (post_url, _) = backend.enforce_post_action_origin_policy("click").await?;
+            if pre_url.is_some() && post_url.is_some() && pre_url != post_url {
+                backend.invalidate_page_refs("main");
+            }
             return Ok(BrowserClickResult {
                 session_id: session_id.to_string(),
                 clicked_selector: None,
@@ -1730,7 +1736,8 @@ impl BotBrowserOrchestrator {
         text: &str,
         submit: bool,
     ) -> Result<BrowserTypeResult, BotBrowserError> {
-        let bridge = self.ensure_session_bridge(session_id, None).await?;
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        let bridge = Arc::clone(backend.bridge());
         if bridge.is_atomic_fill_active() {
             return Err(BotBrowserError::SessionLockedForSecretFill);
         }
@@ -1752,7 +1759,14 @@ impl BotBrowserOrchestrator {
             if bridge.is_atomic_fill_active() {
                 return Err(BotBrowserError::SessionLockedForSecretFill);
             }
+            let pre_url = bridge.authoritative_main_frame_url().await.ok();
             bridge.dispatch_enter_key_guarded().await?;
+            let (post_url, _) = backend
+                .enforce_post_action_origin_policy("browser_type_submit")
+                .await?;
+            if pre_url.is_some() && post_url.is_some() && pre_url != post_url {
+                backend.invalidate_page_refs("main");
+            }
         }
 
         Ok(BrowserTypeResult {
@@ -1772,32 +1786,22 @@ impl BotBrowserOrchestrator {
         bridge.capture_screenshot_png(full_page).await
     }
 
-    /// Captures a redacted DOM snapshot (all password/OTP fields forced to `"[REDACTED]"`).
+    /// Captures a redacted DOM snapshot (all password/OTP fields forced to `"[REDACTED]"`),
+    /// synchronized with `CdpBrowserBackend`'s monotonic `PageRefRegistry`.
     pub async fn tool_browser_snapshot(
         &self,
         session_id: &str,
         selector: Option<&str>,
     ) -> Result<BrowserSnapshot, BotBrowserError> {
         let backend = self.ensure_session_backend(session_id, None).await?;
-        let mut snap = backend
-            .bridge()
-            .capture_redacted_snapshot(selector)
-            .await?;
-        if !snap.url.trim().is_empty() {
-            let _ = backend.sync_origin_with_url(&snap.url);
-        } else if let Ok(auth_url) = backend.bridge().authoritative_main_frame_url().await {
-            let trimmed = auth_url.trim();
-            if !trimmed.is_empty() {
-                snap.url = trimmed.to_string();
-                if trimmed.eq_ignore_ascii_case("about:blank") {
-                    snap.origin = "about:blank".to_string();
-                } else if let Ok(norm) = NormalizedOrigin::parse(trimmed) {
-                    snap.origin = norm.as_str().to_string();
-                }
-                let _ = backend.sync_origin_with_url(trimmed);
-            }
-        }
-        Ok(snap)
+        let opts = crate::snapshot_v2::SnapshotCaptureOptions {
+            scope: crate::types::SnapshotScope::Viewport,
+            root_selector: selector.map(ToString::to_string),
+            include_stable_locators: true,
+            include_compact_tree: true,
+            include_ax_tree: backend.bridge().transport().is_real_browser_transport(),
+        };
+        backend.snapshot_dom_with_options(&opts).await
     }
 
     /// Lists non-secret `CredentialMeta` records bound to the active page's true `origin`.
@@ -3454,9 +3458,89 @@ async fn probe_and_focus_non_sensitive(
     let script = format!(
         r#"(() => {{
   const sel = {sel_json};
-  const el = sel ? document.querySelector(sel) : document.activeElement;
+  function deepActiveElement(rootDoc) {{
+    let el = rootDoc && rootDoc.activeElement;
+    let guard = 0;
+    while (el && guard < 16) {{
+      guard++;
+      if (el.shadowRoot && el.shadowRoot.activeElement) {{
+        el = el.shadowRoot.activeElement;
+        continue;
+      }}
+      if (String(el.tagName || "").toLowerCase() === "iframe") {{
+        try {{
+          const inner = el.contentDocument && el.contentDocument.activeElement;
+          if (inner && inner !== el) {{ el = inner; continue; }}
+        }} catch (_) {{}}
+      }}
+      break;
+    }}
+    return el;
+  }}
+  function deepQuery(css) {{
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 48) {{
+      guard++;
+      const root = queue.shift();
+      try {{
+        const hit = root.querySelector(css);
+        if (hit) return hit;
+      }} catch (_) {{}}
+      let all = [];
+      try {{ all = Array.from(root.querySelectorAll("*")); }} catch (_) {{}}
+      for (const n of all) {{
+        if (n.shadowRoot) queue.push(n.shadowRoot);
+        if (String(n.tagName || "").toLowerCase() === "iframe") {{
+          try {{ if (n.contentDocument) queue.push(n.contentDocument); }} catch (_) {{}}
+        }}
+      }}
+    }}
+    return null;
+  }}
+  function isEditableEl(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const t = String((typeof el.getAttribute === "function" ? el.getAttribute("type") : "") || el.type || "").toLowerCase();
+    if (tag === "textarea" || el.isContentEditable) return true;
+    return tag === "input" && !["checkbox","radio","button","submit","reset","file","hidden","image","range","color"].includes(t);
+  }}
+  function unwrapEditable(el) {{
+    if (!el || isEditableEl(el)) return el;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "label") {{
+      if (el.control && isEditableEl(el.control)) return el.control;
+      const forId = el.getAttribute && el.getAttribute("for");
+      const doc = el.ownerDocument || document;
+      if (forId && doc && doc.getElementById) {{
+        const target = doc.getElementById(forId);
+        if (target && isEditableEl(target)) return target;
+      }}
+    }}
+    const editableSel = 'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable]:not([contenteditable="false"])';
+    try {{
+      const inner = (el.querySelector && el.querySelector(editableSel)) || (el.shadowRoot && el.shadowRoot.querySelector(editableSel));
+      if (inner && isEditableEl(inner)) return inner;
+    }} catch (_) {{}}
+    return el;
+  }}
+
+  let el = null;
+  if (sel) {{
+    el = unwrapEditable(deepQuery(sel));
+  }} else {{
+    el = unwrapEditable(deepActiveElement(document));
+    const atag = el ? String(el.tagName || "").toLowerCase() : "";
+    if ((!el || atag === "body" || atag === "html") && window.__fabushiLastResolved && window.__fabushiLastResolved.isConnected) {{
+      el = unwrapEditable(window.__fabushiLastResolved);
+    }}
+  }}
   if (sel && !el) return JSON.stringify({{ found: false, sensitive: false }});
-  if (!el) return JSON.stringify({{ found: true, sensitive: false }});
+  if (!el) return JSON.stringify({{ found: false, sensitive: false, not_editable: true }});
+  const tag = String(el.tagName || "").toLowerCase();
+  if (!sel && (tag === "body" || tag === "html" || !isEditableEl(el))) {{
+    return JSON.stringify({{ found: true, sensitive: false, not_editable: true, active_tag: tag }});
+  }}
   const t = String((typeof el.getAttribute === "function" ? el.getAttribute("type") : "") || el.type || "").toLowerCase();
   const ac = String((typeof el.getAttribute === "function" ? el.getAttribute("autocomplete") : "") || "").toLowerCase();
   const nm = String((typeof el.getAttribute === "function" ? el.getAttribute("name") : "") || "").toLowerCase();
@@ -3465,16 +3549,27 @@ async fn probe_and_focus_non_sensitive(
   const ph = String((typeof el.getAttribute === "function" ? el.getAttribute("placeholder") : "") || "").toLowerCase();
   const hay = [ac, nm, eid, aria, ph].join(" ");
   const sensitive = t === "password" || ac.includes("password") || ac === "one-time-code" || /\b(password|passwd|passcode|pwd|totp|otp)\b/.test(hay);
-  if (!sensitive && sel && typeof el.focus === "function") {{
+  const disabled = Boolean(el.disabled) || (el.getAttribute && el.getAttribute("aria-disabled") === "true");
+  const readonly = Boolean(el.readOnly) || (el.getAttribute && el.getAttribute("aria-readonly") === "true");
+  if (!sensitive && (disabled || readonly)) {{
+    return JSON.stringify({{ found: true, sensitive: false, disabled, readonly }});
+  }}
+  if (!sensitive && typeof el.focus === "function") {{
     el.focus();
-    const tag = String(el.tagName || "").toLowerCase();
-    const isTextLike = tag === "textarea" || (tag === "input" && !["checkbox","radio","button","submit","reset","file","hidden","image","range","color"].includes(t));
-    if (isTextLike && !el.readOnly && !el.disabled && typeof el.value === "string" && el.value.length > 0) {{
+    window.__fabushiLastResolved = el;
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    if (sel && (tag === "textarea" || tag === "input") && typeof el.value === "string" && el.value.length > 0) {{
       try {{
-        const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const desc = Object.getOwnPropertyDescriptor(proto, "value");
+        const proto = tag === "textarea" ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
         if (desc && typeof desc.set === "function") {{ desc.set.call(el, ""); }} else {{ el.value = ""; }}
-        el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
+      }} catch (_) {{}}
+    }} else if (sel && el.isContentEditable && String(el.textContent || "").length > 0) {{
+      try {{
+        el.textContent = "";
+        el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
       }} catch (_) {{}}
     }}
   }}
@@ -3504,6 +3599,25 @@ async fn probe_and_focus_non_sensitive(
             return Err(BotBrowserError::Cdp(format!(
                 "element not found for selector '{}'",
                 selector.unwrap_or_default()
+            )));
+        }
+        if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(BotBrowserError::Cdp(
+                "Refusing to type into disabled element via browser_type".to_string(),
+            ));
+        }
+        if obj.get("readonly").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(BotBrowserError::Cdp(
+                "Refusing to type into read-only element via browser_type".to_string(),
+            ));
+        }
+        if obj.get("not_editable").and_then(|v| v.as_bool()) == Some(true) {
+            let active_tag = obj
+                .get("active_tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            return Err(BotBrowserError::Cdp(format!(
+                "No editable element is focused for browser_type (active element: <{active_tag}>); pass a selector or focus an input first."
             )));
         }
     }

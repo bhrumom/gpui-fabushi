@@ -484,7 +484,9 @@ async fn cdp_backend_full_navigation_locator_fill_cookie_and_input_ops() {
             key: "Unidentified".into(),
             code: None,
             text: Some("你好".into()),
+            unmodified_text: None,
             windows_virtual_key_code: None,
+            native_virtual_key_code: None,
             modifiers: 0,
         })
         .await

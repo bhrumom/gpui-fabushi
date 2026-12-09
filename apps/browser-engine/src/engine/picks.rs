@@ -94,6 +94,8 @@ impl EngineManager {
                     ok: true,
                     result: json!({}),
                 });
+            } else {
+                self.reply_tab_not_found(clear.tab_id, clear.request_id);
             }
         }
         for (tab_id, backend_id) in ready {
@@ -138,7 +140,10 @@ impl EngineManager {
     }
 
     pub(super) fn handle_clear_site(&mut self, tab_id: u64, request_id: u64) {
-        let Some(t) = self.tabs.get(&tab_id) else { return };
+        let Some(t) = self.tabs.get(&tab_id) else {
+            self.reply_tab_not_found(tab_id, request_id);
+            return;
+        };
         if !self.contexts.is_tab_ready(tab_id) {
             let reason = self.contexts.not_ready_reason(tab_id);
             let _ = self.out_tx.send(EngineMsg::CdpResponse {

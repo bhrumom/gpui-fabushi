@@ -204,7 +204,7 @@ fn apply_render_effect(
             };
             t.host.set_windowless_frame_rate(fps);
             t.host.was_hidden(0);
-            if visible && focused {
+            if (visible && focused) || (!visible && t.prompts.agent_driven.load(Ordering::Acquire)) {
                 t.host.set_focus(1);
             }
             if t.resize_while_hidden || !last_painted_matches_view(t) {
@@ -234,7 +234,10 @@ fn apply_render_effect(
         RenderModeEffect::BecameBackground => {
             crate::input_fps::clear(id);
             t.host.set_windowless_frame_rate(crate::input_fps::AGENT_INPUT_FPS);
-            if !t.is_popup {
+            let keep_focus = t.is_popup
+                || t.prompts.agent_driven.load(Ordering::Acquire)
+                || t.input_guard.lock().unwrap().is_busy();
+            if !keep_focus {
                 t.host.set_focus(0);
             }
             None
@@ -349,6 +352,7 @@ impl EngineManager {
             return;
         };
         self.on_tab_closed_lifecycle(tab_id);
+        self.fail_pending_tab_rpcs(tab_id, &tab, "Browser tab was hibernated.");
         if self.prompt_shared.release_trace(tab_id) {
             self.send_internal_cdp(&tab.host, "Tracing.end", json!({}));
         }
@@ -385,6 +389,7 @@ impl EngineManager {
         self.permissions.on_tab_closed(tab_id);
         let hibernated_gens = self.hibernated_downloads.remove(&tab_id);
         if let Some(tab) = self.tabs.remove(&tab_id) {
+            self.fail_pending_tab_rpcs(tab_id, &tab, "Browser tab was closed.");
             if self.prompt_shared.release_trace(tab_id) {
                 self.send_internal_cdp(&tab.host, "Tracing.end", json!({}));
             }
@@ -436,6 +441,7 @@ impl EngineManager {
         self.permissions.on_tab_closed(tab_id);
         let hibernated_gens = self.hibernated_downloads.remove(&tab_id);
         if let Some(tab) = self.tabs.remove(&tab_id) {
+            self.fail_pending_tab_rpcs(tab_id, &tab, "Browser tab closed itself.");
             if self.prompt_shared.release_trace(tab_id) {
                 self.send_internal_cdp(&tab.host, "Tracing.end", json!({}));
             }

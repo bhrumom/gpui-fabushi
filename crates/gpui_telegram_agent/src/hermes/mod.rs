@@ -8067,7 +8067,7 @@ impl HermesEngine {
         let mut final_response_text = String::new();
         let mut combined_reasoning: Option<String> = None;
         let mut iterations_executed = 0usize;
-        let mut guardrails = ToolGuardrailTracker::default();
+        let mut guardrails = ToolGuardrailTracker::new(req.browser_subagent_runtime.is_some());
         let mut continuation_guard = continuation::AutonomousContinuationGuard::default();
         let mut empty_recovery_attempted = false;
         let mut turn_awaits_user = false;
@@ -11257,13 +11257,188 @@ struct GuardrailEval {
     short_circuit: bool,
 }
 
+/// Normalizes volatile timing and snapshot-revision substrings out of tool output before hashing
+/// in [`ToolGuardrailTracker`] so repeated identical browser actions or multi-tool cycles whose
+/// only difference is `(42ms)` vs `(43ms)`, `"duration_ms": 42`, or `Snapshot rev: 7` are
+/// accurately detected as stalls instead of escaping deduplication forever.
+fn normalize_tool_output_for_guardrail_hash(raw: &str) -> String {
+    const VOLATILE_JSON_KEYS: &[&str] = &[
+        "\"duration_ms\"",
+        "\"elapsed_ms\"",
+        "\"total_ms\"",
+        "\"ms_since_mutation\"",
+        "\"timestamp_ms\"",
+        "\"captured_at_ms\"",
+        "\"updated_at_ms\"",
+        "\"snapshot_rev\"",
+    ];
+    const SNAPSHOT_REV_PREFIX: &str = "Snapshot rev: ";
+
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        match bytes[i] {
+            b'(' => {
+                // Match `(<digits>ms)` or `(<digits> ms)`
+                let mut j = i + 1;
+                while j < len && bytes[j] == b' ' {
+                    j += 1;
+                }
+                let digit_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > digit_start {
+                    while j < len && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j + 2 <= len && &bytes[j..j + 2] == b"ms" {
+                        j += 2;
+                        while j < len && bytes[j] == b' ' {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b')' {
+                            out.push_str(&raw[last_copied..i]);
+                            out.push_str("(<ms>)");
+                            i = j + 1;
+                            last_copied = i;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b',' => {
+                // Match `, <digits>ms)` e.g. `(matched, 42ms)`
+                let mut j = i + 1;
+                while j < len && bytes[j] == b' ' {
+                    j += 1;
+                }
+                let digit_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > digit_start {
+                    while j < len && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j + 2 <= len && &bytes[j..j + 2] == b"ms" {
+                        j += 2;
+                        while j < len && bytes[j] == b' ' {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b')' {
+                            out.push_str(&raw[last_copied..i]);
+                            out.push_str(", <ms>)");
+                            i = j + 1;
+                            last_copied = i;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'"' => {
+                // Match `"duration_ms": 42` / `"elapsed_ms":43` etc.
+                let mut matched_key: Option<&str> = None;
+                for &key in VOLATILE_JSON_KEYS {
+                    let kb = key.as_bytes();
+                    if i + kb.len() <= len && &bytes[i..i + kb.len()] == kb {
+                        matched_key = Some(key);
+                        break;
+                    }
+                }
+                if let Some(key) = matched_key {
+                    let mut j = i + key.len();
+                    while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b':' {
+                        j += 1;
+                        while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b'-' {
+                            j += 1;
+                        }
+                        let digit_start = j;
+                        while j < len && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > digit_start {
+                            if j < len && bytes[j] == b'.' {
+                                let frac_start = j + 1;
+                                let mut k = frac_start;
+                                while k < len && bytes[k].is_ascii_digit() {
+                                    k += 1;
+                                }
+                                if k > frac_start {
+                                    j = k;
+                                }
+                            }
+                            out.push_str(&raw[last_copied..i]);
+                            out.push_str(key);
+                            out.push_str(":<volatile>");
+                            i = j;
+                            last_copied = i;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'S' => {
+                // Match `Snapshot rev: <digits>`
+                let pb = SNAPSHOT_REV_PREFIX.as_bytes();
+                if i + pb.len() <= len && &bytes[i..i + pb.len()] == pb {
+                    let mut j = i + pb.len();
+                    let digit_start = j;
+                    while j < len && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > digit_start {
+                        out.push_str(&raw[last_copied..i]);
+                        out.push_str("Snapshot rev: <rev>");
+                        i = j;
+                        last_copied = i;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if last_copied == 0 {
+        raw.to_string()
+    } else {
+        out.push_str(&raw[last_copied..]);
+        out
+    }
+}
+
 #[derive(Debug, Default)]
 struct ToolGuardrailTracker {
     history: Vec<ToolCallSignature>,
     seen_large_outputs: HashMap<String, (String, usize)>,
+    browser_subagent_mode: bool,
 }
 
 impl ToolGuardrailTracker {
+    fn new(browser_subagent_mode: bool) -> Self {
+        Self {
+            browser_subagent_mode,
+            ..Self::default()
+        }
+    }
+
     fn record_and_evaluate(
         &mut self,
         call_id: &str,
@@ -11272,7 +11447,8 @@ impl ToolGuardrailTracker {
         raw_output: &str,
     ) -> GuardrailEval {
         let mut eval = GuardrailEval::default();
-        let result_hash = sha256_hex(raw_output);
+        let normalized_output = normalize_tool_output_for_guardrail_hash(raw_output);
+        let result_hash = sha256_hex(&normalized_output);
         let char_count = raw_output.chars().count();
 
         if char_count >= 512 {
@@ -11305,7 +11481,8 @@ impl ToolGuardrailTracker {
         };
 
         let is_process_poll = tool_name == "process_poll";
-        let is_browser_inspect = matches!(tool_name, "browser_snapshot" | "browser_wait_for");
+        let is_browser_inspect =
+            matches!(tool_name, "browser_snapshot" | "browser_wait_for" | "browser_wait");
         let same_tool_streak = if is_process_poll || is_browser_inspect {
             self.history
                 .iter()
@@ -11331,10 +11508,12 @@ impl ToolGuardrailTracker {
                     .to_string(),
             );
         } else if is_browser_inspect && (streak == 2 || same_tool_streak == 3) {
-            eval.warning_messages.push(
-                "[Browser Control Hint: Repeated `browser_snapshot`/`browser_wait_for` detected with unchanged results. Do NOT call `sleep_and_watch` for static forms or short (<20s) UI actions! Instead: (1) check `⚡ Transient / Alert Messages` and `⚠️ Inline Validation Errors` from your previous action; (2) if a dropdown/input is `[readonly]`, use `browser_select_option` instead of `browser_type`; (3) use `browser_evaluate` to inspect component/table state; (4) call `browser_health` only if the tab is genuinely frozen or crashed. Reserve `sleep_and_watch` strictly for genuinely long (>=20s) streaming/generation/download tasks.]"
-                    .to_string(),
-            );
+            let hint = if self.browser_subagent_mode {
+                "[Browser Control Hint: Repeated `browser_snapshot`/`browser_wait` detected with unchanged results. Instead: (1) check `⚡ Transient / Alert Messages`, `⚠️ Inline Validation Errors`, and `Active focus` telemetry from your previous action; (2) if a dropdown/input is `[readonly]`, use `browser_select` instead of `browser_type`; (3) if `Enter` had no effect, target the input/button directly via `browser_press_key` (with `ref_id`/`selector`) or `browser_click` on a submit control; (4) use `browser_extract_text` or `browser_snapshot` (`scope=\"subtree\"`/`\"full_page\"`) to inspect page state; (5) call `browser_health` only if the tab is genuinely frozen or crashed.]"
+            } else {
+                "[Browser Control Hint: Repeated `browser_snapshot`/`browser_wait_for`/`browser_wait` detected with unchanged results. Do NOT call `sleep_and_watch` for static forms or short (<20s) UI actions! Instead: (1) check `⚡ Transient / Alert Messages` and `⚠️ Inline Validation Errors` from your previous action; (2) if a dropdown/input is `[readonly]`, use `browser_select_option` (or `browser_select`) instead of `browser_type`; (3) use `browser_evaluate` to inspect component/table state; (4) call `browser_health` only if the tab is genuinely frozen or crashed. Reserve `sleep_and_watch` strictly for genuinely long (>=20s) streaming/generation/download tasks.]"
+            };
+            eval.warning_messages.push(hint.to_string());
         }
 
         if streak == 3 || streak == 5 {
@@ -11796,5 +11975,174 @@ mod tests {
         assert_eq!(msgs[0].images[0].filename.as_deref(), Some("user_upload.png"));
         assert_eq!(msgs[1].images.len(), 1);
         assert_eq!(msgs[1].images[0].mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn test_guardrail_tracker_normalizes_volatile_timings_to_detect_streaks_and_cycles() {
+        let a = "Pressed key 'Enter' (42ms)\nURL: https://search.google.com/search-console\nSnapshot rev: 7 (scope=viewport)\n{\"duration_ms\": 42, \"elapsed_ms\": 108, \"count\": 12} — 浏览器";
+        let b = "Pressed key 'Enter' (43ms)\nURL: https://search.google.com/search-console\nSnapshot rev: 8 (scope=viewport)\n{\"duration_ms\": 59, \"elapsed_ms\": 119, \"count\": 12} — 浏览器";
+        assert_eq!(
+            normalize_tool_output_for_guardrail_hash(a),
+            normalize_tool_output_for_guardrail_hash(b),
+            "volatile timings and snapshot_rev must normalize identically"
+        );
+        let c = "Pressed key 'Enter' (43ms)\nURL: https://search.google.com/search-console\nSnapshot rev: 8 (scope=viewport)\n{\"duration_ms\": 59, \"elapsed_ms\": 119, \"count\": 13} — 浏览器";
+        assert_ne!(
+            normalize_tool_output_for_guardrail_hash(a),
+            normalize_tool_output_for_guardrail_hash(c),
+            "non-volatile numbers must remain distinct"
+        );
+
+        // Identical browser_press_key loop with fluctuating (40ms..47ms) timings must trigger warnings and short-circuit at 8.
+        let mut streak_tracker = ToolGuardrailTracker::new(true);
+        let mut saw_warn_3 = false;
+        let mut saw_warn_5 = false;
+        let mut short_circuited = false;
+        for step in 1..=8 {
+            let output = format!(
+                "Pressed key 'Enter' ({}ms)\nURL: https://search.google.com/search-console\nSnapshot rev: {step} (scope=viewport)\n{}",
+                40 + step,
+                "- [el_1] input \"Inspect any URL\"\n".repeat(25)
+            );
+            let eval = streak_tracker.record_and_evaluate(
+                &format!("call_{step}"),
+                "browser_press_key",
+                r#"{"key":"Enter"}"#,
+                &output,
+            );
+            if step >= 2 {
+                assert!(
+                    eval.stubbed_output.is_some(),
+                    "step {step} identical >=512 char output differing only by ms/rev must be stubbed"
+                );
+            }
+            if step == 3 {
+                saw_warn_3 = eval
+                    .warning_messages
+                    .iter()
+                    .any(|w| w.contains("same result 3 times"));
+            }
+            if step == 5 {
+                saw_warn_5 = eval
+                    .warning_messages
+                    .iter()
+                    .any(|w| w.contains("same result 5 times"));
+            }
+            if step == 8 {
+                short_circuited = eval.short_circuit;
+            }
+        }
+        assert!(saw_warn_3, "expected streak==3 guardrail warning");
+        assert!(saw_warn_5, "expected streak==5 guardrail warning");
+        assert!(
+            short_circuited,
+            "expected streak==8 short_circuit even when elapsed_ms varies"
+        );
+
+        // Multi-tool 2-step cycle (browser_type + browser_press_key) with varying ms must short-circuit at 5 repeats.
+        let mut cycle_tracker = ToolGuardrailTracker::new(true);
+        let mut cycle_warn_2 = false;
+        let mut cycle_short_circuit = false;
+        for rep in 1..=5 {
+            let type_out = format!(
+                "Typed 24 char(s) into ref_id=el_1 ({}ms)\nSnapshot rev: {} (scope=viewport)",
+                80 + rep,
+                rep * 2
+            );
+            let _ = cycle_tracker.record_and_evaluate(
+                &format!("t_{rep}"),
+                "browser_type",
+                r#"{"ref_id":"el_1","text":"https://example.com"}"#,
+                &type_out,
+            );
+            let key_out = format!(
+                "Pressed key 'Enter' ({}ms)\nSnapshot rev: {} (scope=viewport)",
+                35 + rep,
+                rep * 2 + 1
+            );
+            let eval = cycle_tracker.record_and_evaluate(
+                &format!("k_{rep}"),
+                "browser_press_key",
+                r#"{"key":"Enter"}"#,
+                &key_out,
+            );
+            if rep == 2 {
+                cycle_warn_2 = eval
+                    .warning_messages
+                    .iter()
+                    .any(|w| w.contains("repeating 2-step tool call cycle (2 repetitions)"));
+            }
+            if rep == 5 {
+                cycle_short_circuit = eval.short_circuit;
+            }
+        }
+        assert!(cycle_warn_2, "expected period-2 cycle warning on repeat 2");
+        assert!(
+            cycle_short_circuit,
+            "expected period-2 cycle short_circuit on repeat 5 despite fluctuating ms"
+        );
+    }
+
+    #[test]
+    fn test_guardrail_tracker_browser_subagent_hints_align_with_allowlist() {
+        let mut subagent_tracker = ToolGuardrailTracker::new(true);
+        let _ = subagent_tracker.record_and_evaluate(
+            "w1",
+            "browser_wait",
+            r#"{"text_contains":"Indexing"}"#,
+            "Wait condition timed out (5001ms)\nSnapshot rev: 1 (scope=viewport)",
+        );
+        let eval = subagent_tracker.record_and_evaluate(
+            "w2",
+            "browser_wait",
+            r#"{"text_contains":"Indexing"}"#,
+            "Wait condition timed out (5004ms)\nSnapshot rev: 2 (scope=viewport)",
+        );
+        let hint = eval
+            .warning_messages
+            .iter()
+            .find(|m| m.contains("Browser Control Hint"))
+            .expect("expected Browser Control Hint on repeated browser_wait");
+        assert!(
+            !hint.contains("browser_evaluate"),
+            "subagent hint must NEVER suggest denied browser_evaluate: {hint}"
+        );
+        assert!(
+            !hint.contains("sleep_and_watch"),
+            "subagent hint must NEVER suggest denied sleep_and_watch: {hint}"
+        );
+        assert!(
+            !hint.contains("browser_select_option"),
+            "subagent hint must use allowed browser_select name: {hint}"
+        );
+        assert!(
+            !hint.contains("browser_wait_for"),
+            "subagent hint must use allowed browser_wait name: {hint}"
+        );
+        assert!(hint.contains("browser_select"));
+        assert!(hint.contains("browser_wait"));
+        assert!(hint.contains("browser_press_key"));
+        assert!(hint.contains("browser_health"));
+
+        // Non-subagent tracker still provides full desktop guidance cleanly.
+        let mut main_tracker = ToolGuardrailTracker::new(false);
+        let _ = main_tracker.record_and_evaluate(
+            "s1",
+            "browser_snapshot",
+            r#"{}"#,
+            "URL: https://example.com\nSnapshot rev: 1 (scope=viewport)",
+        );
+        let main_eval = main_tracker.record_and_evaluate(
+            "s2",
+            "browser_snapshot",
+            r#"{}"#,
+            "URL: https://example.com\nSnapshot rev: 2 (scope=viewport)",
+        );
+        assert!(
+            main_eval
+                .warning_messages
+                .iter()
+                .any(|m| m.contains("Browser Control Hint"))
+        );
     }
 }

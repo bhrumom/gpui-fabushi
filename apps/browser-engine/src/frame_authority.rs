@@ -229,8 +229,14 @@ impl EngineCdpLedger {
     }
 
     /// Whether a caller or bound gate has explicitly requested `Runtime` on this tab.
+    #[cfg(test)]
     pub fn is_runtime_requested(&self) -> bool {
         self.runtime_requested
+    }
+
+    pub fn mark_runtime_requested(&mut self) {
+        self.runtime_requested = true;
+        self.runtime_suppressed = false;
     }
 
     pub fn mark_runtime_enabled(&mut self, session: Option<&str>) {
@@ -884,11 +890,17 @@ impl EngineCdpLedger {
                 if let (Some(id), Some(url)) = (params["frameId"].as_str(), params["url"].as_str())
                     && let Some(f) = self.frames.get_mut(id)
                 {
+                    let prev_origin = f.url.as_deref().and_then(crate::prompts::origin_of);
+                    let next_origin = crate::prompts::origin_of(url);
+                    let became_ext = extension_origin(url) && !f.extension;
+                    let origin_changed = prev_origin != next_origin;
                     f.url = Some(url.to_owned());
-                    f.rev = f.rev.wrapping_add(1);
-                    if extension_origin(url) {
+                    if became_ext {
                         f.extension = true;
                         self.exclusion_revision = self.exclusion_revision.wrapping_add(1);
+                    }
+                    if became_ext || origin_changed {
+                        f.rev = f.rev.wrapping_add(1);
                     }
                 }
             }
@@ -1712,5 +1724,49 @@ mod tests {
             vec!["Target.setAutoAttach", "Page.enable", "Page.getFrameTree"]
         );
         assert!(!ledger.is_unprepared());
+    }
+
+    #[test]
+    fn same_origin_navigated_within_document_preserves_frame_rev_while_extension_bumps_it() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://search.google.com/search-console?resource_id=sc-domain:example.com",
+                    "securityOrigin": "https://search.google.com"
+                }
+            }),
+            None,
+        );
+        let rev_before = ledger.frame_chain_rev("main-1").expect("main frame tracked");
+        let excl_before = ledger.exclusion_revision;
+
+        // Same-origin SPA pushState / hash change must NOT spuriously invalidate InputGuard.
+        let _ = ledger.observe_event(
+            "Page.navigatedWithinDocument",
+            &json!({
+                "frameId": "main-1",
+                "url": "https://search.google.com/search-console/inspect?resource_id=sc-domain:example.com#url"
+            }),
+            None,
+        );
+        assert_eq!(ledger.frame_chain_rev("main-1"), Some(rev_before));
+        assert_eq!(ledger.exclusion_revision, excl_before);
+
+        // Transitioning to an extension URL must still bump both frame rev and exclusion_revision.
+        let _ = ledger.observe_event(
+            "Page.navigatedWithinDocument",
+            &json!({
+                "frameId": "main-1",
+                "url": "chrome-extension://abcdefghijklmnop/page.html"
+            }),
+            None,
+        );
+        assert_ne!(ledger.frame_chain_rev("main-1"), Some(rev_before));
+        assert!(ledger.exclusion_revision > excl_before);
+        assert!(matches!(ledger.access("main-1"), Access::Extension));
     }
 }

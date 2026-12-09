@@ -22,9 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::sandbox::SessionSandbox;
 use crate::types::{
-    BotBrowserError, BrowserCookie, BrowserSnapshot, BrowserTransientEvent, DecryptedSecret,
-    DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin, PageProtectionSignals,
-    ViewportMetrics,
+    BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot, BrowserTransientEvent,
+    DecryptedSecret, DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin,
+    PageProtectionSignals, ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,23 +36,107 @@ const MAX_SCREENSHOT_BASE64_BYTES: usize = 48 * 1024 * 1024;
 pub(crate) const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
 pub(crate) const MAX_DECODED_IMAGE_PIXELS: u64 = 64_000_000;
 
-/// Secret-free activeElement value reset using native prototype setters so React/Vue/ElementUI
-/// controlled inputs clear cleanly before `Input.insertText` runs.
+/// Secret-free focused input/editor reset piercing open Shadow DOM and same-origin iframes.
+/// Uses the owning window's native prototype value setters (or Selection/Range deletion for
+/// `contenteditable`) so React/Vue/Angular/Google Wiz/ElementUI controlled inputs clear cleanly
+/// before `Input.insertText` runs, without emitting a premature `change` event that collapses
+/// comboboxes before typing.
 pub(crate) const CLEAR_FOCUSED_INPUT_JS: &str = r#"(() => {
-  const el = document.activeElement;
-  if (el && typeof el.value === "string" && el.value.length > 0) {
-    const tag = String(el.tagName || "").toLowerCase();
-    let proto = null;
-    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
-    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
-    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-    if (desc && typeof desc.set === "function") {
-      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
-    } else {
-      el.value = "";
+  function deepActiveElement(rootDoc) {
+    let el = rootDoc && rootDoc.activeElement;
+    let guard = 0;
+    while (el && guard < 16) {
+      guard++;
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if (String(el.tagName || "").toLowerCase() === "iframe") {
+        try {
+          const inner = el.contentDocument && el.contentDocument.activeElement;
+          if (inner && inner !== el) {
+            el = inner;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
     }
-    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-    try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
+    return el;
+  }
+
+  let el = deepActiveElement(document);
+  const activeTag = el ? String(el.tagName || "").toLowerCase() : "";
+  if ((!el || activeTag === "body" || activeTag === "html") && window.__fabushiLastResolved && window.__fabushiLastResolved.isConnected) {
+    el = window.__fabushiLastResolved;
+    try { if (typeof el.focus === "function") el.focus(); } catch (_) {}
+  }
+  if (!el || !el.isConnected) return true;
+  if (el.disabled || el.readOnly || (el.getAttribute && (el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true"))) {
+    return true;
+  }
+
+  const tag = String(el.tagName || "").toLowerCase();
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+
+  if ((tag === "input" || tag === "textarea") && typeof el.value === "string") {
+    if (el.value.length > 0) {
+      let proto = null;
+      if (tag === "input" && win.HTMLInputElement) proto = win.HTMLInputElement.prototype;
+      else if (tag === "textarea" && win.HTMLTextAreaElement) proto = win.HTMLTextAreaElement.prototype;
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+      if (desc && typeof desc.set === "function") {
+        try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
+      } else {
+        el.value = "";
+      }
+      try {
+        if (typeof win.InputEvent === "function") {
+          el.dispatchEvent(new win.InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward", data: null }));
+        } else {
+          el.dispatchEvent(new win.Event("input", { bubbles: true, composed: true }));
+        }
+      } catch (_) {
+        try { el.dispatchEvent(new Event("input", { bubbles: true, composed: true })); } catch (__) {}
+      }
+    }
+    try { if (typeof el.setSelectionRange === "function") el.setSelectionRange(0, 0); } catch (_) {}
+    return true;
+  }
+
+  if (el.isContentEditable) {
+    const existing = String(el.textContent || "");
+    if (existing.length > 0) {
+      try {
+        const sel = win.getSelection && win.getSelection();
+        if (sel && doc.createRange) {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          if (typeof doc.execCommand === "function") {
+            doc.execCommand("delete", false);
+          } else {
+            range.deleteContents();
+          }
+        } else {
+          el.textContent = "";
+        }
+      } catch (_) {
+        try { el.textContent = ""; } catch (__) {}
+      }
+      if (String(el.textContent || "").length > 0) {
+        try { el.textContent = ""; } catch (_) {}
+      }
+      try {
+        if (typeof win.InputEvent === "function") {
+          el.dispatchEvent(new win.InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward", data: null }));
+        } else {
+          el.dispatchEvent(new win.Event("input", { bubbles: true, composed: true }));
+        }
+      } catch (_) {}
+    }
   }
   return true;
 })()"#;
@@ -191,6 +275,18 @@ pub trait CdpTransport: Send + Sync {
     /// strictly Fail-Closed without falling back to webpage Main-World JS.
     fn is_real_browser_transport(&self) -> bool {
         false
+    }
+
+    /// Infers the concrete [`BrowserBackendKind`] for this transport (`CefEngine`, `ChromeCdp`,
+    /// or `MockCdp`).
+    fn backend_kind_hint(&self) -> BrowserBackendKind {
+        if self.cef_surface_target().is_some() {
+            BrowserBackendKind::CefEngine
+        } else if self.is_real_browser_transport() {
+            BrowserBackendKind::ChromeCdp
+        } else {
+            BrowserBackendKind::MockCdp
+        }
     }
 
     /// Host-controlled navigation channel (never exposed through `send_cdp_raw`).
@@ -701,6 +797,7 @@ pub struct WsCdpTransport {
     next_id: AtomicU64,
     ws_conn: Mutex<Option<WsConn>>,
     observer_events: Arc<parking_lot::Mutex<HostCdpObserverBuffer>>,
+    isolated_world_contexts: parking_lot::Mutex<HashMap<(String, String), i64>>,
 }
 
 impl WsCdpTransport {
@@ -728,6 +825,7 @@ impl WsCdpTransport {
             next_id: AtomicU64::new(1),
             ws_conn: Mutex::new(None),
             observer_events: Arc::new(parking_lot::Mutex::new(HostCdpObserverBuffer::new())),
+            isolated_world_contexts: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1145,6 +1243,7 @@ impl WsCdpTransport {
                 }
                 Err(err @ BotBrowserError::Io(_)) | Err(err @ BotBrowserError::SidecarTimeout { .. }) => {
                     *guard = None;
+                    self.isolated_world_contexts.lock().clear();
                     let is_timeout = matches!(err, BotBrowserError::SidecarTimeout { .. });
                     tracing::warn!(
                         cdp_method = method,
@@ -1168,6 +1267,17 @@ impl WsCdpTransport {
     }
 }
 
+fn is_stale_isolated_context_error(err: &BotBrowserError) -> bool {
+    let BotBrowserError::Cdp(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("cannot find context")
+        || lower.contains("execution context was destroyed")
+        || lower.contains("unique context")
+        || lower.contains("context with specified id")
+}
+
 #[async_trait]
 impl CdpTransport for WsCdpTransport {
     async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
@@ -1184,11 +1294,13 @@ impl CdpTransport for WsCdpTransport {
     }
 
     async fn host_navigate(&self, url: &str) -> Result<Value, BotBrowserError> {
+        self.isolated_world_contexts.lock().clear();
         self.send_raw_internal("Page.navigate", json!({ "url": url }))
             .await
     }
 
     async fn host_reload(&self, ignore_cache: bool) -> Result<Value, BotBrowserError> {
+        self.isolated_world_contexts.lock().clear();
         self.send_raw_internal("Page.reload", json!({ "ignoreCache": ignore_cache }))
             .await
     }
@@ -1199,6 +1311,7 @@ impl CdpTransport for WsCdpTransport {
     }
 
     async fn host_navigate_to_history_entry(&self, entry_id: i64) -> Result<Value, BotBrowserError> {
+        self.isolated_world_contexts.lock().clear();
         self.send_raw_internal("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
             .await
     }
@@ -1283,7 +1396,31 @@ impl CdpTransport for WsCdpTransport {
                     "Page.getFrameTree missing main frame.id for isolated observer world"
                         .to_string(),
                 )
-            })?;
+            })?
+            .to_string();
+
+        let cache_key = (frame_id.clone(), world_name.to_string());
+        let cached_ctx = self.isolated_world_contexts.lock().get(&cache_key).copied();
+        if let Some(ctx_id) = cached_ctx {
+            match self
+                .send_raw_internal(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "contextId": ctx_id,
+                        "returnByValue": true
+                    }),
+                )
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(err) if is_stale_isolated_context_error(&err) => {
+                    self.isolated_world_contexts.lock().remove(&cache_key);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         let created = self
             .send_raw_internal(
                 "Page.createIsolatedWorld",
@@ -1302,15 +1439,25 @@ impl CdpTransport for WsCdpTransport {
                     "Page.createIsolatedWorld missing executionContextId".to_string(),
                 )
             })?;
-        self.send_raw_internal(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "contextId": context_id,
-                "returnByValue": true
-            }),
-        )
-        .await
+        self.isolated_world_contexts
+            .lock()
+            .insert(cache_key.clone(), context_id);
+        let res = self
+            .send_raw_internal(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "contextId": context_id,
+                    "returnByValue": true
+                }),
+            )
+            .await;
+        if let Err(ref err) = res {
+            if is_stale_isolated_context_error(err) {
+                self.isolated_world_contexts.lock().remove(&cache_key);
+            }
+        }
+        res
     }
 
     fn host_observer_events_since(
@@ -3334,11 +3481,29 @@ impl CdpBridge {
             .send_command(
                 "Input.dispatchKeyEvent",
                 json!({
-                    "type": "keyDown",
+                    "type": "rawKeyDown",
                     "key": "Enter",
                     "code": "Enter",
                     "text": "\r",
-                    "windowsVirtualKeyCode": 13
+                    "unmodifiedText": "\r",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                    "modifiers": 0
+                }),
+            )
+            .await?;
+        self.transport
+            .send_command(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "char",
+                    "key": "Enter",
+                    "code": "Enter",
+                    "text": "\r",
+                    "unmodifiedText": "\r",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                    "modifiers": 0
                 }),
             )
             .await?;
@@ -3349,7 +3514,9 @@ impl CdpBridge {
                     "type": "keyUp",
                     "key": "Enter",
                     "code": "Enter",
-                    "windowsVirtualKeyCode": 13
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                    "modifiers": 0
                 }),
             )
             .await?;
@@ -3702,20 +3869,21 @@ pub fn build_capture_snapshot_js_with_options(
 ) -> Result<String, BotBrowserError> {
     let root_json = match root_selector {
         Some(sel) => serde_json::to_string(sel)
-            .map_err(|e| BotBrowserError::Cdp(format!("invalid root selector: {e}")))?,
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid root selector: {e}")))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
         None => "null".to_string(),
     };
     let root_ref_json = match root_ref {
         Some(r) => serde_json::to_string(r)
-            .map_err(|e| BotBrowserError::Cdp(format!("invalid root ref: {e}")))?,
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid root ref: {e}")))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
         None => "null".to_string(),
     };
     let viewport_only_flag = if viewport_only { "true" } else { "false" };
 
-    let script_template = r####"(() => {
-  const rootSel = __ROOT_SEL__;
-  const rootRef = __ROOT_REF__;
-  const viewportOnly = __VIEWPORT_ONLY__;
+    let script_body = r####"
   function normalizeSnapRef(raw) {
     const base = String(raw || "").split("@rev=")[0].trim().replace(/^@/, "");
     if (/^el_\d+$/.test(base)) return base;
@@ -3863,13 +4031,34 @@ pub fn build_capture_snapshot_js_with_options(
     }
     const joined = parts.join(" ").replace(/\s+/g, " ").trim();
     if (joined) return joined;
-    return String(
+    const directAttr = String(
       el.getAttribute("aria-label") ||
       el.getAttribute("title") ||
       el.getAttribute("placeholder") ||
       el.getAttribute("alt") ||
       ""
     ).replace(/\s+/g, " ").trim();
+    if (directAttr) return directAttr;
+    try {
+      const doc = el.ownerDocument || document;
+      const labelledBy = String(el.getAttribute("aria-labelledby") || "").trim();
+      if (labelledBy && doc && typeof doc.getElementById === "function") {
+        const lblText = labelledBy.split(/\s+/).map((id) => {
+          const refEl = doc.getElementById(id);
+          return refEl ? String(refEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+        }).filter(Boolean).join(" ").trim();
+        if (lblText) return lblText;
+      }
+      if (el.labels && el.labels.length > 0) {
+        const lblText = Array.from(el.labels)
+          .map((l) => String(l.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        if (lblText) return lblText;
+      }
+    } catch (_) {}
+    return "";
   }
 
   function isSensitiveField(el) {
@@ -4156,7 +4345,17 @@ pub fn build_capture_snapshot_js_with_options(
           const fdoc = node.contentDocument;
           if (fdoc && fdoc.body) {
             const fr = typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : { x: 0, y: 0 };
-            collectFromRoot(fdoc.body, ox + Number(fr.x || 0), oy + Number(fr.y || 0), depth + 1);
+            let padX = Number(node.clientLeft || 0);
+            let padY = Number(node.clientTop || 0);
+            try {
+              const fwin = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+              const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(node) : null;
+              if (fst) {
+                padX += parseFloat(fst.paddingLeft || "0") || 0;
+                padY += parseFloat(fst.paddingTop || "0") || 0;
+              }
+            } catch (_) {}
+            collectFromRoot(fdoc.body, ox + Number(fr.x || 0) + padX, oy + Number(fr.y || 0) + padY, depth + 1);
           }
         } catch (_) {}
       }
@@ -4292,10 +4491,9 @@ pub fn build_capture_snapshot_js_with_options(
     page_height: pageHeight
   });
 })()"####;
-    Ok(script_template
-        .replace("__ROOT_SEL__", &root_json)
-        .replace("__ROOT_REF__", &root_ref_json)
-        .replace("__VIEWPORT_ONLY__", viewport_only_flag))
+    Ok(format!(
+        "(() => {{\n  const rootSel = {root_json};\n  const rootRef = {root_ref_json};\n  const viewportOnly = {viewport_only_flag};\n{script_body}"
+    ))
 }
 
 #[derive(Deserialize)]

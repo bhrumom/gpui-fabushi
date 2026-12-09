@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.30.2",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根治 Bot 操控内置浏览器发送回车键（`Enter`）无响应以及 Google Search Console 等现代 Web 应用表单/检索框无法提交的核心故障：macOS `WKWebView` 升级为原生 AppKit `NSEvent` 双阶段按键派发（真实受信任 `isTrusted=true` 按键 + 带 `keyCode=13`/`composed=true`/`keypress`/`requestSubmit()` 的 WebKit 兜底），并在 `AiControlling` 期间切回非失焦焦点交还策略，彻底避免宿主 UI 更新把网页输入框焦点误清导致回车空转。",
+            "内置 CEF 156 浏览器引擎升级至 `156.0.26.9`（`ENGINE_REVISION = 9`）：修复 `Enter` 附带 `text=\"\\r\"` 时键码退化为 `0/KeyA`、macOS 未知键码误碰撞 `kVK_ANSI_A`、快捷键组合误派发字符事件及 OSR 离屏焦点丢失等底层问题；`InputGuard` 在派发前强制补齐离屏焦点并放宽滚轮平滑滚动校验，同源 SPA 路由变化不再误刷 `frame_rev`，并补齐缺失标签页即时错误回包、代理 JS 弹窗事件透传与主循环即时唤醒。",
+            "全链路加固浏览器自动化栈与 Bot 工具可观测性：重构按键与组合键解析（不区分大小写别名、`\\r`/`\\n`、`Control+a`/`Meta+a`/`Shift+Enter` 与准确标点虚拟键码），支持 `browser_press_key`/`browser_batch`/`browser_run` 直接按 `ref_id`/语义定位器与修饰键发键；消除 `PageRefRegistry` 与 `window.__fabushiSnapshot` 第二次快照后的编号漂移并接入 CDP `backendNodeId` 穿透解析；`fill_locator` 自动穿透 `label`/`combobox` 容器并诚实上报只读/未生效失败；缓存隔离世界观察器上下文并输出真实焦点与无变化告警，同时对工具护栏哈希去除毫秒耗时抖动以精准识别并打断死循环。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser `Enter` key presses silently failing to submit forms and URL/search inputs on modern web apps such as Google Search Console: upgraded macOS `WKWebView` automation to defense-in-depth native AppKit `NSEvent` key dispatch (delivering real `isTrusted=true` keystrokes with a WebKit-safe `keyCode=13` / `composed=true` / `keypress` / `requestSubmit()` fallback) and switched focus yielding during `AiControlling` to non-blurring handoff so host UI refreshes never wipe DOM input focus.",
+            "Upgraded the bundled CEF 156 browser engine to `156.0.26.9` (`ENGINE_REVISION = 9`): fixed `Enter` with `text=\"\\r\"` degrading to `0/KeyA`, eliminated macOS `0 == kVK_ANSI_A` keycode collisions, suppressed `KEYEVENT_CHAR` on `Ctrl`/`Cmd` chords, enforced OSR `set_focus(1)` before verified `InputGuard` dispatch, prevented same-origin SPA navigations from bumping `frame_rev`, added immediate missing-tab RPC error replies and agent JS dialog event forwarding, and removed the 250ms idle pump stall on CDP calls.",
+            "Hardened the full browser automation stack and Bot tool observability: unified case-insensitive key/chord parsing (`Enter`/`Return`/`\\n`, `Control+a`/`Meta+a`/`Shift+Enter`, accurate US-ANSI punctuation VK codes) with optional target locator and modifier support across `browser_press_key`, `browser_batch`, and `browser_run`; eliminated `PageRefRegistry` vs `window.__fabushiSnapshot` ref desync after snapshot #2 and added CDP `backendNodeId` fallback; upgraded `fill_locator` to unwrap `label`/`combobox` containers and report persistent fill failures honestly; cached isolated-world observer contexts, surfaced active-focus & no-op submit telemetry, and normalized volatile timings in tool guardrail hashing to catch retry loops reliably."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.30.1",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.1",

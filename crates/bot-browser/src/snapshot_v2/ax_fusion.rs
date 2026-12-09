@@ -339,7 +339,8 @@ pub fn fuse_ax_tree_with_snapshot(
         .map(ToString::to_string);
 
     let mut ax_by_backend: HashMap<i64, &AxNodeSummary> = HashMap::new();
-    let mut ax_by_role_name: HashMap<(String, String), Vec<&AxNodeSummary>> = HashMap::new();
+    let mut ax_by_role_name: HashMap<(String, String), std::collections::VecDeque<&AxNodeSummary>> =
+        HashMap::new();
     for ax in ax_nodes {
         if ax.ignored {
             continue;
@@ -351,32 +352,49 @@ pub fn fuse_ax_tree_with_snapshot(
             ax_by_role_name
                 .entry((ax.role.clone(), ax.name.to_ascii_lowercase()))
                 .or_default()
-                .push(ax);
+                .push_back(ax);
         }
     }
 
     let mut matched_backends: HashSet<i64> = HashSet::new();
+    let mut main_frame_dom_role_names: HashSet<(String, String)> = HashSet::new();
     for node in &mut snapshot.interactive_elements {
         if node.frame_id.is_none() {
             node.frame_id = default_fid.clone();
         }
+        let role = normalized_dom_role(node);
+        let candidate_name = node
+            .aria_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!node.text.trim().is_empty()).then_some(node.text.as_str())
+            })
+            .or_else(|| node.placeholder.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !role.is_empty() && !candidate_name.is_empty() && node.frame_id == default_fid {
+            main_frame_dom_role_names.insert((role.clone(), candidate_name.clone()));
+        }
+
         let matched_ax = node
             .backend_node_id
             .and_then(|bid| ax_by_backend.get(&bid).copied())
             .or_else(|| {
-                let role = normalized_dom_role(node);
-                let name = node
-                    .aria_label
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&node.text)
-                    .trim()
-                    .to_ascii_lowercase();
-                if name.is_empty() {
+                if candidate_name.is_empty() {
                     return None;
                 }
-                let list = ax_by_role_name.get(&(role, name))?;
-                (list.len() == 1).then_some(list[0])
+                let queue = ax_by_role_name.get_mut(&(role.clone(), candidate_name.clone()))?;
+                while let Some(ax) = queue.pop_front() {
+                    if let Some(bid) = ax.backend_dom_node_id {
+                        if matched_backends.contains(&bid) {
+                            continue;
+                        }
+                    }
+                    return Some(ax);
+                }
+                None
             });
 
         if let Some(ax) = matched_ax {
@@ -426,6 +444,11 @@ pub fn fuse_ax_tree_with_snapshot(
         }
         let is_cross_frame = ax.frame_id.is_some() && ax.frame_id != default_fid;
         if ax.name.is_empty() && !is_cross_frame {
+            continue;
+        }
+        if !is_cross_frame
+            && main_frame_dom_role_names.contains(&(ax.role.clone(), ax.name.to_ascii_lowercase()))
+        {
             continue;
         }
         matched_backends.insert(bid);

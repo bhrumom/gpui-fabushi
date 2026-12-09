@@ -257,8 +257,28 @@ impl ExtensionBridgeBackend {
     async fn nav_direction(&self, op: &str, dir: NavDirection) -> Result<(), BotBrowserError> {
         let started = Instant::now();
         let res = self.dispatch(op, ExtBrowserCommand::Navigate { tab_id: self.tab_id(), url: None, direction: Some(dir) }, true).await;
+        let res = match res {
+            Ok(out) => self.verify_post_action_origin(op, &out, started).map(|_| ()),
+            Err(err) => Err(err),
+        };
         self.telemetry.lock().record(op, op, started, res.is_ok(), res.as_ref().err().map(ToString::to_string));
-        res.map(|_| ())
+        res
+    }
+
+    fn verify_post_action_origin(&self, op: &str, outcome: &ExtCommandOutcome, started: Instant) -> Result<(), BotBrowserError> {
+        let final_url = outcome.facts.sanitized_url.trim();
+        if final_url.is_empty() || final_url.eq_ignore_ascii_case("about:blank") {
+            return Ok(());
+        }
+        let Some(policy) = self.origin_policy() else {
+            return Ok(());
+        };
+        let allows = self.session_allowed_origins();
+        validate_and_canonicalize_navigation_url(final_url, Some(&policy), &allows).inspect_err(|e| {
+            self.record_policy_error(final_url, e);
+            self.telemetry.lock().record(op, final_url, started, false, Some(e.to_string()));
+        })?;
+        Ok(())
     }
 
     async fn run_action(
@@ -274,6 +294,7 @@ impl ExtensionBridgeBackend {
             .dispatch(op, cmd, false)
             .await
             .inspect_err(|e| { self.telemetry.lock().record(op, &label, started, false, Some(e.to_string())); })?;
+        self.verify_post_action_origin(op, &out, started)?;
         let duration_ms = self.telemetry.lock().record(op, &label, started, true, None);
         Ok(ActionOutcome {
             ok: true,
@@ -445,8 +466,22 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
-        let cmd = ExtBrowserCommand::Press { tab_id: self.tab_id(), key: key.into() };
-        self.run_action("press_key", key.into(), cmd, Some(key.into()), (None, None)).await
+        self.press_key_with_options(key, None, 0).await
+    }
+
+    async fn press_key_with_options(
+        &self,
+        key: &str,
+        locator: Option<&SemanticLocator>,
+        modifiers: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let spec = crate::backend::resolve_key_chord(key, modifiers)?;
+        if let Some(loc) = locator {
+            let _ = self.click_locator(loc).await?;
+        }
+        let wire_key = crate::backend::format_key_chord_with_modifiers(&spec);
+        let cmd = ExtBrowserCommand::Press { tab_id: self.tab_id(), key: wire_key.clone() };
+        self.run_action("press_key", wire_key.clone(), cmd, Some(wire_key), (None, None)).await
     }
 
     async fn scroll(&self, delta_x: f64, delta_y: f64) -> Result<ActionOutcome, BotBrowserError> {
@@ -455,9 +490,52 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     }
 
     async fn wait_for_locator(&self, locator: &SemanticLocator, timeout_ms: u64) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
         let label = locator.display_label();
-        let cmd = ExtBrowserCommand::WaitFor { tab_id: self.tab_id(), text: locator.text_anchor.clone(), ms: Some(timeout_ms.min(30_000)) };
-        self.run_action("wait_for", label.clone(), cmd, Some(label), (None, None)).await
+        if locator.is_empty() {
+            return Err(BotBrowserError::LocatorNotFound("empty semantic locator".into()));
+        }
+        let bounded_ms = timeout_ms.clamp(1, 30_000);
+        if let Some(text) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if locator.ref_id.is_none()
+                && locator.css_selector.is_none()
+                && locator.test_id.is_none()
+                && locator.aria_label.is_none()
+                && locator.name_attr.is_none()
+                && locator.role.is_none()
+            {
+                let cmd = ExtBrowserCommand::WaitFor {
+                    tab_id: self.tab_id(),
+                    text: Some(text.to_string()),
+                    ms: Some(bounded_ms),
+                };
+                return self.run_action("wait_for", label.clone(), cmd, Some(label), (None, None)).await;
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
+        loop {
+            let snapshot = self.snapshot_dom().await?;
+            if let Some(node) = find_snapshot_node_for_locator(&snapshot, locator) {
+                let duration_ms = self.telemetry.lock().record("wait_for", &label, started, true, None);
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "wait_for".into(),
+                    duration_ms,
+                    matched_strategy: Some("chrome_extension_snapshot".into()),
+                    matched_selector: Some(if !node.selector.is_empty() { node.selector.clone() } else { label }),
+                    x: node.rect.as_ref().map(|r| r.x + r.width / 2.0),
+                    y: node.rect.as_ref().map(|r| r.y + r.height / 2.0),
+                    extracted_text: None,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let err = BotBrowserError::LocatorNotFound(format!("timed out after {bounded_ms}ms waiting for {label}"));
+                self.telemetry.lock().record("wait_for", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
     }
 
     async fn extract_text_locator(&self, locator: &SemanticLocator) -> Result<String, BotBrowserError> {
@@ -466,14 +544,11 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
             return Err(BotBrowserError::PermissionDenied(format!("refusing to extract text from sensitive locator ({})", locator.display_label())));
         }
         let snapshot = self.snapshot_dom().await?;
-        for node in &snapshot.interactive_elements {
-            let matched = locator.ref_id.as_deref().is_some_and(|r| node.ref_id == r)
-                || locator.css_selector.as_deref().is_some_and(|c| node.selector == c)
-                || locator.text_anchor.as_deref().is_some_and(|t| node.text.contains(t));
-            if matched {
-                if node.is_password { return Err(BotBrowserError::PermissionDenied("refusing to extract text from password element".into())); }
-                return Ok(node.text.clone());
+        if let Some(node) = find_snapshot_node_for_locator(&snapshot, locator) {
+            if node.is_password {
+                return Err(BotBrowserError::PermissionDenied("refusing to extract text from password element".into()));
             }
+            return Ok(node.text.clone());
         }
         Err(BotBrowserError::LocatorNotFound(locator.display_label()))
     }
@@ -529,9 +604,33 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     }
 
     async fn dispatch_key_event(&self, event: KeyInputEvent) -> Result<(), BotBrowserError> {
-        if matches!(event.kind, KeyEventKind::KeyDown | KeyEventKind::Char) && !event.key.trim().is_empty() {
-            self.dispatch("key_event", ExtBrowserCommand::Press { tab_id: self.tab_id(), key: event.key }, false).await?;
+        let should_press = match event.kind {
+            KeyEventKind::RawKeyDown | KeyEventKind::KeyDown => !event.key.is_empty(),
+            KeyEventKind::Char => {
+                event.key == "Unidentified"
+                    || event
+                        .text
+                        .as_deref()
+                        .is_some_and(|t| !t.is_empty() && (!t.is_ascii() || t.chars().count() > 1))
+            }
+            KeyEventKind::KeyUp => false,
+        };
+        if !should_press {
+            return Ok(());
         }
+        let raw_key = if event.kind == KeyEventKind::Char {
+            event.text.as_deref().unwrap_or(&event.key)
+        } else {
+            event.key.as_str()
+        };
+        if raw_key.is_empty() {
+            return Ok(());
+        }
+        let wire_key = match crate::backend::resolve_key_chord(raw_key, event.modifiers) {
+            Ok(spec) => crate::backend::format_key_chord_with_modifiers(&spec),
+            Err(_) => raw_key.to_string(),
+        };
+        self.dispatch("key_event", ExtBrowserCommand::Press { tab_id: self.tab_id(), key: wire_key }, false).await?;
         Ok(())
     }
 
@@ -566,15 +665,98 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     }
 }
 
+fn find_snapshot_node_for_locator<'a>(
+    snapshot: &'a BrowserSnapshot,
+    locator: &SemanticLocator,
+) -> Option<&'a DomNodeSnapshot> {
+    let norm_ref = locator
+        .ref_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::ref_registry::normalize_public_ref_id);
+    for node in &snapshot.interactive_elements {
+        if let Some(ref want_ref) = norm_ref {
+            if node.ref_id == *want_ref
+                || crate::ref_registry::normalize_public_ref_id(&node.ref_id) == *want_ref
+            {
+                return Some(node);
+            }
+        }
+        if let Some(tid) = locator.test_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if node.test_id.as_deref() == Some(tid) {
+                return Some(node);
+            }
+        }
+        if let Some(aria) = locator.aria_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if node.aria_label.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(aria)) {
+                return Some(node);
+            }
+        }
+        if let Some(nm) = locator.name_attr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if node.name.as_deref() == Some(nm) {
+                return Some(node);
+            }
+        }
+        if let Some(css) = locator.css_selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if node.selector == css {
+                return Some(node);
+            }
+        }
+        if let Some(txt) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let role_ok = locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none_or(|r| {
+                node.role.as_deref().is_some_and(|nr| nr.eq_ignore_ascii_case(r))
+                    || node.tag.eq_ignore_ascii_case(r)
+            });
+            if role_ok && node.text.to_ascii_lowercase().contains(&txt.to_ascii_lowercase()) {
+                return Some(node);
+            }
+        } else if let Some(role) = locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if node.role.as_deref().is_some_and(|nr| nr.eq_ignore_ascii_case(role)) {
+                return Some(node);
+            }
+        }
+    }
+    None
+}
+
 fn semantic_locator_to_target(locator: &SemanticLocator) -> Result<ExtTarget, BotBrowserError> {
     if let Some(r) = locator.ref_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ExtTarget::Ref { r#ref: r.into() });
+        let stripped = r.split("@rev=").next().unwrap_or(r).trim();
+        let norm = if stripped.starts_with('@') || stripped.chars().all(|c| c.is_ascii_digit()) {
+            crate::ref_registry::normalize_public_ref_id(stripped)
+        } else {
+            stripped.to_string()
+        };
+        return Ok(ExtTarget::Ref { r#ref: norm });
     }
-    if let Some(css) = locator.to_css_candidates().into_iter().next() {
-        return Ok(ExtTarget::Css { css });
+    // Preserve high-specificity CSS targets (`test_id`, `aria_label`, `name_attr`, `css_selector`)
+    // before falling back to `text_anchor` (so `role + text_anchor` never collapses to bare `[role="..."]`).
+    if let Some(tid) = locator.test_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ExtTarget::Css {
+            css: format!(r#"[data-testid="{}"]"#, tid.replace('\\', "\\\\").replace('"', "\\\"")),
+        });
+    }
+    if let Some(aria) = locator.aria_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ExtTarget::Css {
+            css: format!(r#"[aria-label="{}"]"#, aria.replace('\\', "\\\\").replace('"', "\\\"")),
+        });
+    }
+    if let Some(nm) = locator.name_attr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ExtTarget::Css {
+            css: format!(r#"[name="{}"]"#, nm.replace('\\', "\\\\").replace('"', "\\\"")),
+        });
+    }
+    if let Some(css) = locator.css_selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ExtTarget::Css { css: css.to_string() });
     }
     if let Some(t) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(ExtTarget::Text { text: t.into() });
+    }
+    if let Some(role) = locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ExtTarget::Css {
+            css: format!(r#"[role="{}"]"#, role.replace('\\', "\\\\").replace('"', "\\\"")),
+        });
     }
     Err(BotBrowserError::LocatorNotFound("empty semantic locator".into()))
 }

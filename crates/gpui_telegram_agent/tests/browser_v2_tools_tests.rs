@@ -401,6 +401,9 @@ async fn browser_subagent_allowlist_and_progressive_scene_policy_invariants() {
     for promoted in [
         "browser_run",
         "browser_batch",
+        "browser_press_key",
+        "browser_scroll",
+        "browser_screenshot",
         "browser_wait_for",
         "browser_select_option",
         "browser_hover",

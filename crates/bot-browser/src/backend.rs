@@ -128,6 +128,7 @@ pub struct PointerInputEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyEventKind {
+    RawKeyDown,
     KeyDown,
     KeyUp,
     Char,
@@ -142,7 +143,11 @@ pub struct KeyInputEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmodified_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_virtual_key_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_virtual_key_code: Option<u32>,
     #[serde(default)]
     pub modifiers: u8,
 }
@@ -355,6 +360,25 @@ pub trait BrowserSessionBackend: Send + Sync {
         is_secret: bool,
     ) -> Result<ActionOutcome, BotBrowserError>;
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError>;
+
+    async fn press_key_with_options(
+        &self,
+        key: &str,
+        locator: Option<&SemanticLocator>,
+        modifiers: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if let Some(loc) = locator {
+            let _ = self.click_locator(loc).await?;
+        }
+        if modifiers == 0 {
+            self.press_key(key).await
+        } else {
+            let spec = resolve_key_chord(key, modifiers)?;
+            let chord = format_key_chord_with_modifiers(&spec);
+            self.press_key(&chord).await
+        }
+    }
+
     async fn scroll(&self, delta_x: f64, delta_y: f64) -> Result<ActionOutcome, BotBrowserError>;
     async fn wait_for_locator(
         &self,
@@ -1290,19 +1314,32 @@ impl CdpBrowserBackend {
         self.ref_registry.lock().restore("main", state)
     }
 
-    fn check_locator_ref_freshness(&self, locator: &SemanticLocator) -> Result<(), BotBrowserError> {
+    /// Invalidates all tracked page refs on `target_id` (e.g. after navigation or reload).
+    pub fn invalidate_page_refs(&self, target_id: &str) {
+        self.ref_registry.lock().invalidate_all(target_id);
+    }
+
+    fn check_locator_ref_freshness(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<Option<crate::ref_registry::StoredPageRef>, BotBrowserError> {
         if let Some(raw_ref) = locator
             .ref_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let _ = self.ref_registry.lock().resolve_ref("main", raw_ref)?;
+            return self
+                .ref_registry
+                .lock()
+                .resolve_ref("main", raw_ref)
+                .map(|opt| opt.cloned());
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn sync_snapshot_into_ref_registry(&self, snapshot: &mut BrowserSnapshot) {
+    async fn sync_snapshot_into_ref_registry(&self, snapshot: &mut BrowserSnapshot) {
+        let raw_rev = snapshot.snapshot_rev;
         let inputs: Vec<SnapshotRefInput> = snapshot
             .interactive_elements
             .iter()
@@ -1328,19 +1365,45 @@ impl CdpBrowserBackend {
                 })
             })
             .collect();
-        if inputs.is_empty() {
-            return;
-        }
         let is_subtree = matches!(snapshot.scope, SnapshotScope::Subtree { .. });
-        let (reg_rev, mapping) = {
+        let (next_rev, mut mapping) = {
             let mut reg = self.ref_registry.lock();
-            if is_subtree {
-                reg.merge("main", &inputs)
-            } else {
-                reg.replace("main", &inputs)
+            if inputs.is_empty() && reg.current_rev("main") == 0 {
+                return;
             }
+            let (reg_rev, mut map) = if is_subtree {
+                if inputs.is_empty() {
+                    (reg.current_rev("main"), HashMap::new())
+                } else {
+                    reg.merge("main", &inputs)
+                }
+            } else {
+                // Non-subtree snapshot with empty AX inputs still replaces/invalidates stale AX
+                // refs so old ref IDs never survive into a non-AX snapshot.
+                reg.replace("main", &inputs)
+            };
+            // Keep PageRefRegistry's snapshot_rev strictly synchronized with `next_rev` so a
+            // fresh `el_N@rev=next_rev` never false-fails with `StaleRef` when `raw_rev > reg_rev`.
+            let synced_rev = reg.sync_snapshot_rev("main", raw_rev.max(reg_rev));
+            // Ensure DOM-only nodes (without a matched AX `backend_node_id`) never collide with
+            // active monotonic public IDs OR previously invalidated AX ref IDs in `PageRefRegistry`.
+            let mut assigned: std::collections::HashSet<String> = map.values().cloned().collect();
+            for node in &snapshot.interactive_elements {
+                if map.contains_key(&node.ref_id) {
+                    continue;
+                }
+                if assigned.contains(&node.ref_id) || reg.is_invalidated("main", &node.ref_id) {
+                    let fresh = reg.allocate_ephemeral_ref("main");
+                    assigned.insert(fresh.clone());
+                    map.insert(node.ref_id.clone(), fresh);
+                } else {
+                    assigned.insert(node.ref_id.clone());
+                }
+            }
+            (synced_rev, map)
         };
-        snapshot.snapshot_rev = snapshot.snapshot_rev.max(reg_rev);
+        snapshot.snapshot_rev = next_rev;
+        let any_ref_changed = mapping.iter().any(|(raw_id, pub_id)| raw_id != pub_id);
         if !mapping.is_empty() {
             for node in &mut snapshot.interactive_elements {
                 if let Some(mapped) = mapping.get(&node.ref_id) {
@@ -1352,6 +1415,30 @@ impl CdpBrowserBackend {
                     Some(crate::snapshot_v2::rewrite_snapshot_ref_ids(tree, &mapping));
             }
         }
+        // Synchronize remapped public monotonic IDs and `snapshot_rev` back into
+        // `window.__fabushiSnapshot` so subsequent DOM ref lookups (`el_N` / `el_N@rev=R`) hit the
+        // exact same DOM elements and never false-fail with `LocatorNotFound` or `StaleRef`.
+        if any_ref_changed || next_rev != raw_rev {
+            mapping.retain(|raw_id, pub_id| raw_id != pub_id);
+            if let Ok(map_json) = serde_json::to_string(&mapping) {
+                let sync_js = format!(
+                    r#"(() => {{
+  const snap = window.__fabushiSnapshot;
+  if (!snap || !snap.refs) return false;
+  const mapping = {map_json};
+  const nextRefs = new Map();
+  for (const [oldId, entry] of snap.refs.entries()) {{
+    const mapped = Object.prototype.hasOwnProperty.call(mapping, oldId) ? mapping[oldId] : oldId;
+    nextRefs.set(mapped, entry);
+  }}
+  snap.refs = nextRefs;
+  snap.rev = {next_rev};
+  return true;
+}})()"#
+                );
+                let _ = self.bridge.evaluate_script(&sync_js).await;
+            }
+        }
     }
 
     async fn resolve_locator_internal(
@@ -1360,13 +1447,31 @@ impl CdpBrowserBackend {
         scroll_into_view: bool,
         focus: bool,
     ) -> Result<ResolvedLocatorPayload, BotBrowserError> {
+        self.resolve_locator_internal_with_options(locator, scroll_into_view, focus, focus, false)
+            .await
+    }
+
+    async fn resolve_locator_internal_with_options(
+        &self,
+        locator: &SemanticLocator,
+        scroll_into_view: bool,
+        focus: bool,
+        prefer_editable: bool,
+        require_visible: bool,
+    ) -> Result<ResolvedLocatorPayload, BotBrowserError> {
         if locator.is_empty() {
             return Err(BotBrowserError::LocatorNotFound(
                 "empty semantic locator".to_string(),
             ));
         }
-        self.check_locator_ref_freshness(locator)?;
-        let script = build_resolve_locator_js(locator, scroll_into_view, focus)?;
+        let stored_ref = self.check_locator_ref_freshness(locator)?;
+        let script = build_resolve_locator_js_with_options(
+            locator,
+            scroll_into_view,
+            focus,
+            prefer_editable,
+            require_visible,
+        )?;
         let res = self.bridge.evaluate_script(&script).await?;
         let resolved: ResolvedLocatorPayload = parse_eval_json(&res, "resolve_locator")?;
         if resolved.stale_ref {
@@ -1381,10 +1486,269 @@ impl CdpBrowserBackend {
                 current_rev: resolved.current_rev.unwrap_or(0),
             });
         }
-        if !resolved.found {
-            return Err(BotBrowserError::LocatorNotFound(locator.display_label()));
+        if resolved.found {
+            if require_visible && resolved.visible == Some(false) {
+                return Err(BotBrowserError::LocatorNotFound(locator.display_label()));
+            }
+            return Ok(resolved);
         }
-        Ok(resolved)
+        if let Some(ref stored) = stored_ref {
+            if stored.backend_node_id > 0 {
+                if let Ok(cdp_resolved) = self
+                    .resolve_backend_node_via_cdp(stored, scroll_into_view, focus, require_visible)
+                    .await
+                {
+                    return Ok(cdp_resolved);
+                }
+            }
+        }
+        Err(BotBrowserError::LocatorNotFound(locator.display_label()))
+    }
+
+    /// Resolves a `PageRefRegistry`-tracked `backendNodeId` directly via policy-allowlisted CDP
+    /// `DOM.*` commands (`DOM.scrollIntoViewIfNeeded`, `DOM.getContentQuads`/`DOM.getBoxModel`,
+    /// `DOM.describeNode`, `DOM.focus`), making AX-only / closed-shadow / OOPIF refs genuinely
+    /// clickable, hoverable, focusable, and fillable.
+    async fn resolve_backend_node_via_cdp(
+        &self,
+        stored: &crate::ref_registry::StoredPageRef,
+        scroll_into_view: bool,
+        focus: bool,
+        require_visible: bool,
+    ) -> Result<ResolvedLocatorPayload, BotBrowserError> {
+        let bid = stored.backend_node_id;
+        if scroll_into_view {
+            let _ = self
+                .bridge
+                .send_guarded_command("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": bid }))
+                .await;
+        }
+
+        let desc_val = self
+            .bridge
+            .send_guarded_command("DOM.describeNode", json!({ "backendNodeId": bid }))
+            .await?;
+        let node_obj = desc_val.get("node").unwrap_or(&desc_val);
+        let tag = node_obj
+            .get("localName")
+            .or_else(|| node_obj.get("nodeName"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut input_type: Option<String> = None;
+        let mut is_sensitive = false;
+        let mut disabled = false;
+        let mut readonly = false;
+        let contains_sensitive_marker = |vl: &str| -> bool {
+            vl.contains("password")
+                || vl.contains("passwd")
+                || vl.contains("passcode")
+                || vl.contains("totp")
+                || vl.contains("one-time-code")
+                || vl.contains("one-time")
+                || vl.contains("secret")
+                || vl.contains("secret_key")
+                || vl.contains("private_key")
+                || vl.contains("api_key")
+                || vl.contains("apikey")
+                || vl.contains("auth_token")
+                || vl.contains("access_token")
+                || vl.contains("credential")
+                || vl.contains("mnemonic")
+                || vl.contains("ct0")
+                || vl
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|t| matches!(t, "otp" | "token" | "pin" | "pwd"))
+        };
+        if let Some(attrs) = node_obj.get("attributes").and_then(Value::as_array) {
+            let mut i = 0usize;
+            while i + 1 < attrs.len() {
+                let k = attrs[i].as_str().unwrap_or("").to_ascii_lowercase();
+                let v = attrs[i + 1].as_str().unwrap_or("");
+                let vl = v.to_ascii_lowercase();
+                if k == "type" {
+                    if vl == "password" {
+                        is_sensitive = true;
+                    }
+                    input_type = Some(vl.clone());
+                } else if k == "disabled" || (k == "aria-disabled" && vl == "true") {
+                    disabled = true;
+                } else if k == "readonly" || (k == "aria-readonly" && vl == "true") {
+                    readonly = true;
+                }
+                if matches!(
+                    k.as_str(),
+                    "autocomplete" | "name" | "id" | "aria-label" | "placeholder" | "data-testid"
+                ) && contains_sensitive_marker(&vl)
+                {
+                    is_sensitive = true;
+                }
+                i += 2;
+            }
+        }
+        if let Some(ref name) = stored.name {
+            if contains_sensitive_marker(&name.to_ascii_lowercase()) {
+                is_sensitive = true;
+            }
+        }
+
+        let quad_opt = match self
+            .bridge
+            .send_guarded_command("DOM.getContentQuads", json!({ "backendNodeId": bid }))
+            .await
+        {
+            Ok(v) => v
+                .get("quads")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_array)
+                .cloned(),
+            Err(_) => self
+                .bridge
+                .send_guarded_command("DOM.getBoxModel", json!({ "backendNodeId": bid }))
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("model")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                }),
+        };
+
+        let rect = quad_opt.and_then(|q| {
+            if q.len() < 8 {
+                return None;
+            }
+            let xs = [
+                q[0].as_f64()?,
+                q[2].as_f64()?,
+                q[4].as_f64()?,
+                q[6].as_f64()?,
+            ];
+            let ys = [
+                q[1].as_f64()?,
+                q[3].as_f64()?,
+                q[5].as_f64()?,
+                q[7].as_f64()?,
+            ];
+            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let width = (max_x - min_x).max(0.0);
+            let height = (max_y - min_y).max(0.0);
+            Some(ElementRect {
+                x: min_x,
+                y: min_y,
+                width,
+                height,
+                device_pixel_ratio: 1.0,
+            })
+        });
+
+        let visible = rect.as_ref().is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+        if require_visible && !visible {
+            return Err(BotBrowserError::LocatorNotFound(stored.ref_id.clone()));
+        }
+
+        if focus {
+            let _ = self
+                .bridge
+                .send_guarded_command("DOM.focus", json!({ "backendNodeId": bid }))
+                .await;
+        }
+
+        let center_x = rect.as_ref().filter(|r| r.width > 0.0).map(|r| r.x + r.width / 2.0);
+        let center_y = rect.as_ref().filter(|r| r.height > 0.0).map(|r| r.y + r.height / 2.0);
+
+        Ok(ResolvedLocatorPayload {
+            found: true,
+            stale_ref: false,
+            expected_rev: None,
+            current_rev: None,
+            visible: Some(visible),
+            disabled,
+            readonly,
+            strategy: Some("ax_backend_node".to_string()),
+            tag,
+            input_type,
+            is_sensitive,
+            selector: Some(format!("ax:backend:{bid}")),
+            rect,
+            center_x,
+            center_y,
+            hit_verified: visible.then_some(true),
+            obstructed_by: None,
+            current_value: None,
+            text: if is_sensitive {
+                Some("[REDACTED]".to_string())
+            } else {
+                stored.name.clone()
+            },
+        })
+    }
+
+    /// Checks deep Shadow DOM / same-origin iframe `activeElement` before `press_key` and recovers
+    /// focus onto `window.__fabushiLastResolved` if focus drifted back to `<body>`/`null`.
+    async fn ensure_focus_before_key_press(&self) -> Option<bool> {
+        let script = r#"(() => {
+  let el = document.activeElement;
+  let guard = 0;
+  while (el && guard < 16) {
+    guard++;
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    if (String(el.tagName || "").toLowerCase() === "iframe") {
+      try {
+        const inner = el.contentDocument && el.contentDocument.activeElement;
+        if (inner && inner !== el) { el = inner; continue; }
+      } catch (_) {}
+    }
+    break;
+  }
+  const tag = el ? String(el.tagName || "").toLowerCase() : "";
+  if ((!el || tag === "body" || tag === "html") && window.__fabushiLastResolved && window.__fabushiLastResolved.isConnected) {
+    const last = window.__fabushiLastResolved;
+    const ltag = String(last.tagName || "").toLowerCase();
+    const lrole = String((last.getAttribute && last.getAttribute("role")) || "").toLowerCase();
+    const isEditableOrActionable =
+      ltag === "input" || ltag === "textarea" || ltag === "select" || ltag === "button" || ltag === "a" ||
+      Boolean(last.isContentEditable) ||
+      lrole === "textbox" || lrole === "searchbox" || lrole === "combobox" || lrole === "button";
+    if (isEditableOrActionable && typeof last.focus === "function") {
+      try { last.focus(); return true; } catch (_) {}
+    }
+  }
+  return false;
+})()"#;
+        let res = self.bridge.evaluate_script(script).await.ok()?;
+        extract_eval_value(&res).and_then(Value::as_bool)
+    }
+
+    /// Reads the viewport center `(vw / 2, vh / 2)` and current `(scrollX, scrollY)` for wheel
+    /// dispatch so `scroll()` targets the main viewport rather than a fixed top-left sidebar/header.
+    async fn read_viewport_center_and_scroll(&self) -> (f64, f64, Option<(f64, f64)>) {
+        let script = r#"(() => ({
+  vw: Number(window.innerWidth || document.documentElement.clientWidth || 0),
+  vh: Number(window.innerHeight || document.documentElement.clientHeight || 0),
+  sx: Number(window.scrollX || window.pageXOffset || 0),
+  sy: Number(window.scrollY || window.pageYOffset || 0)
+}))()"#;
+        if let Ok(res) = self.bridge.evaluate_script(script).await {
+            if let Some(obj) = extract_eval_value(&res).and_then(Value::as_object) {
+                let vw = obj.get("vw").and_then(Value::as_f64).unwrap_or(0.0);
+                let vh = obj.get("vh").and_then(Value::as_f64).unwrap_or(0.0);
+                let sx = obj.get("sx").and_then(Value::as_f64).unwrap_or(0.0);
+                let sy = obj.get("sy").and_then(Value::as_f64).unwrap_or(0.0);
+                let cx = if vw.is_finite() && vw > 2.0 { vw / 2.0 } else { 320.0 };
+                let cy = if vh.is_finite() && vh > 2.0 { vh / 2.0 } else { 240.0 };
+                return (cx, cy, Some((sx, sy)));
+            }
+        }
+        (320.0, 240.0, None)
     }
 
     async fn clear_focused_input_internal(&self) -> Result<(), BotBrowserError> {
@@ -1864,7 +2228,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     let _ = self.sync_origin_with_url(trimmed);
                 }
             }
-            self.sync_snapshot_into_ref_registry(snapshot);
+            self.sync_snapshot_into_ref_registry(snapshot).await;
         }
         self.record_op(
             "snapshot_dom",
@@ -2111,7 +2475,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             .center_y
             .or_else(|| rect.map(|r| r.y + r.height / 2.0));
 
-        let hover_res = if has_box {
+        let hover_res = if has_box && resolved.hit_verified != Some(false) {
             let cx = hover_x.unwrap_or(0.0);
             let cy = hover_y.unwrap_or(0.0);
             self.bridge.hover_coords(cx, cy).await.map(|_| ())
@@ -2132,7 +2496,19 @@ impl BrowserSessionBackend for CdpBrowserBackend {
   } catch (_) {}
   return "HOVERED";
 })()"####;
-            self.bridge.evaluate_script(dom_hover_js).await.map(|_| ())
+            match self.bridge.evaluate_script(dom_hover_js).await {
+                Ok(val) => {
+                    check_eval_exception(&val, "hover_locator")?;
+                    if extract_eval_value(&val).and_then(Value::as_str) == Some("MISSING") {
+                        Err(BotBrowserError::LocatorNotFound(format!(
+                            "hover target detached before dispatch ({label})"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
         };
 
         if let Err(e) = hover_res {
@@ -2170,7 +2546,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(err);
         }
 
-        let resolved = match self.resolve_locator_internal(locator, true, true).await {
+        let resolved = match self
+            .resolve_locator_internal_with_options(locator, true, true, true, false)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 self.record_op("fill_locator", &label, started, false, Some(e.to_string()));
@@ -2184,6 +2563,34 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             ));
             self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
             return Err(err);
+        }
+
+        if resolved.disabled {
+            let err = BotBrowserError::Cdp(format!(
+                "refusing fill into disabled element ({label})"
+            ));
+            self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if resolved.readonly {
+            let err = BotBrowserError::Cdp(format!(
+                "refusing fill into read-only element ({label})"
+            ));
+            self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        // On real browsers, activate editable targets via a genuine pointer click when hit-verified
+        // so Material / Google Wiz / Angular comboboxes receive OS/widget focus and retain focus
+        // for subsequent `press_key("Enter")`.
+        if self.bridge.transport().is_real_browser_transport()
+            && resolved.hit_verified == Some(true)
+        {
+            if let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) {
+                if cx.is_finite() && cy.is_finite() {
+                    let _ = self.bridge.click_coords(cx, cy).await;
+                }
+            }
         }
 
         if let Err(e) = self.clear_focused_input_internal().await {
@@ -2212,12 +2619,16 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     if !outcome.is_accepted() {
                         // Retry ONCE after real pointer activation for editors that mount state on
                         // pointer click (never retried on Transformed/Equivalent so formatted
-                        // inputs are never double-typed).
-                        if let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) {
-                            let _ = self.bridge.click_coords(cx, cy).await;
+                        // inputs are never double-typed, and never clicking obstructed coords).
+                        if resolved.hit_verified != Some(false) {
+                            if let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) {
+                                if cx.is_finite() && cy.is_finite() {
+                                    let _ = self.bridge.click_coords(cx, cy).await;
+                                }
+                            }
                         }
-                        let _ = self.clear_focused_input_internal().await;
-                        let _ = self.bridge.insert_text(value).await;
+                        self.clear_focused_input_internal().await?;
+                        self.bridge.insert_text(value).await?;
                         if let Some(retry_actual) = self.read_non_secret_last_resolved_value().await
                         {
                             outcome = classify_fill_outcome(
@@ -2228,6 +2639,20 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                                 input_type,
                             );
                         }
+                    }
+                    if !outcome.is_accepted() {
+                        let err = BotBrowserError::Cdp(format!(
+                            "fill_locator({label}) did not take effect after retry (fill_outcome={})",
+                            outcome.as_str()
+                        ));
+                        self.record_op(
+                            "fill_locator",
+                            &label,
+                            started,
+                            false,
+                            Some(err.to_string()),
+                        );
+                        return Err(err);
                     }
                     detail = Some(format!("fill_outcome={}", outcome.as_str()));
                 }
@@ -2248,54 +2673,181 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
-        if key.is_empty() {
-            return Err(BotBrowserError::Cdp(
-                "press_key requires a non-empty key name (e.g. 'Enter', 'Tab', 'Escape', ' ')"
-                    .to_string(),
-            ));
-        }
+        self.press_key_with_options(key, None, 0).await
+    }
+
+    async fn press_key_with_options(
+        &self,
+        key: &str,
+        locator: Option<&SemanticLocator>,
+        modifiers: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
-        let (key_name, code, text, vk) = map_named_key(key);
+        let spec = resolve_key_chord(key, modifiers)?;
+        let chord_label = format_key_chord_with_modifiers(&spec);
+        let is_nav_capable = spec.is_enter || spec.key == " ";
+        let pre_url = if is_nav_capable {
+            self.bridge.authoritative_main_frame_url().await.ok()
+        } else {
+            None
+        };
 
-        let down_res = self
-            .dispatch_key_event(KeyInputEvent {
-                kind: KeyEventKind::KeyDown,
-                key: key_name.clone(),
-                code: Some(code.clone()),
-                text: text.clone(),
-                windows_virtual_key_code: vk,
-                modifiers: 0,
-            })
-            .await;
+        let mut matched_strategy: Option<String> = None;
+        let mut matched_selector: Option<String> = None;
+        let mut target_x: Option<f64> = None;
+        let mut target_y: Option<f64> = None;
 
-        let res = match down_res {
-            Ok(()) => {
-                self.dispatch_key_event(KeyInputEvent {
-                    kind: KeyEventKind::KeyUp,
-                    key: key_name,
-                    code: Some(code),
-                    text: None,
-                    windows_virtual_key_code: vk,
-                    modifiers: 0,
-                })
+        if let Some(loc) = locator {
+            let resolved = match self
+                .resolve_locator_internal_with_options(loc, true, true, true, false)
                 .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.record_op("press_key", &chord_label, started, false, Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+            if self.bridge.transport().is_real_browser_transport()
+                && resolved.hit_verified == Some(true)
+            {
+                if let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) {
+                    if cx.is_finite() && cy.is_finite() {
+                        let _ = self.bridge.click_coords(cx, cy).await;
+                    }
+                }
             }
-            Err(e) => Err(e),
+            matched_strategy = resolved.strategy;
+            matched_selector = resolved.selector;
+            target_x = resolved.center_x;
+            target_y = resolved.center_y;
+        } else if self.bridge.transport().is_real_browser_transport() {
+            // Check deep Shadow DOM / same-origin iframe `activeElement` and recover focus onto
+            // `window.__fabushiLastResolved` if focus drifted back to `<body>`/`null` after fill.
+            let _ = self.ensure_focus_before_key_press().await;
+        }
+
+        let res: Result<(), BotBrowserError> = if spec.needs_insert_text && spec.modifiers == 0 {
+            if let Some(ref txt) = spec.text {
+                self.bridge.insert_text(txt).await.map(|_| ())
+            } else {
+                Ok(())
+            }
+        } else if spec.is_enter && (spec.modifiers & 6) == 0 {
+            // Hardware-equivalent Enter sequence: `rawKeyDown` + `char` (with `unmodifiedText`
+            // and `nativeVirtualKeyCode`) + `keyUp` so Chromium/Blink fires keydown, keypress,
+            // and default form/combobox submission cleanly.
+            let vk = spec.windows_virtual_key_code.or(Some(13));
+            let nvk = vk;
+            let r1 = self
+                .dispatch_key_event(KeyInputEvent {
+                    kind: KeyEventKind::RawKeyDown,
+                    key: spec.key.clone(),
+                    code: Some(spec.code.clone()),
+                    text: Some("\r".into()),
+                    unmodified_text: Some("\r".into()),
+                    windows_virtual_key_code: vk,
+                    native_virtual_key_code: nvk,
+                    modifiers: spec.modifiers,
+                })
+                .await;
+            match r1 {
+                Ok(()) => {
+                    let r2 = self
+                        .dispatch_key_event(KeyInputEvent {
+                            kind: KeyEventKind::Char,
+                            key: spec.key.clone(),
+                            code: Some(spec.code.clone()),
+                            text: Some("\r".into()),
+                            unmodified_text: Some("\r".into()),
+                            windows_virtual_key_code: vk,
+                            native_virtual_key_code: nvk,
+                            modifiers: spec.modifiers,
+                        })
+                        .await;
+                    match r2 {
+                        Ok(()) => {
+                            self.dispatch_key_event(KeyInputEvent {
+                                kind: KeyEventKind::KeyUp,
+                                key: spec.key.clone(),
+                                code: Some(spec.code.clone()),
+                                text: None,
+                                unmodified_text: None,
+                                windows_virtual_key_code: vk,
+                                native_virtual_key_code: nvk,
+                                modifiers: spec.modifiers,
+                            })
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let down_kind = if spec.is_printable && spec.text.is_some() {
+                KeyEventKind::KeyDown
+            } else {
+                KeyEventKind::RawKeyDown
+            };
+            let vk = spec.windows_virtual_key_code;
+            let down_res = self
+                .dispatch_key_event(KeyInputEvent {
+                    kind: down_kind,
+                    key: spec.key.clone(),
+                    code: Some(spec.code.clone()),
+                    text: spec.text.clone(),
+                    unmodified_text: spec.unmodified_text.clone(),
+                    windows_virtual_key_code: vk,
+                    native_virtual_key_code: vk,
+                    modifiers: spec.modifiers,
+                })
+                .await;
+            match down_res {
+                Ok(()) => {
+                    self.dispatch_key_event(KeyInputEvent {
+                        kind: KeyEventKind::KeyUp,
+                        key: spec.key.clone(),
+                        code: Some(spec.code.clone()),
+                        text: None,
+                        unmodified_text: None,
+                        windows_virtual_key_code: vk,
+                        native_virtual_key_code: vk,
+                        modifiers: spec.modifiers,
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            }
         };
 
         if let Err(e) = res {
-            self.record_op("press_key", key, started, false, Some(e.to_string()));
+            self.record_op("press_key", &chord_label, started, false, Some(e.to_string()));
             return Err(e);
         }
-        let duration_ms = self.record_op("press_key", key, started, true, None);
+
+        if is_nav_capable {
+            let (post_url, _) = match self.enforce_post_action_origin_policy("press_key").await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.record_op("press_key", &chord_label, started, false, Some(e.to_string()));
+                    return Err(e);
+                }
+            };
+            if pre_url.is_some() && post_url.is_some() && pre_url != post_url {
+                self.ref_registry.lock().invalidate_all("main");
+            }
+        }
+
+        let duration_ms = self.record_op("press_key", &chord_label, started, true, None);
         Ok(ActionOutcome {
             ok: true,
             operation: "press_key".to_string(),
             duration_ms,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
+            matched_strategy,
+            matched_selector,
+            x: target_x,
+            y: target_y,
             extracted_text: None,
         })
     }
@@ -2315,11 +2867,19 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             );
             return Err(err);
         }
+
+        let is_real = self.bridge.transport().is_real_browser_transport();
+        let (wheel_x, wheel_y, before_scroll) = if is_real {
+            self.read_viewport_center_and_scroll().await
+        } else {
+            (320.0, 240.0, None)
+        };
+
         let wheel_res = self
             .dispatch_pointer_event(PointerInputEvent {
                 kind: PointerEventKind::Wheel,
-                x: 100.0,
-                y: 100.0,
+                x: wheel_x,
+                y: wheel_y,
                 button: PointerButton::None,
                 click_count: 0,
                 delta_x,
@@ -2329,7 +2889,47 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             .await;
 
         let res = match wheel_res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // On real browsers, if wheel at viewport center caused zero window scroll delta
+                // (e.g., overlay or inner container), try scrolling the largest scrollable container
+                // under the viewport center or `window.scrollBy`.
+                if is_real && (delta_x.abs() >= 1.0 || delta_y.abs() >= 1.0) {
+                    if let Some((bx, by)) = before_scroll {
+                        let (_, _, after_scroll) = self.read_viewport_center_and_scroll().await;
+                        let moved = after_scroll.is_some_and(|(ax, ay)| {
+                            (ax - bx).abs() >= 1.0 || (ay - by).abs() >= 1.0
+                        });
+                        if !moved {
+                            let fallback_js = format!(
+                                r#"(() => {{
+  const dx = {delta_x}, dy = {delta_y};
+  const vw = Number(window.innerWidth || 0), vh = Number(window.innerHeight || 0);
+  let el = (typeof document.elementFromPoint === "function") ? document.elementFromPoint(vw / 2, vh / 2) : null;
+  let guard = 0;
+  while (el && el !== document.body && el !== document.documentElement && guard < 24) {{
+    guard++;
+    try {{
+      const st = window.getComputedStyle(el);
+      const canY = Math.abs(dy) >= 1 && /^(auto|scroll|overlay)$/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;
+      const canX = Math.abs(dx) >= 1 && /^(auto|scroll|overlay)$/.test(st.overflowX) && el.scrollWidth > el.clientWidth + 1;
+      if (canY || canX) {{
+        const prevY = el.scrollTop, prevX = el.scrollLeft;
+        el.scrollBy(dx, dy);
+        if (Math.abs(el.scrollTop - prevY) >= 1 || Math.abs(el.scrollLeft - prevX) >= 1) return true;
+      }}
+    }} catch (_) {{}}
+    el = el.parentElement;
+  }}
+  window.scrollBy(dx, dy);
+  return true;
+}})()"#
+                            );
+                            let _ = self.bridge.evaluate_script(&fallback_js).await;
+                        }
+                    }
+                }
+                Ok(())
+            }
             Err(BotBrowserError::Cdp(_)) => {
                 match self
                     .bridge
@@ -2363,8 +2963,8 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             duration_ms,
             matched_strategy: None,
             matched_selector: None,
-            x: None,
-            y: None,
+            x: Some(wheel_x),
+            y: Some(wheel_y),
             extracted_text: None,
         })
     }
@@ -2393,7 +2993,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let mut consecutive_transient_cdp: u32 = 0;
         let mut consecutive_idle_checks: u32 = 0;
         loop {
-            match self.resolve_locator_internal(locator, false, false).await {
+            match self
+                .resolve_locator_internal_with_options(locator, false, false, false, true)
+                .await
+            {
                 Ok(resolved) => {
                     let duration_ms =
                         self.record_op("wait_for_locator", &label, started, true, None);
@@ -2829,6 +3432,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         }
 
         let cdp_type = match event.kind {
+            KeyEventKind::RawKeyDown => "rawKeyDown",
             KeyEventKind::KeyDown => "keyDown",
             KeyEventKind::KeyUp => "keyUp",
             KeyEventKind::Char => "char",
@@ -2845,14 +3449,163 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             if let Some(text) = event.text {
                 obj.insert("text".to_string(), Value::String(text));
             }
+            if let Some(unmod) = event.unmodified_text {
+                obj.insert("unmodifiedText".to_string(), Value::String(unmod));
+            }
             if let Some(vk) = event.windows_virtual_key_code {
                 obj.insert("windowsVirtualKeyCode".to_string(), json!(vk));
+            }
+            if let Some(nvk) = event.native_virtual_key_code.or(event.windows_virtual_key_code) {
+                obj.insert("nativeVirtualKeyCode".to_string(), json!(nvk));
             }
         }
         self.bridge
             .send_guarded_command("Input.dispatchKeyEvent", params)
             .await
             .map(|_| ())
+    }
+
+    async fn select_option_locator(
+        &self,
+        locator: &SemanticLocator,
+        option_label: Option<&str>,
+        option_value: Option<&str>,
+        option_index: Option<usize>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+        let _ = self.check_locator_ref_freshness(locator)?;
+
+        let script = crate::observer::build_native_select_or_inspect_js(
+            locator,
+            option_label,
+            option_value,
+            option_index,
+        )?;
+        let eval_val = self.eval_js(&script).await?;
+        let parsed: Value = if let Some(s) = eval_val.as_str() {
+            serde_json::from_str(s).unwrap_or(Value::Null)
+        } else {
+            eval_val
+        };
+        let status = parsed
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("not_found");
+        if status == "selected_native" {
+            let chosen_label = parsed
+                .get("selected_label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            self.enforce_post_action_origin_policy("select_option").await?;
+            let duration_ms = self.record_op("select_option", &label, started, true, None);
+            return Ok(ActionOutcome {
+                ok: true,
+                operation: "select_option".to_string(),
+                duration_ms,
+                matched_strategy: Some("native_select".to_string()),
+                matched_selector: Some(label),
+                x: None,
+                y: None,
+                extracted_text: Some(chosen_label),
+            });
+        }
+        if status == "option_not_found" {
+            let avail = parsed
+                .get("available_options")
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let err = BotBrowserError::LocatorNotFound(format!(
+                "option not found on <select> ({label}); available_options={avail}"
+            ));
+            self.record_op("select_option", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        // Custom dropdown trigger (Element UI / Ant Design / Material / ARIA combobox):
+        // open the dropdown via trusted click, locate the visible option, and prefer trusted CDP
+        // pointer click on its coordinates (falling back to synthetic DOM click only if needed).
+        let _ = self.click_locator(locator).await?;
+        if self.backend_kind() != BrowserBackendKind::MockCdp {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+
+        let is_real = self.bridge.transport().is_real_browser_transport();
+        let opt_script = if is_real {
+            crate::observer::build_find_overlay_option_js(option_label, option_value, option_index)
+        } else {
+            crate::observer::build_click_overlay_option_js(option_label, option_value, option_index)
+        };
+        let mut opt_parsed = Value::Null;
+        for attempt in 0..3 {
+            let v = self.eval_js(&opt_script).await?;
+            opt_parsed = if let Some(s) = v.as_str() {
+                serde_json::from_str(s).unwrap_or(Value::Null)
+            } else {
+                v
+            };
+            let st = opt_parsed
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("no_overlay_options");
+            if st == "selected_overlay" || st == "located_overlay" || st == "option_not_found" {
+                break;
+            }
+            if attempt < 2 && self.backend_kind() != BrowserBackendKind::MockCdp {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+        }
+        let st = opt_parsed
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("no_overlay_options");
+        if st == "located_overlay" || st == "selected_overlay" {
+            let chosen_label = opt_parsed
+                .get("selected_label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let ox = opt_parsed.get("x").and_then(Value::as_f64);
+            let oy = opt_parsed.get("y").and_then(Value::as_f64);
+            if st == "located_overlay" {
+                let clicked_cdp = match (ox, oy) {
+                    (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => {
+                        self.bridge.click_coords(cx, cy).await.is_ok()
+                    }
+                    _ => false,
+                };
+                if !clicked_cdp {
+                    let fallback = crate::observer::build_click_overlay_option_js(
+                        option_label,
+                        option_value,
+                        option_index,
+                    );
+                    let _ = self.eval_js(&fallback).await;
+                }
+            }
+            self.enforce_post_action_origin_policy("select_option").await?;
+            let duration_ms = self.record_op("select_option", &label, started, true, None);
+            return Ok(ActionOutcome {
+                ok: true,
+                operation: "select_option".to_string(),
+                duration_ms,
+                matched_strategy: Some("custom_dropdown_overlay".to_string()),
+                matched_selector: Some(label),
+                x: ox,
+                y: oy,
+                extracted_text: Some(chosen_label),
+            });
+        }
+        let avail = opt_parsed
+            .get("available_options")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "[]".to_string());
+        let err = BotBrowserError::LocatorNotFound(format!(
+            "custom dropdown option not found after opening ({label}), status={st}, available_options={avail}"
+        ));
+        self.record_op("select_option", &label, started, false, Some(err.to_string()));
+        Err(err)
     }
 
     fn performance_metrics(&self) -> BrowserPerformanceMetrics {
@@ -2966,7 +3719,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
         let label = format!("{} -> {}", source.display_label(), target.display_label());
-        let src_resolved = match self.resolve_locator_internal(source, true, false).await {
+        let first_src = match self.resolve_locator_internal(source, true, false).await {
             Ok(r) => r,
             Err(e) => {
                 self.record_op("drag_locator", &label, started, false, Some(e.to_string()));
@@ -2980,6 +3733,12 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 return Err(e);
             }
         };
+        // Re-measure source without scrolling after target resolution in case scrolling `target`
+        // shifted the viewport, so drag start coordinates `(sx, sy)` are never stale.
+        let src_resolved = self
+            .resolve_locator_internal(source, false, false)
+            .await
+            .unwrap_or(first_src);
         let (Some(sx), Some(sy)) = (src_resolved.center_x, src_resolved.center_y) else {
             let err = BotBrowserError::LocatorNotFound(format!(
                 "drag source has no visible coordinates: {}",
@@ -3464,6 +4223,12 @@ struct ResolvedLocatorPayload {
     #[serde(default)]
     current_rev: Option<u64>,
     #[serde(default)]
+    visible: Option<bool>,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    readonly: bool,
+    #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
     tag: Option<String>,
@@ -3518,17 +4283,26 @@ pub fn build_resolve_locator_js(
     scroll_into_view: bool,
     focus: bool,
 ) -> Result<String, BotBrowserError> {
+    build_resolve_locator_js_with_options(locator, scroll_into_view, focus, focus, false)
+}
+
+pub(crate) fn build_resolve_locator_js_with_options(
+    locator: &SemanticLocator,
+    scroll_into_view: bool,
+    focus: bool,
+    prefer_editable: bool,
+    require_visible: bool,
+) -> Result<String, BotBrowserError> {
     let loc_json = serde_json::to_string(locator)
         .map_err(|e| BotBrowserError::Cdp(format!("failed serializing SemanticLocator: {e}")))?
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
     let scroll_flag = if scroll_into_view { "true" } else { "false" };
     let focus_flag = if focus { "true" } else { "false" };
+    let prefer_editable_flag = if prefer_editable { "true" } else { "false" };
+    let require_visible_flag = if require_visible { "true" } else { "false" };
 
-    let template = r####"(() => {
-  const loc = __LOC_JSON__;
-  const shouldScroll = __SCROLL_FLAG__;
-  const shouldFocus = __FOCUS_FLAG__;
+    const BODY: &str = r####"
   const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
   const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
 
@@ -3595,7 +4369,15 @@ pub fn build_resolve_locator_js(
     if (!r) return false;
     const x = Number(r.x || 0) + ox;
     const y = Number(r.y || 0) + oy;
-    return (x + Number(r.width || 0) > 0) && (x < vw) && (y + Number(r.height || 0) > 0) && (y < vh);
+    const w = Number(r.width || 0);
+    const h = Number(r.height || 0);
+    if (w <= 0 || h <= 0) return false;
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    if (cx >= 0 && cx <= vw && cy >= 0 && cy <= vh) return true;
+    const visW = Math.max(0, Math.min(x + w, vw) - Math.max(x, 0));
+    const visH = Math.max(0, Math.min(y + h, vh) - Math.max(y, 0));
+    return visW >= Math.min(w * 0.5, 24) && visH >= Math.min(h * 0.5, 24);
   }
 
   function isDecorativeIconNode(node) {
@@ -3683,8 +4465,18 @@ pub fn build_resolve_locator_js(
       const frameEl = win && win.frameElement;
       if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") break;
       const fr = frameEl.getBoundingClientRect();
-      ox += Number(fr.x || 0);
-      oy += Number(fr.y || 0);
+      let padX = Number(frameEl.clientLeft || 0);
+      let padY = Number(frameEl.clientTop || 0);
+      try {
+        const fwin = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
+        const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(frameEl) : null;
+        if (fst) {
+          padX += parseFloat(fst.paddingLeft || "0") || 0;
+          padY += parseFloat(fst.paddingTop || "0") || 0;
+        }
+      } catch (_) {}
+      ox += Number(fr.x || 0) + padX;
+      oy += Number(fr.y || 0) + padY;
       curDoc = frameEl.ownerDocument;
     }
     return { ox, oy };
@@ -3751,14 +4543,53 @@ pub fn build_resolve_locator_js(
     }
     const tid = el.getAttribute("data-testid");
     if (tid) {
-      return '[data-testid="' + String(tid).replace(/"/g, '\\"') + '"]';
+      return '[data-testid="' + String(tid).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
     }
     const nm = el.getAttribute("name");
     const tag = (el.tagName || "div").toLowerCase();
     if (nm) {
-      return tag + '[name="' + String(nm).replace(/"/g, '\\"') + '"]';
+      return tag + '[name="' + String(nm).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
     }
-    return tag;
+    if (tag === "input") {
+      const tp = String(el.getAttribute("type") || el.type || "").trim().toLowerCase();
+      if (tp === "file") {
+        const doc = el.ownerDocument || document;
+        try {
+          const allFiles = Array.from(doc.querySelectorAll('input[type="file"]'));
+          if (allFiles.length === 1 && allFiles[0] === el) {
+            return 'input[type="file"]';
+          }
+        } catch (_) {}
+      }
+    }
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5) {
+      const ctag = String(cur.tagName || "div").toLowerCase();
+      if (cur.id) {
+        try { parts.unshift("#" + CSS.escape(cur.id)); } catch (_) { parts.unshift("#" + cur.id); }
+        break;
+      }
+      let seg = ctag;
+      if (ctag === "input" && cur === el) {
+        const tp = String(cur.getAttribute("type") || cur.type || "").trim().toLowerCase();
+        if (tp) seg += '[type="' + tp.replace(/"/g, '\\"') + '"]';
+      }
+      if (cur.parentElement) {
+        const siblings = Array.from(cur.parentElement.children).filter(
+          (ch) => String(ch.tagName || "").toLowerCase() === ctag
+        );
+        if (siblings.length > 1) {
+          const idx = siblings.indexOf(cur);
+          if (idx >= 0) seg += ":nth-of-type(" + (idx + 1) + ")";
+        }
+      }
+      parts.unshift(seg);
+      cur = cur.parentElement;
+      depth++;
+    }
+    return parts.length > 0 ? parts.join(" > ") : tag;
   }
 
   function implicitRole(el) {
@@ -3984,6 +4815,62 @@ pub fn build_resolve_locator_js(
     return JSON.stringify({ found: false });
   }
 
+  function isEditableEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "textarea" || el.isContentEditable) return true;
+    if (tag === "input") {
+      const tp = String((el.getAttribute && el.getAttribute("type")) || el.type || "text").toLowerCase();
+      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color"].includes(tp);
+    }
+    return false;
+  }
+
+  function unwrapEditableTarget(el) {
+    if (!el || isEditableEl(el)) return el;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "label") {
+      if (el.control && isEditableEl(el.control) && isVisible(el.control)) return el.control;
+      const forId = el.getAttribute && el.getAttribute("for");
+      const doc = el.ownerDocument || document;
+      if (forId && doc && typeof doc.getElementById === "function") {
+        const linked = doc.getElementById(forId);
+        if (linked && isEditableEl(linked) && isVisible(linked)) return linked;
+      }
+    }
+    const editableSel = 'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, [contenteditable]:not([contenteditable="false"])';
+    const cands = [];
+    try {
+      if (typeof el.querySelectorAll === "function") {
+        for (const inner of el.querySelectorAll(editableSel)) {
+          if (isEditableEl(inner) && isVisible(inner)) cands.push(inner);
+        }
+      }
+      if (el.shadowRoot && typeof el.shadowRoot.querySelectorAll === "function") {
+        for (const inner of el.shadowRoot.querySelectorAll(editableSel)) {
+          if (isEditableEl(inner) && isVisible(inner)) cands.push(inner);
+        }
+      }
+    } catch (_) {}
+    if (cands.length === 1) return cands[0];
+    if (cands.length > 1) {
+      const doc = el.ownerDocument || document;
+      const active = doc && doc.activeElement;
+      const activeMatch = cands.find((c) => c === active);
+      return activeMatch || cands[0];
+    }
+    return el;
+  }
+
+  if (preferEditable) {
+    matched = unwrapEditableTarget(matched);
+  }
+
+  const matchedVisible = isVisible(matched);
+  if (requireVisible && !matchedVisible) {
+    return JSON.stringify({ found: false, hidden: true });
+  }
+
   try { window.__fabushiLastResolved = matched; } catch (_) {}
 
   // Only scrollIntoView if the element is actually outside the viewport — avoids dismissing
@@ -4028,8 +4915,12 @@ pub fn build_resolve_locator_js(
         try {
           if (hit.contentDocument && typeof hit.contentDocument.elementFromPoint === "function") {
             const fr = hit.getBoundingClientRect();
-            lx -= Number(fr.x || 0);
-            ly -= Number(fr.y || 0);
+            const fwin = (hit.ownerDocument && hit.ownerDocument.defaultView) || window;
+            const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(hit) : null;
+            const padX = Number(hit.clientLeft || 0) + (fst ? (parseFloat(fst.paddingLeft || "0") || 0) : 0);
+            const padY = Number(hit.clientTop || 0) + (fst ? (parseFloat(fst.paddingTop || "0") || 0) : 0);
+            lx -= Number(fr.x || 0) + padX;
+            ly -= Number(fr.y || 0) + padY;
             doc = hit.contentDocument;
             continue;
           }
@@ -4106,12 +4997,21 @@ pub fn build_resolve_locator_js(
   let hitVerified = null;
   let obstructedBy = null;
   if (rect && rect.width > 0 && rect.height > 0 && typeof document.elementFromPoint === "function") {
+    // Clamp probe box to the visible viewport intersection so tall/wide elements still hit-test cleanly.
+    const visLeft = vw > 0 ? Math.max(0, rect.x) : rect.x;
+    const visTop = vh > 0 ? Math.max(0, rect.y) : rect.y;
+    const visRight = vw > 0 ? Math.min(vw, rect.x + rect.width) : (rect.x + rect.width);
+    const visBottom = vh > 0 ? Math.min(vh, rect.y + rect.height) : (rect.y + rect.height);
+    const pxBase = visRight > visLeft ? visLeft : rect.x;
+    const pyBase = visBottom > visTop ? visTop : rect.y;
+    const pW = visRight > visLeft ? (visRight - visLeft) : rect.width;
+    const pH = visBottom > visTop ? (visBottom - visTop) : rect.height;
     const probes = [
-      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5],
-      [rect.x + rect.width * 0.25, rect.y + rect.height * 0.5],
-      [rect.x + rect.width * 0.75, rect.y + rect.height * 0.5],
-      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.25],
-      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.75]
+      [pxBase + pW * 0.5, pyBase + pH * 0.5],
+      [pxBase + pW * 0.25, pyBase + pH * 0.5],
+      [pxBase + pW * 0.75, pyBase + pH * 0.5],
+      [pxBase + pW * 0.5, pyBase + pH * 0.25],
+      [pxBase + pW * 0.5, pyBase + pH * 0.75]
     ];
     hitVerified = false;
     let firstInterceptor = null;
@@ -4137,6 +5037,8 @@ pub fn build_resolve_locator_js(
   const inputType = tag === "input"
     ? String((matched.getAttribute && matched.getAttribute("type")) || matched.type || "text").toLowerCase()
     : null;
+  const isDisabled = Boolean(matched.disabled) || (matched.getAttribute && matched.getAttribute("aria-disabled") === "true");
+  const isReadonly = Boolean(matched.readOnly) || (matched.getAttribute && matched.getAttribute("aria-readonly") === "true");
   let safeText = "";
   let currentValue = null;
   if (!sensitive) {
@@ -4153,6 +5055,9 @@ pub fn build_resolve_locator_js(
 
   return JSON.stringify({
     found: true,
+    visible: matchedVisible,
+    disabled: isDisabled,
+    readonly: isReadonly,
     strategy,
     tag,
     input_type: inputType,
@@ -4168,10 +5073,9 @@ pub fn build_resolve_locator_js(
   });
 })()"####;
 
-    Ok(template
-        .replace("__LOC_JSON__", &loc_json)
-        .replace("__SCROLL_FLAG__", scroll_flag)
-        .replace("__FOCUS_FLAG__", focus_flag))
+    Ok(format!(
+        "(() => {{\n  const loc = {loc_json};\n  const shouldScroll = {scroll_flag};\n  const shouldFocus = {focus_flag};\n  const preferEditable = {prefer_editable_flag};\n  const requireVisible = {require_visible_flag};\n{BODY}"
+    ))
 }
 
 /// Plans smoothstep-eased incremental wheel deltas summing cleanly to `(delta_x, delta_y)`:
@@ -4209,7 +5113,8 @@ pub fn plan_eased_wheel_steps(delta_x: f64, delta_y: f64) -> Vec<(f64, f64)> {
 }
 
 /// Builds a TTL-expiring capturing `click` probe that records whether a browser-trusted
-/// (`event.isTrusted === true`) click reached the target at `(x, y)` before any timeout fallback.
+/// (`event.isTrusted === true`) click reached the target at `(x, y)` (piercing open Shadow DOM
+/// and same-origin iframes) before any timeout fallback.
 pub fn build_install_trusted_click_probe_js(
     probe_id: &str,
     x: f64,
@@ -4222,23 +5127,73 @@ pub fn build_install_trusted_click_probe_js(
         r####"(() => {{
   const id = {id_json};
   window.__fabushiClickProbes = window.__fabushiClickProbes || {{}};
-  const target = (typeof document.elementFromPoint === "function") ? document.elementFromPoint({x}, {y}) : null;
-  const probe = {{ seen: false, target }};
+  function deepElementFromPoint(px, py) {{
+    if (typeof document.elementFromPoint !== "function") return null;
+    let doc = document;
+    let lx = px;
+    let ly = py;
+    let cur = null;
+    for (let i = 0; i < 8; i++) {{
+      let hit = null;
+      try {{ hit = doc.elementFromPoint(lx, ly); }} catch (_) {{ break; }}
+      if (!hit || hit === cur) break;
+      cur = hit;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {{
+        doc = hit.shadowRoot;
+        continue;
+      }}
+      if (String(hit.tagName || "").toLowerCase() === "iframe") {{
+        try {{
+          if (hit.contentDocument && typeof hit.contentDocument.elementFromPoint === "function") {{
+            const fr = hit.getBoundingClientRect();
+            const fwin = (hit.ownerDocument && hit.ownerDocument.defaultView) || window;
+            const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(hit) : null;
+            const padX = Number(hit.clientLeft || 0) + (fst ? (parseFloat(fst.paddingLeft || "0") || 0) : 0);
+            const padY = Number(hit.clientTop || 0) + (fst ? (parseFloat(fst.paddingTop || "0") || 0) : 0);
+            lx -= Number(fr.x || 0) + padX;
+            ly -= Number(fr.y || 0) + padY;
+            doc = hit.contentDocument;
+            continue;
+          }}
+        }} catch (_) {{}}
+      }}
+      break;
+    }}
+    return cur;
+  }}
+  const target = deepElementFromPoint({x}, {y});
+  const targetDoc = (target && target.ownerDocument) || document;
+  const probe = {{ seen: false, target, targetDoc }};
   probe.dispose = () => {{
-    try {{ document.removeEventListener("click", probe.handler, true); }} catch (_) {{}}
+    try {{ targetDoc.removeEventListener("click", probe.handler, true); }} catch (_) {{}}
+    if (targetDoc !== document) {{
+      try {{ document.removeEventListener("click", probe.handler, true); }} catch (_) {{}}
+    }}
     clearTimeout(probe.timer);
   }};
   probe.handler = (event) => {{
-    if (event && event.isTrusted === true && probe.target && (event.target === probe.target || (probe.target.contains && probe.target.contains(event.target)))) {{
-      probe.seen = true;
-      probe.dispose();
+    if (event && event.isTrusted === true) {{
+      const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+      const matched = probe.target && (
+        event.target === probe.target ||
+        (probe.target.contains && probe.target.contains(event.target)) ||
+        (event.target && event.target.contains && event.target.contains(probe.target)) ||
+        path.includes(probe.target)
+      );
+      if (matched) {{
+        probe.seen = true;
+        probe.dispose();
+      }}
     }}
   }};
   probe.timer = setTimeout(() => {{
     probe.dispose();
     if (window.__fabushiClickProbes) delete window.__fabushiClickProbes[id];
   }}, {clamped_ttl});
-  document.addEventListener("click", probe.handler, true);
+  try {{ targetDoc.addEventListener("click", probe.handler, true); }} catch (_) {{}}
+  if (targetDoc !== document) {{
+    try {{ document.addEventListener("click", probe.handler, true); }} catch (_) {{}}
+  }}
   window.__fabushiClickProbes[id] = probe;
   return Boolean(target);
 }})()"####
@@ -4262,8 +5217,10 @@ pub fn build_read_trusted_click_probe_js(probe_id: &str) -> String {
     )
 }
 
-/// Builds a JS snippet that locates `locator` and computes the wheel scroll vector needed on the
-/// nearest scrollable composed ancestor container (or viewport) to bring the target into view.
+/// Builds a JS snippet that locates `locator` (supporting all [`SemanticLocator`] strategies,
+/// open Shadow DOM, same-origin iframes, and `@rev` freshness) and computes the wheel scroll
+/// vector needed on the nearest scrollable composed ancestor container (or viewport) to bring
+/// the target into view.
 pub fn build_scrollable_ancestor_request_js(
     locator: &SemanticLocator,
 ) -> Result<String, BotBrowserError> {
@@ -4280,35 +5237,131 @@ pub fn build_scrollable_ancestor_request_js(
     const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
     return r && r.nodeType === 11 ? r.host : null;
   }
-  function normalizeRef(raw) {
-    const base = String(raw || "").split("@rev=")[0].trim().replace(/^@/, "");
-    if (/^el_\d+$/.test(base)) return base;
-    const m = /^e(\d+)$/i.exec(base);
-    if (m) return "el_" + m[1];
-    if (/^\d+$/.test(base)) return "el_" + base;
-    return base;
+  function parseRefSpec(raw) {
+    const trimmed = String(raw || "").trim();
+    const parts = trimmed.split("@rev=");
+    let expectedRev = null;
+    if (parts.length === 2) {
+      const n = parseInt(parts[1].trim(), 10);
+      if (Number.isFinite(n) && n > 0) expectedRev = n;
+    }
+    const base = parts[0].trim().replace(/^@/, "");
+    let refId = base;
+    if (/^el_\d+$/.test(base)) refId = base;
+    else {
+      const m = /^e(\d+)$/i.exec(base);
+      if (m) refId = "el_" + m[1];
+      else if (/^\d+$/.test(base)) refId = "el_" + base;
+    }
+    return { refId, expectedRev };
+  }
+  function escapeAttr(v) {
+    return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+  function deepQueryAll(sel) {
+    const out = [];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 48) {
+      guard++;
+      const root = queue.shift();
+      try {
+        for (const el of root.querySelectorAll(sel)) out.push(el);
+      } catch (_) {}
+      let all = [];
+      try { all = Array.from(root.querySelectorAll("*")); } catch (_) {}
+      for (const n of all) {
+        if (n.shadowRoot) queue.push(n.shadowRoot);
+        if (String(n.tagName || "").toLowerCase() === "iframe") {
+          try { if (n.contentDocument) queue.push(n.contentDocument); } catch (_) {}
+        }
+      }
+    }
+    return out;
+  }
+  function getFrameOffset(el) {
+    let ox = 0;
+    let oy = 0;
+    let curDoc = el && el.ownerDocument;
+    let guard = 0;
+    while (curDoc && curDoc !== document && guard < 6) {
+      guard++;
+      const win = curDoc.defaultView;
+      const frameEl = win && win.frameElement;
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") break;
+      const fr = frameEl.getBoundingClientRect();
+      let padX = Number(frameEl.clientLeft || 0);
+      let padY = Number(frameEl.clientTop || 0);
+      try {
+        const fwin = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
+        const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(frameEl) : null;
+        if (fst) {
+          padX += parseFloat(fst.paddingLeft || "0") || 0;
+          padY += parseFloat(fst.paddingTop || "0") || 0;
+        }
+      } catch (_) {}
+      ox += Number(fr.x || 0) + padX;
+      oy += Number(fr.y || 0) + padY;
+      curDoc = frameEl.ownerDocument;
+    }
+    return { ox, oy };
   }
   function findEl() {
     if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
-      const e = window.__fabushiSnapshot.refs.get(String(loc.ref_id)) || window.__fabushiSnapshot.refs.get(normalizeRef(loc.ref_id));
-      if (e && e.el && e.el.isConnected) return e.el;
+      const parsed = parseRefSpec(loc.ref_id);
+      const curRev = Number(window.__fabushiSnapshot.rev || 0);
+      if (parsed.expectedRev !== null && curRev > 0 && parsed.expectedRev !== curRev) {
+        return { stale: true, expectedRev: parsed.expectedRev, currentRev: curRev };
+      }
+      const e = window.__fabushiSnapshot.refs.get(String(loc.ref_id)) || window.__fabushiSnapshot.refs.get(parsed.refId);
+      if (e && e.el && e.el.isConnected) return { el: e.el };
     }
     if (loc.test_id) {
-      try { const e = document.querySelector('[data-testid="' + String(loc.test_id).replace(/"/g, '\\"') + '"]'); if (e) return e; } catch (_) {}
+      const list = deepQueryAll('[data-testid="' + escapeAttr(loc.test_id) + '"]');
+      if (list.length > 0) return { el: list[0] };
     }
-    if (loc.css_selector) {
-      try { const e = document.querySelector(loc.css_selector); if (e) return e; } catch (_) {}
+    if (loc.aria_label) {
+      const want = String(loc.aria_label).trim().toLowerCase();
+      for (const el of deepQueryAll('[aria-label]')) {
+        if (String(el.getAttribute('aria-label') || '').trim().toLowerCase() === want) return { el };
+      }
     }
     if (loc.name_attr) {
-      try { const e = document.querySelector('[name="' + String(loc.name_attr).replace(/"/g, '\\"') + '"]'); if (e) return e; } catch (_) {}
+      const list = deepQueryAll('[name="' + escapeAttr(loc.name_attr) + '"]');
+      if (list.length > 0) return { el: list[0] };
     }
-    return null;
+    if (loc.text_anchor) {
+      const want = String(loc.text_anchor).replace(/\s+/g, ' ').trim().toLowerCase();
+      const wantRole = loc.role ? String(loc.role).trim().toLowerCase() : null;
+      for (const el of deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [tabindex], li, label, span, div')) {
+        if (wantRole) {
+          const r = String(el.getAttribute('role') || el.tagName || '').toLowerCase();
+          if (r !== wantRole) continue;
+        }
+        const txt = String(el.textContent || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (txt === want || (txt.length > 0 && txt.length <= 240 && txt.includes(want))) return { el };
+      }
+    }
+    if (loc.css_selector) {
+      const list = deepQueryAll(loc.css_selector);
+      if (list.length > 0) return { el: list[0] };
+    }
+    if (loc.role) {
+      const list = deepQueryAll('[role="' + escapeAttr(loc.role) + '"]');
+      if (list.length > 0) return { el: list[0] };
+    }
+    return { el: null };
   }
-  const target = findEl();
+  const res = findEl();
+  if (res && res.stale) {
+    return JSON.stringify({ found: false, stale_ref: true, expected_rev: res.expectedRev, current_rev: res.currentRev });
+  }
+  const target = res && res.el;
   if (!target) return JSON.stringify({ found: false });
+  const off = getFrameOffset(target);
   const r = target.getBoundingClientRect();
-  const px = r.left + r.width / 2;
-  const py = r.top + r.height / 2;
+  const px = r.left + r.width / 2 + off.ox;
+  const py = r.top + r.height / 2 + off.oy;
   const vw = Number(window.innerWidth || 0);
   const vh = Number(window.innerHeight || 0);
   const sel = target.id ? ("#" + target.id) : String(target.tagName || "div").toLowerCase();
@@ -4319,15 +5372,17 @@ pub fn build_scrollable_ancestor_request_js(
     guard++;
     if (anc !== document.body && anc !== document.documentElement) {
       try {
-        const st = window.getComputedStyle(anc);
+        const awin = (anc.ownerDocument && anc.ownerDocument.defaultView) || window;
+        const st = awin.getComputedStyle(anc);
         const canX = /^(auto|scroll|overlay)$/.test(st.overflowX) && anc.scrollWidth > anc.clientWidth + 1;
         const canY = /^(auto|scroll|overlay)$/.test(st.overflowY) && anc.scrollHeight > anc.clientHeight + 1;
         if (canX || canY) {
+          const aOff = getFrameOffset(anc);
           const ar = anc.getBoundingClientRect();
-          const left = Math.max(0, ar.left);
-          const top = Math.max(0, ar.top);
-          const right = Math.min(vw, ar.right);
-          const bottom = Math.min(vh, ar.bottom);
+          const left = Math.max(0, ar.left + aOff.ox);
+          const top = Math.max(0, ar.top + aOff.oy);
+          const right = Math.min(vw, ar.right + aOff.ox);
+          const bottom = Math.min(vh, ar.bottom + aOff.oy);
           if (right > left && bottom > top) {
             let dx = canX && (px < left || px >= right) ? (px - (left + right) / 2) : 0;
             let dy = canY && (py < top || py >= bottom) ? (py - (top + bottom) / 2) : 0;
@@ -4383,9 +5438,7 @@ pub fn build_synthetic_paste_rich_text_js(
             .replace('\u{2029}', "\\u2029"),
         None => "null".to_string(),
     };
-    let template = r####"(() => {
-  const plainText = __TEXT_JSON__;
-  const htmlText = __HTML_JSON__;
+    const BODY: &str = r####"
   const el = window.__fabushiLastResolved || document.activeElement;
   if (!el || !el.isConnected) {
     return JSON.stringify({ ok: false, error: "no connected target element for paste_rich_text" });
@@ -4429,9 +5482,9 @@ pub fn build_synthetic_paste_rich_text_js(
   }
   return JSON.stringify({ ok: true, needs_insert_text: false });
 })()"####;
-    Ok(template
-        .replace("__TEXT_JSON__", &text_json)
-        .replace("__HTML_JSON__", &html_json))
+    Ok(format!(
+        "(() => {{\n  const plainText = {text_json};\n  const htmlText = {html_json};\n{BODY}"
+    ))
 }
 
 /// Builds a bounded in-page `fetch()` expression executed inside the authenticated page context
@@ -4444,30 +5497,37 @@ pub fn build_in_page_fetch_js(
     max_body_bytes: usize,
 ) -> Result<String, BotBrowserError> {
     let url_json = serde_json::to_string(canonical_url)
-        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch url: {e}")))?;
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch url: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let method_json = serde_json::to_string(method)
-        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch method: {e}")))?;
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch method: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let headers_json = serde_json::to_string(headers)
-        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch headers: {e}")))?;
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch headers: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let body_json = match body {
         Some(b) => serde_json::to_string(b)
-            .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch body: {e}")))?,
+            .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch body: {e}")))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
         None => "null".to_string(),
     };
     let cap = max_body_bytes.clamp(1024, 256 * 1024);
-    let template = r####"(async () => {
+    const BODY: &str = r####"
   try {
     const opts = {
-      method: __METHOD_JSON__,
-      headers: __HEADERS_JSON__,
+      method: fetchMethod,
+      headers: fetchHeaders,
       credentials: "same-origin",
       redirect: "manual"
     };
-    const reqBody = __BODY_JSON__;
     if (reqBody !== null && opts.method !== "GET" && opts.method !== "HEAD") {
       opts.body = reqBody;
     }
-    const resp = await fetch(__URL_JSON__, opts);
+    const resp = await fetch(fetchUrl, opts);
     if (resp.type === "opaqueredirect") {
       return JSON.stringify({
         error: "page_fetch blocked automatic HTTP redirect (re-request target URL directly so origin policy can validate it)"
@@ -4480,12 +5540,11 @@ pub fn build_in_page_fetch_js(
       });
     } catch (_) {}
     const rawText = await resp.text();
-    const limit = __MAX_BODY__;
     const truncated = rawText.length > limit;
     return JSON.stringify({
       status: Number(resp.status || 0),
       ok: Boolean(resp.ok),
-      url: String(resp.url || __URL_JSON__),
+      url: String(resp.url || fetchUrl),
       content_type: resp.headers ? resp.headers.get("content-type") : null,
       headers: outHeaders,
       body: truncated ? rawText.slice(0, limit) : rawText,
@@ -4497,12 +5556,9 @@ pub fn build_in_page_fetch_js(
     });
   }
 })()"####;
-    Ok(template
-        .replace("__URL_JSON__", &url_json)
-        .replace("__METHOD_JSON__", &method_json)
-        .replace("__HEADERS_JSON__", &headers_json)
-        .replace("__BODY_JSON__", &body_json)
-        .replace("__MAX_BODY__", &cap.to_string()))
+    Ok(format!(
+        "(async () => {{\n  const fetchUrl = {url_json};\n  const fetchMethod = {method_json};\n  const fetchHeaders = {headers_json};\n  const reqBody = {body_json};\n  const limit = {cap};\n{BODY}"
+    ))
 }
 
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<OffscreenFrameBuffer, BotBrowserError> {
@@ -5215,42 +6271,658 @@ pub fn discover_chrome_binary() -> Option<PathBuf> {
     None
 }
 
-fn map_named_key(raw: &str) -> (String, String, Option<String>, Option<u32>) {
-    if raw == " " {
-        return (" ".into(), "Space".into(), Some(" ".into()), Some(32));
+/// Canonical cross-backend key descriptor shared by `CdpBrowserBackend`, `CefEngineBackend`,
+/// `WkWebViewBackend`, `CdpViewportSurface`, and `ExtensionBridgeBackend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKeySpec {
+    pub key: String,
+    pub code: String,
+    pub text: Option<String>,
+    pub unmodified_text: Option<String>,
+    pub windows_virtual_key_code: Option<u32>,
+    pub mac_key_code: Option<u16>,
+    pub modifiers: u8,
+    pub is_enter: bool,
+    pub is_printable: bool,
+    pub needs_insert_text: bool,
+}
+
+fn parse_single_modifier_token(token: &str) -> Option<u8> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "alt" | "option" | "opt" => Some(1),
+        "control" | "ctrl" => Some(2),
+        "meta" | "cmd" | "command" | "super" | "win" | "os" => Some(4),
+        "shift" => Some(8),
+        _ => None,
     }
-    let trimmed = raw.trim();
-    match trimmed {
-        "Enter" | "Return" => ("Enter".into(), "Enter".into(), Some("\r".into()), Some(13)),
-        "Tab" => ("Tab".into(), "Tab".into(), None, Some(9)),
-        "Escape" | "Esc" => ("Escape".into(), "Escape".into(), None, Some(27)),
-        "Backspace" => ("Backspace".into(), "Backspace".into(), None, Some(8)),
-        "Delete" => ("Delete".into(), "Delete".into(), None, Some(46)),
-        "ArrowUp" => ("ArrowUp".into(), "ArrowUp".into(), None, Some(38)),
-        "ArrowDown" => ("ArrowDown".into(), "ArrowDown".into(), None, Some(40)),
-        "ArrowLeft" => ("ArrowLeft".into(), "ArrowLeft".into(), None, Some(37)),
-        "ArrowRight" => ("ArrowRight".into(), "ArrowRight".into(), None, Some(39)),
-        "Space" => (" ".into(), "Space".into(), Some(" ".into()), Some(32)),
-        other => {
-            let mut chars = other.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let code = if ch.is_ascii_alphabetic() {
-                    format!("Key{}", ch.to_ascii_uppercase())
-                } else if ch.is_ascii_digit() {
-                    format!("Digit{ch}")
-                } else {
-                    other.to_string()
-                };
-                let vk = if ch.is_ascii() {
-                    Some(ch.to_ascii_uppercase() as u32)
-                } else {
-                    None
-                };
-                (other.to_string(), code, Some(other.to_string()), vk)
-            } else {
-                (other.to_string(), other.to_string(), None, None)
-            }
+}
+
+/// Parses a list of modifier names (`Control`/`Ctrl`, `Meta`/`Cmd`/`Command`/`Super`,
+/// `Alt`/`Option`, `Shift`) into a CDP modifier bitmask (`Alt=1, Control=2, Meta=4, Shift=8`).
+pub fn parse_modifier_names(names: &[String]) -> Result<u8, BotBrowserError> {
+    let mut mask: u8 = 0;
+    for raw in names {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(BotBrowserError::Cdp(
+                "modifier name cannot be empty".to_string(),
+            ));
         }
+        let bit = parse_single_modifier_token(trimmed).ok_or_else(|| {
+            BotBrowserError::Cdp(format!(
+                "unsupported key modifier '{trimmed}' (expected Alt, Control, Meta, or Shift)"
+            ))
+        })?;
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+fn mac_ansi_letter_code(upper: char) -> Option<u16> {
+    match upper {
+        'A' => Some(0),
+        'S' => Some(1),
+        'D' => Some(2),
+        'F' => Some(3),
+        'H' => Some(4),
+        'G' => Some(5),
+        'Z' => Some(6),
+        'X' => Some(7),
+        'C' => Some(8),
+        'V' => Some(9),
+        'B' => Some(11),
+        'Q' => Some(12),
+        'W' => Some(13),
+        'E' => Some(14),
+        'R' => Some(15),
+        'Y' => Some(16),
+        'T' => Some(17),
+        'O' => Some(31),
+        'U' => Some(32),
+        'I' => Some(34),
+        'P' => Some(35),
+        'L' => Some(37),
+        'J' => Some(38),
+        'K' => Some(40),
+        'N' => Some(45),
+        'M' => Some(46),
+        _ => None,
+    }
+}
+
+fn mac_ansi_digit_code(digit: char) -> Option<u16> {
+    match digit {
+        '0' => Some(29),
+        '1' => Some(18),
+        '2' => Some(19),
+        '3' => Some(20),
+        '4' => Some(21),
+        '5' => Some(23),
+        '6' => Some(22),
+        '7' => Some(26),
+        '8' => Some(28),
+        '9' => Some(25),
+        _ => None,
+    }
+}
+
+fn resolve_ascii_punctuation(ch: char) -> Option<(&'static str, u32, u16, &'static str)> {
+    match ch {
+        '-' | '_' => Some(("Minus", 0xBD, 27, "-")),
+        '=' | '+' => Some(("Equal", 0xBB, 24, "=")),
+        '[' | '{' => Some(("BracketLeft", 0xDB, 33, "[")),
+        ']' | '}' => Some(("BracketRight", 0xDD, 30, "]")),
+        '\\' | '|' => Some(("Backslash", 0xDC, 42, "\\")),
+        ';' | ':' => Some(("Semicolon", 0xBA, 41, ";")),
+        '\'' | '"' => Some(("Quote", 0xDE, 39, "'")),
+        '`' | '~' => Some(("Backquote", 0xC0, 50, "`")),
+        ',' | '<' => Some(("Comma", 0xBC, 43, ",")),
+        '.' | '>' => Some(("Period", 0xBE, 47, ".")),
+        '/' | '?' => Some(("Slash", 0xBF, 44, "/")),
+        '!' => Some(("Digit1", b'1' as u32, 18, "1")),
+        '@' => Some(("Digit2", b'2' as u32, 19, "2")),
+        '#' => Some(("Digit3", b'3' as u32, 20, "3")),
+        '$' => Some(("Digit4", b'4' as u32, 21, "4")),
+        '%' => Some(("Digit5", b'5' as u32, 23, "5")),
+        '^' => Some(("Digit6", b'6' as u32, 22, "6")),
+        '&' => Some(("Digit7", b'7' as u32, 26, "7")),
+        '*' => Some(("Digit8", b'8' as u32, 28, "8")),
+        '(' => Some(("Digit9", b'9' as u32, 25, "9")),
+        ')' => Some(("Digit0", b'0' as u32, 29, "0")),
+        _ => None,
+    }
+}
+
+/// Resolves a key name or modifier chord (e.g. `"enter"`, `"Return"`, `"\n"`, `"Control+a"`,
+/// `"Meta+Shift+Enter"`, `"Shift++"`) combined with `extra_modifiers` into a canonical
+/// [`ResolvedKeySpec`].
+pub fn resolve_key_chord(raw: &str, extra_modifiers: u8) -> Result<ResolvedKeySpec, BotBrowserError> {
+    if raw.is_empty() {
+        return Err(BotBrowserError::Cdp(
+            "press_key requires a non-empty key name (e.g. 'Enter', 'Tab', 'Escape', 'Control+a')"
+                .to_string(),
+        ));
+    }
+
+    let mut modifiers = extra_modifiers & 0x0f;
+
+    // Handle literal whitespace/control characters before trimming or chord splitting.
+    if raw == " " {
+        let suppress_text = (modifiers & 6) != 0;
+        return Ok(ResolvedKeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            text: (!suppress_text).then(|| " ".into()),
+            unmodified_text: Some(" ".into()),
+            windows_virtual_key_code: Some(32),
+            mac_key_code: Some(49),
+            modifiers,
+            is_enter: false,
+            is_printable: !suppress_text,
+            needs_insert_text: false,
+        });
+    }
+    if raw == "\r" || raw == "\n" || raw == "\r\n" {
+        let suppress_text = (modifiers & 6) != 0;
+        return Ok(ResolvedKeySpec {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            text: (!suppress_text).then(|| "\r".into()),
+            unmodified_text: Some("\r".into()),
+            windows_virtual_key_code: Some(13),
+            mac_key_code: Some(36),
+            modifiers,
+            is_enter: true,
+            is_printable: false,
+            needs_insert_text: false,
+        });
+    }
+    if raw == "\t" {
+        return Ok(ResolvedKeySpec {
+            key: "Tab".into(),
+            code: "Tab".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(9),
+            mac_key_code: Some(48),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        });
+    }
+
+    // Parse `+`-delimited modifier chords while preserving literal `"+"` and `"Shift++"`.
+    let base_raw: &str = if raw == "+" {
+        "+"
+    } else if let Some(prefix) = raw.strip_suffix("++") {
+        if prefix.trim().is_empty() {
+            return Err(BotBrowserError::Cdp(format!(
+                "invalid key chord '{raw}': missing modifier before '++'"
+            )));
+        }
+        for part in prefix.split('+') {
+            let bit = parse_single_modifier_token(part).ok_or_else(|| {
+                BotBrowserError::Cdp(format!(
+                    "unsupported modifier '{}' in key chord '{raw}'",
+                    part.trim()
+                ))
+            })?;
+            modifiers |= bit;
+        }
+        "+"
+    } else if raw.contains('+') {
+        let parts: Vec<&str> = raw.split('+').collect();
+        let (mod_parts, last_part) = parts.split_at(parts.len() - 1);
+        for part in mod_parts {
+            let bit = parse_single_modifier_token(part).ok_or_else(|| {
+                BotBrowserError::Cdp(format!(
+                    "unsupported modifier '{}' in key chord '{raw}'",
+                    part.trim()
+                ))
+            })?;
+            modifiers |= bit;
+        }
+        let key_part = last_part[0];
+        if key_part.is_empty() {
+            return Err(BotBrowserError::Cdp(format!(
+                "invalid key chord '{raw}': missing base key after '+'"
+            )));
+        }
+        key_part
+    } else {
+        raw
+    };
+
+    if base_raw == " " {
+        let suppress_text = (modifiers & 6) != 0;
+        return Ok(ResolvedKeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            text: (!suppress_text).then(|| " ".into()),
+            unmodified_text: Some(" ".into()),
+            windows_virtual_key_code: Some(32),
+            mac_key_code: Some(49),
+            modifiers,
+            is_enter: false,
+            is_printable: !suppress_text,
+            needs_insert_text: false,
+        });
+    }
+    if base_raw == "\r" || base_raw == "\n" || base_raw == "\r\n" {
+        let suppress_text = (modifiers & 6) != 0;
+        return Ok(ResolvedKeySpec {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            text: (!suppress_text).then(|| "\r".into()),
+            unmodified_text: Some("\r".into()),
+            windows_virtual_key_code: Some(13),
+            mac_key_code: Some(36),
+            modifiers,
+            is_enter: true,
+            is_printable: false,
+            needs_insert_text: false,
+        });
+    }
+    if base_raw == "\t" {
+        return Ok(ResolvedKeySpec {
+            key: "Tab".into(),
+            code: "Tab".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(9),
+            mac_key_code: Some(48),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        });
+    }
+
+    let trimmed = base_raw.trim();
+    if trimmed.is_empty() {
+        return Err(BotBrowserError::Cdp(format!(
+            "invalid empty key specification '{raw}'"
+        )));
+    }
+
+    let suppress_text = (modifiers & 6) != 0;
+    let lower = trimmed.to_ascii_lowercase();
+    let named: Option<ResolvedKeySpec> = match lower.as_str() {
+        "enter" | "return" | "cr" | "lf" => Some(ResolvedKeySpec {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            text: (!suppress_text).then(|| "\r".into()),
+            unmodified_text: Some("\r".into()),
+            windows_virtual_key_code: Some(13),
+            mac_key_code: Some(36),
+            modifiers,
+            is_enter: true,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "numpadenter" => Some(ResolvedKeySpec {
+            key: "Enter".into(),
+            code: "NumpadEnter".into(),
+            text: (!suppress_text).then(|| "\r".into()),
+            unmodified_text: Some("\r".into()),
+            windows_virtual_key_code: Some(13),
+            mac_key_code: Some(76),
+            modifiers,
+            is_enter: true,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "tab" => Some(ResolvedKeySpec {
+            key: "Tab".into(),
+            code: "Tab".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(9),
+            mac_key_code: Some(48),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "escape" | "esc" => Some(ResolvedKeySpec {
+            key: "Escape".into(),
+            code: "Escape".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(27),
+            mac_key_code: Some(53),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "backspace" | "bksp" => Some(ResolvedKeySpec {
+            key: "Backspace".into(),
+            code: "Backspace".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(8),
+            mac_key_code: Some(51),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "delete" | "del" => Some(ResolvedKeySpec {
+            key: "Delete".into(),
+            code: "Delete".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(46),
+            mac_key_code: Some(117),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "insert" | "ins" => Some(ResolvedKeySpec {
+            key: "Insert".into(),
+            code: "Insert".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(45),
+            mac_key_code: Some(114),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "home" => Some(ResolvedKeySpec {
+            key: "Home".into(),
+            code: "Home".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(36),
+            mac_key_code: Some(115),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "end" => Some(ResolvedKeySpec {
+            key: "End".into(),
+            code: "End".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(35),
+            mac_key_code: Some(119),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "pageup" | "pgup" => Some(ResolvedKeySpec {
+            key: "PageUp".into(),
+            code: "PageUp".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(33),
+            mac_key_code: Some(116),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "pagedown" | "pgdn" | "pgdown" => Some(ResolvedKeySpec {
+            key: "PageDown".into(),
+            code: "PageDown".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(34),
+            mac_key_code: Some(121),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "arrowup" | "up" => Some(ResolvedKeySpec {
+            key: "ArrowUp".into(),
+            code: "ArrowUp".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(38),
+            mac_key_code: Some(126),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "arrowdown" | "down" => Some(ResolvedKeySpec {
+            key: "ArrowDown".into(),
+            code: "ArrowDown".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(40),
+            mac_key_code: Some(125),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "arrowleft" | "left" => Some(ResolvedKeySpec {
+            key: "ArrowLeft".into(),
+            code: "ArrowLeft".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(37),
+            mac_key_code: Some(123),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "arrowright" | "right" => Some(ResolvedKeySpec {
+            key: "ArrowRight".into(),
+            code: "ArrowRight".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(39),
+            mac_key_code: Some(124),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "space" | "spacebar" => Some(ResolvedKeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            text: (!suppress_text).then(|| " ".into()),
+            unmodified_text: Some(" ".into()),
+            windows_virtual_key_code: Some(32),
+            mac_key_code: Some(49),
+            modifiers,
+            is_enter: false,
+            is_printable: !suppress_text,
+            needs_insert_text: false,
+        }),
+        "shift" => Some(ResolvedKeySpec {
+            key: "Shift".into(),
+            code: "ShiftLeft".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(16),
+            mac_key_code: Some(56),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "control" | "ctrl" => Some(ResolvedKeySpec {
+            key: "Control".into(),
+            code: "ControlLeft".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(17),
+            mac_key_code: Some(59),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "alt" | "option" => Some(ResolvedKeySpec {
+            key: "Alt".into(),
+            code: "AltLeft".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(18),
+            mac_key_code: Some(58),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "meta" | "cmd" | "command" | "super" => Some(ResolvedKeySpec {
+            key: "Meta".into(),
+            code: "MetaLeft".into(),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(91),
+            mac_key_code: Some(55),
+            modifiers,
+            is_enter: false,
+            is_printable: false,
+            needs_insert_text: false,
+        }),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            let num: u32 = lower[1..].parse().unwrap_or(1);
+            let mac_f_codes: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+            let key_label = format!("F{num}");
+            Some(ResolvedKeySpec {
+                key: key_label.clone(),
+                code: key_label,
+                text: None,
+                unmodified_text: None,
+                windows_virtual_key_code: Some(111 + num),
+                mac_key_code: mac_f_codes.get((num - 1) as usize).copied(),
+                modifiers,
+                is_enter: false,
+                is_printable: false,
+                needs_insert_text: false,
+            })
+        }
+        _ => None,
+    };
+
+    if let Some(spec) = named {
+        return Ok(spec);
+    }
+
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii_alphabetic() {
+            let upper = ch.to_ascii_uppercase();
+            let lower_ch = ch.to_ascii_lowercase();
+            return Ok(ResolvedKeySpec {
+                key: ch.to_string(),
+                code: format!("Key{upper}"),
+                text: (!suppress_text).then(|| ch.to_string()),
+                unmodified_text: Some(lower_ch.to_string()),
+                windows_virtual_key_code: Some(upper as u32),
+                mac_key_code: mac_ansi_letter_code(upper),
+                modifiers,
+                is_enter: false,
+                is_printable: !suppress_text,
+                needs_insert_text: false,
+            });
+        }
+        if ch.is_ascii_digit() {
+            return Ok(ResolvedKeySpec {
+                key: ch.to_string(),
+                code: format!("Digit{ch}"),
+                text: (!suppress_text).then(|| ch.to_string()),
+                unmodified_text: Some(ch.to_string()),
+                windows_virtual_key_code: Some(ch as u32),
+                mac_key_code: mac_ansi_digit_code(ch),
+                modifiers,
+                is_enter: false,
+                is_printable: !suppress_text,
+                needs_insert_text: false,
+            });
+        }
+        if let Some((code_name, vk, mac_vk, unmod)) = resolve_ascii_punctuation(ch) {
+            return Ok(ResolvedKeySpec {
+                key: ch.to_string(),
+                code: code_name.into(),
+                text: (!suppress_text).then(|| ch.to_string()),
+                unmodified_text: Some(unmod.into()),
+                windows_virtual_key_code: Some(vk),
+                mac_key_code: Some(mac_vk),
+                modifiers,
+                is_enter: false,
+                is_printable: !suppress_text,
+                needs_insert_text: false,
+            });
+        }
+        if !ch.is_ascii() {
+            return Ok(ResolvedKeySpec {
+                key: ch.to_string(),
+                code: ch.to_string(),
+                text: (!suppress_text).then(|| ch.to_string()),
+                unmodified_text: Some(ch.to_string()),
+                windows_virtual_key_code: None,
+                mac_key_code: None,
+                modifiers,
+                is_enter: false,
+                is_printable: !suppress_text,
+                needs_insert_text: !suppress_text,
+            });
+        }
+    }
+
+    Ok(ResolvedKeySpec {
+        key: trimmed.to_string(),
+        code: trimmed.to_string(),
+        text: None,
+        unmodified_text: None,
+        windows_virtual_key_code: None,
+        mac_key_code: None,
+        modifiers,
+        is_enter: false,
+        is_printable: false,
+        needs_insert_text: false,
+    })
+}
+
+/// Formats a [`ResolvedKeySpec`] as a canonical modifier chord string (e.g. `"Control+Shift+a"`
+/// or `"Enter"`), round-trippable through [`resolve_key_chord`].
+pub fn format_key_chord_with_modifiers(spec: &ResolvedKeySpec) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if (spec.modifiers & 2) != 0 {
+        parts.push("Control");
+    }
+    if (spec.modifiers & 1) != 0 {
+        parts.push("Alt");
+    }
+    if (spec.modifiers & 8) != 0 {
+        parts.push("Shift");
+    }
+    if (spec.modifiers & 4) != 0 {
+        parts.push("Meta");
+    }
+    let base = if spec.key == " " {
+        if parts.is_empty() { " " } else { "Space" }
+    } else {
+        spec.key.as_str()
+    };
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        parts.push(base);
+        parts.join("+")
+    }
+}
+
+#[cfg(test)]
+fn map_named_key(raw: &str) -> (String, String, Option<String>, Option<u32>) {
+    match resolve_key_chord(raw, 0) {
+        Ok(spec) => (spec.key, spec.code, spec.text, spec.windows_virtual_key_code),
+        Err(_) => (raw.to_string(), raw.to_string(), None, None),
     }
 }
 

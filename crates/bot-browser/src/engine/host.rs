@@ -20,8 +20,9 @@ use tokio::sync::{Notify, oneshot, watch};
 use uds_windows::UnixStream;
 
 use crate::backend::{BrowserHealthReport, BrowserHealthState};
+use crate::cdp::NetworkInflightTracker;
 use crate::engine::address::{SearchEngine, resolve_address_with_search_engine};
-use crate::types::BrowserBackendKind;
+use crate::types::{BrowserBackendKind, BrowserTransientEvent};
 use crate::engine::device::Device;
 use crate::engine::engine_log::{self, Ended, StderrTail};
 use crate::engine::find::{FindEvent, FindState};
@@ -42,9 +43,9 @@ use crate::engine::prompts::{
     SitePermissions, SiteSetting, TabPromptState,
 };
 use crate::engine::protocol::{
-    ContextKind, ContextMenuCommand, CursorKind, DownloadFile, DownloadState, EngineCapabilities,
-    EngineMsg, HostMsg, PageContextMenu, PermissionKind, PickedElement, PointerBtn,
-    SitePermissionEntry, TabSnapshot, WireCookie,
+    ContextKind, ContextMenuCommand, CursorKind, DialogKind, DownloadFile, DownloadState,
+    EngineCapabilities, EngineMsg, HostMsg, PageContextMenu, PageDialog, PermissionKind,
+    PickedElement, PointerBtn, SitePermissionEntry, TabSnapshot, WireCookie,
 };
 use crate::engine::residency::{ResidencyEvent, TabResidency, step_residency};
 use crate::engine::site::{SiteInfoEffect, SiteInfoEvent, SiteInfoState};
@@ -194,6 +195,9 @@ pub struct CefTabState {
     /// Monotonically increasing main-frame document counter reported by CEF (`TabSnapshot.document`),
     /// used to distinguish freshly committed navigations from stale in-flight `TabUpdate` frames.
     pub document: u64,
+    /// Page-authored JS `alert`/`confirm`/`prompt` currently held in CEF for agent handling via
+    /// `Page.handleJavaScriptDialog` (populated from `Page.javascriptDialogOpening`/`Closed`).
+    pub agent_dialog: Option<PageDialog>,
 }
 
 impl CefTabState {
@@ -379,11 +383,228 @@ impl InnerState {
     }
 }
 
+const MAX_CEF_OBSERVER_EVENTS: usize = 48;
+
+fn sanitize_cef_observer_text(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len().min(280));
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else if !ch.is_control() {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+        if collapsed.chars().count() >= 280 {
+            break;
+        }
+    }
+    let trimmed = collapsed.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("sk-")
+        || lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
+        || lower.contains("ghr_")
+    {
+        return "[REDACTED]".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Per-tab host-side CDP transient event & in-flight network buffer fed by `EngineMsg::CdpEvent`,
+/// `AuthAgentRequired`, and `FileChooserBlocked`. Immune to webpage main-world JS tampering.
+#[derive(Default)]
+struct CefTabObserverBuffer {
+    next_seq: u64,
+    events: VecDeque<BrowserTransientEvent>,
+    network_inflight: NetworkInflightTracker,
+}
+
+impl CefTabObserverBuffer {
+    fn push(&mut self, kind: &str, level: &str, raw_text: &str, source: &str) {
+        let cleaned = sanitize_cef_observer_text(raw_text);
+        if cleaned.len() < 2 {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(last) = self.events.back() {
+            if last.kind == kind
+                && last.text == cleaned
+                && now_ms.saturating_sub(last.ts_ms) < 1500
+            {
+                return;
+            }
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.events.push_back(BrowserTransientEvent {
+            seq: self.next_seq,
+            ts_ms: now_ms,
+            age_ms: 0,
+            kind: kind.to_owned(),
+            level: level.to_owned(),
+            text: cleaned,
+            source: Some(source.chars().take(80).collect()),
+        });
+        while self.events.len() > MAX_CEF_OBSERVER_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    fn ingest_cdp_event(&mut self, method: &str, params: &Value) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.network_inflight
+            .ingest_cdp_event_at(method, params, now_ms);
+        match method {
+            "Network.loadingFailed" => {
+                if params.get("canceled").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                let err_text = params
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                if err_text.to_ascii_lowercase().contains("aborted") {
+                    return;
+                }
+                self.push(
+                    "network_error",
+                    "error",
+                    &format!("Network loading failed: {err_text}"),
+                    "cdp:Network.loadingFailed",
+                );
+            }
+            "Network.responseReceived" => {
+                let Some(resp) = params.get("response") else {
+                    return;
+                };
+                let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
+                if status >= 400 {
+                    let raw_url = resp.get("url").and_then(Value::as_str).unwrap_or("");
+                    let redacted = crate::host_facts::redact_sensitive_url(raw_url);
+                    let short = url::Url::parse(&redacted)
+                        .map(|u| u.path().to_string())
+                        .unwrap_or(redacted);
+                    self.push(
+                        "network_error",
+                        "error",
+                        &format!("HTTP {status} ({short})"),
+                        "cdp:Network.responseReceived",
+                    );
+                }
+            }
+            "Log.entryAdded" => {
+                let Some(entry) = params.get("entry") else {
+                    return;
+                };
+                let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
+                if matches!(level, "error" | "warning") {
+                    let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
+                    self.push("console_error", level, text, "cdp:Log.entryAdded");
+                }
+            }
+            "Runtime.exceptionThrown" => {
+                let details = params.get("exceptionDetails");
+                let text = details
+                    .and_then(|d| {
+                        d.get("exception")
+                            .and_then(|e| e.get("description").or_else(|| e.get("value")))
+                            .and_then(Value::as_str)
+                            .or_else(|| d.get("text").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
+                if !text.to_ascii_lowercase().contains("resizeobserver") {
+                    self.push(
+                        "console_error",
+                        "error",
+                        text,
+                        "cdp:Runtime.exceptionThrown",
+                    );
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let call_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(call_type, "error" | "assert") {
+                    let text = params
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|args| {
+                            args.iter()
+                                .filter_map(|a| {
+                                    a.get("value")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| a.get("description").and_then(Value::as_str))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    if !text.to_ascii_lowercase().contains("resizeobserver") {
+                        self.push(
+                            "console_error",
+                            "error",
+                            &text,
+                            "cdp:Runtime.consoleAPICalled",
+                        );
+                    }
+                }
+            }
+            "Page.javascriptDialogOpening" => {
+                let kind = params.get("type").and_then(Value::as_str).unwrap_or("dialog");
+                let msg = params.get("message").and_then(Value::as_str).unwrap_or("");
+                self.push(
+                    "js_dialog",
+                    "warning",
+                    &format!("JS {kind} dialog opened: {msg}"),
+                    "cdp:Page.javascriptDialogOpening",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn events_since(&self, since_seq: u64, limit: usize) -> Vec<BrowserTransientEvent> {
+        if limit == 0 || self.events.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let start = self.events.partition_point(|e| e.seq <= since_seq);
+        let available = self.events.len().saturating_sub(start);
+        let slice_start = if available > limit {
+            self.events.len() - limit
+        } else {
+            start
+        };
+        let mut matched = Vec::with_capacity(self.events.len().saturating_sub(slice_start));
+        for e in self.events.iter().skip(slice_start) {
+            let mut cloned = e.clone();
+            cloned.age_ms = now_ms.saturating_sub(cloned.ts_ms).max(0) as u64;
+            matched.push(cloned);
+        }
+        matched
+    }
+
+    fn inflight_network_count(&mut self) -> usize {
+        self.network_inflight.inflight_count()
+    }
+
+    fn last_network_activity_ms(&self) -> i64 {
+        self.network_inflight.last_activity_ms()
+    }
+}
+
 /// Thread-safe pure-Rust controller for the standalone CEF 156 Browser Engine sidecar.
 pub struct CefEngineHost {
     self_weak: Weak<Self>,
     inner: Arc<Mutex<InnerState>>,
     surfaces: SurfaceMap,
+    /// Per-tab host-side CDP transient event & in-flight network observers (separate lock from `inner`).
+    observers: Arc<Mutex<HashMap<u64, CefTabObserverBuffer>>>,
     /// Separate lock for SQLite history writes so disk I/O never stalls `inner` or GPUI UI reads.
     history: Arc<Mutex<Option<HistoryStore>>>,
     /// Incremented strictly on tab/engine metadata changes (NOT on raw video frames or CDP replies).
@@ -496,6 +717,7 @@ impl CefEngineHost {
                 last_pong_at: None,
             })),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
+            observers: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(history)),
             state_generation: AtomicU64::new(1),
             state_watch,
@@ -509,6 +731,35 @@ impl CefEngineHost {
             idle_shutdown_notify: Arc::new(Notify::new()),
             idle_shutdown_cv: Arc::new((Mutex::new(0), Condvar::new())),
         })
+    }
+
+    pub fn host_observer_events_since(
+        &self,
+        tab_id: u64,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tab_id).map(|buf| buf.events_since(since_seq, limit)))
+            .unwrap_or_default()
+    }
+
+    pub fn inflight_network_count(&self, tab_id: u64) -> usize {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get_mut(&tab_id).map(|buf| buf.inflight_network_count()))
+            .unwrap_or(0)
+    }
+
+    pub fn last_network_activity_ms(&self, tab_id: u64) -> i64 {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tab_id).map(|buf| buf.last_network_activity_ms()))
+            .unwrap_or(0)
     }
 
     pub fn state_generation(&self) -> u64 {
@@ -1014,6 +1265,7 @@ impl CefEngineHost {
                 tab.loading = false;
                 tab.loading_since = None;
                 tab.prompts.reset_for_engine();
+                tab.agent_dialog = None;
             }
             g.conn.take()
         });
@@ -1618,6 +1870,7 @@ impl CefEngineHost {
                     tab.loading_since = None;
                     tab.has_engine_tab = false;
                     tab.prompts.reset_for_engine();
+                    tab.agent_dialog = None;
                 }
             }
             if guard.tabs.is_empty() {
@@ -1752,7 +2005,7 @@ impl CefEngineHost {
         }
     }
 
-    fn handle_engine_msg(&self, msg: EngineMsg) {
+    pub(crate) fn handle_engine_msg(&self, msg: EngineMsg) {
         // Decode CPU video frames completely outside `self.inner` lock so 10-25 MB base64 payloads
         // never block UI reads, tab operations, or CDP dispatch.
         if let EngineMsg::CpuFrame {
@@ -1838,6 +2091,7 @@ impl CefEngineHost {
                     preview,
                     permission_sync,
                     frame_authority,
+                    extensions,
                     cookies,
                     agent_files,
                     menu_extras,
@@ -1864,6 +2118,7 @@ impl CefEngineHost {
                         preview,
                         permission_sync,
                         frame_authority,
+                        extensions,
                         cookies,
                         agent_files,
                         menu_extras,
@@ -1986,6 +2241,9 @@ impl CefEngineHost {
                         if let Ok(mut map) = self.surfaces.lock() {
                             map.remove(&tab_id);
                         }
+                        if let Ok(mut obs) = self.observers.lock() {
+                            obs.remove(&tab_id);
+                        }
                         guard.push_ui_event(CefHostUiEvent::TabClosedByPage {
                             tab_id,
                             opener_tab_id,
@@ -2009,6 +2267,9 @@ impl CefEngineHost {
                         }
                         if let Ok(mut map) = self.surfaces.lock() {
                             map.remove(&tab_id);
+                        }
+                        if let Ok(mut obs) = self.observers.lock() {
+                            obs.remove(&tab_id);
                         }
                     }
                     if guard.tabs.is_empty()
@@ -2107,6 +2368,7 @@ impl CefEngineHost {
                 }
                 EngineMsg::Dialog { tab_id, dialog } => {
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.agent_dialog = None;
                         if let Some((id, accept, text)) = tab.prompts.dialog.opened(dialog, Instant::now()) {
                             followups.push(HostMsg::AnswerDialog {
                                 tab_id,
@@ -2120,6 +2382,7 @@ impl CefEngineHost {
                 EngineMsg::DialogsReset { tab_id } => {
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.prompts.dialog.reset();
+                        tab.agent_dialog = None;
                     }
                 }
                 EngineMsg::PermissionRequest { tab_id, request } => {
@@ -2239,6 +2502,7 @@ impl CefEngineHost {
                             last_recorded_history: None,
                             last_reload_attempt: None,
                             document: 0,
+                            agent_dialog: None,
                         };
                         let eff_zoom = popup_tab.effective_zoom();
                         popup_tab.applied_zoom = eff_zoom;
@@ -2561,6 +2825,105 @@ impl CefEngineHost {
                     }
                     should_wake = true;
                 }
+                EngineMsg::AuthAgentRequired { tab_id, origin } => {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.loading = false;
+                        tab.loading_since = None;
+                        tab.recent_diagnostics.push(format!(
+                            "[warn] auth_agent_required (sign_in_required): {origin}"
+                        ));
+                        if tab.recent_diagnostics.len() > 12 {
+                            let excess = tab.recent_diagnostics.len() - 12;
+                            tab.recent_diagnostics.drain(0..excess);
+                        }
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id).or_default().push(
+                            "auth_required",
+                            "warning",
+                            &format!("HTTP authentication required for {origin} (sign_in_required)"),
+                            "cef:AuthAgentRequired",
+                        );
+                    }
+                    should_wake = true;
+                }
+                EngineMsg::FileChooserBlocked { tab_id } => {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.recent_diagnostics.push(
+                            "[warn] file_chooser_blocked: native file picker blocked on agent tab; use upload_sandboxed_files"
+                                .to_owned(),
+                        );
+                        if tab.recent_diagnostics.len() > 12 {
+                            let excess = tab.recent_diagnostics.len() - 12;
+                            tab.recent_diagnostics.drain(0..excess);
+                        }
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id).or_default().push(
+                            "file_chooser_blocked",
+                            "warning",
+                            "Native file chooser blocked on agent tab; use upload_sandboxed_files instead.",
+                            "cef:FileChooserBlocked",
+                        );
+                    }
+                    should_wake = true;
+                }
+                EngineMsg::CdpEvent {
+                    tab_id,
+                    method,
+                    params,
+                    ..
+                } => {
+                    let mut wake_tab = false;
+                    if method == "Page.javascriptDialogOpening" {
+                        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            let kind = match params
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("alert")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "confirm" => DialogKind::Confirm,
+                                "prompt" => DialogKind::Prompt,
+                                "beforeunload" => DialogKind::Leave,
+                                _ => DialogKind::Alert,
+                            };
+                            tab.agent_dialog = Some(PageDialog {
+                                id: params.get("id").and_then(Value::as_u64).unwrap_or(0),
+                                kind,
+                                origin: params
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&tab.url)
+                                    .to_owned(),
+                                message: params
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                default_text: params
+                                    .get("defaultPrompt")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            });
+                            wake_tab = true;
+                        }
+                    } else if method == "Page.javascriptDialogClosed" {
+                        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if tab.agent_dialog.take().is_some() {
+                                wake_tab = true;
+                            }
+                        }
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id)
+                            .or_default()
+                            .ingest_cdp_event(&method, &params);
+                    }
+                    should_wake = wake_tab;
+                }
                 _ => {
                     should_wake = false;
                 }
@@ -2652,6 +3015,9 @@ impl CefEngineHost {
             tab.load_error = snap.load_error;
             if snap.favicon.is_some() {
                 tab.favicon = snap.favicon;
+            }
+            if snap.document != tab.document {
+                tab.agent_dialog = None;
             }
             tab.document = snap.document;
             tab.prompts.on_snapshot_document(snap.document);
@@ -2798,6 +3164,7 @@ impl CefEngineHost {
                 last_recorded_history: None,
                 last_reload_attempt: None,
                 document: 0,
+                agent_dialog: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -2920,6 +3287,9 @@ impl CefEngineHost {
         };
         if let Ok(mut map) = self.surfaces.lock() {
             map.remove(&tab_id);
+        }
+        if let Ok(mut obs) = self.observers.lock() {
+            obs.remove(&tab_id);
         }
         if was_unthrottled {
             self.send(HostMsg::SetTabUnthrottled {
@@ -3149,6 +3519,7 @@ impl CefEngineHost {
                 last_recorded_history: None,
                 last_reload_attempt: None,
                 document: 0,
+                agent_dialog: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -3823,12 +4194,21 @@ impl CefEngineHost {
     }
 
     pub fn set_device_emulation(&self, tab_id: u64, device: Option<Device>) {
-        let (scale, wire_zoom) = {
+        let (emulate_scale, wire_zoom) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
+            let ui_area = guard
+                .ui_viewport
+                .map(|((w, h), _)| [w, h])
+                .unwrap_or([guard.last_viewport.0 .0, guard.last_viewport.0 .1]);
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.device = device.clone();
+                let area = [tab.viewport_pt.0, tab.viewport_pt.1];
+                let fit_scale = device
+                    .as_ref()
+                    .map(|d| d.fit(area))
+                    .unwrap_or(1.0);
                 let eff = tab.effective_zoom();
                 let zoom_upd = if (eff - tab.applied_zoom).abs() > 0.005 {
                     tab.applied_zoom = eff;
@@ -3836,15 +4216,19 @@ impl CefEngineHost {
                 } else {
                     None
                 };
-                (tab.scale, zoom_upd)
+                (fit_scale, zoom_upd)
             } else {
-                (guard.last_viewport.1, None)
+                let fit_scale = device
+                    .as_ref()
+                    .map(|d| d.fit(ui_area))
+                    .unwrap_or(1.0);
+                (fit_scale, None)
             }
         };
         self.send(HostMsg::Emulate {
             tab_id,
             device,
-            scale,
+            scale: emulate_scale,
         });
         if let Some(factor) = wire_zoom {
             self.send(HostMsg::SetZoom { tab_id, factor });
@@ -4752,6 +5136,7 @@ impl CefEngineHost {
             .prompts
             .dialog
             .open()
+            .or(tab.agent_dialog.as_ref())
             .map(|d| format!("{:?}: {}", d.kind, d.message));
 
         let (state, suggested_recovery, summary) = if !connected {
@@ -4976,10 +5361,6 @@ impl CefEngineHost {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let has_explicit_context_id = params
-            .get("contextId")
-            .and_then(|v| v.as_i64())
-            .is_some();
         let use_typed = {
             let guard = self
                 .inner
@@ -4988,11 +5369,7 @@ impl CefEngineHost {
             if guard.conn.is_none() {
                 return Err("CEF browser engine is not connected".to_string());
             }
-            // `HostMsg::TypedCdpCall` in `apps/browser-engine` requires a ledger-verified integer
-            // `contextId` for `Runtime.evaluate`, whereas `HostMsg::CdpCall` enforces the full
-            // `browser_policy::check_cdp` allow-list + extension isolation + `InputGuard` without
-            // rejecting root-frame `Runtime.evaluate` / `DOM.*` / `Page.captureScreenshot`.
-            guard.caps.agent_tools && has_explicit_context_id
+            should_use_typed_cdp(method, &params, &guard.caps)
         };
 
         let op_label = format!("CDP call '{method}'");
@@ -5971,7 +6348,10 @@ fn stage_files_for_cef_tab(
         }
         total_bytes = total_bytes.saturating_add(meta.len());
         if total_bytes > CEF_MAX_UPLOAD_TOTAL_BYTES {
-            return Err("Staged upload files exceed the 5 MiB CEF transfer limit.".to_owned());
+            let max_mib = CEF_MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024);
+            return Err(format!(
+                "Staged upload files exceed the {max_mib} MiB CEF transfer limit."
+            ));
         }
         let raw_name = src
             .file_name()
@@ -6069,6 +6449,43 @@ fn mirror_agent_download_to_user_dir(downloads_dir: &Path, file: &mut DownloadFi
         }
         file.path = dest.to_string_lossy().into_owned();
     }
+}
+
+fn should_use_typed_cdp(method: &str, params: &Value, caps: &EngineCapabilities) -> bool {
+    if !caps.agent_tools {
+        return false;
+    }
+    let has_explicit_context_id = params
+        .get("contextId")
+        .and_then(|v| v.as_i64())
+        .is_some();
+    if has_explicit_context_id {
+        return true;
+    }
+    if method.starts_with("Input.")
+        || method.starts_with("Profiler.")
+        || method.starts_with("HeapProfiler.")
+        || method.starts_with("Tracing.")
+    {
+        return true;
+    }
+    if matches!(
+        method,
+        "DOM.getNodeForLocation"
+            | "Page.enable"
+            | "Page.handleJavaScriptDialog"
+            | "Runtime.enable"
+            | "Runtime.releaseObjectGroup"
+            | "Log.enable"
+            | "Target.setAutoAttach"
+            | "Target.detachFromTarget"
+    ) {
+        return true;
+    }
+    // When browser extensions are active, `HostMsg::CdpCall` blocks raw `DOM.*` and
+    // `Accessibility.*` calls, whereas `HostMsg::TypedCdpCall` mediates them via frame authority.
+    caps.extensions
+        && (method.starts_with("DOM.") || method.starts_with("Accessibility."))
 }
 
 fn upsert_recent_download(list: &mut Vec<DownloadFile>, file: DownloadFile) {
@@ -6170,6 +6587,188 @@ mod download_path_tests {
         let profile_dir = data_dir.join("profile");
         let resolved = resolve_browser_downloads_dir(&data_dir, &profile_dir);
         assert!(!path_is_inside(&resolved, &profile_dir));
+    }
+
+    #[test]
+    fn test_should_use_typed_cdp_routes_input_typed_only_and_extension_dom_calls() {
+        let caps_no_ext = EngineCapabilities {
+            agent_tools: true,
+            extensions: false,
+            ..Default::default()
+        };
+        assert!(should_use_typed_cdp(
+            "Input.dispatchKeyEvent",
+            &serde_json::json!({ "type": "rawKeyDown", "key": "Enter" }),
+            &caps_no_ext,
+        ));
+        assert!(should_use_typed_cdp(
+            "DOM.getNodeForLocation",
+            &serde_json::json!({ "x": 10, "y": 10 }),
+            &caps_no_ext,
+        ));
+        assert!(should_use_typed_cdp(
+            "Page.enable",
+            &serde_json::json!({}),
+            &caps_no_ext,
+        ));
+        assert!(should_use_typed_cdp(
+            "Page.handleJavaScriptDialog",
+            &serde_json::json!({ "accept": true }),
+            &caps_no_ext,
+        ));
+        assert!(should_use_typed_cdp(
+            "Runtime.evaluate",
+            &serde_json::json!({ "expression": "1+1", "contextId": 7 }),
+            &caps_no_ext,
+        ));
+        // Root-frame Runtime.evaluate without contextId stays on CdpCall.
+        assert!(!should_use_typed_cdp(
+            "Runtime.evaluate",
+            &serde_json::json!({ "expression": "1+1" }),
+            &caps_no_ext,
+        ));
+        // DOM.getDocument stays on CdpCall when extensions are inactive, switches to TypedCdpCall when active.
+        assert!(!should_use_typed_cdp(
+            "DOM.getDocument",
+            &serde_json::json!({}),
+            &caps_no_ext,
+        ));
+        let caps_with_ext = EngineCapabilities {
+            agent_tools: true,
+            extensions: true,
+            ..Default::default()
+        };
+        assert!(should_use_typed_cdp(
+            "DOM.getDocument",
+            &serde_json::json!({}),
+            &caps_with_ext,
+        ));
+        assert!(should_use_typed_cdp(
+            "Accessibility.getFullAXTree",
+            &serde_json::json!({}),
+            &caps_with_ext,
+        ));
+    }
+
+    #[test]
+    fn test_handle_engine_msg_surfaces_cdp_events_agent_dialogs_auth_and_file_chooser() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let tab_id = host.open_tab("https://search.google.com/", false, true);
+
+        // 1. Network in-flight + error events flow into per-tab observer buffer.
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id,
+            method: "Network.requestWillBeSent".into(),
+            params: serde_json::json!({ "requestId": "req-1", "type": "XHR" }),
+            session_id: None,
+        });
+        assert_eq!(host.inflight_network_count(tab_id), 1);
+        assert!(host.last_network_activity_ms(tab_id) > 0);
+
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id,
+            method: "Network.responseReceived".into(),
+            params: serde_json::json!({
+                "requestId": "req-1",
+                "response": { "status": 500, "url": "https://search.google.com/api/inspect" }
+            }),
+            session_id: None,
+        });
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id,
+            method: "Network.loadingFinished".into(),
+            params: serde_json::json!({ "requestId": "req-1" }),
+            session_id: None,
+        });
+        assert_eq!(host.inflight_network_count(tab_id), 0);
+
+        // 2. Agent JS dialog opening/closing updates CefTabState::agent_dialog & tab_health.
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id,
+            method: "Page.javascriptDialogOpening".into(),
+            params: serde_json::json!({
+                "id": 99,
+                "type": "confirm",
+                "url": "https://search.google.com/",
+                "message": "Proceed with inspection?",
+                "defaultPrompt": ""
+            }),
+            session_id: None,
+        });
+        let tab = host.tab(tab_id).expect("tab exists");
+        assert_eq!(
+            tab.agent_dialog.as_ref().map(|d| (d.kind, d.message.as_str())),
+            Some((DialogKind::Confirm, "Proceed with inspection?"))
+        );
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id,
+            method: "Page.javascriptDialogClosed".into(),
+            params: serde_json::json!({ "id": 99, "result": true }),
+            session_id: None,
+        });
+        assert!(host.tab(tab_id).unwrap().agent_dialog.is_none());
+
+        // 3. AuthAgentRequired and FileChooserBlocked surface in observer events & diagnostics.
+        host.handle_engine_msg(EngineMsg::AuthAgentRequired {
+            tab_id,
+            origin: "https://internal.example.com".into(),
+        });
+        host.handle_engine_msg(EngineMsg::FileChooserBlocked { tab_id });
+
+        let other_events = host.host_observer_events_since(999_999, 0, 16);
+        assert!(other_events.is_empty());
+        let tab_events = host.host_observer_events_since(tab_id, 0, 16);
+        assert!(tab_events.iter().any(|e| e.kind == "network_error" && e.text.contains("HTTP 500")));
+        assert!(tab_events.iter().any(|e| e.kind == "js_dialog"));
+        assert!(tab_events.iter().any(|e| e.kind == "auth_required"));
+        assert!(tab_events.iter().any(|e| e.kind == "file_chooser_blocked"));
+    }
+
+    #[test]
+    fn test_set_device_emulation_uses_device_fit_instead_of_retina_dpr() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let (tx, rx) = mpsc::channel::<HostMsg>();
+        {
+            let mut guard = host.inner.lock().unwrap();
+            guard.conn = Some(ConnectionHandle {
+                _generation: 1,
+                outbox: tx,
+                child_pid: None,
+                child_exited: None,
+                sock_path: tmp.path().join("dummy.sock"),
+                stderr_tail: None,
+                _writer_thread: None,
+                _reader_thread: None,
+                #[cfg(target_os = "macos")]
+                _mach_receiver: None,
+            });
+        }
+        // Tab viewport is 500x800pt on a macOS Retina 2.0 display; emulating a 1000x800 desktop
+        // preset with `scale: None` must fit to 0.5, NEVER pass Retina DPR 2.0!
+        let tab_id = host.open_tab("https://example.com/", false, false);
+        host.resize_from_ui(tab_id, 500.0, 800.0, 2.0, false);
+        let device = Device {
+            width: 1000,
+            height: 800,
+            preset: Some("custom".into()),
+            profile: crate::engine::device::Profile::Desktop,
+            scale: None,
+        };
+        host.set_device_emulation(tab_id, Some(device));
+
+        let mut emulate_scale = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let HostMsg::Emulate { scale, .. } = msg {
+                emulate_scale = Some(scale);
+            }
+        }
+        let got = emulate_scale.expect("HostMsg::Emulate must be sent");
+        assert!(
+            (got - 0.5).abs() < 0.01,
+            "expected Device::fit scale ~0.5, not Retina DPR 2.0; got {got}"
+        );
     }
 }
 

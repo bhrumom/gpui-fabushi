@@ -590,3 +590,146 @@ async fn policy_preservation_emergency_stop_reconnect_and_extension_parity() {
     assert!(matches!(backend.press_key("Enter").await, Err(BotBrowserError::PermissionDenied(_))));
     responder.abort();
 }
+
+#[tokio::test]
+async fn extension_backend_press_key_chords_wait_for_selector_and_post_action_origin_policy() {
+    use bot_browser::{KeyEventKind, KeyInputEvent};
+
+    let hub = Arc::new(ExtensionHub::new());
+    let (sid, mut rx) = hub.register_session(mk_reg("dave", "dev-1", "ext_dave"));
+    let mut policy = OriginPolicyConfig::default();
+    policy.allowlist.push("https://allowed.example.com".into());
+    policy.blocklist.push("https://evil.example.com".into());
+
+    let backend = ExtensionBridgeBackend::new(hub.clone(), "dave", sid.clone(), 9)
+        .with_origin_policy(policy)
+        .with_dns_precheck(false);
+
+    // 1. Empty key fails fast before touching the wire.
+    assert!(backend.press_key("").await.is_err());
+
+    let recorded: Arc<parking_lot::Mutex<Vec<ExtBrowserCommand>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+    let hub_r = hub.clone();
+    let sid_r = sid.clone();
+    let responder = tokio::spawn(async move {
+        let mut click_count = 0usize;
+        while let Some(ExtWireFrame::Command { request_id, command, .. }) = rx.recv().await {
+            recorded_srv.lock().push(command.clone());
+            let reply = match command {
+                ExtBrowserCommand::Click { .. } => {
+                    click_count += 1;
+                    let url = if click_count == 2 {
+                        "https://evil.example.com/steal"
+                    } else {
+                        "https://allowed.example.com/home"
+                    };
+                    mk_ok_result(
+                        request_id,
+                        Some(json!({})),
+                        ExtResultFacts {
+                            true_origin: Some(url.into()),
+                            sanitized_url: url.into(),
+                            title: "Page".into(),
+                            ..Default::default()
+                        },
+                    )
+                }
+                ExtBrowserCommand::Snapshot { .. } => mk_ok_result(
+                    request_id,
+                    Some(json!({
+                        "url": "https://allowed.example.com/home",
+                        "origin": "https://allowed.example.com",
+                        "title": "Home",
+                        "text": "Welcome",
+                        "elements": [{ "ref": "el_1", "tag": "button", "text": "Go", "selector": "#go" }]
+                    })),
+                    ExtResultFacts {
+                        true_origin: Some("https://allowed.example.com".into()),
+                        sanitized_url: "https://allowed.example.com/home".into(),
+                        title: "Home".into(),
+                        ..Default::default()
+                    },
+                ),
+                _ => mk_ok_result(
+                    request_id,
+                    Some(json!({})),
+                    ExtResultFacts {
+                        true_origin: Some("https://allowed.example.com".into()),
+                        sanitized_url: "https://allowed.example.com/home".into(),
+                        title: "Home".into(),
+                        ..Default::default()
+                    },
+                ),
+            };
+            let _ = hub_r.handle_incoming_frame(&sid_r, reply);
+        }
+    });
+
+    // 2. press_key_with_options focuses locator then sends canonical modifier chord ("Control+Enter").
+    backend
+        .press_key_with_options("enter", Some(&SemanticLocator::by_css("#inspect")), 2)
+        .await
+        .expect("press_key_with_options");
+
+    // 3. dispatch_key_event preserves literal space " " and does not double-send KeyDown + Char.
+    backend
+        .dispatch_key_event(KeyInputEvent {
+            kind: KeyEventKind::KeyDown,
+            key: " ".into(),
+            code: Some("Space".into()),
+            text: Some(" ".into()),
+            unmodified_text: Some(" ".into()),
+            windows_virtual_key_code: Some(32),
+            native_virtual_key_code: Some(32),
+            modifiers: 0,
+        })
+        .await
+        .expect("space keyDown");
+    backend
+        .dispatch_key_event(KeyInputEvent {
+            kind: KeyEventKind::Char,
+            key: " ".into(),
+            code: Some("Space".into()),
+            text: Some(" ".into()),
+            unmodified_text: Some(" ".into()),
+            windows_virtual_key_code: Some(32),
+            native_virtual_key_code: Some(32),
+            modifiers: 0,
+        })
+        .await
+        .expect("ascii char must not double-send");
+
+    // 4. wait_for_locator with CSS selector polls Snapshot and fails closed on missing selector.
+    let wait_hit = backend
+        .wait_for_locator(&SemanticLocator::by_css("#go"), 300)
+        .await
+        .expect("existing selector found via snapshot poll");
+    assert!(wait_hit.ok);
+    let wait_miss = backend
+        .wait_for_locator(&SemanticLocator::by_css("#never-exists"), 150)
+        .await;
+    assert!(matches!(wait_miss, Err(BotBrowserError::LocatorNotFound(_))));
+
+    // 5. Post-action origin policy catches click navigating to blocklisted origin.
+    let blocked_click = backend
+        .click_locator(&SemanticLocator::by_css("#evil"))
+        .await
+        .expect_err("click landing on blocklisted origin must fail closed");
+    assert!(matches!(
+        blocked_click,
+        BotBrowserError::OriginDenied { ref code, .. } if code == "explicit_blocklist"
+    ));
+
+    let cmds = recorded.lock();
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Press { key, .. } if key == "Control+Enter")));
+    let space_presses = cmds
+        .iter()
+        .filter(|c| matches!(c, ExtBrowserCommand::Press { key, .. } if key == " "))
+        .count();
+    assert_eq!(space_presses, 1, "space keyDown + Char must dispatch exactly once");
+
+    responder.abort();
+}
+

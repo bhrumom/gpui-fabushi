@@ -163,13 +163,20 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       if (!el || el.nodeType !== 1) return false;
       const t = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
       if (t === 'password') return true;
+      const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+      if (ac.includes('password') || ac === 'one-time-code') return true;
       const hay = [
-        el.getAttribute && el.getAttribute('autocomplete'),
+        ac,
         el.getAttribute && el.getAttribute('name'),
         el.getAttribute && el.getAttribute('id'),
-        el.getAttribute && el.getAttribute('aria-label')
+        el.getAttribute && el.getAttribute('aria-label'),
+        el.getAttribute && el.getAttribute('placeholder'),
+        el.getAttribute && el.getAttribute('data-testid')
       ].filter(Boolean).join(' ').toLowerCase();
-      return /password|passwd|passcode|totp|one-time-code|secret|api_?key|auth_token|access_token/.test(hay);
+      return (
+        /password|passwd|passcode|pwd|totp|one-time-code|secret|secret_key|private_key|api_?key|auth_token|access_token|credential|mnemonic|ct0/.test(hay) ||
+        /(?:^|[^a-z0-9])(otp|token|pin)(?:[^a-z0-9]|$)/.test(hay)
+      );
     }
 
     function isNodeVisible(el) {
@@ -603,17 +610,62 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       state: (sinceSeq) => {
         ensureFrames();
         for (const doc of collectDocs()) scanVisibleInDoc(doc);
-        const ae = document.activeElement;
+        let ae = document.activeElement;
+        let aeGuard = 0;
+        while (ae && aeGuard < 16) {
+          aeGuard++;
+          if (ae.shadowRoot && ae.shadowRoot.activeElement) {
+            ae = ae.shadowRoot.activeElement;
+            continue;
+          }
+          if (String(ae.tagName || '').toLowerCase() === 'iframe') {
+            try {
+              const inner = ae.contentDocument && ae.contentDocument.activeElement;
+              if (inner && inner !== ae) {
+                ae = inner;
+                continue;
+              }
+            } catch (_) {}
+          }
+          break;
+        }
         let activeTag = null;
         let activeVal = null;
         let activeReadonly = false;
+        let activeRole = null;
+        let activeId = null;
+        let activeEditable = false;
         if (ae && ae.nodeType === 1) {
           activeTag = String(ae.tagName || '').toLowerCase();
-          activeReadonly = Boolean(ae.readOnly) || ae.getAttribute('aria-readonly') === 'true';
-          if (!isSensitiveNode(ae) && typeof ae.value === 'string') {
-            activeVal = ae.value.slice(0, 300);
+          activeReadonly = Boolean(ae.readOnly) || (ae.getAttribute && ae.getAttribute('aria-readonly') === 'true');
+          const activeDisabled = Boolean(ae.disabled) || (ae.getAttribute && ae.getAttribute('aria-disabled') === 'true');
+          const rawRole = ae.getAttribute ? String(ae.getAttribute('role') || '').trim().toLowerCase() : '';
+          if (rawRole) activeRole = rawRole.slice(0, 64);
+          if (ae.id) activeId = String(ae.id).trim().slice(0, 120) || null;
+          const inputType = activeTag === 'input'
+            ? String((ae.getAttribute && ae.getAttribute('type')) || ae.type || 'text').toLowerCase()
+            : '';
+          const nonTextInput = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden', 'image', 'range', 'color'].includes(inputType);
+          activeEditable = !activeDisabled && !activeReadonly && (
+            activeTag === 'textarea' ||
+            (activeTag === 'input' && !nonTextInput) ||
+            Boolean(ae.isContentEditable) ||
+            activeRole === 'textbox' ||
+            activeRole === 'searchbox' ||
+            activeRole === 'combobox'
+          );
+          if (!isSensitiveNode(ae)) {
+            if (typeof ae.value === 'string') {
+              activeVal = ae.value.slice(0, 300);
+            } else if (ae.isContentEditable) {
+              activeVal = String(ae.innerText != null ? ae.innerText : (ae.textContent || '')).slice(0, 300);
+            }
           }
         }
+        let hasFocus = true;
+        try {
+          if (typeof document.hasFocus === 'function') hasFocus = Boolean(document.hasFocus());
+        } catch (_) {}
         const raw = String((document.body && document.body.textContent) || '').replace(/\s+/g, ' ').trim();
         let h = 2166136261 >>> 0;
         for (let i = 0; i < raw.length; i++) {
@@ -633,6 +685,10 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           active_element_tag: activeTag,
           active_element_value: activeVal,
           active_element_readonly: activeReadonly,
+          document_has_focus: hasFocus,
+          active_element_role: activeRole,
+          active_element_id: activeId,
+          active_element_editable: activeEditable,
           text_len: raw.length,
           text_hash: h.toString(16) + ':' + raw.length
         };
@@ -692,6 +748,14 @@ pub struct PostActionProbe {
     #[serde(default)]
     pub active_element_readonly: bool,
     #[serde(default)]
+    pub document_has_focus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_element_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_element_id: Option<String>,
+    #[serde(default)]
+    pub active_element_editable: Option<bool>,
+    #[serde(default)]
     pub text_len: usize,
     #[serde(default)]
     pub text_hash: String,
@@ -707,8 +771,12 @@ impl PostActionProbe {
 /// observation only attributes NEW transient events, URL changes, and DOM mutations to that action.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreActionBaseline {
+    /// Isolated-world JS observer sequence number (`obs.seq()`).
     #[serde(default)]
     pub seq: u64,
+    /// Host-side CDP observer buffer sequence number (independent of JS `obs.seq()`).
+    #[serde(default)]
+    pub host_seq: u64,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -772,6 +840,10 @@ pub fn build_probe_post_action_js(since_seq: u64) -> String {
     active_element_tag: null,
     active_element_value: null,
     active_element_readonly: false,
+    document_has_focus: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : null,
+    active_element_role: null,
+    active_element_id: null,
+    active_element_editable: null,
     text_len: 0,
     text_hash: ''
   }});
@@ -815,7 +887,8 @@ pub fn parse_json_eval_value<T: for<'de> Deserialize<'de>>(val: Value) -> Option
 }
 
 /// Captures a lightweight [`PreActionBaseline`] inside the isolated observer world via
-/// `backend.eval_observer_js`. Returns `Default` on mock backends that do not interpret arbitrary JS.
+/// `backend.eval_observer_js`. Tracks JS isolated-world `seq` and host CDP `host_seq`
+/// independently so neither stream ever drops events when the other advances faster.
 pub async fn capture_pre_action_baseline(backend: &dyn BrowserSessionBackend) -> PreActionBaseline {
     let script = build_ensure_observer_baseline_js();
     let mut baseline = match tokio::time::timeout(
@@ -833,7 +906,7 @@ pub async fn capture_pre_action_baseline(backend: &dyn BrowserSessionBackend) ->
         .map(|ev| ev.seq)
         .max()
         .unwrap_or(0);
-    baseline.seq = baseline.seq.max(host_seq);
+    baseline.host_seq = host_seq;
     baseline
 }
 
@@ -854,6 +927,27 @@ fn merge_host_observer_events(probe: &mut PostActionProbe, host_events: Vec<Brow
     }
 }
 
+/// Runs an adaptive post-action micro-settle loop using separate JS and host sequence cursors
+/// from [`PreActionBaseline`] so neither observer stream drops events.
+pub async fn adaptive_post_action_probe_with_baseline(
+    backend: &dyn BrowserSessionBackend,
+    baseline: &PreActionBaseline,
+    initial_wait_ms: u64,
+    settle_budget_ms: u64,
+    pending_request_cap_ms: u64,
+) -> Option<PostActionProbe> {
+    adaptive_post_action_probe_inner(
+        backend,
+        baseline.seq,
+        baseline.host_seq,
+        &baseline.url,
+        initial_wait_ms,
+        settle_budget_ms,
+        pending_request_cap_ms,
+    )
+    .await
+}
+
 /// Runs an adaptive post-action micro-settle loop:
 /// - Evaluates the observer probe in the isolated observer world (`backend.eval_observer_js`) and
 ///   merges host-side CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown` events so webpage
@@ -869,12 +963,33 @@ pub async fn adaptive_post_action_probe(
     settle_budget_ms: u64,
     pending_request_cap_ms: u64,
 ) -> Option<PostActionProbe> {
+    adaptive_post_action_probe_inner(
+        backend,
+        since_seq,
+        since_seq,
+        pre_url,
+        initial_wait_ms,
+        settle_budget_ms,
+        pending_request_cap_ms,
+    )
+    .await
+}
+
+async fn adaptive_post_action_probe_inner(
+    backend: &dyn BrowserSessionBackend,
+    js_since_seq: u64,
+    host_since_seq: u64,
+    pre_url: &str,
+    initial_wait_ms: u64,
+    settle_budget_ms: u64,
+    pending_request_cap_ms: u64,
+) -> Option<PostActionProbe> {
     let is_mock = backend.backend_kind() == crate::types::BrowserBackendKind::MockCdp;
     if !is_mock && initial_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(initial_wait_ms)).await;
     }
     let started = Instant::now();
-    let probe_script = build_probe_post_action_js(since_seq);
+    let probe_script = build_probe_post_action_js(js_since_seq);
     let mut latest: Option<PostActionProbe> = None;
 
     loop {
@@ -887,7 +1002,7 @@ pub async fn adaptive_post_action_probe(
             Ok(Ok(val)) => parse_json_eval_value::<PostActionProbe>(val),
             _ => None,
         };
-        let host_events = backend.host_observer_events_since(since_seq, 24);
+        let host_events = backend.host_observer_events_since(host_since_seq, 24);
         let host_inflight = backend.inflight_network_count() as u32;
         let mut probe = match parsed {
             Some(p) => p,
@@ -999,19 +1114,45 @@ pub fn build_native_select_or_inspect_js(
         .map(|i| i.to_string())
         .unwrap_or_else(|| "null".to_string());
 
-    let template = r####"(() => {
-  const loc = __LOC_JSON__;
-  const wantLabel = __LABEL_JSON__;
-  const wantValue = __VALUE_JSON__;
-  const wantIndex = __INDEX_JSON__;
-
+    const BODY: &str = r####"
   function normalizeRef(raw) {
-    const s = String(raw || '').trim().replace(/^@/, '');
+    const s = String(raw || '').split('@rev=')[0].trim().replace(/^@/, '');
     if (/^el_\d+$/.test(s)) return s;
     const m = /^e(\d+)$/i.exec(s);
     if (m) return 'el_' + m[1];
     if (/^\d+$/.test(s)) return 'el_' + s;
     return s;
+  }
+
+  function getDeepRoots() {
+    const roots = [document];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 48) {
+      guard++;
+      const cur = queue.shift();
+      let all = [];
+      try { all = Array.from(cur.querySelectorAll('*')); } catch (_) {}
+      for (const node of all) {
+        if (node.shadowRoot) {
+          roots.push(node.shadowRoot);
+          queue.push(node.shadowRoot);
+        }
+        if (String(node.tagName || '').toLowerCase() === 'iframe') {
+          try {
+            if (node.contentDocument) {
+              roots.push(node.contentDocument);
+              queue.push(node.contentDocument);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    return roots;
+  }
+
+  function escapeAttr(v) {
+    return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   }
 
   function findTarget() {
@@ -1020,31 +1161,44 @@ pub fn build_native_select_or_inspect_js(
       const entry = refs.get(String(loc.ref_id)) || refs.get(normalizeRef(loc.ref_id));
       if (entry && entry.el && entry.el.isConnected) return entry.el;
     }
-    const docs = [document];
-    try {
-      for (const f of document.querySelectorAll('iframe')) {
-        try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {}
+    const roots = getDeepRoots();
+    if (loc.test_id) {
+      const sel = '[data-testid="' + escapeAttr(loc.test_id) + '"]';
+      for (const r of roots) {
+        try { const el = r.querySelector(sel); if (el) return el; } catch (_) {}
       }
-    } catch (_) {}
+    }
     if (loc.css_selector) {
-      for (const d of docs) {
-        try { const el = d.querySelector(loc.css_selector); if (el) return el; } catch (_) {}
+      for (const r of roots) {
+        try { const el = r.querySelector(loc.css_selector); if (el) return el; } catch (_) {}
       }
     }
     if (loc.name_attr) {
-      for (const d of docs) {
-        try {
-          const el = d.querySelector('[name="' + String(loc.name_attr).replace(/"/g, '\\"') + '"]');
-          if (el) return el;
-        } catch (_) {}
+      const sel = '[name="' + escapeAttr(loc.name_attr) + '"]';
+      for (const r of roots) {
+        try { const el = r.querySelector(sel); if (el) return el; } catch (_) {}
       }
     }
     if (loc.aria_label) {
       const want = String(loc.aria_label).trim().toLowerCase();
-      for (const d of docs) {
+      for (const r of roots) {
         try {
-          for (const el of d.querySelectorAll('[aria-label]')) {
+          for (const el of r.querySelectorAll('[aria-label]')) {
             if (String(el.getAttribute('aria-label') || '').trim().toLowerCase() === want) return el;
+          }
+        } catch (_) {}
+      }
+    }
+    if (loc.text_anchor) {
+      const want = String(loc.text_anchor).replace(/\s+/g, ' ').trim().toLowerCase();
+      const wantRole = loc.role ? String(loc.role).trim().toLowerCase() : null;
+      for (const r of roots) {
+        try {
+          for (const el of r.querySelectorAll('select, button, [role="combobox"], [role="listbox"], [aria-haspopup], input')) {
+            const role = String(el.getAttribute('role') || (String(el.tagName || '').toLowerCase() === 'select' ? 'combobox' : '')).toLowerCase();
+            if (wantRole && role !== wantRole) continue;
+            const txt = String(el.textContent || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (txt === want || txt.includes(want)) return el;
           }
         } catch (_) {}
       }
@@ -1088,15 +1242,16 @@ pub fn build_native_select_or_inspect_js(
         }))
       });
     }
-    const desc = window.HTMLSelectElement && Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+    const win = (selectEl.ownerDocument && selectEl.ownerDocument.defaultView) || window;
+    const desc = win.HTMLSelectElement && Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'value');
     if (desc && typeof desc.set === 'function') {
       desc.set.call(selectEl, chosen.value);
     } else {
       selectEl.value = chosen.value;
     }
     chosen.selected = true;
-    try { selectEl.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
-    try { selectEl.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
+    try { selectEl.dispatchEvent(new Event('input', { bubbles: true, composed: true })); } catch (_) {}
+    try { selectEl.dispatchEvent(new Event('change', { bubbles: true, composed: true })); } catch (_) {}
     return JSON.stringify({
       status: 'selected_native',
       selected_value: String(selectEl.value || ''),
@@ -1108,11 +1263,21 @@ pub fn build_native_select_or_inspect_js(
   return JSON.stringify({ status: 'custom_dropdown', tag });
 })()"####;
 
-    Ok(template
-        .replace("__LOC_JSON__", &loc_json)
-        .replace("__LABEL_JSON__", &label_json)
-        .replace("__VALUE_JSON__", &value_json)
-        .replace("__INDEX_JSON__", &index_json))
+    Ok(format!(
+        "(() => {{\n  const loc = {loc_json};\n  const wantLabel = {label_json};\n  const wantValue = {value_json};\n  const wantIndex = {index_json};\n{BODY}"
+    ))
+}
+
+/// Builds a JS script that locates a matching visible option inside any currently open
+/// dropdown/listbox/menu overlay (piercing open Shadow DOM & same-origin iframes) and returns
+/// its top-level viewport CSS coordinates `(x, y)` so CDP backends can click it via a real
+/// trusted `Input.dispatchMouseEvent` pointer click (without dispatching synthetic JS events).
+pub fn build_find_overlay_option_js(
+    option_label: Option<&str>,
+    option_value: Option<&str>,
+    option_index: Option<usize>,
+) -> String {
+    build_overlay_option_js_inner(option_label, option_value, option_index, false)
 }
 
 /// Builds a JS script that finds and selects a matching option inside any currently visible
@@ -1124,17 +1289,23 @@ pub fn build_click_overlay_option_js(
     option_value: Option<&str>,
     option_index: Option<usize>,
 ) -> String {
+    build_overlay_option_js_inner(option_label, option_value, option_index, true)
+}
+
+fn build_overlay_option_js_inner(
+    option_label: Option<&str>,
+    option_value: Option<&str>,
+    option_index: Option<usize>,
+    dispatch_click: bool,
+) -> String {
     let label_json = encode_js_opt_str(option_label);
     let value_json = encode_js_opt_str(option_value);
     let index_json = option_index
         .map(|i| i.to_string())
         .unwrap_or_else(|| "null".to_string());
+    let dispatch_flag = if dispatch_click { "true" } else { "false" };
 
-    let template = r####"(() => {
-  const wantLabel = __LABEL_JSON__;
-  const wantValue = __VALUE_JSON__;
-  const wantIndex = __INDEX_JSON__;
-
+    const BODY: &str = r####"
   const POPUP_CONTAINERS = [
     '.el-select-dropdown',
     '.el-autocomplete-suggestion',
@@ -1195,18 +1366,63 @@ pub fn build_click_overlay_option_js(
       .replace(/\s+/g, ' ').trim();
   }
 
-  const docs = [document];
-  try {
-    for (const f of document.querySelectorAll('iframe')) {
-      try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {}
+  function getFrameOffset(el) {
+    let ox = 0;
+    let oy = 0;
+    let curDoc = el && el.ownerDocument;
+    let guard = 0;
+    while (curDoc && curDoc !== document && guard < 6) {
+      guard++;
+      const win = curDoc.defaultView;
+      const frameEl = win && win.frameElement;
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== 'function') break;
+      const fr = frameEl.getBoundingClientRect();
+      let padX = Number(frameEl.clientLeft || 0);
+      let padY = Number(frameEl.clientTop || 0);
+      try {
+        const fwin = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
+        const fst = fwin && fwin.getComputedStyle ? fwin.getComputedStyle(frameEl) : null;
+        if (fst) {
+          padX += parseFloat(fst.paddingLeft || '0') || 0;
+          padY += parseFloat(fst.paddingTop || '0') || 0;
+        }
+      } catch (_) {}
+      ox += Number(fr.x || 0) + padX;
+      oy += Number(fr.y || 0) + padY;
+      curDoc = frameEl.ownerDocument;
     }
-  } catch (_) {}
+    return { ox, oy };
+  }
+
+  const roots = [document];
+  const queue = [document];
+  let rGuard = 0;
+  while (queue.length > 0 && rGuard < 48) {
+    rGuard++;
+    const cur = queue.shift();
+    let all = [];
+    try { all = Array.from(cur.querySelectorAll('*')); } catch (_) {}
+    for (const node of all) {
+      if (node.shadowRoot) {
+        roots.push(node.shadowRoot);
+        queue.push(node.shadowRoot);
+      }
+      if (String(node.tagName || '').toLowerCase() === 'iframe') {
+        try {
+          if (node.contentDocument) {
+            roots.push(node.contentDocument);
+            queue.push(node.contentDocument);
+          }
+        } catch (_) {}
+      }
+    }
+  }
 
   const items = [];
   const seen = new Set();
-  for (const doc of docs) {
+  for (const root of roots) {
     let containers = [];
-    try { containers = Array.from(doc.querySelectorAll(POPUP_CONTAINERS)).filter(isVisible); } catch (_) {}
+    try { containers = Array.from(root.querySelectorAll(POPUP_CONTAINERS)).filter(isVisible); } catch (_) {}
     for (const c of containers) {
       let nodes = [];
       try { nodes = Array.from(c.querySelectorAll(ITEM_SELECTOR)); } catch (_) {}
@@ -1246,26 +1462,29 @@ pub fn build_click_overlay_option_js(
   const target = chosen.el;
   try { target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) {}
   const r = target.getBoundingClientRect();
-  const cx = r.x + r.width / 2;
-  const cy = r.y + r.height / 2;
-  const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0 };
-  try {
-    if (typeof PointerEvent === 'function') {
-      target.dispatchEvent(new PointerEvent('pointerover', opts));
-      target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, { buttons: 1 })));
-    }
-    target.dispatchEvent(new MouseEvent('mouseover', opts));
-    target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, opts, { buttons: 1 })));
-    if (typeof PointerEvent === 'function') {
-      target.dispatchEvent(new PointerEvent('pointerup', opts));
-    }
-    target.dispatchEvent(new MouseEvent('mouseup', opts));
-    if (typeof target.click === 'function') target.click();
-    else target.dispatchEvent(new MouseEvent('click', opts));
-  } catch (_) {}
+  const off = getFrameOffset(target);
+  const cx = r.x + r.width / 2 + off.ox;
+  const cy = r.y + r.height / 2 + off.oy;
+  if (shouldDispatchClick) {
+    const opts = { bubbles: true, cancelable: true, composed: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, button: 0 };
+    try {
+      if (typeof PointerEvent === 'function') {
+        target.dispatchEvent(new PointerEvent('pointerover', opts));
+        target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, { buttons: 1 })));
+      }
+      target.dispatchEvent(new MouseEvent('mouseover', opts));
+      target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, opts, { buttons: 1 })));
+      if (typeof PointerEvent === 'function') {
+        target.dispatchEvent(new PointerEvent('pointerup', opts));
+      }
+      target.dispatchEvent(new MouseEvent('mouseup', opts));
+      if (typeof target.click === 'function') target.click();
+      else target.dispatchEvent(new MouseEvent('click', opts));
+    } catch (_) {}
+  }
 
   return JSON.stringify({
-    status: 'selected_overlay',
+    status: shouldDispatchClick ? 'selected_overlay' : 'located_overlay',
     selected_label: chosen.text,
     selected_value: chosen.val || chosen.text,
     x: cx,
@@ -1273,8 +1492,7 @@ pub fn build_click_overlay_option_js(
   });
 })()"####;
 
-    template
-        .replace("__LABEL_JSON__", &label_json)
-        .replace("__VALUE_JSON__", &value_json)
-        .replace("__INDEX_JSON__", &index_json)
+    format!(
+        "(() => {{\n  const wantLabel = {label_json};\n  const wantValue = {value_json};\n  const wantIndex = {index_json};\n  const shouldDispatchClick = {dispatch_flag};\n{BODY}"
+    )
 }

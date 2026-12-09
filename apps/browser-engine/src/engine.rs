@@ -593,11 +593,13 @@ impl EngineManager {
             }
             HostMsg::Key { tab_id, down, text, named, mods } => {
                 if down {
+                    self.focused_tab = Some(tab_id);
                     self.ensure_tab_awake_for_interaction(tab_id);
                     self.set_user_reclaimed(tab_id, true);
                 }
                 if let Some(t) = self.tabs.get(&tab_id) {
                     if down {
+                        t.host.set_focus(1);
                         if named.as_deref() == Some("Escape") {
                             t.menu.cancel_all();
                         }
@@ -662,6 +664,8 @@ impl EngineManager {
                 if let Some(t) = self.tabs.get(&tab_id) {
                     let not_ready = (!self.contexts.is_tab_ready(tab_id)).then(|| self.contexts.not_ready_reason(tab_id));
                     crate::cdp_ledger::handle_site_cookies(tab_id, request_id, not_ready, t, &self.next_cdp_id, &self.out_tx);
+                } else {
+                    self.reply_tab_not_found(tab_id, request_id);
                 }
             }
             HostMsg::ClearSite { tab_id, request_id } => {
@@ -843,6 +847,8 @@ impl EngineManager {
                         tab_id, request_id, not_ready, t, &self.prompt_shared, &self.permissions, &self.next_cdp_id,
                         &self.out_tx, self.extensions.is_some(), method, params, session_id, frame_id,
                     );
+                } else {
+                    self.reply_tab_not_found(tab_id, request_id);
                 }
             }
             HostMsg::UploadFiles { tab_id, request_id, backend_node_id, files, session_id, frame_id } => {
@@ -850,6 +856,8 @@ impl EngineManager {
                     t.prompts.agent_command(false);
                     let not_ready = (!self.contexts.is_tab_ready(tab_id)).then(|| self.contexts.not_ready_reason(tab_id));
                     crate::agent::handle_upload_files(t, &self.permissions, &self.profile_dir, tab_id, request_id, not_ready, backend_node_id, &files, session_id, frame_id, &self.next_cdp_id, &self.out_tx);
+                } else {
+                    self.reply_tab_not_found(tab_id, request_id);
                 }
             }
             HostMsg::DropFiles { tab_id, request_id, x, y, files } => {
@@ -859,6 +867,8 @@ impl EngineManager {
                         .then(|| self.contexts.not_ready_reason(tab_id))
                         .or_else(|| self.whole_tab_granted(t));
                     crate::agent::handle_drop_files(t, &self.permissions, &self.profile_dir, tab_id, request_id, not_ready, x, y, &files, &self.next_cdp_id, &self.out_tx);
+                } else {
+                    self.reply_tab_not_found(tab_id, request_id);
                 }
             }
             HostMsg::ClearSiteCache { tab_id, request_id } => {
@@ -893,6 +903,8 @@ impl EngineManager {
                         ok: true,
                         result: json!({ "cleared": true }),
                     });
+                } else {
+                    self.reply_tab_not_found(tab_id, request_id);
                 }
             }
             HostMsg::Find { tab_id, query, forward, match_case, find_next, user_initiated } => {
@@ -1045,6 +1057,7 @@ impl EngineManager {
                 self.permissions.shutdown();
                 let drained: Vec<_> = self.tabs.drain().collect();
                 for (tab_id, t) in drained {
+                    self.fail_pending_tab_rpcs(tab_id, &t, "Browser engine shutting down.");
                     self.release_preview(tab_id, t.preview.as_ref());
                     t.menu.cancel_all();
                     t.prompts.dismiss_all();
@@ -1058,6 +1071,42 @@ impl EngineManager {
             }
         }
         true
+    }
+
+    pub(super) fn reply_tab_not_found(&self, tab_id: u64, request_id: u64) {
+        let _ = self.out_tx.send(EngineMsg::CdpResponse {
+            tab_id,
+            request_id,
+            ok: false,
+            result: json!({
+                "error": "tab_not_found",
+                "message": format!("Browser tab {tab_id} not found (closed or hibernated)."),
+            }),
+        });
+    }
+
+    pub(super) fn fail_pending_tab_rpcs(&self, tab_id: u64, tab: &ManagedTab, reason: &str) {
+        tab.input_guard.lock().unwrap().reset_all(tab_id, &self.out_tx, reason);
+        let drained: Vec<_> = tab.cdp_id_map.lock().unwrap().drain().collect();
+        for (_, pending) in drained {
+            let req_id = match pending {
+                CdpPending::Raw { request_id, .. }
+                | CdpPending::CookieCount(request_id)
+                | CdpPending::ClearSite { request_id, .. } => Some(request_id),
+                _ => None,
+            };
+            if let Some(request_id) = req_id {
+                let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                    tab_id,
+                    request_id,
+                    ok: false,
+                    result: json!({
+                        "error": "tab_closed",
+                        "message": reason,
+                    }),
+                });
+            }
+        }
     }
 
     fn release_preview(&self, tab_id: u64, grant: Option<&Arc<PreviewGrant>>) {
@@ -1088,6 +1137,7 @@ impl EngineManager {
         // Cleanly release any prior browser/grant/context on duplicate `tab_id` before opening.
         if let Some(prev) = self.tabs.remove(&tab_id) {
             prev.awake.store(false, Ordering::Release);
+            self.fail_pending_tab_rpcs(tab_id, &prev, "Browser tab was reopened in a fresh renderer.");
             self.permissions.on_tab_closed(tab_id);
             self.release_preview(tab_id, prev.preview.as_ref());
             prev.menu.cancel_all();

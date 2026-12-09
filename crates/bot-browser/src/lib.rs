@@ -27,11 +27,12 @@ pub use backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig, KeyEventKind, KeyInputEvent,
     NavigationResult, OffscreenFrameBuffer, PointerButton, PointerEventKind, PointerInputEvent,
-    build_in_page_fetch_js, build_install_trusted_click_probe_js,
+    ResolvedKeySpec, build_in_page_fetch_js, build_install_trusted_click_probe_js,
     build_read_trusted_click_probe_js, build_scrollable_ancestor_request_js,
     build_synthetic_paste_rich_text_js, canonicalize_navigation_url, discover_chrome_binary,
-    evaluate_navigation_url_policy, is_desktop_tun_fake_ip_allowed, is_safe_resolved_ip_for_host,
-    is_tun_fake_ip_v4, origin_deny_code_str, plan_eased_wheel_steps,
+    evaluate_navigation_url_policy, format_key_chord_with_modifiers,
+    is_desktop_tun_fake_ip_allowed, is_safe_resolved_ip_for_host, is_tun_fake_ip_v4,
+    origin_deny_code_str, parse_modifier_names, plan_eased_wheel_steps, resolve_key_chord,
     set_desktop_tun_fake_ip_allowed, validate_and_canonicalize_navigation_url,
     validate_navigation_dns_ips, validate_navigation_url, validate_navigation_url_with_policy,
     validate_resolved_ips,
@@ -74,10 +75,10 @@ pub use snapshot_v2::{
 };
 pub use observer::{
     FABUSHI_OBSERVER_BOOT_JS, FABUSHI_OBSERVER_ISOLATED_WORLD_NAME, PostActionProbe,
-    PreActionBaseline, adaptive_post_action_probe, build_click_overlay_option_js,
-    build_ensure_observer_baseline_js, build_native_select_or_inspect_js,
-    build_probe_post_action_js, build_read_observer_snapshot_js, capture_pre_action_baseline,
-    is_page_idle_without_target,
+    PreActionBaseline, adaptive_post_action_probe, adaptive_post_action_probe_with_baseline,
+    build_click_overlay_option_js, build_ensure_observer_baseline_js,
+    build_find_overlay_option_js, build_native_select_or_inspect_js, build_probe_post_action_js,
+    build_read_observer_snapshot_js, capture_pre_action_baseline, is_page_idle_without_target,
 };
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,

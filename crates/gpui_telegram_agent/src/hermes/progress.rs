@@ -369,7 +369,7 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "Typing on page".to_string()
                 }
             }
-            "browser_select_option" => {
+            "browser_select_option" | "browser_select" => {
                 if is_zh {
                     "正在选择下拉选项".to_string()
                 } else {
@@ -390,7 +390,7 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "Inspecting page state".to_string()
                 }
             }
-            "browser_wait_for" => {
+            "browser_wait_for" | "browser_wait" => {
                 if is_zh {
                     "正在等待网页响应".to_string()
                 } else {

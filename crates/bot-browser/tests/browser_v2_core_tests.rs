@@ -1275,3 +1275,955 @@ async fn browser_run_engine_executes_multi_step_workflow_and_quarantines_hard_st
         }
     );
 }
+
+#[test]
+fn canonical_key_chord_resolver_handles_aliases_modifiers_punctuation_and_unicode() {
+    use bot_browser::{
+        format_key_chord_with_modifiers, parse_modifier_names, resolve_key_chord,
+    };
+
+    // Case-insensitive Enter aliases & whitespace control literals.
+    for raw in ["Enter", "enter", "ENTER", "Return", "return", "\r", "\n", "\r\n"] {
+        let spec = resolve_key_chord(raw, 0).unwrap_or_else(|e| panic!("failed {raw:?}: {e}"));
+        assert_eq!(spec.key, "Enter");
+        assert_eq!(spec.code, "Enter");
+        assert_eq!(spec.text.as_deref(), Some("\r"));
+        assert_eq!(spec.unmodified_text.as_deref(), Some("\r"));
+        assert_eq!(spec.windows_virtual_key_code, Some(13));
+        assert_eq!(spec.mac_key_code, Some(36));
+        assert!(spec.is_enter);
+        assert!(!spec.needs_insert_text);
+    }
+
+    let numpad = resolve_key_chord("NumpadEnter", 0).unwrap();
+    assert_eq!(numpad.key, "Enter");
+    assert_eq!(numpad.code, "NumpadEnter");
+    assert_eq!(numpad.mac_key_code, Some(76));
+    assert!(numpad.is_enter);
+
+    let tab = resolve_key_chord("\t", 0).unwrap();
+    assert_eq!(tab.key, "Tab");
+    assert_eq!(tab.windows_virtual_key_code, Some(9));
+    assert_eq!(tab.mac_key_code, Some(48));
+
+    let esc = resolve_key_chord("esc", 0).unwrap();
+    assert_eq!(esc.key, "Escape");
+    assert_eq!(esc.windows_virtual_key_code, Some(27));
+    assert_eq!(esc.mac_key_code, Some(53));
+
+    let up = resolve_key_chord("up", 0).unwrap();
+    assert_eq!(up.key, "ArrowUp");
+    assert_eq!(up.windows_virtual_key_code, Some(38));
+
+    // Accurate US-ANSI VK codes for punctuation (never ASCII-cast '.' -> 46 VK_DELETE!).
+    let dot = resolve_key_chord(".", 0).unwrap();
+    assert_eq!(dot.code, "Period");
+    assert_eq!(dot.windows_virtual_key_code, Some(0xBE));
+    assert_eq!(dot.mac_key_code, Some(47));
+
+    let minus = resolve_key_chord("-", 0).unwrap();
+    assert_eq!(minus.code, "Minus");
+    assert_eq!(minus.windows_virtual_key_code, Some(0xBD));
+    assert_eq!(minus.mac_key_code, Some(27));
+
+    let slash = resolve_key_chord("/", 0).unwrap();
+    assert_eq!(slash.code, "Slash");
+    assert_eq!(slash.windows_virtual_key_code, Some(0xBF));
+
+    // Modifier chords & literal `+` handling.
+    let ctrl_a = resolve_key_chord("Control+a", 0).unwrap();
+    assert_eq!(ctrl_a.key, "a");
+    assert_eq!(ctrl_a.code, "KeyA");
+    assert_eq!(ctrl_a.modifiers, 2);
+    assert_eq!(ctrl_a.text, None, "Control shortcut must suppress printable text");
+    assert_eq!(format_key_chord_with_modifiers(&ctrl_a), "Control+a");
+
+    let shift_plus = resolve_key_chord("Shift++", 0).unwrap();
+    assert_eq!(shift_plus.key, "+");
+    assert_eq!(shift_plus.code, "Equal");
+    assert_eq!(shift_plus.modifiers, 8);
+    assert_eq!(shift_plus.windows_virtual_key_code, Some(0xBB));
+
+    let literal_plus = resolve_key_chord("+", 0).unwrap();
+    assert_eq!(literal_plus.key, "+");
+    assert_eq!(literal_plus.modifiers, 0);
+
+    let shift_enter = resolve_key_chord("Shift+enter", 0).unwrap();
+    assert!(shift_enter.is_enter);
+    assert_eq!(shift_enter.modifiers, 8);
+    assert_eq!(shift_enter.text.as_deref(), Some("\r"));
+    assert_eq!(format_key_chord_with_modifiers(&shift_enter), "Shift+Enter");
+
+    let mod_mask = parse_modifier_names(&["Cmd".into(), "Shift".into()]).unwrap();
+    assert_eq!(mod_mask, 4 | 8);
+    assert!(parse_modifier_names(&["BogusMod".into()]).is_err());
+    assert!(resolve_key_chord("", 0).is_err());
+    assert!(resolve_key_chord("BogusMod+a", 0).is_err());
+
+    // Non-ASCII single char sets needs_insert_text.
+    let cjk = resolve_key_chord("中", 0).unwrap();
+    assert!(cjk.needs_insert_text);
+    assert_eq!(cjk.text.as_deref(), Some("中"));
+}
+
+#[tokio::test]
+async fn press_key_with_options_dispatches_hardware_enter_focuses_locator_and_checks_origin_policy() {
+    let tr = Arc::new(V2MockTransport::new(false));
+    let backend = CdpBrowserBackend::new_mock(tr.clone());
+
+    // 1. Lowercase "enter" with locator resolves target and emits rawKeyDown + char + keyUp
+    //    with unmodifiedText="\r", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13.
+    let out = backend
+        .press_key_with_options("enter", Some(&SemanticLocator::from_css("#search")), 0)
+        .await
+        .expect("press_key_with_options must succeed");
+    assert!(out.ok);
+    assert_eq!(out.matched_selector.as_deref(), Some("#field"));
+
+    let key_calls: Vec<Value> = tr
+        .calls
+        .lock()
+        .iter()
+        .filter(|(m, _)| m == "Input.dispatchKeyEvent")
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert_eq!(key_calls.len(), 3, "Enter must emit rawKeyDown + char + keyUp");
+    assert_eq!(key_calls[0]["type"], "rawKeyDown");
+    assert_eq!(key_calls[0]["key"], "Enter");
+    assert_eq!(key_calls[0]["code"], "Enter");
+    assert_eq!(key_calls[0]["text"], "\r");
+    assert_eq!(key_calls[0]["unmodifiedText"], "\r");
+    assert_eq!(key_calls[0]["windowsVirtualKeyCode"], 13);
+    assert_eq!(key_calls[0]["nativeVirtualKeyCode"], 13);
+    assert_eq!(key_calls[1]["type"], "char");
+    assert_eq!(key_calls[1]["unmodifiedText"], "\r");
+    assert_eq!(key_calls[2]["type"], "keyUp");
+    assert_eq!(key_calls[2]["windowsVirtualKeyCode"], 13);
+    assert_eq!(key_calls[2]["nativeVirtualKeyCode"], 13);
+    for call in &key_calls {
+        browser_policy::check_cdp("Input.dispatchKeyEvent", call, true)
+            .expect("every Enter CDP payload must pass browser_policy::check_cdp");
+    }
+
+    // 2. Post-Enter navigation to a blocked origin resets to about:blank and returns OriginDenied.
+    struct EnterNavPolicyTransport {
+        current_url: Mutex<String>,
+    }
+    #[async_trait]
+    impl CdpTransport for EnterNavPolicyTransport {
+        async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({
+                    "frameTree": { "frame": { "id": "main", "url": self.current_url.lock().clone() } }
+                })),
+                "Page.navigate" => {
+                    if let Some(u) = params.get("url").and_then(Value::as_str) {
+                        *self.current_url.lock() = u.to_string();
+                    }
+                    Ok(json!({ "frameId": "main" }))
+                }
+                "Input.dispatchKeyEvent" => {
+                    if params.get("type").and_then(Value::as_str) == Some("keyUp") {
+                        *self.current_url.lock() = "https://evil.example.com/phish".into();
+                    }
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://enter-policy".into())
+        }
+    }
+
+    let policy = browser_policy::OriginPolicyConfig {
+        allowlist: vec!["allowed.example.com".into()],
+        blocklist: vec!["evil.example.com".into()],
+        ..Default::default()
+    };
+    let nav_tr = Arc::new(EnterNavPolicyTransport {
+        current_url: Mutex::new("https://allowed.example.com/search".into()),
+    });
+    let nav_backend = CdpBrowserBackend::new_mock(nav_tr.clone()).with_origin_policy(policy);
+    let err = nav_backend
+        .press_key("Enter")
+        .await
+        .expect_err("Enter landing on blocklisted origin must fail closed");
+    assert!(matches!(
+        err,
+        BotBrowserError::OriginDenied { ref code, .. } if code == "explicit_blocklist"
+    ));
+    assert_eq!(nav_tr.current_url.lock().as_str(), "about:blank");
+}
+
+#[tokio::test]
+async fn fill_locator_rejects_disabled_readonly_and_persistent_unchanged() {
+    // 1. Persistent Unchanged after retry must return Err (never fake ok: true).
+    let unchanged_tr = V2MockTransport::new(false);
+    *unchanged_tr.fill_readbacks.lock() = vec!["old".into(), "old".into()];
+    let unchanged_backend = CdpBrowserBackend::new_mock(Arc::new(unchanged_tr));
+    let err = unchanged_backend
+        .fill_locator(&SemanticLocator::from_css("#name"), "new-value", false)
+        .await
+        .expect_err("persistent FillOutcome::Unchanged must return Err");
+    assert!(
+        err.to_string().contains("fill_outcome=unchanged"),
+        "expected unchanged outcome in error, got: {err}"
+    );
+
+    // 2. Disabled / read-only targets must be rejected honestly.
+    struct DisabledReadonlyTransport {
+        disabled: bool,
+        readonly: bool,
+    }
+    #[async_trait]
+    impl CdpTransport for DisabledReadonlyTransport {
+        async fn send_command(&self, method: &str, _params: Value) -> Result<Value, BotBrowserError> {
+            if method == "Runtime.evaluate" {
+                return Ok(json!({
+                    "result": {
+                        "value": serde_json::to_string(&json!({
+                            "found": true,
+                            "visible": true,
+                            "disabled": self.disabled,
+                            "readonly": self.readonly,
+                            "strategy": "css_selector",
+                            "tag": "input",
+                            "input_type": "text",
+                            "is_sensitive": false,
+                            "selector": "#locked",
+                            "center_x": 50.0,
+                            "center_y": 20.0
+                        })).unwrap()
+                    }
+                }));
+            }
+            Ok(json!({}))
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://disabled-readonly".into())
+        }
+    }
+
+    let disabled_backend = CdpBrowserBackend::new_mock(Arc::new(DisabledReadonlyTransport {
+        disabled: true,
+        readonly: false,
+    }));
+    let dis_err = disabled_backend
+        .fill_locator(&SemanticLocator::from_css("#locked"), "abc", false)
+        .await
+        .unwrap_err();
+    assert!(dis_err.to_string().contains("disabled"), "got: {dis_err}");
+
+    let ro_backend = CdpBrowserBackend::new_mock(Arc::new(DisabledReadonlyTransport {
+        disabled: false,
+        readonly: true,
+    }));
+    let ro_err = ro_backend
+        .fill_locator(&SemanticLocator::from_css("#locked"), "abc", false)
+        .await
+        .unwrap_err();
+    assert!(ro_err.to_string().contains("read-only"), "got: {ro_err}");
+
+    // 3. Verify generated resolve JS includes wrapper unwrapping and file-input cssPath specificity.
+    let resolve_js = bot_browser::backend::build_resolve_locator_js(
+        &SemanticLocator::by_role_and_text("combobox", "Inspect URL"),
+        true,
+        true,
+    )
+    .unwrap();
+    assert!(resolve_js.contains("function unwrapEditableTarget"));
+    assert!(resolve_js.contains("input[type=\"file\"]"));
+    assert!(resolve_js.contains("visLeft"));
+}
+
+#[tokio::test]
+async fn ref_registry_syncs_window_snapshot_and_resolves_ax_backend_node_via_cdp() {
+    struct RefSyncMockTransport {
+        snap_count: AtomicUsize,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    #[async_trait]
+    impl CdpTransport for RefSyncMockTransport {
+        async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+            self.calls.lock().push((method.to_string(), params.clone()));
+            match method {
+                "Page.getFrameTree" => Ok(json!({
+                    "frameTree": { "frame": { "id": "main", "url": "https://app.example.com/p" } }
+                })),
+                "Accessibility.getFullAXTree" => {
+                    let n = self.snap_count.load(Ordering::SeqCst);
+                    if n == 1 {
+                        Ok(json!({
+                            "nodes": [
+                                { "nodeId": "1", "ignored": false, "role": { "value": "button" }, "name": { "value": "Alpha" }, "backendDOMNodeId": 201, "frameId": "main" },
+                                { "nodeId": "2", "ignored": false, "role": { "value": "button" }, "name": { "value": "Beta" }, "backendDOMNodeId": 202, "frameId": "main" }
+                            ]
+                        }))
+                    } else {
+                        // Snapshot #2: Alpha removed, Beta stays at index 0, plus closed-shadow AX-only Gamma (203).
+                        Ok(json!({
+                            "nodes": [
+                                { "nodeId": "2", "ignored": false, "role": { "value": "button" }, "name": { "value": "Beta" }, "backendDOMNodeId": 202, "frameId": "main" },
+                                { "nodeId": "3", "ignored": false, "role": { "value": "button" }, "name": { "value": "Gamma" }, "backendDOMNodeId": 203, "frameId": "oopif_1" }
+                            ]
+                        }))
+                    }
+                }
+                "DOM.scrollIntoViewIfNeeded" | "DOM.focus" | "Input.dispatchMouseEvent" => Ok(json!({})),
+                "DOM.describeNode" => Ok(json!({
+                    "node": {
+                        "localName": "button",
+                        "attributes": ["role", "button", "aria-label", "Gamma"]
+                    }
+                })),
+                "DOM.getContentQuads" => Ok(json!({
+                    "quads": [[40.0, 60.0, 140.0, 60.0, 140.0, 100.0, 40.0, 100.0]]
+                })),
+                "Runtime.evaluate" => {
+                    let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
+                    if expr.contains("interactive_elements") {
+                        let n = self.snap_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let elems = if n == 1 {
+                            json!([
+                                { "ref_id": "el_1", "tag": "button", "role": "button", "text": "Alpha", "selector": "#a", "in_viewport": true },
+                                { "ref_id": "el_2", "tag": "button", "role": "button", "text": "Beta", "selector": "#b", "in_viewport": true }
+                            ])
+                        } else {
+                            // Beta is now raw el_1, plus a DOM-only element without AX match at raw el_2 (would collide with Beta's public el_2!).
+                            json!([
+                                { "ref_id": "el_1", "tag": "button", "role": "button", "text": "Beta", "selector": "#b", "in_viewport": true },
+                                { "ref_id": "el_2", "tag": "div", "role": "button", "text": "DomOnly", "selector": "#d", "in_viewport": true }
+                            ])
+                        };
+                        return Ok(json!({
+                            "result": {
+                                "value": serde_json::to_string(&json!({
+                                    "url": "https://app.example.com/p",
+                                    "origin": "https://app.example.com",
+                                    "title": "Page",
+                                    "text_excerpt": "Body",
+                                    "interactive_elements": elems,
+                                    "redacted_field_count": 0,
+                                    "snapshot_rev": n
+                                })).unwrap()
+                            }
+                        }));
+                    }
+                    if expr.contains("shouldScroll") {
+                        // Simulate AX-only / OOPIF node absent from main-document window.__fabushiSnapshot.refs.
+                        return Ok(json!({
+                            "result": { "value": serde_json::to_string(&json!({ "found": false })).unwrap() }
+                        }));
+                    }
+                    Ok(json!({ "result": { "value": true } }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://ref-sync".into())
+        }
+    }
+
+    let tr = Arc::new(RefSyncMockTransport {
+        snap_count: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let backend = CdpBrowserBackend::new_mock(tr.clone());
+    let opts = SnapshotCaptureOptions {
+        include_ax_tree: true,
+        ..SnapshotCaptureOptions::viewport()
+    };
+
+    let s1 = backend.snapshot_dom_with_options(&opts).await.unwrap();
+    assert_eq!(s1.interactive_elements[0].ref_id, "el_1");
+    assert_eq!(s1.interactive_elements[1].ref_id, "el_2");
+
+    let s2 = backend.snapshot_dom_with_options(&opts).await.unwrap();
+    // All ref_ids in s2 MUST be unique (no collision between Beta=el_2 and DomOnly!).
+    let ids: HashSet<&str> = s2
+        .interactive_elements
+        .iter()
+        .map(|n| n.ref_id.as_str())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        s2.interactive_elements.len(),
+        "snapshot_dom must never emit duplicate ref_ids: {:?}",
+        s2.interactive_elements
+            .iter()
+            .map(|n| (&n.ref_id, &n.text))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(s2.interactive_elements[0].text, "Beta");
+    assert_eq!(s2.interactive_elements[0].ref_id, "el_2");
+
+    // Verify JS sync script updated window.__fabushiSnapshot.refs and .rev.
+    let synced_js = tr.calls.lock().iter().any(|(m, p)| {
+        m == "Runtime.evaluate"
+            && p.get("expression")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("snap.refs = nextRefs") && e.contains("snap.rev = 2"))
+    });
+    assert!(synced_js, "remapped public ref IDs and rev must be synced into window.__fabushiSnapshot");
+
+    // Clicking the AX-only OOPIF Gamma node falls back to CDP DOM.describeNode + DOM.getContentQuads!
+    let gamma_ref = s2
+        .interactive_elements
+        .iter()
+        .find(|n| n.text == "Gamma")
+        .expect("OOPIF Gamma node")
+        .ref_id
+        .clone();
+    let click = backend
+        .click_locator(&SemanticLocator::by_ref_id(&gamma_ref))
+        .await
+        .expect("AX-only OOPIF ref must resolve via CDP backendNodeId fallback");
+    assert!(click.ok);
+    assert_eq!(click.matched_strategy.as_deref(), Some("ax_backend_node"));
+    assert_eq!(click.x, Some(90.0));
+    assert_eq!(click.y, Some(80.0));
+}
+
+#[test]
+fn ax_fusion_matches_duplicate_role_names_in_order_and_deduplicates_main_frame_nodes() {
+    let ax_json = json!({
+        "nodes": [
+            { "nodeId": "1", "ignored": false, "role": { "value": "button" }, "name": { "value": "Inspect" }, "backendDOMNodeId": 301, "frameId": "main" },
+            { "nodeId": "2", "ignored": false, "role": { "value": "button" }, "name": { "value": "Inspect" }, "backendDOMNodeId": 302, "frameId": "main" },
+            { "nodeId": "3", "ignored": false, "role": { "value": "textbox" }, "name": { "value": "URL to inspect" }, "backendDOMNodeId": 303, "frameId": "main" }
+        ]
+    });
+    let ax_nodes = parse_cdp_ax_tree(&ax_json);
+    let mut snap = BrowserSnapshot {
+        url: "https://search.google.com/search-console".into(),
+        origin: "https://search.google.com".into(),
+        title: "Search Console".into(),
+        interactive_elements: vec![
+            DomNodeSnapshot {
+                ref_id: "el_1".into(),
+                tag: "button".into(),
+                role: Some("button".into()),
+                text: "Inspect".into(),
+                selector: "button:nth-of-type(1)".into(),
+                in_viewport: true,
+                ..Default::default()
+            },
+            DomNodeSnapshot {
+                ref_id: "el_2".into(),
+                tag: "button".into(),
+                role: Some("button".into()),
+                text: "Inspect".into(),
+                selector: "button:nth-of-type(2)".into(),
+                in_viewport: true,
+                ..Default::default()
+            },
+            DomNodeSnapshot {
+                ref_id: "el_3".into(),
+                tag: "input".into(),
+                role: Some("textbox".into()),
+                placeholder: Some("URL to inspect".into()),
+                selector: "input[type=\"text\"]".into(),
+                in_viewport: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    fuse_ax_tree_with_snapshot(&mut snap, &ax_nodes, Some("main"), true, true);
+    assert_eq!(snap.interactive_elements.len(), 3, "must not duplicate matched main-frame controls");
+    assert_eq!(snap.interactive_elements[0].backend_node_id, Some(301));
+    assert_eq!(snap.interactive_elements[1].backend_node_id, Some(302));
+    assert_eq!(snap.interactive_elements[2].backend_node_id, Some(303));
+}
+
+#[tokio::test]
+async fn ws_cdp_transport_caches_isolated_world_context_and_recreates_on_invalidation() {
+    use futures::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/iso-cache");
+
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_srv = Arc::clone(&create_count);
+    let eval_count = Arc::new(AtomicUsize::new(0));
+    let eval_count_srv = Arc::clone(&eval_count);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                Ok((stream, _)) = listener.accept() => {
+                    let cc = Arc::clone(&create_count_srv);
+                    let ec = Arc::clone(&eval_count_srv);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = accept_async(stream).await else { return; };
+                        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                            let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
+                            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let resp = match method {
+                                "Page.getFrameTree" => json!({
+                                    "id": id,
+                                    "result": { "frameTree": { "frame": { "id": "main_1", "url": "https://example.com/" } } }
+                                }),
+                                "Page.createIsolatedWorld" => {
+                                    let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                                    json!({ "id": id, "result": { "executionContextId": 100 + n } })
+                                }
+                                "Runtime.evaluate" => {
+                                    let idx = ec.fetch_add(1, Ordering::SeqCst);
+                                    if idx == 2 {
+                                        // Simulate page navigation destroying old contextId 101.
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": -32000, "message": "Cannot find context with specified id" }
+                                        })
+                                    } else {
+                                        json!({ "id": id, "result": { "value": "ok" } })
+                                    }
+                                }
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            let _ = ws.send(Message::Text(resp.to_string())).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let backend = CdpBrowserBackend::connect_cdp(
+        BrowserBackendKind::ChromeCdp,
+        ws_url,
+        std::time::Duration::from_secs(5),
+    );
+
+    // Calls 1 & 2 reuse the single cached isolated world executionContextId.
+    assert_eq!(backend.eval_observer_js("1").await.unwrap(), json!("ok"));
+    assert_eq!(backend.eval_observer_js("2").await.unwrap(), json!("ok"));
+    assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+    // Call 3 encounters context-destroyed -> automatically evicts & recreates once.
+    assert_eq!(backend.eval_observer_js("3").await.unwrap(), json!("ok"));
+    assert_eq!(create_count.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn observer_baseline_separates_js_and_host_seq_and_probe_parses_focus_fields() {
+    use bot_browser::{
+        BrowserTransientEvent, adaptive_post_action_probe_with_baseline,
+        capture_pre_action_baseline,
+    };
+
+    struct SplitSeqTransport {
+        seen_since_seqs: Mutex<Vec<u64>>,
+    }
+    #[async_trait]
+    impl CdpTransport for SplitSeqTransport {
+        async fn send_command(&self, _method: &str, _params: Value) -> Result<Value, BotBrowserError> {
+            Ok(json!({}))
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://split-seq".into())
+        }
+        fn host_observer_events_since(&self, since_seq: u64, _limit: usize) -> Vec<BrowserTransientEvent> {
+            if since_seq < 15 {
+                vec![BrowserTransientEvent {
+                    seq: 15,
+                    ts_ms: 1_700_000_000_000,
+                    age_ms: 5,
+                    kind: "network_error".into(),
+                    level: "error".into(),
+                    text: "HTTP 500".into(),
+                    source: Some("cdp".to_string()),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        async fn host_eval_in_isolated_world(
+            &self,
+            _world_name: &str,
+            expression: &str,
+        ) -> Result<Value, BotBrowserError> {
+            if expression.contains("obs.state(obs.seq())") {
+                return Ok(json!({
+                    "result": {
+                        "value": serde_json::to_string(&json!({
+                            "seq": 2,
+                            "url": "https://search.google.com/search-console",
+                            "title": "Search Console",
+                            "overlay_count": 0,
+                            "text_hash": "h:10"
+                        })).unwrap()
+                    }
+                }));
+            }
+            if let Some(after) = expression.split("obs.state(").nth(1) {
+                if let Some(num_str) = after.split(')').next() {
+                    if let Ok(n) = num_str.trim().parse::<u64>() {
+                        self.seen_since_seqs.lock().push(n);
+                    }
+                }
+            }
+            Ok(json!({
+                "result": {
+                    "value": serde_json::to_string(&json!({
+                        "seq": 3,
+                        "url": "https://search.google.com/search-console",
+                        "title": "Search Console",
+                        "ready_state": "complete",
+                        "pending_requests": 0,
+                        "ms_since_mutation": 150,
+                        "overlay_count": 0,
+                        "events": [{
+                            "seq": 3,
+                            "ts_ms": 1700000000000i64,
+                            "age_ms": 10,
+                            "kind": "toast",
+                            "level": "info",
+                            "text": "Retrieving data from Google Index",
+                            "source": "aria-live"
+                        }],
+                        "inline_errors": [],
+                        "active_element_tag": "input",
+                        "active_element_role": "combobox",
+                        "active_element_id": "url-inspect",
+                        "active_element_editable": true,
+                        "document_has_focus": true,
+                        "text_len": 40,
+                        "text_hash": "h:40"
+                    })).unwrap()
+                }
+            }))
+        }
+    }
+
+    let tr = Arc::new(SplitSeqTransport {
+        seen_since_seqs: Mutex::new(Vec::new()),
+    });
+    let backend = CdpBrowserBackend::new_mock(tr.clone());
+    let baseline = capture_pre_action_baseline(&backend).await;
+    assert_eq!(baseline.seq, 2, "JS seq must NOT be overwritten by higher host_seq=15");
+    assert_eq!(baseline.host_seq, 15, "host_seq must track host CDP buffer independently");
+
+    let probe = adaptive_post_action_probe_with_baseline(&backend, &baseline, 0, 50, 50)
+        .await
+        .expect("probe must succeed");
+    assert_eq!(
+        tr.seen_since_seqs.lock().first().copied(),
+        Some(2),
+        "JS probe must receive JS baseline.seq=2, not host_seq=15"
+    );
+    assert_eq!(probe.document_has_focus, Some(true));
+    assert_eq!(probe.active_element_role.as_deref(), Some("combobox"));
+    assert_eq!(probe.active_element_id.as_deref(), Some("url-inspect"));
+    assert_eq!(probe.active_element_editable, Some(true));
+    assert!(probe.events.iter().any(|e| e.text.contains("Retrieving data")));
+    assert!(
+        !probe.events.iter().any(|e| e.text == "HTTP 500"),
+        "pre-existing host event at host_seq=15 must NOT be re-attributed to the new action"
+    );
+}
+
+#[tokio::test]
+async fn browser_run_press_key_with_locator_modifiers_and_if_visible_propagates_fatal_errors() {
+    let tr = Arc::new(V2MockTransport::new(false));
+    let backend = CdpBrowserBackend::new_mock(tr.clone());
+
+    let req = BrowserRunRequest {
+        steps: vec![BrowserRunStep {
+            action: BrowserRunStepAction::PressKey {
+                key: "enter".into(),
+                locator: Some(SemanticLocator::from_css("#search")),
+                modifiers: vec!["Shift".into()],
+            },
+            label: Some("Submit with Shift+Enter".into()),
+            if_visible: None,
+            on_error: BrowserRunStepErrorPolicy::Abort,
+            save_as: None,
+        }],
+        final_snapshot: None,
+        record_trace: true,
+        session_id: Some("sess-pk".into()),
+        max_steps: None,
+    };
+
+    let res = BrowserRunEngine::execute(&backend, &req, &NoopBrowserRunGuard)
+        .await
+        .expect("press_key step executes");
+    assert!(res.ok);
+    assert_eq!(res.completed_steps, 1);
+    let key_calls: Vec<Value> = tr
+        .calls
+        .lock()
+        .iter()
+        .filter(|(m, _)| m == "Input.dispatchKeyEvent")
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert_eq!(key_calls.len(), 3);
+    assert_eq!(key_calls[0]["modifiers"], 8);
+    assert_eq!(key_calls[0]["key"], "Enter");
+
+    // Stale ref in `if_visible` must propagate as fatal error (never silently skip as ok=true!).
+    struct StaleRefTransport;
+    #[async_trait]
+    impl CdpTransport for StaleRefTransport {
+        async fn send_command(&self, method: &str, _params: Value) -> Result<Value, BotBrowserError> {
+            if method == "Runtime.evaluate" {
+                return Ok(json!({
+                    "result": {
+                        "value": serde_json::to_string(&json!({
+                            "found": false,
+                            "stale_ref": true,
+                            "expected_rev": 1,
+                            "current_rev": 3
+                        })).unwrap()
+                    }
+                }));
+            }
+            Ok(json!({}))
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://stale-if-visible".into())
+        }
+    }
+
+    let stale_backend = CdpBrowserBackend::new_mock(Arc::new(StaleRefTransport));
+    let stale_req = BrowserRunRequest {
+        steps: vec![BrowserRunStep {
+            action: BrowserRunStepAction::Click {
+                locator: SemanticLocator::from_css("#go"),
+            },
+            label: None,
+            if_visible: Some(SemanticLocator::by_ref_id("el_1@rev=1")),
+            on_error: BrowserRunStepErrorPolicy::Abort,
+            save_as: None,
+        }],
+        final_snapshot: None,
+        record_trace: false,
+        session_id: None,
+        max_steps: None,
+    };
+    let stale_res = BrowserRunEngine::execute(&stale_backend, &stale_req, &NoopBrowserRunGuard)
+        .await
+        .expect("returns structured error");
+    assert!(!stale_res.ok, "StaleRef in if_visible must NOT be masked as skipped_if_visible");
+    assert!(
+        stale_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Stale ref")),
+        "expected StaleRef error, got: {:?}",
+        stale_res.error
+    );
+}
+
+#[tokio::test]
+async fn security_hardening_js_single_pass_chords_ref_rev_sync_and_observer_sensitivity() {
+    use bot_browser::{
+        FABUSHI_OBSERVER_BOOT_JS, build_click_overlay_option_js,
+        build_native_select_or_inspect_js, resolve_key_chord,
+    };
+
+    // 1. Modifier chords with literal control characters (`Shift+\n`, `Control+\r`, `Shift+\t`).
+    let shift_nl = resolve_key_chord("Shift+\n", 0).unwrap();
+    assert!(shift_nl.is_enter);
+    assert_eq!(shift_nl.modifiers, 8);
+    assert_eq!(shift_nl.text.as_deref(), Some("\r"));
+    let ctrl_cr = resolve_key_chord("Control+\r", 0).unwrap();
+    assert!(ctrl_cr.is_enter);
+    assert_eq!(ctrl_cr.modifiers, 2);
+    assert_eq!(ctrl_cr.text, None);
+    let shift_tab = resolve_key_chord("Shift+\t", 0).unwrap();
+    assert_eq!(shift_tab.key, "Tab");
+    assert_eq!(shift_tab.modifiers, 8);
+
+    // 2. Single-pass JS interpolation: placeholder tokens inside user strings MUST NOT be expanded.
+    let hostile_loc = SemanticLocator::by_text("__LABEL_JSON__ __VALUE_JSON__ __SCROLL_FLAG__");
+    let select_js = build_native_select_or_inspect_js(
+        &hostile_loc,
+        Some("__VALUE_JSON__"),
+        Some("\"injected\""),
+        None,
+    )
+    .unwrap();
+    assert!(select_js.contains(r#"const wantLabel = "__VALUE_JSON__";"#));
+    assert!(select_js.contains(r#"const wantValue = "\"injected\"";"#));
+
+    let overlay_js = build_click_overlay_option_js(Some("__VALUE_JSON__"), Some("real\"val"), None);
+    assert!(overlay_js.contains(r#"const wantLabel = "__VALUE_JSON__";"#));
+
+    let snap_js =
+        bot_browser::build_capture_snapshot_js_with_options(Some("__ROOT_REF__"), Some("el_1"), true)
+            .unwrap();
+    assert!(snap_js.contains(r#"const rootSel = "__ROOT_REF__";"#));
+    assert!(snap_js.contains(r#"const rootRef = "el_1";"#));
+
+    let resolve_js =
+        bot_browser::backend::build_resolve_locator_js(&hostile_loc, true, true).unwrap();
+    assert!(resolve_js.contains("__SCROLL_FLAG__"));
+    assert!(resolve_js.contains("const shouldScroll = true;"));
+
+    let paste_js = build_synthetic_paste_rich_text_js("__HTML_JSON__", Some("<b>x</b>")).unwrap();
+    assert!(paste_js.contains(r#"const plainText = "__HTML_JSON__";"#));
+
+    let fetch_js = build_in_page_fetch_js(
+        "https://example.com/__BODY_JSON__",
+        "POST",
+        &HashMap::new(),
+        Some("raw\"body"),
+        4096,
+    )
+    .unwrap();
+    assert!(fetch_js.contains(r#"const fetchUrl = "https://example.com/__BODY_JSON__";"#));
+
+    // 3. Observer isSensitiveNode covers placeholder, data-testid, otp, pin, pwd, ct0, credential.
+    for marker in ["placeholder", "data-testid", "otp", "pin", "pwd", "ct0", "credential", "mnemonic"] {
+        assert!(
+            FABUSHI_OBSERVER_BOOT_JS.contains(marker),
+            "observer isSensitiveNode missing marker {marker}"
+        );
+    }
+
+    // 4. PageRefRegistry stays synced when raw_rev > reg_rev AND avoids reusing invalidated refs
+    //    on DOM-only / non-AX snapshots.
+    struct HighRawRevTransport {
+        call_idx: AtomicUsize,
+    }
+    #[async_trait]
+    impl CdpTransport for HighRawRevTransport {
+        async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({
+                    "frameTree": { "frame": { "id": "main", "url": "https://app.example.com/v" } }
+                })),
+                "Accessibility.getFullAXTree" => {
+                    let n = self.call_idx.load(Ordering::SeqCst);
+                    if n == 1 {
+                        Ok(json!({
+                            "nodes": [
+                                { "nodeId": "1", "ignored": false, "role": { "value": "button" }, "name": { "value": "First" }, "backendDOMNodeId": 901, "frameId": "main" }
+                            ]
+                        }))
+                    } else {
+                        // Second snapshot returns empty AX tree (e.g., transient AX miss).
+                        Ok(json!({ "nodes": [] }))
+                    }
+                }
+                "Runtime.evaluate" => {
+                    let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
+                    if expr.contains("interactive_elements") {
+                        let n = self.call_idx.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (rev, elems) = if n == 1 {
+                            (
+                                5u64,
+                                json!([
+                                    { "ref_id": "el_1", "tag": "button", "role": "button", "text": "First", "selector": "#f", "in_viewport": true }
+                                ]),
+                            )
+                        } else {
+                            // DOM-only node tries to reuse raw "el_1" which was just invalidated!
+                            (
+                                6u64,
+                                json!([
+                                    { "ref_id": "el_1", "tag": "div", "role": "button", "text": "DomSecond", "selector": "#d2", "in_viewport": true }
+                                ]),
+                            )
+                        };
+                        return Ok(json!({
+                            "result": {
+                                "value": serde_json::to_string(&json!({
+                                    "url": "https://app.example.com/v",
+                                    "origin": "https://app.example.com",
+                                    "title": "V",
+                                    "text_excerpt": "V",
+                                    "interactive_elements": elems,
+                                    "redacted_field_count": 0,
+                                    "snapshot_rev": rev
+                                })).unwrap()
+                            }
+                        }));
+                    }
+                    if expr.contains("shouldScroll") {
+                        return Ok(json!({
+                            "result": {
+                                "value": serde_json::to_string(&json!({
+                                    "found": true,
+                                    "visible": true,
+                                    "strategy": "ref_id",
+                                    "tag": "button",
+                                    "is_sensitive": false,
+                                    "selector": "#f",
+                                    "center_x": 20.0,
+                                    "center_y": 20.0
+                                })).unwrap()
+                            }
+                        }));
+                    }
+                    Ok(json!({ "result": { "value": true } }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://rev-sync".into())
+        }
+    }
+
+    let rev_backend = CdpBrowserBackend::new_mock(Arc::new(HighRawRevTransport {
+        call_idx: AtomicUsize::new(0),
+    }));
+    let opts = SnapshotCaptureOptions {
+        include_ax_tree: true,
+        ..SnapshotCaptureOptions::viewport()
+    };
+
+    // Snapshot #1 has raw_rev=5 > reg_rev=1 -> PageRefRegistry must sync to rev=5 so el_1@rev=5 works!
+    let s1 = rev_backend.snapshot_dom_with_options(&opts).await.unwrap();
+    assert_eq!(s1.snapshot_rev, 5);
+    assert!(
+        rev_backend
+            .click_locator(&SemanticLocator::by_ref_id("el_1@rev=5"))
+            .await
+            .is_ok(),
+        "fresh el_1@rev=5 must NOT false-fail with StaleRef when raw_rev > reg_rev"
+    );
+
+    // Snapshot #2 has empty AX tree and DOM-only raw el_1 -> old el_1 must be invalidated AND
+    // DOM-only node must get fresh el_2 (not invalidated el_1)!
+    let s2 = rev_backend.snapshot_dom_with_options(&opts).await.unwrap();
+    assert_eq!(s2.snapshot_rev, 6);
+    assert_ne!(
+        s2.interactive_elements[0].ref_id, "el_1",
+        "DOM-only node must not reuse invalidated AX ref_id el_1"
+    );
+    assert!(
+        matches!(
+            rev_backend
+                .click_locator(&SemanticLocator::by_ref_id("el_1"))
+                .await,
+            Err(BotBrowserError::StaleRef { .. })
+        ),
+        "stale el_1 from snapshot #1 must fail closed after non-AX snapshot #2"
+    );
+    let fresh_ref = format!("{}@rev={}", s2.interactive_elements[0].ref_id, s2.snapshot_rev);
+    assert!(
+        rev_backend
+            .click_locator(&SemanticLocator::by_ref_id(&fresh_ref))
+            .await
+            .is_ok(),
+        "fresh DOM-only ref {fresh_ref} must resolve cleanly"
+    );
+}
+
+

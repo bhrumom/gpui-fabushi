@@ -320,6 +320,7 @@ impl TabPrompts {
         !self.agent_dialogs.lock().unwrap().is_empty()
     }
 
+    #[cfg(test)]
     pub fn active_agent_js_dialog(&self) -> Option<PageDialog> {
         self.agent_dialogs.lock().unwrap().first().map(|(d, _)| d.clone())
     }
@@ -672,11 +673,12 @@ impl TabPrompts {
         self.set_pending_top_url(None);
         self.clear_all_ext_frame_tracking();
         let dialogs = std::mem::take(&mut *self.dialogs.lock().unwrap());
-        let had_dialogs = !dialogs.is_empty();
+        let agent_dialogs = std::mem::take(&mut *self.agent_dialogs.lock().unwrap());
+        let had_dialogs = !dialogs.is_empty() || !agent_dialogs.is_empty();
         for (_, cb) in dialogs {
             cb.cont(0, None);
         }
-        for (_, cont) in std::mem::take(&mut *self.agent_dialogs.lock().unwrap()) {
+        for (_, cont) in agent_dialogs {
             cont.cont(false, None);
         }
         if had_dialogs {
@@ -1056,11 +1058,34 @@ wrap_jsdialog_handler! {
                 let dialog = PageDialog {
                     id,
                     kind,
-                    origin: sanitized_origin,
+                    origin: sanitized_origin.clone(),
                     message: cap_wire_chars(&msg_str, 4096),
                     default_text: cap_wire_chars(&default_str, 4096),
                 };
+                let dialog_msg = dialog.message.clone();
+                let dialog_default = dialog.default_text.clone();
+                let kind_cdp = match kind {
+                    DialogKind::Alert => "alert",
+                    DialogKind::Confirm => "confirm",
+                    DialogKind::Prompt => "prompt",
+                    DialogKind::Leave => "beforeunload",
+                };
                 let held = self.prompts.hold_agent_js_dialog(dialog, cb.clone());
+                if held {
+                    let _ = self.out_tx.send(EngineMsg::CdpEvent {
+                        tab_id: self.tab_id,
+                        method: "Page.javascriptDialogOpening".into(),
+                        params: serde_json::json!({
+                            "id": id,
+                            "url": sanitized_origin,
+                            "message": dialog_msg,
+                            "type": kind_cdp,
+                            "defaultPrompt": dialog_default,
+                            "hasBrowserHandler": true,
+                        }),
+                        session_id: None,
+                    });
+                }
                 let _ = self.out_tx.send(EngineMsg::PageDiagnostic {
                     tab_id: self.tab_id,
                     level: if held { "info" } else { "warn" }.into(),

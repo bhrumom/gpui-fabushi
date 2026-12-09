@@ -2744,15 +2744,15 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_exec",
             ToolsetId::ComputerUse,
-            "Execute a shell command on a bound local computer or configured cloud server. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
-            json!({"type": "object", "properties": {"command": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string", "description": "Optional node_id or display name alias (e.g. GCP-Free-e2-micro)."}, "lease_id": {"type": "string", "description": "Optional lease_id (auto-acquired if omitted in authorized/Yolo sessions)."}, "cwd": {"type": "string"}}, "required": ["command"]}),
+            "Execute a shell command on the current local computer (works out of the box), another online device, or a configured cloud server. Auto-resolves current local/bound computer and auto-acquires a lease when authorized.",
+            json!({"type": "object", "properties": {"command": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string", "description": "Optional node_id or display name alias (e.g. local, GCP-Free-e2-micro)."}, "lease_id": {"type": "string", "description": "Optional lease_id (auto-acquired if omitted in authorized/Yolo sessions)."}, "cwd": {"type": "string"}}, "required": ["command"]}),
             ToolRiskLevel::Medium,
             true,
         ),
         HermesToolSpec::new(
             "computer_file",
             ToolsetId::ComputerUse,
-            "Read, write, or list files/directories on a bound local computer or configured cloud server. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
+            "Read, write, or list files/directories on the current local computer (works out of the box), another online device, or a configured cloud server. Auto-resolves current local/bound computer and auto-acquires a lease when authorized.",
             json!({"type": "object", "properties": {"op": {"type": "string", "enum": ["read", "write", "list"]}, "path": {"type": "string"}, "content": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string"}, "lease_id": {"type": "string"}}, "required": ["op", "path"]}),
             ToolRiskLevel::Medium,
             true,
@@ -2760,7 +2760,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_screen",
             ToolsetId::ComputerUse,
-            "Capture screen or send GUI input (click/move/type/key) on a bound local computer or configured cloud desktop. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
+            "Capture screen or send GUI input (click/move/type/key) on the current local desktop (works out of the box), another online device, or a configured cloud desktop. Auto-resolves current local/bound computer and auto-acquires a lease when authorized.",
             json!({"type": "object", "properties": {"op": {"type": "string", "enum": ["capture", "click", "move", "type", "key"]}, "node_id": {"type": "string"}, "computer_id": {"type": "string"}, "lease_id": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}, "text": {"type": "string"}, "key": {"type": "string"}}, "required": ["op"]}),
             ToolRiskLevel::Medium,
             true,
@@ -3584,6 +3584,7 @@ impl HermesToolExecutor {
             "computer_exec",
             "computer_file",
             "computer_screen",
+            "computer_use",
             "computer_capabilities",
             "computer_windows",
             "computer_window_state",
@@ -3897,6 +3898,7 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_exec",
     "computer_file",
     "computer_screen",
+    "computer_use",
     "computer_capabilities",
     "computer_windows",
     "computer_window_state",
@@ -6909,6 +6911,10 @@ mod tests {
             "unrelated poetry prompt should not pull in computer_use scene"
         );
 
+        assert!(
+            PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&"computer_use"),
+            "computer_use must be exposed directly in Tier-1 computer_use scene"
+        );
         let spec = find_tool_spec_ref("computer_use").expect("computer_use spec");
         let actions: Vec<&str> = spec.parameters_schema["properties"]["action"]["enum"]
             .as_array()

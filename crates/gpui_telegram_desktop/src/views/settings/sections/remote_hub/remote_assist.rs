@@ -26,7 +26,7 @@ impl SettingsComputersSections {
         let cfg = self.assist_config.as_ref();
         let assist_id_fmt =
             format_assist_id_display(cfg.map(|c| c.assist_id.as_str()).unwrap_or(""));
-        let allow_assist = cfg.is_some_and(|c| c.allow_assist);
+        let allow_assist = cfg.map_or(true, |c| c.allow_assist);
         let current_code = cfg
             .and_then(|c| c.current_code.as_deref())
             .filter(|s| !s.trim().is_empty())

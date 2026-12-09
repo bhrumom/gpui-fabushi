@@ -146,15 +146,20 @@ impl McpSessionRegistry {
         Some(entry.clone())
     }
 
+    pub fn is_session_id_terminated(&self, session_id: &str) -> bool {
+        !session_id.is_empty() && self.terminated_tokens.read().contains(session_id)
+    }
+
     pub fn is_terminated(&self, session_id: &str, token: &McpVerifiedAccessToken) -> bool {
         if self.terminated_families.read().contains(&token.family_id) {
             return true;
         }
         if !session_id.is_empty() && !session_id.starts_with("mcp_tok_") {
             if let Some(entry) = self.sessions.read().get(session_id) {
-                if entry.terminated {
-                    return true;
-                }
+                return entry.terminated;
+            }
+            if self.terminated_tokens.read().contains(session_id) {
+                return true;
             }
         }
         let tok_key = format!("mcp_tok_{}", token.token_id);
@@ -199,11 +204,13 @@ impl McpSessionRegistry {
     }
 
     pub fn terminate_all_for_user(&self, user_id: u64) {
+        let mut killed_sids: Vec<String> = Vec::new();
         {
             let mut guard = self.sessions.write();
             for entry in guard.values_mut() {
                 if entry.user_id == user_id {
                     entry.terminated = true;
+                    killed_sids.push(entry.session_id.clone());
                     let _ = entry.event_tx.send(
                         json!({
                             "jsonrpc": "2.0",
@@ -215,10 +222,24 @@ impl McpSessionRegistry {
                 }
             }
         }
-        if let Some(toks) = self.user_seen_tokens.read().get(&user_id) {
+        let toks = self
+            .user_seen_tokens
+            .read()
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default();
+        if !killed_sids.is_empty() || !toks.is_empty() {
             let mut killed = self.terminated_tokens.write();
-            if killed.len().saturating_add(toks.len()) >= MCP_TERMINATED_SET_MAX {
+            if killed
+                .len()
+                .saturating_add(killed_sids.len())
+                .saturating_add(toks.len())
+                >= MCP_TERMINATED_SET_MAX
+            {
                 killed.clear();
+            }
+            for sid in killed_sids {
+                killed.insert(sid);
             }
             for tid in toks {
                 killed.insert(format!("mcp_tok_{tid}"));
@@ -500,6 +521,13 @@ pub async fn mcp_post(
                     "MCP session disconnected by host user kill-switch",
                 );
             }
+        } else if state.mcp_sessions.is_session_id_terminated(sid) {
+            return jsonrpc_err(
+                StatusCode::GONE,
+                rpc_id,
+                -32001,
+                "MCP session disconnected by host user kill-switch",
+            );
         } else {
             return jsonrpc_err(
                 StatusCode::NOT_FOUND,
@@ -681,6 +709,14 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
     let sid = header_str(&headers, "Mcp-Session-Id");
     let (rx, keepalive_tx) = if let Some(ref s) = sid {
         let Some(entry) = state.mcp_sessions.get_session(s) else {
+            if state.mcp_sessions.is_session_id_terminated(s) {
+                return jsonrpc_err(
+                    StatusCode::GONE,
+                    Value::Null,
+                    -32001,
+                    "MCP session unavailable or terminated",
+                );
+            }
             return jsonrpc_err(
                 StatusCode::NOT_FOUND,
                 Value::Null,

@@ -9597,6 +9597,27 @@ impl AppShell {
                             },
                             cx,
                         );
+                        let current_cua_policy = self
+                            .computers
+                            .bot_profiles
+                            .get(&bot_id)
+                            .map(|p| p.approval_mode);
+                        let desired_policy = if !computer_use {
+                            Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
+                        } else if current_cua_policy
+                            == Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
+                        {
+                            Some(gpui_telegram_proto::ComputerRunPolicy::AskEveryTime)
+                        } else {
+                            None
+                        };
+                        if let Some(policy) = desired_policy {
+                            let req = gpui_telegram_proto::UpdateBotComputerRequest {
+                                approval_mode: Some(policy),
+                                ..Default::default()
+                            };
+                            self.persist_bot_computer_profile(bot_id, req, false, cx);
+                        }
                     }
                 }
                 self.push_bot_fusion_step(

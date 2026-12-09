@@ -304,6 +304,12 @@ impl FabushiCuaRuntime {
         self.snapshot_store.clear_session(session_id);
     }
 
+    /// Clears all active cursor presence entries and cached snapshots (e.g. on global disconnect).
+    pub fn clear_all_sessions(&self) {
+        self.presence.clear();
+        let _ = self.snapshot_store.clear_all();
+    }
+
     /// Executes a targeted semantic or pixel/HID action while enforcing:
     /// 1. `RemoteControlHub::verify_control_lease` (respecting `USER_OVERRIDE_EPOCH` Kill-Switch).
     /// 2. `expected_frame_id` drift protection (`FrameMismatch`).
@@ -475,7 +481,7 @@ impl FabushiCuaRuntime {
                     }
                     return Err(RemoteEngineError::Unavailable(reason));
                 }
-                Err(RemoteEngineError::Other(reason))
+                Err(RemoteEngineError::Other(reason)) | Err(RemoteEngineError::NotFound(reason))
                     if req.delivery == InputDeliveryMode::Auto
                         && is_clickable_semantic_action(action)
                         && record.bounds.is_some()
@@ -485,7 +491,7 @@ impl FabushiCuaRuntime {
                         token,
                         action,
                         reason = %reason,
-                        "AX semantic action rejected by target app under Auto delivery; falling back to foreground bounds click"
+                        "AX semantic action rejected or unresolvable under Auto delivery; falling back to foreground bounds click"
                     );
                     return self
                         .execute_foreground_element_click(
@@ -632,6 +638,10 @@ impl FabushiCuaRuntime {
                 })?;
                 if matches!(action_low.as_str(), "set_value" | "type" | "type_string") {
                     if let Some(ref txt) = text_owned {
+                        if !crate::is_headless_test_env() {
+                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        }
+                        preemption.check()?;
                         self.input.execute_keyboard_action(&KeyboardActionParams {
                             action: "type".to_string(),
                             text: Some(txt.clone()),
@@ -725,6 +735,7 @@ impl FabushiCuaRuntime {
             "click" | "left_click" | "right_click" | "middle_click" | "double_click" | "move"
             | "move_cursor" | "mouse_move" | "down" | "mouse_down" | "up" | "mouse_up" | "drag"
             | "scroll" | "scroll_wheel" => {
+                let is_scroll = act == "scroll" || act == "scroll_wheel";
                 let button = match act.as_str() {
                     "right_click" => Some("right".to_string()),
                     "middle_click" => Some("middle".to_string()),
@@ -735,23 +746,38 @@ impl FabushiCuaRuntime {
                     "left_click" => "click",
                     other => other,
                 };
+                let (scroll_x, scroll_y, move_x, move_y) = if is_scroll {
+                    let parsed_text_delta = req
+                        .text
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    if let Some(delta_y) = parsed_text_delta {
+                        (None, Some(delta_y), abs_x, abs_y)
+                    } else if req.x.is_some() && req.y.is_some() {
+                        if req.y.unwrap_or(0) < 0 {
+                            (None, req.y, None, None)
+                        } else {
+                            (None, Some(-3), abs_x, abs_y)
+                        }
+                    } else {
+                        (None, req.y.or(Some(-3)), None, None)
+                    }
+                } else {
+                    (None, None, abs_x, abs_y)
+                };
                 self.input.execute_mouse_action(&MouseActionParams {
                     action: mouse_act.to_string(),
-                    x: abs_x,
-                    y: abs_y,
+                    x: move_x,
+                    y: move_y,
                     dx: None,
                     dy: None,
                     button,
                     clicks: Some(if act == "double_click" { 2 } else { 1 }),
-                    scroll_x: None,
-                    scroll_y: if act == "scroll" || act == "scroll_wheel" {
-                        req.y.or(Some(0))
-                    } else {
-                        None
-                    },
+                    scroll_x,
+                    scroll_y,
                     relative: false,
                 })?;
-                let pos = abs_x.zip(abs_y);
+                let pos = move_x.zip(move_y);
                 Ok((
                     pos,
                     format!("executed foreground mouse action '{act}' at {:?}", pos),

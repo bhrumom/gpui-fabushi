@@ -12,7 +12,7 @@ use gpui_telegram_agent::computer::{
     AgentComputerNodeSummary, ComputerCloudProvider,
 };
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_client::net::api_computers::execute_local_computer_op_with_ai_lease;
+use gpui_telegram_client::net::api_computers::execute_desktop_local_ai_op;
 use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
     ActionTarget, CloudAuthMethod, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
@@ -554,8 +554,29 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
             // Fast-path when explicitly targeting local device even without a network round-trip.
             if let Some(ref target) = explicit_node {
                 if is_local_device_target(target, &local_dev_id, None) {
+                    if let (Some(token), Some(bid)) = (token_opt.as_deref(), req.caller_bot_id) {
+                        if let Ok(profile) = self
+                            .client
+                            .http_client
+                            .get_bot_computer_profile(token, bid)
+                            .await
+                        {
+                            if profile.approval_mode == ComputerRunPolicy::Disabled {
+                                return Ok(AgentComputerExecOutput {
+                                    node_id: target.clone(),
+                                    ok: false,
+                                    exit_code: 403,
+                                    stdout: String::new(),
+                                    stderr: "local_bot_computer_disabled: 此助手的电脑控制权限已被关闭，请在助手设置中重新开启".to_string(),
+                                    entries: Vec::new(),
+                                    frame_data_url: None,
+                                    executed_by: "local-policy".to_string(),
+                                });
+                            }
+                        }
+                    }
                     let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                    let res = execute_local_computer_op_with_ai_lease(
+                    let res = execute_desktop_local_ai_op(
                         target,
                         &cmd_id,
                         &caller_label,
@@ -586,20 +607,25 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                 Vec::new()
             };
 
+            let bot_profile = if let (Some(token), Some(bid)) =
+                (token_opt.as_deref(), req.caller_bot_id)
+            {
+                self.client
+                    .http_client
+                    .get_bot_computer_profile(token, bid)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
             let resolved_node_id = if let Some(target) = explicit_node {
                 target
             } else if let Some(bid) = req.caller_bot_id {
-                let bound_from_profile = if let Some(ref token) = token_opt {
-                    self.client
-                        .http_client
-                        .get_bot_computer_profile(token, bid)
-                        .await
-                        .ok()
-                        .and_then(|p| p.bound_node_id)
-                        .filter(|s| !s.trim().is_empty())
-                } else {
-                    None
-                };
+                let bound_from_profile = bot_profile
+                    .as_ref()
+                    .and_then(|p| p.bound_node_id.clone())
+                    .filter(|s| !s.trim().is_empty());
                 bound_from_profile
                     .or_else(|| {
                         nodes
@@ -638,8 +664,35 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                 .iter()
                 .find(|n| n.node_id.eq_ignore_ascii_case(&resolved_node_id));
             if is_local_device_target(&resolved_node_id, &local_dev_id, matched_dto) {
+                if bot_profile
+                    .as_ref()
+                    .is_some_and(|p| p.approval_mode == ComputerRunPolicy::Disabled)
+                {
+                    return Ok(AgentComputerExecOutput {
+                        node_id: resolved_node_id,
+                        ok: false,
+                        exit_code: 403,
+                        stdout: String::new(),
+                        stderr: "local_bot_computer_disabled: 此助手的电脑控制权限已被关闭，请在助手设置中重新开启".to_string(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "local-policy".to_string(),
+                    });
+                }
+                if matched_dto.is_some_and(|n| n.run_policy == ComputerRunPolicy::Disabled) {
+                    return Ok(AgentComputerExecOutput {
+                        node_id: resolved_node_id,
+                        ok: false,
+                        exit_code: 403,
+                        stdout: String::new(),
+                        stderr: "local_node_policy_disabled: 本机的安全执行策略已设为「已禁用」，请在「电脑控制」中将本机策略切换为可用模式".to_string(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "local-policy".to_string(),
+                    });
+                }
                 let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                let res = execute_local_computer_op_with_ai_lease(
+                let res = execute_desktop_local_ai_op(
                     &resolved_node_id,
                     &cmd_id,
                     &caller_label,

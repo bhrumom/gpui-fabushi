@@ -4201,3 +4201,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-09 — Fabushi v2.28.3: Local vs. Inbound Remote Control Plane Separation, Cold-Startup Self-Lockout Fix, macOS AX Wrapper Folding & Official MCP Kill-Switch Reconnect (Append-Only)
+
+- **Root Cause & Scope (`crates/fabushi_remote_engine/src/{ax_platform/macos.rs, control_lease.rs, cua_runtime.rs, snapshot_store.rs}`, `crates/gpui_telegram_client/src/{client.rs, lib.rs, net/{api_computers.rs, mod.rs, tailnet.rs}}`, `crates/gpui_telegram_agent/src/{computer/cua_executor.rs, hermes/toolsets.rs}`, `crates/gpui_telegram_server/src/routes/{hermes.rs, official_mcp.rs}`, `crates/gpui_telegram_desktop/src/views/{shell.rs, app_shell/{desktop_computer_provider.rs, desktop_ipc_host.rs, shell_bot_fusion.rs, shell_computers_sync.rs}, drawer/bot_computer_inspector.rs, settings/sections/{settings_computers.rs, remote_hub/{embedded_settings.rs, remote_assist.rs, sidebar.rs, this_device_strip.rs}}}`)**:
+  - **Clean Local vs. Inbound Remote Control Plane Separation**:
+    - Introduced `LocalOpOrigin` (`LocalAi` / `LocalCli` / `RemoteInbound`) and independent Local AI state (`local_ai_control_enabled`, `local_ai_cancel_epoch`, `stop_local_ai_actions()`) in `LocalRemoteEngine` (`api_computers.rs`), routing local Desktop AI bots (`execute_desktop_local_ai_op`) and local CLI IPC (`execute_desktop_local_cli_op`) independently of remote-control disablement and remote kill switches while still yielding politely to active remote human operators.
+    - Closed P0 CLI kill-switch bypass (`SessionStarted` only unlatches `kill_switch_engaged` for non-local remote sessions while `remote_control_enabled == true`); eliminated `Lagged(_)` false-positive latches via `last_kill_switch_epoch`; added atomic `verify_control_lease_if_any_active`, `is_local_in_process_session`, `active_remote_sessions`, and `clear_sessions_for_account_teardown`.
+  - **Desktop Cold-Startup Self-Lockout, Ghost Banner & Independent UI Controls**:
+    - Fixed `shell.rs` cold-startup self-lockout where initial sign-in (`prev_scope == None`) called `teardown_active_account_state()` -> `hub.disconnect_all()` and permanently latched `kill_switch_engaged = true` with no UI recovery path.
+    - Added independent **Local AI Control** and **Allow Remote Control** toggles plus one-click **Resume Remote** recovery across Settings, This Device Strip, and Remote Hub sidebar; bidirectionally synced `allow_assist` with `set_remote_control_enabled()`, halted online heartbeats when disabled, gated Tailnet P2P before approval prompts, fixed `ComputerWorkbench::KillSwitchTakeover` remote-target scoping, stopped writing local sessions back into `self.computers.active_sessions`, and persisted `computer_use` toggle changes in `shell_bot_fusion.rs`.
+  - **macOS WeChat/Qt/Electron AX Folding, Tier-1 `computer_use` & Official MCP Reconnect**:
+    - Fixed `ax_platform/macos.rs` `is_empty_layout_wrapper` (`!actions.iter().any(|a| a != "focus")` instead of `actions.is_empty()`), added `AXWindows[0]` fallback for background windows, and widened `list_windows` to include off-screen/minimized windows.
+    - Exposed `"computer_use"` in Tier-1 `PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS` & `REMOTE_COMPUTER_TOOLS` and added Chinese desktop/WeChat intent triggers in `routes/hermes.rs`.
+    - Fixed `routes/official_mcp.rs` so non-revoked OAuth tokens can reconnect after kill-switch via fresh `initialize` while killed `Mcp-Session-Id` tombstones persist across `evict_expired()` and remain `410 Gone`.
+- **Automated Verification (`--offline` / `--locked`)**:
+  - `cargo test -p fabushi_remote_engine -- --test-threads=2`: **ALL PASS**.
+  - `cargo test -p gpui_telegram_client --lib api_computers -- --test-threads=1`: **7 / 7 PASS** (incl. new `local_ai_plane_is_isolated_from_remote_disable_kill_switch_and_account_teardown`).
+  - `cargo test -p gpui_telegram_client --lib p2p_authorization -- --test-threads=1`: **1 / 1 PASS**.
+  - `cargo test -p fabushi_remote_daemon -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo test -p gpui_telegram_agent --lib cua_executor -- --test-threads=2`: **4 / 4 PASS**.
+  - `cargo test -p gpui_telegram_agent --lib test_computer_use_progressive_scene_activates_for_wechat_and_desktop_prompts -- --test-threads=2`: **1 / 1 PASS** (asserts Tier-1 `"computer_use"`).
+  - `cargo test --offline -p gpui_telegram_server --test mcp_oauth_official_mcp_remote_assist_tests official_mcp_disconnect_all_kill_switch_aborts_inflight_and_subsequent_calls -- --test-threads=1`: **PASS** (and all 7 OAuth/Remote Assist/Official MCP core tests PASS).
+  - `cargo test --offline -p gpui_telegram_desktop --test remote_control_ui_tests -- --test-threads=1`: **17 / 17 PASS** (incl. new `test_local_cli_does_not_unlatch_remote_kill_switch_and_ui_tracks_both_planes`).
+  - `cargo test --offline -p gpui_telegram_desktop --test desktop_hardening_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli -p fabushi_remote_daemon`: **PASS** (at `v2.28.3`, `0` warnings in modified files).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.3` atop `v2.28.2` (`09c8e538`) across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.2 -> 2.28.3`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (126 entries, `2.28.3` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

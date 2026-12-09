@@ -5834,7 +5834,7 @@ pub fn render_openbot_bot_settings_root(
                         cx,
                         "bot-open-computers-list-row".into(),
                         OpenBotStageIcon::Laptop,
-                        tr_str(lang, "远程电脑", "Remote Computer").to_string(),
+                        tr_str(lang, "电脑控制", "Computer Control").to_string(),
                         Some(comp_badge),
                         None,
                         true,

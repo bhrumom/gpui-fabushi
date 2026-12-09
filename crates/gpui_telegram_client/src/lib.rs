@@ -42,7 +42,8 @@ pub use outbox::{
 };
 pub use net::{
     derive_peer_cipher_keys, detect_local_host_info, detect_local_hostname, detect_real_lan_ips,
-    execute_local_computer_op, AddContactHttpRequest, AddContactHttpResponse, AgentRunRequest,
+    execute_desktop_local_ai_op, execute_desktop_local_cli_op, execute_local_computer_op,
+    LocalOpOrigin, AddContactHttpRequest, AddContactHttpResponse, AgentRunRequest,
     AgentRunResponse, AlipayPollResponse, AlipayStartResponse, AlipayUserDto,
     ActionTarget, AgentCursorPresenceDto, AppInfoDto, ApproveComputerCommandRequest, AuthResponse,
     AuthStepOutcome, AuthorizedControllerEntry, AuthorizedControllerKind, BlockedUserDto,

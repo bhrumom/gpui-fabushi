@@ -469,8 +469,15 @@ fn test_settings_computers_four_tabs_assist_mcp_and_cli() {
     );
 }
 
+fn lock_shared_remote_engine_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn test_desktop_local_ipc_handler_roundtrip() {
+    let _engine_lock = lock_shared_remote_engine_for_test();
+    shared_remote_engine().reset_kill_switch();
     let temp = tempfile::TempDir::new().unwrap();
     let sock_path = temp.path().join("desktop-ipc-test.sock");
     let cfg = ClientConfig::default();
@@ -543,6 +550,8 @@ fn test_desktop_local_ipc_handler_roundtrip() {
 
 #[test]
 fn test_desktop_local_ipc_cli_contract_and_fallback() {
+    let _engine_lock = lock_shared_remote_engine_for_test();
+    shared_remote_engine().reset_kill_switch();
     let temp = tempfile::TempDir::new().unwrap();
     let sock_path = temp.path().join("desktop-ipc-contract.sock");
     let pushed_file = temp.path().join("sub").join("pushed.bin");
@@ -741,6 +750,8 @@ fn test_desktop_local_ipc_cli_contract_and_fallback() {
 // session IDs and finish_ephemeral_session without evicting cli-<device_id> or bumping override_epoch.
 #[test]
 fn t5_29_desktop_local_ipc_concurrent_exec_preserves_cli_session_and_override_epoch() {
+    let _engine_lock = lock_shared_remote_engine_for_test();
+    shared_remote_engine().reset_kill_switch();
     let temp = tempfile::TempDir::new().unwrap();
     let cfg = ClientConfig::default();
     let client = Arc::new(TelegramClient::new(cfg));
@@ -1185,4 +1196,73 @@ fn test_fabushi_remote_branding_zero_legacy_uu_strings() {
     }
 }
 
+#[test]
+fn test_local_cli_does_not_unlatch_remote_kill_switch_and_ui_tracks_both_planes() {
+    let _engine_lock = lock_shared_remote_engine_for_test();
+    let temp = tempfile::TempDir::new().unwrap();
+    let cfg = ClientConfig::default();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let device_id = client.device_id();
+    let handler = DesktopLocalIpcHandler::new(client);
+    handler.set_local_node_id(Some(format!("local:{device_id}")));
 
+    let engine = shared_remote_engine();
+    engine.set_local_ai_control_enabled(true);
+    engine.engage_kill_switch();
+    assert!(engine.is_kill_switch_engaged());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Local CLI file.ls MUST succeed even when remote kill switch is engaged,
+        // AND MUST NOT silently unlatch remote kill switch!
+        let ls_req = LocalIpcRequest {
+            jsonrpc: "2.0".into(),
+            id: "ls-under-ks".into(),
+            method: "file.ls".into(),
+            params: serde_json::json!({
+                "node_id": "local",
+                "path": temp.path().to_string_lossy().to_string(),
+            }),
+        };
+        let ls_resp = handler.handle(ls_req).await;
+        assert!(
+            ls_resp.success,
+            "local CLI file.ls should succeed while remote kill switch is engaged: {:?}",
+            ls_resp.error
+        );
+        assert!(
+            engine.is_kill_switch_engaged(),
+            "local CLI IPC call must NEVER silently unlatch remote kill switch"
+        );
+
+        let st_resp = handler
+            .handle(LocalIpcRequest {
+                jsonrpc: "2.0".into(),
+                id: "st-planes".into(),
+                method: "status".into(),
+                params: serde_json::json!({}),
+            })
+            .await;
+        assert!(st_resp.success);
+        let data = st_resp.data.expect("status payload");
+        assert_eq!(data["local_ai_control_enabled"], true);
+        assert_eq!(data["remote_kill_switch_engaged"], true);
+        assert_eq!(data["active_remote_sessions"], 0);
+    });
+
+    // Verify SettingsComputersSections exposes separated local AI vs remote kill-switch state.
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x1E6BFF, 14, 12);
+    let mut sections = SettingsComputersSections::new_live(pal, "zh-CN");
+    assert!(sections.local_ai_control_enabled);
+    assert!(!sections.remote_kill_switch_engaged);
+    sections.sync_control_planes(false, true);
+    assert!(!sections.local_ai_control_enabled);
+    assert!(sections.remote_kill_switch_engaged);
+
+    // Clean up shared process engine state for subsequent tests.
+    engine.set_local_ai_control_enabled(true);
+    engine.reset_kill_switch();
+}

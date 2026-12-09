@@ -496,7 +496,12 @@ impl AppShell {
             active_bot_id.and_then(|id| self.computers.bot_profiles.get(&id).cloned());
         let assist_cfg = self.computers.assist_config.clone();
         let active_sessions = self.combined_remote_sessions();
-        self.computers.active_sessions = active_sessions.clone();
+        let active_controlled_count = active_sessions
+            .iter()
+            .filter(|s| s.consent_status.as_deref() != Some("pending_host_consent"))
+            .count();
+        let local_ai_enabled = shared_remote_engine().is_local_ai_control_enabled();
+        let remote_kill_switch = shared_remote_engine().is_kill_switch_engaged();
         let mcp_grants = self.computers.mcp_grants.clone();
         let mcp_url = self.computers.mcp_endpoint_url.clone().or_else(|| {
             Some(resolve_official_mcp_endpoint_url(
@@ -523,8 +528,8 @@ impl AppShell {
         let allow_remote = assist_cfg.as_ref().map_or(true, |c| c.allow_assist);
         let host_status_label = format_host_status_label(
             tailnet_status.as_ref(),
-            allow_remote,
-            active_sessions.len(),
+            allow_remote && !remote_kill_switch,
+            active_controlled_count,
             self.active_lang_id(),
         );
         let sr_computers_opt = self.settings_router.read(cx).settings_computers.clone();
@@ -535,6 +540,7 @@ impl AppShell {
                 sc.sync_known_bots(bots, active_bot_id);
                 sc.sync_tailnet_status(tailnet_status.clone());
                 sc.sync_assist_config(assist_cfg.clone());
+                sc.sync_control_planes(local_ai_enabled, remote_kill_switch);
                 sc.sync_active_sessions(active_sessions.clone());
                 sc.sync_mcp_grants(mcp_url.clone(), mcp_grants.clone());
                 sc.sync_cli_status(cli_status.clone());
@@ -579,12 +585,12 @@ impl AppShell {
     }
 
     pub fn combined_remote_sessions(&self) -> Vec<RemoteSessionDto> {
-        let has_local = shared_remote_engine().hub.active_count() > 0;
-        if !has_local && self.computers.active_sessions.is_empty() {
+        let has_local_hub_remote = shared_remote_engine().hub.active_remote_count() > 0;
+        if !has_local_hub_remote && self.computers.active_sessions.is_empty() {
             return Vec::new();
         }
-        let mut sessions = if has_local {
-            shared_remote_engine().hub.list_sessions()
+        let mut sessions = if has_local_hub_remote {
+            shared_remote_engine().hub.active_remote_sessions()
         } else {
             Vec::new()
         };
@@ -619,7 +625,7 @@ impl AppShell {
             || !self.computers.active_sessions.is_empty()
             || !self.computers.pending_approvals.is_empty()
             || (self.remote_host.services_bootstrapped
-                && shared_remote_engine().hub.active_count() > 0);
+                && shared_remote_engine().hub.active_remote_count() > 0);
         self.client.tailnet.set_disco_demand_active(tailnet_demand);
     }
 
@@ -672,7 +678,11 @@ impl AppShell {
     pub fn sync_remote_tray_status(&mut self, cx: &App) {
         let _ = cx;
         let lang = self.active_lang_id().to_string();
-        let sessions = self.combined_remote_sessions();
+        let sessions: Vec<RemoteSessionDto> = self
+            .combined_remote_sessions()
+            .into_iter()
+            .filter(|s| s.consent_status.as_deref() != Some("pending_host_consent"))
+            .collect();
         let count = sessions.len();
         let by_ai = sessions
             .iter()
@@ -682,7 +692,8 @@ impl AppShell {
             .computers
             .assist_config
             .as_ref()
-            .map_or(true, |c| c.allow_assist);
+            .map_or(true, |c| c.allow_assist)
+            && !shared_remote_engine().is_kill_switch_engaged();
         let assist_id = self
             .computers
             .assist_config
@@ -896,6 +907,9 @@ impl AppShell {
                     return;
                 }
                 if let Ok(cfg) = assist_res {
+                    if !cfg.allow_assist {
+                        shared_remote_engine().set_remote_control_enabled(false);
+                    }
                     shell.computers.assist_config = Some(cfg);
                 }
                 if let Ok(s) = sessions_res {
@@ -911,7 +925,7 @@ impl AppShell {
         .detach();
     }
 
-    fn fire_graceful_host_offline(&self) {
+    pub(crate) fn fire_graceful_host_offline(&self) {
         let Some(node_id) = self.computers.current_host_node_id.clone() else {
             return;
         };
@@ -952,11 +966,13 @@ impl AppShell {
                     .computers
                     .assist_config
                     .as_ref()
-                    .map_or(true, |c| c.allow_assist);
+                    .map_or(true, |c| c.allow_assist)
+                    && !shared_remote_engine().is_kill_switch_engaged();
                 let next = !prev;
                 if let Some(cfg) = self.computers.assist_config.as_mut() {
                     cfg.allow_assist = next;
                 }
+                shared_remote_engine().set_remote_control_enabled(next);
                 if !next {
                     self.disconnect_all_remote_control(cx);
                     self.fire_graceful_host_offline();
@@ -971,9 +987,16 @@ impl AppShell {
                         let tok = fence.token().to_string();
                         let epoch = fence.client_epoch();
                         let res = run_on_tokio(&c.clone(), async move {
-                            c.set_remote_assist_allow_with_token(&tok, epoch, next)
+                            let updated = c
+                                .set_remote_assist_allow_with_token(&tok, epoch, next)
                                 .await
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| e.to_string())?;
+                            if next {
+                                let _ = c
+                                    .register_current_host_computer_with_token(&tok, epoch)
+                                    .await;
+                            }
+                            Ok::<_, String>(updated)
                         })
                         .await
                         .and_then(|inner| inner);
@@ -983,6 +1006,8 @@ impl AppShell {
                             }
                             match res {
                                 Ok(cfg) => {
+                                    shared_remote_engine()
+                                        .set_remote_control_enabled(cfg.allow_assist);
                                     shell.computers.assist_config = Some(cfg);
                                     shell.sync_computers_to_views(cx);
                                 }
@@ -992,6 +1017,7 @@ impl AppShell {
                                             cfg.allow_assist = prev;
                                         }
                                     }
+                                    shared_remote_engine().set_remote_control_enabled(prev);
                                     shell.sync_computers_to_views(cx);
                                     let pfx = tr_str(
                                         shell.active_lang_id(),
@@ -1415,6 +1441,9 @@ impl AppShell {
                         shell.computers.tailnet_status = Some(ts);
                     }
                     if let Some(cfg) = assist_res {
+                        if !cfg.allow_assist {
+                            shared_remote_engine().set_remote_control_enabled(false);
+                        }
                         shell.computers.assist_config = Some(cfg);
                     }
                     if let Some(sr) = sess_res {
@@ -1454,9 +1483,14 @@ impl AppShell {
                                     == SettingsSectionType::Computers);
                         let has_active_remote = !shell.computers.active_sessions.is_empty()
                             || !shell.computers.pending_approvals.is_empty()
-                            || shared_remote_engine().hub.active_count() > 0;
+                            || shared_remote_engine().hub.active_remote_count() > 0;
                         let active_remote_ui = viewing_remote || has_active_remote;
                         shell.client.tailnet.set_disco_demand_active(active_remote_ui);
+                        let allow_remote = shell
+                            .computers
+                            .assist_config
+                            .as_ref()
+                            .map_or(true, |c| c.allow_assist);
                         let derp_healthy = shell.client.tailnet.is_derp_connected();
                         let ws_connected = shell.client.is_connected();
                         let push_healthy = derp_healthy || ws_connected;
@@ -1467,11 +1501,11 @@ impl AppShell {
                         } else {
                             Duration::from_secs(4)
                         };
-                        Some((delay, active_remote_ui, push_healthy))
+                        Some((delay, active_remote_ui, push_healthy, allow_remote))
                     })
                     .ok()
                     .flatten();
-                let Some((delay, active_remote_ui, push_healthy)) = poll_plan else {
+                let Some((delay, active_remote_ui, push_healthy, allow_remote)) = poll_plan else {
                     break;
                 };
                 let timer = std::pin::pin!(app.background_executor().timer(delay));
@@ -1487,7 +1521,8 @@ impl AppShell {
                 } else {
                     Duration::from_secs(60)
                 };
-                let do_heartbeat = last_heartbeat_at.elapsed() >= heartbeat_interval;
+                let do_heartbeat =
+                    allow_remote && last_heartbeat_at.elapsed() >= heartbeat_interval;
                 if do_heartbeat {
                     last_heartbeat_at = std::time::Instant::now();
                 }
@@ -3431,7 +3466,43 @@ impl AppShell {
                 return;
             }
             WorkbenchCommand::KillSwitchTakeover => {
-                self.disconnect_all_remote_control(cx);
+                let is_viewing_current_host = self
+                    .computers
+                    .current_host_node_id
+                    .as_deref()
+                    .is_some_and(|cur| cur == node_id);
+                if is_viewing_current_host {
+                    self.disconnect_all_remote_control(cx);
+                } else if let Some(fence) = self.computer_fence() {
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let c = fence.client().clone();
+                        let tok = fence.token().to_string();
+                        let epoch = fence.client_epoch();
+                        let _ = run_on_tokio(&c.clone(), async move {
+                            c.disconnect_all_remote_sessions_with_token(&tok, epoch)
+                                .await
+                                .ok()
+                        })
+                        .await;
+                        let _ = weak.update(app, |shell, cx| {
+                            if !shell.computer_fence_matches(&fence) {
+                                return;
+                            }
+                            shell.enqueue_computer_toast(
+                                "已请求接管远程电脑并中止该设备上的 AI 远控会话",
+                                "Requested takeover on remote computer",
+                                2200,
+                                cx,
+                            );
+                            shell.sync_computers_to_views(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
                 overlay.update(cx, |wb, wcx| {
                     wb.active_agent_cursors.clear();
                     wcx.notify();
@@ -4975,14 +5046,26 @@ impl AppShell {
                 .detach();
             }
             SettingsComputersEvent::SetAssistAllow(allow) => {
-                let Some(fence) = self.computer_fence() else {
-                    return;
-                };
                 let allow = *allow;
+                let prev = self
+                    .computers
+                    .assist_config
+                    .as_ref()
+                    .map_or(true, |c| c.allow_assist);
+                if let Some(cfg) = self.computers.assist_config.as_mut() {
+                    cfg.allow_assist = allow;
+                }
+                shared_remote_engine().set_remote_control_enabled(allow);
                 if !allow {
                     self.disconnect_all_remote_control(cx);
                     self.fire_graceful_host_offline();
+                } else {
+                    self.sync_computers_to_views(cx);
                 }
+                let Some(fence) = self.computer_fence() else {
+                    cx.notify();
+                    return;
+                };
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -4991,9 +5074,16 @@ impl AppShell {
                     let tok = fence.token().to_string();
                     let epoch = fence.client_epoch();
                     let res = run_on_tokio(&c.clone(), async move {
-                        c.set_remote_assist_allow_with_token(&tok, epoch, allow)
+                        let updated = c
+                            .set_remote_assist_allow_with_token(&tok, epoch, allow)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string())?;
+                        if allow {
+                            let _ = c
+                                .register_current_host_computer_with_token(&tok, epoch)
+                                .await;
+                        }
+                        Ok::<_, String>(updated)
                     })
                     .await
                     .and_then(|x| x);
@@ -5003,10 +5093,17 @@ impl AppShell {
                         }
                         match res {
                             Ok(cfg) => {
+                                shared_remote_engine().set_remote_control_enabled(cfg.allow_assist);
                                 shell.computers.assist_config = Some(cfg);
                                 shell.sync_computers_to_views(cx);
                             }
                             Err(e) => {
+                                if let Some(cfg) = shell.computers.assist_config.as_mut() {
+                                    if cfg.allow_assist == allow {
+                                        cfg.allow_assist = prev;
+                                    }
+                                }
+                                shared_remote_engine().set_remote_control_enabled(prev);
                                 shell.sync_computers_to_views(cx);
                                 let pfx = tr_str(
                                     shell.active_lang_id(),
@@ -5020,6 +5117,84 @@ impl AppShell {
                     });
                 })
                 .detach();
+            }
+            SettingsComputersEvent::SetLocalAiControlEnabled(enabled) => {
+                let enabled = *enabled;
+                shared_remote_engine().set_local_ai_control_enabled(enabled);
+                self.sync_computers_to_views(cx);
+                if enabled {
+                    self.enqueue_computer_toast(
+                        "已开启本机 AI 电脑控制",
+                        "Local AI computer control enabled",
+                        1800,
+                        cx,
+                    );
+                } else {
+                    self.enqueue_computer_toast(
+                        "已暂停本机 AI 电脑控制（不影响远程控制）",
+                        "Local AI computer control paused",
+                        2000,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            SettingsComputersEvent::ResumeRemoteControl => {
+                let was_disallowed = !self
+                    .computers
+                    .assist_config
+                    .as_ref()
+                    .map_or(true, |c| c.allow_assist);
+                shared_remote_engine().set_remote_control_enabled(true);
+                if let Some(cfg) = self.computers.assist_config.as_mut() {
+                    cfg.allow_assist = true;
+                }
+                self.sync_computers_to_views(cx);
+                self.enqueue_computer_toast(
+                    "已恢复本机远程控制接入",
+                    "Remote control resumed on this computer",
+                    2000,
+                    cx,
+                );
+                if let Some(fence) = self.computer_fence() {
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let c = fence.client().clone();
+                        let tok = fence.token().to_string();
+                        let epoch = fence.client_epoch();
+                        let updated_cfg = run_on_tokio(&c.clone(), async move {
+                            let cfg = if was_disallowed {
+                                c.set_remote_assist_allow_with_token(&tok, epoch, true)
+                                    .await
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            let _ = c
+                                .register_current_host_computer_with_token(&tok, epoch)
+                                .await;
+                            cfg
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let _ = weak.update(app, |shell, cx| {
+                            if shell.computer_fence_matches(&fence) {
+                                if let Some(cfg) = updated_cfg {
+                                    shared_remote_engine()
+                                        .set_remote_control_enabled(cfg.allow_assist);
+                                    shell.computers.assist_config = Some(cfg);
+                                }
+                                shell.sync_computers_to_views(cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
             }
             SettingsComputersEvent::CopyAssistInvite { invite_text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(invite_text.clone()));
@@ -5227,6 +5402,7 @@ impl AppShell {
                         Err(e) => Err(e.to_string()),
                     }
                 };
+                let mut exec_failure: Option<String> = None;
                 if let Some(cmd_dto) = approved_cmd_to_exec {
                     // Execute immediately via at-most-once dedup guard instead of racing an
                     // HTTP poll against DERP's 15s claim lease.
@@ -5236,6 +5412,14 @@ impl AppShell {
                         )
                         .await
                     {
+                        if !exec_res.ok {
+                            let reason = exec_res.stderr.trim();
+                            exec_failure = Some(if reason.is_empty() {
+                                format!("exit_code={}", exec_res.exit_code)
+                            } else {
+                                reason.to_string()
+                            });
+                        }
                         let _ = c
                             .http_client
                             .complete_computer_command(&tok, &cmd_dto.command_id, &exec_res)
@@ -5251,10 +5435,10 @@ impl AppShell {
                 } else {
                     (None, Vec::new())
                 };
-                (decision, list, ts, waiting)
+                (decision, list, ts, waiting, exec_failure)
             })
             .await
-            .unwrap_or_else(|e| (Err(e.clone()), Err(e), None, Vec::new()));
+            .unwrap_or_else(|e| (Err(e.clone()), Err(e), None, Vec::new(), None));
 
             let _ = weak.update(app, |shell, cx| {
                 if !shell.computer_fence_matches(&fence) {
@@ -5271,12 +5455,21 @@ impl AppShell {
                         shell.merge_pending_approvals(res.3);
                         shell.sync_computers_to_views(cx);
                         if approved {
-                            shell.enqueue_computer_toast(
-                                "已允许远程指令并立即执行",
-                                "Approved remote command",
-                                2000,
-                                cx,
-                            );
+                            if let Some(err) = res.4 {
+                                let pfx = tr_str(
+                                    shell.active_lang_id(),
+                                    "已批准但本机执行失败",
+                                    "Approved, but local execution failed",
+                                );
+                                shell.show_non_chat_toast(format!("{pfx}: {err}"), 3200, cx);
+                            } else {
+                                shell.enqueue_computer_toast(
+                                    "已允许远程指令并立即执行",
+                                    "Approved remote command",
+                                    2000,
+                                    cx,
+                                );
+                            }
                         } else {
                             shell.enqueue_computer_toast(
                                 "已拒绝远程执行请求",

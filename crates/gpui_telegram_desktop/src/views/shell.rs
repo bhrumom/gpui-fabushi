@@ -1568,9 +1568,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let srv_url = self.client.config.server_url.clone();
+        self.fire_graceful_host_offline();
         self.client.stop_tailnet_mesh();
         let remote_engine = shared_remote_engine();
-        let _ = remote_engine.hub.disconnect_all();
+        let _ = remote_engine.hub.clear_sessions_for_account_teardown();
         for pty in remote_engine.pty_mux.list_sessions() {
             let _ = remote_engine.pty_mux.kill_session(&pty.session_id);
         }
@@ -1757,14 +1758,18 @@ impl AppShell {
         let new_scope = AccountScopeKey::new(&srv_url, auth.user_id);
         let prev_user_id = self.session_sync.user_id;
         let prev_scope = self.active_account_scope.clone();
+        let had_active_account = prev_scope.is_some() || prev_user_id.is_some();
         let is_user_switch = prev_user_id.is_some_and(|p| p != auth.user_id);
         let is_scope_boundary =
             prev_scope.as_ref() != Some(&new_scope) || prev_user_id != Some(auth.user_id);
 
-        if is_scope_boundary {
+        if had_active_account && is_scope_boundary {
             let clear_in_memory_store = !self.persist_account_stores && is_user_switch;
             self.teardown_active_account_state(clear_in_memory_store, cx);
         }
+        // Ensure a freshly signed-in session never inherits a stale remote kill-switch latch;
+        // persisted `allow_assist` from the server will sync in `register_current_host_and_start_relay`.
+        shared_remote_engine().reset_kill_switch();
 
         self.bind_account_storage_dir(&new_scope, cx);
         self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
@@ -7465,20 +7470,20 @@ impl Render for AppShell {
                 el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
             })
             .when(!self.overlays.is_passcode_locked, |el| {
-                let has_local_hub_sessions = self.remote_host.services_bootstrapped
-                    && shared_remote_engine().hub.active_count() > 0;
+                let has_local_hub_remote_sessions = self.remote_host.services_bootstrapped
+                    && shared_remote_engine().hub.active_remote_count() > 0;
                 let (controlled_sessions, first_consent, consent_total) =
-                    if self.computers.active_sessions.is_empty() && !has_local_hub_sessions {
+                    if self.computers.active_sessions.is_empty() && !has_local_hub_remote_sessions {
                         (Vec::new(), None, 0usize)
                     } else {
                         let mut merged_sessions = self.computers.active_sessions.clone();
-                        if has_local_hub_sessions {
-                            for local_s in shared_remote_engine().hub.list_sessions() {
+                        if has_local_hub_remote_sessions {
+                            for remote_s in shared_remote_engine().hub.active_remote_sessions() {
                                 if !merged_sessions
                                     .iter()
-                                    .any(|s| s.session_id == local_s.session_id)
+                                    .any(|s| s.session_id == remote_s.session_id)
                                 {
-                                    merged_sessions.push(local_s);
+                                    merged_sessions.push(remote_s);
                                 }
                             }
                         }

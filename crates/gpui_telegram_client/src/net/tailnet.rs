@@ -3896,6 +3896,36 @@ impl TailnetEngine {
             }
         };
 
+        let remote_engine = crate::net::api_computers::shared_remote_engine();
+        remote_engine.poll_kill_switch_events();
+        if !remote_engine.is_remote_control_enabled() || remote_engine.is_kill_switch_engaged() {
+            let reply = PeerApiFrame::ExecResponse {
+                request_id,
+                result: RemoteComputerCommandResult {
+                    command_id: format!("p2p:{}", Uuid::new_v4()),
+                    node_id: target_node_id,
+                    ok: false,
+                    exit_code: 499,
+                    stdout: String::new(),
+                    stderr: if !remote_engine.is_remote_control_enabled() {
+                        "preempted: remote control is disabled on this computer".to_string()
+                    } else {
+                        format!(
+                            "preempted: remote control halted by local user kill switch (override_epoch={})",
+                            remote_engine.hub.override_epoch()
+                        )
+                    },
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: target_device_id,
+                    duration_ms: 0,
+                },
+            };
+            self.send_peer_reply(my_gen, &caller_node_key, &reply, from_addr)
+                .await;
+            return;
+        }
+
         let command_id = format!("p2p:{}", Uuid::new_v4());
         if requires_approval {
             let (decision_tx, decision_rx) = oneshot::channel();

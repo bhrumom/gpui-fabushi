@@ -90,6 +90,11 @@ impl SettingsComputersSections {
                 0xF59E0B,
                 tr_str(lang, "远控已暂停", "Remote Paused").to_string(),
             )
+        } else if self.remote_kill_switch_engaged {
+            (
+                0xF59E0B,
+                tr_str(lang, "远控已紧急断开", "Remote Halted").to_string(),
+            )
         } else if has_direct_p2p {
             (
                 pal.success,
@@ -402,6 +407,74 @@ impl SettingsComputersSections {
                                 ),
                         )
                     })
+                    .when(self.remote_kill_switch_engaged && allow_remote, |col| {
+                        col.child(
+                            div()
+                                .id("sc-resume-remote-btn")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(7.5))
+                                .rounded(px(9.0))
+                                .bg(rgb(pal.accent))
+                                .hover(|s| s.bg(rgb(pal.accent_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.remote_kill_switch_engaged = false;
+                                        this.pending_event =
+                                            Some(SettingsComputersEvent::ResumeRemoteControl);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.active_button_fg))
+                                        .child(tr_str(lang, "恢复远程控制", "Resume Remote Control")),
+                                ),
+                        )
+                    })
+                    .child({
+                        let local_ai_on = self.local_ai_control_enabled;
+                        div()
+                            .id("fabushi-sidebar-allow-local-ai-toggle")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(7.5))
+                            .rounded(px(9.0))
+                            .bg(rgb(pal.card_bg))
+                            .border_1()
+                            .border_color(pal.separator_rgba())
+                            .hover(move |s| s.bg(rgb(nav_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = !local_ai_on;
+                                    this.local_ai_control_enabled = next;
+                                    this.pending_event = Some(
+                                        SettingsComputersEvent::SetLocalAiControlEnabled(next),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(lang, "本机 AI 控制", "Local AI Control")),
+                            )
+                            .child(render_toggle_pill(local_ai_on, pal))
+                    })
                     .child(
                         div()
                             .id("fabushi-sidebar-allow-remote-toggle")
@@ -423,6 +496,9 @@ impl SettingsComputersSections {
                                     let next = !allow_remote;
                                     if let Some(c) = this.assist_config.as_mut() {
                                         c.allow_assist = next;
+                                    }
+                                    if next {
+                                        this.remote_kill_switch_engaged = false;
                                     }
                                     this.pending_event =
                                         Some(SettingsComputersEvent::SetAssistAllow(next));

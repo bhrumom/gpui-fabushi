@@ -74,8 +74,9 @@ pub use api_community::{
 pub use proxy::{ClientProxyConfig, ClientProxyType, ProxyHealthReport};
 
 pub use api_computers::{
-    detect_local_host_info, detect_local_hostname, detect_real_lan_ips, execute_local_computer_op,
-    shared_remote_engine, LocalRemoteEngine,
+    detect_local_host_info, detect_local_hostname, detect_real_lan_ips,
+    execute_desktop_local_ai_op, execute_desktop_local_cli_op, execute_local_computer_op,
+    shared_remote_engine, LocalOpOrigin, LocalRemoteEngine,
 };
 pub use gpui_telegram_proto::remote_control_contracts::{
     AssistAllowRequest, AssistCodeMode, AssistSetCodeRequest, AssistStartRequest,

@@ -17,7 +17,7 @@ use super::lease::ComputerControlLease;
 
 /// Honest error returned when CUA actions are invoked without a bound remote computer backend.
 pub const CUA_BACKEND_UNAVAILABLE_ERR: &str =
-    "CUA backend unavailable: bind a remote computer via computer_bind first";
+    "Computer control backend unavailable: ensure local desktop computer control is enabled or bind an online computer via computer_bind";
 
 /// Structured Computer-Use 2.0 targeted action payload routed via
 /// [`CuaExecutor::execute_targeted_action_via_provider`].

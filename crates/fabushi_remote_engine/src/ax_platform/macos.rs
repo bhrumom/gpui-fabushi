@@ -27,7 +27,6 @@ mod imp {
     const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
-    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
     #[repr(C)]
@@ -260,9 +259,34 @@ mod imp {
         Some(s.to_string())
     }
 
+    fn cf_dict_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
+        let cf_key = CFString::new(key);
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_concrete_TypeRef().cast()) };
+        if val.is_null() {
+            return None;
+        }
+        let tid = unsafe { CFGetTypeID(val as CFTypeRef) };
+        if tid == unsafe { CFBooleanGetTypeID() } {
+            Some(unsafe { CFBooleanGetValue(val as CFTypeRef) } != 0)
+        } else if tid == unsafe { CFNumberGetTypeID() } {
+            let mut out: i64 = 0;
+            let ok = unsafe {
+                CFNumberGetValue(
+                    val as CFTypeRef,
+                    K_CF_NUMBER_SINT64_TYPE,
+                    (&mut out as *mut i64).cast::<c_void>(),
+                )
+            };
+            if ok != 0 { Some(out != 0) } else { None }
+        } else {
+            None
+        }
+    }
+
     pub fn list_windows(pid_filter: Option<u32>) -> EngineResult<Vec<PlatformWindowRecord>> {
-        let opts =
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        // Query all non-desktop windows (not strictly ON_SCREEN_ONLY) so apps minimized or
+        // on another Space (e.g. WeChat) remain discoverable and can be activated.
+        let opts = K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
         let arr = unsafe { CGWindowListCopyWindowInfo(opts, 0) };
         if arr.is_null() {
             return Err(RemoteEngineError::Unavailable(
@@ -319,7 +343,15 @@ mod imp {
                 [0, 0, 0, 0]
             };
 
-            let is_focused = front_pid == Some(pid_u32)
+            let on_screen = cf_dict_bool(dict, "kCGWindowIsOnscreen").unwrap_or(false);
+            let has_size = bounds[2] > 0 && bounds[3] > 0;
+            // Filter out off-screen utility/zero-size helper windows with no title to avoid noise.
+            if !on_screen && (!has_size || (bounds[2] < 80 && bounds[3] < 80 && title.trim().is_empty())) {
+                continue;
+            }
+
+            let is_focused = on_screen
+                && front_pid == Some(pid_u32)
                 && out.iter().all(|w| w.pid != pid_u32 || !w.is_focused);
 
             out.push(PlatformWindowRecord {
@@ -331,8 +363,8 @@ mod imp {
                 display_id: Some(0),
                 scale_factor_x100: 200,
                 is_focused,
-                is_minimized: false,
-                is_visible: bounds[2] > 0 && bounds[3] > 0,
+                is_minimized: !on_screen && has_size,
+                is_visible: on_screen && has_size,
             });
         }
         unsafe { CFRelease(arr as CFTypeRef) };
@@ -432,7 +464,25 @@ mod imp {
         }
 
         let win = ax_copy_value(app, "AXFocusedWindow")
-            .or_else(|| ax_copy_value(app, "AXMainWindow"));
+            .or_else(|| ax_copy_value(app, "AXMainWindow"))
+            .or_else(|| {
+                let arr_val = ax_copy_value(app, "AXWindows")?;
+                let mut found: Option<CFTypeRef> = None;
+                if unsafe { CFGetTypeID(arr_val) } == unsafe { CFArrayGetTypeID() } {
+                    let arr = arr_val as CFArrayRef;
+                    let count = unsafe { CFArrayGetCount(arr) }.max(0);
+                    for i in 0..count {
+                        let w = unsafe { CFArrayGetValueAtIndex(arr, i) };
+                        if !w.is_null() {
+                            unsafe { CFRetain(w as CFTypeRef) };
+                            found = Some(w as CFTypeRef);
+                            break;
+                        }
+                    }
+                }
+                unsafe { CFRelease(arr_val) };
+                found
+            });
         unsafe { CFRelease(app as CFTypeRef) };
         match win {
             Some(w) => Ok(w as *const c_void),
@@ -504,11 +554,12 @@ mod imp {
             actions.push("set_value".to_string());
         }
 
+        let has_interactive_actions = actions.iter().any(|a| a != "focus");
         let is_empty_layout_wrapper = !is_root
             && is_collapsible_layout_role(&role)
             && name.is_none()
             && value.is_none()
-            && actions.is_empty()
+            && !has_interactive_actions
             && custom_actions.is_empty()
             && focused != Some(true)
             && selected != Some(true);

@@ -5,7 +5,9 @@ use fabushi_remote_engine::accessibility::AccessibilityEngine;
 use fabushi_remote_engine::audio::{AudioPipeline, RemoteSpeakerMuteGuard};
 use fabushi_remote_engine::capture::{AdaptiveCaptureRequest, CaptureFormat, ScreenCaptureEngine};
 use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
-use fabushi_remote_engine::control_lease::{ControlHubEvent, RemoteControlHub};
+use fabushi_remote_engine::control_lease::{
+    ControlHubEvent, RemoteControlHub, is_local_in_process_session,
+};
 use fabushi_remote_engine::cua_runtime::{
     FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
 };
@@ -40,13 +42,14 @@ use gpui_telegram_proto::tailnet_contracts::{
 use parking_lot::Mutex;
 use reqwest::Method;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const MAX_LOCAL_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 20_000;
@@ -54,6 +57,19 @@ const MAX_SHELL_TIMEOUT_MS: u64 = 300_000;
 const MAX_LIST_DIR_ENTRIES: usize = 5_000;
 const MAX_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILE_OFFSET_BYTES: u64 = MAX_TRANSFER_BYTES;
+
+/// Identifies whether a computer operation originates from the local Desktop machine itself
+/// (in-process local AI bot or local CLI) or from an external remote-control caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOpOrigin {
+    /// Local Desktop AI bot running in-process on this machine.
+    LocalAi,
+    /// Local `fabushi` CLI invoking this machine via local Unix IPC.
+    LocalCli,
+    /// External/inbound remote control (another device via Tailnet P2P/DERP, Remote Assist guest,
+    /// server-relayed command, or external Official MCP client).
+    RemoteInbound,
+}
 
 /// Wire payload for `POST /api/v1/fabushi/remote/webrtc/signal` (and legacy `/api/v1/remote/webrtc/signal`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -79,7 +95,13 @@ fn resolve_transfers_state_dir() -> PathBuf {
     std::env::temp_dir().join("fabushi-transfers")
 }
 
-/// Shared local remote-control engine instances powered by `fabushi_remote_engine`.
+/// Shared local computer & remote-control engine instances powered by `fabushi_remote_engine`.
+///
+/// Maintains strictly separated policy/kill-switch planes for:
+/// 1. **Local AI control** (`local_ai_control_enabled`, `local_ai_cancel_epoch`) — never locked out
+///    by remote-control switches, remote disconnect-all, or account boundary teardown.
+/// 2. **Inbound remote control** (`remote_control_enabled`, `kill_switch_engaged`, `kill_switch_epoch`)
+///    — gates all external devices, Remote Assist guests, and external MCP/server-relayed commands.
 pub struct LocalRemoteEngine {
     pub hub: Arc<RemoteControlHub>,
     pub pty_mux: Arc<PtyMuxServer>,
@@ -92,10 +114,14 @@ pub struct LocalRemoteEngine {
     pub audio: Arc<AudioPipeline>,
     pub file_transfers: Arc<FileTransferManager>,
     relative_mouse_active: AtomicBool,
+    local_ai_control_enabled: AtomicBool,
+    local_ai_cancel_epoch: AtomicU64,
+    local_ai_cancel_tx: watch::Sender<u64>,
     remote_control_enabled: AtomicBool,
     kill_switch_engaged: AtomicBool,
     kill_switch_epoch: AtomicU64,
     hub_events_rx: Mutex<broadcast::Receiver<ControlHubEvent>>,
+    ephemeral_lease_refs: Mutex<HashMap<String, usize>>,
     speaker_mute_guard: Mutex<Option<RemoteSpeakerMuteGuard>>,
 }
 
@@ -103,6 +129,8 @@ impl LocalRemoteEngine {
     fn new_shared() -> Self {
         let hub = RemoteControlHub::shared();
         let hub_events_rx = Mutex::new(hub.subscribe_events());
+        let initial_ks_epoch = hub.last_kill_switch_epoch();
+        let (local_ai_cancel_tx, _) = watch::channel(0u64);
         let transfers_dir = resolve_transfers_state_dir();
         let file_transfers = FileTransferManager::new(transfers_dir.clone()).unwrap_or_else(|_| {
             let fallback = std::env::temp_dir().join("fabushi-transfers-fallback");
@@ -133,47 +161,105 @@ impl LocalRemoteEngine {
             audio: Arc::new(AudioPipeline::new()),
             file_transfers: Arc::new(file_transfers),
             relative_mouse_active: AtomicBool::new(false),
+            local_ai_control_enabled: AtomicBool::new(true),
+            local_ai_cancel_epoch: AtomicU64::new(0),
+            local_ai_cancel_tx,
             remote_control_enabled: AtomicBool::new(true),
             kill_switch_engaged: AtomicBool::new(false),
-            kill_switch_epoch: AtomicU64::new(0),
+            kill_switch_epoch: AtomicU64::new(initial_ks_epoch),
             hub_events_rx,
+            ephemeral_lease_refs: Mutex::new(HashMap::new()),
             speaker_mute_guard: Mutex::new(None),
         }
     }
 
-    /// Drains any pending `RemoteControlHub` lifecycle events so kill-switch invocations
-    /// (`hub.disconnect_all()`) immediately halt all P2P, DERP, WebRTC, MCP, and HTTP commands.
+    /// Returns whether local in-process Desktop AI bots are permitted to control this computer.
+    pub fn is_local_ai_control_enabled(&self) -> bool {
+        self.local_ai_control_enabled.load(Ordering::Acquire)
+    }
+
+    /// Enables or pauses local in-process Desktop AI computer control independently of remote control.
+    pub fn set_local_ai_control_enabled(&self, enabled: bool) {
+        self.local_ai_control_enabled
+            .store(enabled, Ordering::Release);
+        if !enabled {
+            let next = self.local_ai_cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.local_ai_cancel_tx.send_replace(next);
+            let _ = self.input.release_all_modifiers();
+        }
+    }
+
+    /// Aborts any currently running local AI desktop commands without permanently disabling local AI.
+    pub fn stop_local_ai_actions(&self) {
+        let next = self.local_ai_cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.local_ai_cancel_tx.send_replace(next);
+        let _ = self.input.release_all_modifiers();
+    }
+
+    fn subscribe_local_ai_cancel(&self) -> (u64, watch::Receiver<u64>) {
+        let rx = self.local_ai_cancel_tx.subscribe();
+        let epoch = *rx.borrow();
+        (epoch, rx)
+    }
+
+    /// Drains any pending `RemoteControlHub` lifecycle events so remote kill-switch invocations
+    /// (`hub.disconnect_all()`) immediately halt all P2P, DERP, WebRTC, MCP, and HTTP remote commands.
     pub fn poll_kill_switch_events(&self) {
-        let mut rx = self.hub_events_rx.lock();
-        loop {
-            match rx.try_recv() {
-                Ok(ControlHubEvent::AllDisconnected { override_epoch, .. }) => {
-                    self.kill_switch_epoch
-                        .store(override_epoch, Ordering::Release);
-                    self.kill_switch_engaged.store(true, Ordering::Release);
-                    let _ = self.input.release_all_modifiers();
-                    self.speaker_mute_guard.lock().take();
-                }
-                Ok(ControlHubEvent::SessionStarted(_)) => {
-                    self.kill_switch_engaged.store(false, Ordering::Release);
-                }
-                Ok(ControlHubEvent::SessionDisconnected { session_id }) => {
-                    let _ = self.input.release_all_modifiers();
-                    self.cua_runtime.leave_session(&session_id);
-                }
-                Ok(ControlHubEvent::SessionUpdated(_)) => {}
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Conservatively engage kill switch if events lagged after an epoch bump.
-                    let epoch = self.hub.override_epoch();
-                    if epoch > self.kill_switch_epoch.load(Ordering::Acquire) {
-                        self.kill_switch_epoch.store(epoch, Ordering::Release);
+        let mut need_release_modifiers = false;
+        let mut need_clear_cua = false;
+        let mut sessions_to_leave: Vec<String> = Vec::new();
+        {
+            let mut rx = self.hub_events_rx.lock();
+            loop {
+                match rx.try_recv() {
+                    Ok(ControlHubEvent::AllDisconnected { override_epoch, .. }) => {
+                        self.kill_switch_epoch
+                            .store(override_epoch, Ordering::Release);
                         self.kill_switch_engaged.store(true, Ordering::Release);
-                        let _ = self.input.release_all_modifiers();
+                        need_release_modifiers = true;
+                        need_clear_cua = true;
                     }
+                    Ok(ControlHubEvent::SessionStarted(dto)) => {
+                        // Only genuine external remote sessions while remote control is enabled may
+                        // clear a prior remote kill-switch latch; local CLI/AI ops must NEVER
+                        // silently unlatch the remote kill switch.
+                        if !is_local_in_process_session(&dto) && self.is_remote_control_enabled() {
+                            self.kill_switch_engaged.store(false, Ordering::Release);
+                        }
+                    }
+                    Ok(ControlHubEvent::SessionDisconnected { session_id }) => {
+                        if !session_id.contains("-ipc-") {
+                            need_release_modifiers = true;
+                        }
+                        sessions_to_leave.push(session_id);
+                    }
+                    Ok(ControlHubEvent::SessionUpdated(_)) => {}
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        // Only engage kill switch on lag if an explicit `disconnect_all()` epoch
+                        // bump occurred since our last observed kill-switch epoch.
+                        let ks_epoch = self.hub.last_kill_switch_epoch();
+                        if ks_epoch > self.kill_switch_epoch.load(Ordering::Acquire) {
+                            self.kill_switch_epoch.store(ks_epoch, Ordering::Release);
+                            self.kill_switch_engaged.store(true, Ordering::Release);
+                            need_release_modifiers = true;
+                            need_clear_cua = true;
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Empty)
+                    | Err(broadcast::error::TryRecvError::Closed) => break,
                 }
-                Err(broadcast::error::TryRecvError::Empty)
-                | Err(broadcast::error::TryRecvError::Closed) => break,
             }
+        }
+        if need_clear_cua {
+            self.cua_runtime.clear_all_sessions();
+            self.speaker_mute_guard.lock().take();
+        } else {
+            for sid in sessions_to_leave {
+                self.cua_runtime.leave_session(&sid);
+            }
+        }
+        if need_release_modifiers {
+            let _ = self.input.release_all_modifiers();
         }
     }
 
@@ -182,10 +268,16 @@ impl LocalRemoteEngine {
         if !enabled {
             let _ = self.hub.disconnect_all();
             self.poll_kill_switch_events();
+            self.kill_switch_epoch
+                .store(self.hub.last_kill_switch_epoch(), Ordering::Release);
             self.kill_switch_engaged.store(true, Ordering::Release);
             let _ = self.input.release_all_modifiers();
             self.speaker_mute_guard.lock().take();
         } else {
+            // Drain any stale `AllDisconnected` events BEFORE clearing the latch.
+            self.poll_kill_switch_events();
+            self.kill_switch_epoch
+                .store(self.hub.last_kill_switch_epoch(), Ordering::Release);
             self.kill_switch_engaged.store(false, Ordering::Release);
         }
     }
@@ -202,6 +294,8 @@ impl LocalRemoteEngine {
     pub fn engage_kill_switch(&self) {
         let _ = self.hub.disconnect_all();
         self.poll_kill_switch_events();
+        self.kill_switch_epoch
+            .store(self.hub.last_kill_switch_epoch(), Ordering::Release);
         self.kill_switch_engaged.store(true, Ordering::Release);
         let _ = self.input.release_all_modifiers();
         self.speaker_mute_guard.lock().take();
@@ -209,6 +303,8 @@ impl LocalRemoteEngine {
 
     pub fn reset_kill_switch(&self) {
         self.poll_kill_switch_events();
+        self.kill_switch_epoch
+            .store(self.hub.last_kill_switch_epoch(), Ordering::Release);
         self.kill_switch_engaged.store(false, Ordering::Release);
         self.remote_control_enabled.store(true, Ordering::Release);
     }
@@ -807,35 +903,173 @@ pub async fn execute_approved_local_computer_command_once(
     )
 }
 
-/// Executes a local computer operation on behalf of an authorized local/approved AI bot,
-/// automatically acquiring an ephemeral `AiMcp` control lease in `RemoteControlHub` for
-/// `TargetedAction` operations (still strictly respecting human desktop control priority
-/// and `USER_OVERRIDE_EPOCH` Kill-Switch preemption).
-pub async fn execute_local_computer_op_with_ai_lease(
+fn is_interactive_hid_op(op: &RemoteComputerOp) -> bool {
+    matches!(
+        op,
+        RemoteComputerOp::TargetedAction { .. }
+            | RemoteComputerOp::GuiInput { .. }
+            | RemoteComputerOp::MouseAction { .. }
+            | RemoteComputerOp::PointerEvent { .. }
+            | RemoteComputerOp::KeyboardAction { .. }
+            | RemoteComputerOp::KeyEvent { .. }
+            | RemoteComputerOp::SemanticAction { .. }
+    )
+}
+
+async fn wait_local_ai_cancelled(rx: &mut watch::Receiver<u64>, initial_epoch: u64) {
+    if *rx.borrow() != initial_epoch {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow() != initial_epoch {
+            return;
+        }
+    }
+}
+
+struct EphemeralAiLeaseGuard {
+    engine: &'static LocalRemoteEngine,
+    session_id: String,
+}
+
+impl Drop for EphemeralAiLeaseGuard {
+    fn drop(&mut self) {
+        let should_release = {
+            let mut refs = self.engine.ephemeral_lease_refs.lock();
+            if let Some(count) = refs.get_mut(&self.session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    refs.remove(&self.session_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_release {
+            self.engine
+                .hub
+                .release_ephemeral_lease_without_disconnect(&self.session_id);
+        }
+    }
+}
+
+fn acquire_ephemeral_ai_lease(
+    engine: &'static LocalRemoteEngine,
+    node_id: &str,
+    command_id: &str,
+    caller_label: &str,
+    session_id: &Option<String>,
+    controller_id_prefix: &str,
+) -> Result<(String, Option<EphemeralAiLeaseGuard>), String> {
+    let effective_sid = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    let current_epoch = engine.hub.override_epoch();
+    let existing_fresh = engine
+        .hub
+        .get_session_with_epoch(&effective_sid)
+        .is_some_and(|(_, acquired_epoch)| acquired_epoch == current_epoch);
+
+    if existing_fresh {
+        let mut refs = engine.ephemeral_lease_refs.lock();
+        if let Some(count) = refs.get_mut(&effective_sid) {
+            *count += 1;
+            return Ok((
+                effective_sid.clone(),
+                Some(EphemeralAiLeaseGuard {
+                    engine,
+                    session_id: effective_sid,
+                }),
+            ));
+        }
+        return Ok((effective_sid, None));
+    }
+
+    use gpui_telegram_proto::remote_control_contracts::{
+        RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+    };
+    use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
+
+    let dto = RemoteSessionDto {
+        session_id: effective_sid.clone(),
+        controller_kind: RemoteControllerKind::AiMcp,
+        controller_name: if caller_label.trim().is_empty() {
+            "Fabushi AI".to_string()
+        } else {
+            caller_label.trim().to_string()
+        },
+        controller_platform: std::env::consts::OS.to_string(),
+        controller_id: format!("{controller_id_prefix}:{command_id}"),
+        target_node_id: node_id.to_string(),
+        target_device_id: node_id.to_string(),
+        mode: RemoteControlMode::AiControl,
+        started_at_ms: 0,
+        last_activity_ms: 0,
+        active_tool: Some("computer_use".to_string()),
+        relay_mode: TailnetRelayMode::DirectUdp,
+        rtt_ms: Some(1),
+        fps: None,
+        bitrate_kbps: None,
+        packet_loss_pct: None,
+        codec: None,
+        consent_status: Some("authorized".to_string()),
+        permissions: None,
+    };
+    // `allow_preempt_ai = false`: NEVER evicts an active human Desktop session.
+    engine
+        .hub
+        .acquire_exclusive_lease(dto, false)
+        .map_err(|err| err.to_string())?;
+    {
+        let mut refs = engine.ephemeral_lease_refs.lock();
+        *refs.entry(effective_sid.clone()).or_insert(0) += 1;
+    }
+    Ok((
+        effective_sid.clone(),
+        Some(EphemeralAiLeaseGuard {
+            engine,
+            session_id: effective_sid,
+        }),
+    ))
+}
+
+/// Executes a computer operation on THIS local desktop machine on behalf of an in-process
+/// local Desktop AI bot (`LocalOpOrigin::LocalAi`).
+///
+/// Completely decoupled from the inbound remote-control plane (`remote_control_enabled` /
+/// remote `kill_switch_engaged`), gated instead by `local_ai_control_enabled` while still
+/// politely yielding to any active remote human operator holding an exclusive Desktop lease.
+pub async fn execute_desktop_local_ai_op(
     node_id: &str,
     command_id: &str,
     caller_label: &str,
     op: &RemoteComputerOp,
 ) -> RemoteComputerCommandResult {
-    struct EphemeralAiLeaseGuard {
-        hub: Arc<RemoteControlHub>,
-        session_id: String,
-    }
-    impl Drop for EphemeralAiLeaseGuard {
-        fn drop(&mut self) {
-            self.hub
-                .release_ephemeral_lease_without_disconnect(&self.session_id);
-        }
-    }
-
     let engine = shared_remote_engine();
-    engine.poll_kill_switch_events();
+    if !engine.is_local_ai_control_enabled() {
+        return RemoteComputerCommandResult {
+            command_id: command_id.to_string(),
+            node_id: node_id.to_string(),
+            ok: false,
+            exit_code: 403,
+            stdout: String::new(),
+            stderr: "local_ai_control_disabled: 本机 AI 电脑控制已关闭，请在 Fabushi「设置 → 电脑控制」中开启「允许本机 AI 控制本机」".to_string(),
+            entries: Vec::new(),
+            frame_data_url: None,
+            executed_by: format!("local-host:{}", detect_local_hostname()),
+            duration_ms: 0,
+        };
+    }
 
-    let mut ephemeral_guard: Option<EphemeralAiLeaseGuard> = None;
-    let mut patched_op: Option<RemoteComputerOp> = None;
-
-    if let RemoteComputerOp::TargetedAction { session_id, .. } = op {
-        if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
+    if is_interactive_hid_op(op) {
+        if let Some(human_sid) = engine.hub.has_active_remote_human_desktop_session() {
             return RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
                 node_id: node_id.to_string(),
@@ -843,8 +1077,7 @@ pub async fn execute_local_computer_op_with_ai_lease(
                 exit_code: 499,
                 stdout: String::new(),
                 stderr: format!(
-                    "preempted: remote control halted by local user kill switch (override_epoch={})",
-                    engine.hub.override_epoch()
+                    "preempted: local desktop is currently controlled by an active remote human session ({human_sid}); local AI will not steal input"
                 ),
                 entries: Vec::new(),
                 frame_data_url: None,
@@ -852,47 +1085,35 @@ pub async fn execute_local_computer_op_with_ai_lease(
                 duration_ms: 0,
             };
         }
+    }
 
-        let effective_sid = session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
+    let mut ephemeral_guard: Option<EphemeralAiLeaseGuard> = None;
+    let mut patched_op: Option<RemoteComputerOp> = None;
 
-        if engine.hub.get_session(&effective_sid).is_none() {
-            use gpui_telegram_proto::remote_control_contracts::{
-                RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
-            };
-            use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
-
-            let dto = RemoteSessionDto {
-                session_id: effective_sid.clone(),
-                controller_kind: RemoteControllerKind::AiMcp,
-                controller_name: if caller_label.trim().is_empty() {
-                    "Fabushi AI".to_string()
-                } else {
-                    caller_label.trim().to_string()
-                },
-                controller_platform: std::env::consts::OS.to_string(),
-                controller_id: format!("local-ai:{command_id}"),
-                target_node_id: node_id.to_string(),
-                target_device_id: node_id.to_string(),
-                mode: RemoteControlMode::AiControl,
-                started_at_ms: 0,
-                last_activity_ms: 0,
-                active_tool: Some("computer_use".to_string()),
-                relay_mode: TailnetRelayMode::DirectUdp,
-                rtt_ms: Some(1),
-                fps: None,
-                bitrate_kbps: None,
-                packet_loss_pct: None,
-                codec: None,
-                consent_status: Some("authorized".to_string()),
-                permissions: None,
-            };
-            // `allow_preempt_ai = false`: NEVER evicts an active human Desktop session.
-            if let Err(err) = engine.hub.acquire_exclusive_lease(dto, false) {
+    if let RemoteComputerOp::TargetedAction { session_id, .. } = op {
+        match acquire_ephemeral_ai_lease(
+            engine,
+            node_id,
+            command_id,
+            caller_label,
+            session_id,
+            "desktop-local-ai",
+        ) {
+            Ok((effective_sid, guard)) => {
+                ephemeral_guard = guard;
+                if session_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    let mut cloned = op.clone();
+                    if let RemoteComputerOp::TargetedAction {
+                        session_id: ref mut slot,
+                        ..
+                    } = cloned
+                    {
+                        *slot = Some(effective_sid);
+                    }
+                    patched_op = Some(cloned);
+                }
+            }
+            Err(err) => {
                 return RemoteComputerCommandResult {
                     command_id: command_id.to_string(),
                     node_id: node_id.to_string(),
@@ -906,37 +1127,157 @@ pub async fn execute_local_computer_op_with_ai_lease(
                     duration_ms: 0,
                 };
             }
-            ephemeral_guard = Some(EphemeralAiLeaseGuard {
-                hub: Arc::clone(&engine.hub),
-                session_id: effective_sid.clone(),
-            });
-        }
-
-        if session_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            let mut cloned = op.clone();
-            if let RemoteComputerOp::TargetedAction {
-                session_id: ref mut slot,
-                ..
-            } = cloned
-            {
-                *slot = Some(effective_sid);
-            }
-            patched_op = Some(cloned);
         }
     }
 
     let op_ref = patched_op.as_ref().unwrap_or(op);
-    let res = execute_local_computer_op(node_id, command_id, op_ref).await;
+    let res = execute_local_computer_op_with_origin(
+        node_id,
+        command_id,
+        op_ref,
+        LocalOpOrigin::LocalAi,
+    )
+    .await;
     drop(ephemeral_guard);
     res
 }
 
-/// Executes a `RemoteComputerOp` directly on the local host machine via `fabushi_remote_engine`.
-/// Enforces `RemoteControlHub` kill-switch / `USER_OVERRIDE_EPOCH` preemption before and during execution.
+/// Executes a computer operation on THIS local desktop machine on behalf of the local `fabushi`
+/// CLI over Unix IPC (`LocalOpOrigin::LocalCli`), decoupled from inbound remote-control locks.
+pub async fn execute_desktop_local_cli_op(
+    node_id: &str,
+    command_id: &str,
+    op: &RemoteComputerOp,
+) -> RemoteComputerCommandResult {
+    execute_local_computer_op_with_origin(node_id, command_id, op, LocalOpOrigin::LocalCli).await
+}
+
+/// Executes an inbound remote-relayed computer operation on behalf of an authorized remote AI /
+/// server-dispatched command, automatically acquiring an ephemeral `AiMcp` control lease in
+/// `RemoteControlHub` for `TargetedAction` operations (strictly enforcing remote-control enabled,
+/// human desktop control priority, and `USER_OVERRIDE_EPOCH` Kill-Switch preemption).
+pub async fn execute_local_computer_op_with_ai_lease(
+    node_id: &str,
+    command_id: &str,
+    caller_label: &str,
+    op: &RemoteComputerOp,
+) -> RemoteComputerCommandResult {
+    let engine = shared_remote_engine();
+    engine.poll_kill_switch_events();
+
+    if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
+        return RemoteComputerCommandResult {
+            command_id: command_id.to_string(),
+            node_id: node_id.to_string(),
+            ok: false,
+            exit_code: 499,
+            stdout: String::new(),
+            stderr: if !engine.is_remote_control_enabled() {
+                "preempted: remote control is disabled on this computer".to_string()
+            } else {
+                format!(
+                    "preempted: remote control halted by local user kill switch (override_epoch={})",
+                    engine.hub.override_epoch()
+                )
+            },
+            entries: Vec::new(),
+            frame_data_url: None,
+            executed_by: format!("local-host:{}", detect_local_hostname()),
+            duration_ms: 0,
+        };
+    }
+
+    if is_interactive_hid_op(op) {
+        if let Some(human_sid) = engine.hub.has_active_remote_human_desktop_session() {
+            return RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node_id.to_string(),
+                ok: false,
+                exit_code: 499,
+                stdout: String::new(),
+                stderr: format!(
+                    "preempted: device already exclusively controlled by human session '{human_sid}'"
+                ),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by: format!("local-host:{}", detect_local_hostname()),
+                duration_ms: 0,
+            };
+        }
+    }
+
+    let mut ephemeral_guard: Option<EphemeralAiLeaseGuard> = None;
+    let mut patched_op: Option<RemoteComputerOp> = None;
+
+    if let RemoteComputerOp::TargetedAction { session_id, .. } = op {
+        match acquire_ephemeral_ai_lease(
+            engine,
+            node_id,
+            command_id,
+            caller_label,
+            session_id,
+            "remote-ai",
+        ) {
+            Ok((effective_sid, guard)) => {
+                ephemeral_guard = guard;
+                if session_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    let mut cloned = op.clone();
+                    if let RemoteComputerOp::TargetedAction {
+                        session_id: ref mut slot,
+                        ..
+                    } = cloned
+                    {
+                        *slot = Some(effective_sid);
+                    }
+                    patched_op = Some(cloned);
+                }
+            }
+            Err(err) => {
+                return RemoteComputerCommandResult {
+                    command_id: command_id.to_string(),
+                    node_id: node_id.to_string(),
+                    ok: false,
+                    exit_code: 499,
+                    stdout: String::new(),
+                    stderr: format!("preempted: {err}"),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: format!("local-host:{}", detect_local_hostname()),
+                    duration_ms: 0,
+                };
+            }
+        }
+    }
+
+    let op_ref = patched_op.as_ref().unwrap_or(op);
+    let res = execute_local_computer_op_with_origin(
+        node_id,
+        command_id,
+        op_ref,
+        LocalOpOrigin::RemoteInbound,
+    )
+    .await;
+    drop(ephemeral_guard);
+    res
+}
+
+/// Executes an inbound remote `RemoteComputerOp` directly on the local host machine via
+/// `fabushi_remote_engine`, enforcing remote-control enablement and `RemoteControlHub`
+/// kill-switch / `USER_OVERRIDE_EPOCH` preemption before and during execution.
 pub async fn execute_local_computer_op(
     node_id: &str,
     command_id: &str,
     op: &RemoteComputerOp,
+) -> RemoteComputerCommandResult {
+    execute_local_computer_op_with_origin(node_id, command_id, op, LocalOpOrigin::RemoteInbound)
+        .await
+}
+
+async fn execute_local_computer_op_with_origin(
+    node_id: &str,
+    command_id: &str,
+    op: &RemoteComputerOp,
+    origin: LocalOpOrigin,
 ) -> RemoteComputerCommandResult {
     let started = Instant::now();
     let executed_by = format!("local-host:{}", detect_local_hostname());
@@ -955,29 +1296,49 @@ pub async fn execute_local_computer_op(
         duration_ms: 0,
     };
 
-    // Enforce RemoteControlHub kill-switch and USER_OVERRIDE_EPOCH lease checks BEFORE executing any op.
-    engine.poll_kill_switch_events();
-    if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
-        result.exit_code = 499;
-        result.stderr = format!(
-            "preempted: remote control halted by local user kill switch (override_epoch={})",
-            engine.hub.override_epoch()
-        );
-        result.duration_ms = started.elapsed().as_millis() as u64;
-        return result;
+    match origin {
+        LocalOpOrigin::RemoteInbound => {
+            // Enforce RemoteControlHub kill-switch and USER_OVERRIDE_EPOCH lease checks BEFORE executing any op.
+            engine.poll_kill_switch_events();
+            if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
+                result.exit_code = 499;
+                result.stderr = if !engine.is_remote_control_enabled() {
+                    "preempted: remote control is disabled on this computer".to_string()
+                } else {
+                    format!(
+                        "preempted: remote control halted by local user kill switch (override_epoch={})",
+                        engine.hub.override_epoch()
+                    )
+                };
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                return result;
+            }
+            let current_epoch = engine.hub.override_epoch();
+            if let Err(err) = engine
+                .hub
+                .verify_control_lease_if_any_active(Some(current_epoch))
+            {
+                let _ = engine.input.release_all_modifiers();
+                result.exit_code = 499;
+                result.stderr = format!("preempted: {err}");
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                return result;
+            }
+        }
+        LocalOpOrigin::LocalAi => {
+            if !engine.is_local_ai_control_enabled() {
+                result.exit_code = 403;
+                result.stderr = "local_ai_control_disabled: 本机 AI 电脑控制已关闭，请在 Fabushi「设置 → 电脑控制」中开启「允许本机 AI 控制本机」".to_string();
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                return result;
+            }
+        }
+        LocalOpOrigin::LocalCli => {}
     }
 
     let current_epoch = engine.hub.override_epoch();
-    if !engine.hub.list_sessions().is_empty() {
-        if let Err(err) = engine.hub.verify_control_lease(None, Some(current_epoch)) {
-            let _ = engine.input.release_all_modifiers();
-            result.exit_code = 499;
-            result.stderr = format!("preempted: {err}");
-            result.duration_ms = started.elapsed().as_millis() as u64;
-            return result;
-        }
-    }
     let mut preemption = engine.hub.preemption_token();
+    let (local_ai_cancel_epoch, mut local_ai_cancel_rx) = engine.subscribe_local_ai_cancel();
 
     match op {
         RemoteComputerOp::ShellExec {
@@ -1037,10 +1398,21 @@ pub async fn execute_local_computer_op(
                         Preempted,
                     }
 
-                    let outcome = tokio::select! {
-                        status = child.wait() => WaitOutcome::Exited(status),
-                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WaitOutcome::TimedOut,
-                        _ = preemption.cancelled() => WaitOutcome::Preempted,
+                    let outcome = match origin {
+                        LocalOpOrigin::RemoteInbound => tokio::select! {
+                            status = child.wait() => WaitOutcome::Exited(status),
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WaitOutcome::TimedOut,
+                            _ = preemption.cancelled() => WaitOutcome::Preempted,
+                        },
+                        LocalOpOrigin::LocalAi => tokio::select! {
+                            status = child.wait() => WaitOutcome::Exited(status),
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WaitOutcome::TimedOut,
+                            _ = wait_local_ai_cancelled(&mut local_ai_cancel_rx, local_ai_cancel_epoch) => WaitOutcome::Preempted,
+                        },
+                        LocalOpOrigin::LocalCli => tokio::select! {
+                            status = child.wait() => WaitOutcome::Exited(status),
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WaitOutcome::TimedOut,
+                        },
                     };
 
                     match outcome {
@@ -1081,9 +1453,12 @@ pub async fn execute_local_computer_op(
                             stdout_task.abort();
                             stderr_task.abort();
                             result.exit_code = 499;
-                            result.stderr =
+                            result.stderr = if origin == LocalOpOrigin::LocalAi {
+                                "preempted: local AI command halted by user".to_string()
+                            } else {
                                 "preempted: command terminated by local user kill switch"
-                                    .to_string();
+                                    .to_string()
+                            };
                         }
                     }
                 }
@@ -1323,18 +1698,33 @@ pub async fn execute_local_computer_op(
             text,
             key,
         } => {
-            let action_lc = action.trim().to_ascii_lowercase();
+            let raw_lc = action.trim().to_ascii_lowercase();
+            let action_lc = if raw_lc == "gui_input" || raw_lc.is_empty() {
+                if text.as_deref().is_some_and(|t| !t.is_empty()) {
+                    "type".to_string()
+                } else if key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                    "press".to_string()
+                } else {
+                    "click".to_string()
+                }
+            } else {
+                raw_lc
+            };
             let engine_res = if matches!(
                 action_lc.as_str(),
                 "click"
+                    | "left_click"
                     | "move"
+                    | "move_cursor"
                     | "double_click"
                     | "right_click"
                     | "middle_click"
                     | "down"
                     | "up"
                     | "scroll"
+                    | "scroll_wheel"
             ) {
+                let is_scroll = action_lc == "scroll" || action_lc == "scroll_wheel";
                 let button = match action_lc.as_str() {
                     "right_click" => Some("right".to_string()),
                     "middle_click" => Some("middle".to_string()),
@@ -1345,30 +1735,54 @@ pub async fn execute_local_computer_op(
                 } else {
                     Some(1)
                 };
+                let normalized_mouse = match action_lc.as_str() {
+                    "left_click" => "click",
+                    "move_cursor" => "move",
+                    "scroll_wheel" => "scroll",
+                    other => other,
+                };
+                let scroll_y = if is_scroll {
+                    text.as_deref()
+                        .and_then(|t| t.trim().parse::<i32>().ok())
+                        .or(*y)
+                        .or(Some(-3))
+                } else {
+                    None
+                };
+                let (move_x, move_y) = if is_scroll && y.is_some_and(|v| v < 0) && text.is_none() {
+                    (None, None)
+                } else {
+                    (*x, *y)
+                };
                 engine
                     .sync_relative_mouse_mode(false)
                     .and_then(|()| {
                         engine
                             .input
                             .execute_mouse_action(&MouseActionParams {
-                                action: action_lc.clone(),
-                                x: *x,
-                                y: *y,
+                                action: normalized_mouse.to_string(),
+                                x: move_x,
+                                y: move_y,
                                 dx: None,
                                 dy: None,
                                 button,
                                 clicks,
                                 scroll_x: None,
-                                scroll_y: None,
+                                scroll_y,
                                 relative: false,
                             })
                             .map_err(|e| e.to_string())
                     })
             } else {
+                let normalized_kb = match action_lc.as_str() {
+                    "key" | "key_press" => "press",
+                    "type_string" | "text" => "type",
+                    other => other,
+                };
                 engine
                     .input
                     .execute_keyboard_action(&KeyboardActionParams {
-                        action: action_lc.clone(),
+                        action: normalized_kb.to_string(),
                         text: text.clone(),
                         key: key.clone(),
                         modifiers: Vec::new(),
@@ -1596,8 +2010,10 @@ pub async fn execute_local_computer_op(
                     }
                 }
             } else {
-                let remap_enabled = macos_remap
-                    .unwrap_or_else(|| engine.capture.stream_settings().macos_hotkey_mapping);
+                let remap_enabled = macos_remap.unwrap_or_else(|| {
+                    origin == LocalOpOrigin::RemoteInbound
+                        && engine.capture.stream_settings().macos_hotkey_mapping
+                });
                 let host_os = std::env::consts::OS;
                 let client_os = if host_os.eq_ignore_ascii_case("macos") {
                     "other"
@@ -4285,6 +4701,225 @@ mod tests {
         assert_eq!(blocked_by_ks.exit_code, 499);
 
         engine.poll_kill_switch_events();
+        engine.reset_kill_switch();
+    }
+
+    #[tokio::test]
+    async fn local_ai_plane_is_isolated_from_remote_disable_kill_switch_and_account_teardown() {
+        use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode};
+        use gpui_telegram_proto::remote_control_contracts::{
+            RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+        };
+        let _guard = test_engine_guard();
+        let engine = shared_remote_engine();
+        engine.set_local_ai_control_enabled(true);
+        engine.reset_kill_switch();
+
+        // 1. Account teardown (e.g. startup/logout/account switch) MUST NOT latch remote kill switch.
+        let _ = engine.hub.clear_sessions_for_account_teardown();
+        assert!(
+            !engine.is_kill_switch_engaged(),
+            "account teardown must never engage persistent kill switch"
+        );
+
+        // 2. Disabling remote control AND engaging remote kill switch MUST block RemoteInbound ops,
+        //    yet MUST NOT block LocalAi or LocalCli ops!
+        engine.set_remote_control_enabled(false);
+        assert!(!engine.is_remote_control_enabled());
+        assert!(engine.is_kill_switch_engaged());
+
+        let remote_blocked = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-remote-blocked",
+            &RemoteComputerOp::TestConnection,
+        )
+        .await;
+        assert!(!remote_blocked.ok);
+        assert_eq!(remote_blocked.exit_code, 499);
+
+        let local_cli_ok = execute_desktop_local_cli_op(
+            "local:1:dev",
+            "cmd-local-cli-ok",
+            &RemoteComputerOp::TestConnection,
+        )
+        .await;
+        assert!(
+            local_cli_ok.ok,
+            "local CLI op must succeed while remote control is disabled: {}",
+            local_cli_ok.stderr
+        );
+
+        let local_ai_cap = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-cap",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::CaptureScreen,
+        )
+        .await;
+        assert!(
+            local_ai_cap.ok,
+            "local AI CaptureScreen must succeed while remote control is disabled: {}",
+            local_ai_cap.stderr
+        );
+
+        let wins_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-wins",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::ListWindows { pid: None },
+        )
+        .await;
+        assert!(wins_res.ok, "local AI ListWindows failed: {}", wins_res.stderr);
+        let wins: Vec<WindowInfoDto> = serde_json::from_str(&wins_res.stdout).unwrap();
+        let win = wins.first().expect("expected synthetic/host window");
+        let sess = format!("local-ai-isolated-{}", uuid::Uuid::new_v4().simple());
+        let snap_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-snap",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some(sess.clone()),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                max_depth: Some(4),
+                include_screenshot: Some(false),
+            },
+        )
+        .await;
+        assert!(snap_res.ok, "local AI GetWindowState failed: {}", snap_res.stderr);
+        let snap: WindowStateSnapshotDto = serde_json::from_str(&snap_res.stdout).unwrap();
+        let field_token = snap
+            .tree
+            .as_ref()
+            .expect("tree")
+            .children
+            .iter()
+            .find(|c| c.role == "AXTextField")
+            .and_then(|c| c.element_token.clone())
+            .expect("AXTextField token");
+
+        let local_ai_act = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-act",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess.clone()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "set_value".to_string(),
+                element_token: Some(field_token.clone()),
+                x: None,
+                y: None,
+                text: Some("hello-local".to_string()),
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: Some(snap.frame_id),
+            },
+        )
+        .await;
+        assert!(
+            local_ai_act.ok,
+            "local AI TargetedAction must succeed even when remote control is OFF/kill-switched: {}",
+            local_ai_act.stderr
+        );
+        // Local AI ephemeral session MUST NOT have unlatched remote kill switch or leaked into active_remote_sessions!
+        assert!(
+            engine.is_kill_switch_engaged(),
+            "local AI TargetedAction must NEVER silently unlatch remote kill switch"
+        );
+        assert_eq!(engine.hub.active_remote_count(), 0);
+
+        // 3. Re-enabling remote control drains stale AllDisconnected events cleanly and unblocks RemoteInbound!
+        engine.set_remote_control_enabled(true);
+        assert!(engine.is_remote_control_enabled());
+        assert!(!engine.is_kill_switch_engaged());
+        let remote_resumed = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-remote-resumed",
+            &RemoteComputerOp::TestConnection,
+        )
+        .await;
+        assert!(
+            remote_resumed.ok,
+            "remote op must succeed after set_remote_control_enabled(true): {}",
+            remote_resumed.stderr
+        );
+
+        // 4. Disabling Local AI plane blocks LocalAi with explicit 403 local_ai_control_disabled
+        //    WITHOUT blocking RemoteInbound!
+        engine.set_local_ai_control_enabled(false);
+        let local_ai_disabled = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-off",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::CaptureScreen,
+        )
+        .await;
+        assert!(!local_ai_disabled.ok);
+        assert_eq!(local_ai_disabled.exit_code, 403);
+        assert!(local_ai_disabled.stderr.contains("local_ai_control_disabled"));
+
+        let remote_still_ok = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-remote-still-ok",
+            &RemoteComputerOp::TestConnection,
+        )
+        .await;
+        assert!(
+            remote_still_ok.ok,
+            "remote control must remain unaffected when local AI control is paused"
+        );
+        engine.set_local_ai_control_enabled(true);
+
+        // 5. While an external remote human holds an exclusive Desktop lease, local AI politely yields (499).
+        let human_sid = format!("remote-human-{}", uuid::Uuid::new_v4().simple());
+        engine
+            .hub
+            .acquire_exclusive_lease(
+                RemoteSessionDto {
+                    session_id: human_sid.clone(),
+                    controller_kind: RemoteControllerKind::OwnDevice,
+                    controller_name: "Remote MacBook".to_string(),
+                    controller_platform: "macos".to_string(),
+                    controller_id: "remote-device-2".to_string(),
+                    target_node_id: "local:1:dev".to_string(),
+                    target_device_id: "dev".to_string(),
+                    mode: RemoteControlMode::Desktop,
+                    ..Default::default()
+                },
+                true,
+            )
+            .expect("human lease");
+        let yielded = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-local-ai-yield",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "press".to_string(),
+                element_token: Some(field_token),
+                x: None,
+                y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(!yielded.ok);
+        assert_eq!(yielded.exit_code, 499);
+        engine.hub.disconnect_session(&human_sid);
+
+        engine.set_local_ai_control_enabled(true);
         engine.reset_kill_switch();
     }
 }

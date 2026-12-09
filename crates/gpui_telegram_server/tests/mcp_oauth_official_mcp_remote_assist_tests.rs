@@ -1727,6 +1727,63 @@ async fn official_mcp_disconnect_all_kill_switch_aborts_inflight_and_subsequent_
         .await;
     assert_eq!(rs_st, StatusCode::OK);
     assert!(rs_val["sessions"].as_array().unwrap().is_empty());
+
+    // A fresh explicit `initialize` handshake MUST allow reconnecting with a new Mcp-Session-Id
+    // (instead of permanently deadlocking valid non-revoked tokens in 410 Gone), while the old
+    // terminated `sid` remains rejected with 410 Gone.
+    let (reinit_st, reinit_hdrs, _) = h
+        .json_req(
+            Method::POST,
+            "/mcp",
+            Some(&at),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            })),
+        )
+        .await;
+    assert_eq!(reinit_st, StatusCode::OK);
+    let fresh_sid = reinit_hdrs
+        .get("Mcp-Session-Id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(fresh_sid, sid);
+
+    let (fresh_call_st, _, _) = h
+        .json_req_headers(
+            Method::POST,
+            "/mcp",
+            Some(&at),
+            &[("Mcp-Session-Id", &fresh_sid)],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "list_devices", "arguments": {} }
+            })),
+        )
+        .await;
+    assert_eq!(fresh_call_st, StatusCode::OK);
+
+    let (old_sid_st, _, _) = h
+        .json_req_headers(
+            Method::POST,
+            "/mcp",
+            Some(&at),
+            &[("Mcp-Session-Id", &sid)],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "list_devices", "arguments": {} }
+            })),
+        )
+        .await;
+    assert_eq!(old_sid_st, StatusCode::GONE);
 }
 
 #[tokio::test]

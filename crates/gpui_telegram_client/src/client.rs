@@ -1329,25 +1329,24 @@ impl TelegramClient {
         self.ensure_pinned_session(expected_epoch, token)?;
         let pending = self.http_client.poll_local_computer_commands(token).await?;
         self.ensure_pinned_session(expected_epoch, token)?;
-        let mut processed = Vec::new();
+        let mut waiting = Vec::new();
         for cmd in pending {
             if cmd.requires_user_approval && !cmd.approved {
+                waiting.push(cmd);
                 continue;
             }
             self.ensure_pinned_session(expected_epoch, token)?;
-            let exec_res = crate::net::api_computers::execute_local_computer_op(
-                &cmd.node_id,
-                &cmd.command_id,
-                &cmd.operation,
-            )
-            .await;
+            let Some(exec_res) =
+                crate::net::api_computers::execute_approved_local_computer_command_once(&cmd).await
+            else {
+                continue;
+            };
             self.ensure_pinned_session(expected_epoch, token)?;
             self.http_client
                 .complete_computer_command(token, &cmd.command_id, &exec_res)
                 .await?;
-            processed.push(cmd);
         }
-        Ok(processed)
+        Ok(waiting)
     }
 
     pub async fn execute_remote_computer_op_with_token(

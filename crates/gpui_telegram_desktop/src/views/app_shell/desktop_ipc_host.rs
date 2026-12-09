@@ -7,9 +7,7 @@ use base64::Engine as _;
 use fabushi_remote_engine::ipc::{BoxFuture, LocalIpcHandler};
 use fabushi_remote_engine::terminal::handle_terminal_ipc_method;
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_client::net::{
-    LocalRemoteEngine, execute_local_computer_op, shared_remote_engine,
-};
+use gpui_telegram_client::net::{LocalRemoteEngine, shared_remote_engine};
 use gpui_telegram_proto::computer_contracts::{
     RemoteComputerCommandRequest, RemoteComputerOp, UpsertCloudComputerRequest,
 };
@@ -151,7 +149,7 @@ impl DesktopLocalIpcHandler {
             controller_kind: RemoteControllerKind::Cli,
             controller_name: "fabushi CLI".to_string(),
             controller_platform: std::env::consts::OS.to_string(),
-            controller_id: client.device_id(),
+            controller_id: format!("local-cli:{}", client.device_id()),
             target_node_id: local_nid.clone(),
             target_device_id: client.device_id(),
             mode: match &operation {
@@ -180,7 +178,12 @@ impl DesktopLocalIpcHandler {
             hub: &self.engine.hub,
             session_id: registered.session_id,
         };
-        let result = execute_local_computer_op(&local_nid, &cmd_id, &operation).await;
+        let result = gpui_telegram_client::net::execute_desktop_local_cli_op(
+            &local_nid,
+            &cmd_id,
+            &operation,
+        )
+        .await;
         Self::ipc_ok_serialized(id, &result)
     }
 
@@ -196,6 +199,7 @@ impl DesktopLocalIpcHandler {
                 let auth = client.current_auth_session();
                 let cli_status = detect_cli_install_status();
                 let sessions = self.engine.hub.list_sessions();
+                let remote_sessions = self.engine.hub.active_remote_sessions();
                 let pty_sessions = self.engine.pty_mux.list_sessions();
                 return LocalIpcResponse::ok(
                     id,
@@ -208,9 +212,13 @@ impl DesktopLocalIpcHandler {
                         "device_id": client.device_id(),
                         "local_node_id": *self.local_node_id.read(),
                         "active_sessions": sessions.len(),
+                        "active_remote_sessions": remote_sessions.len(),
                         "sessions": sessions,
                         "pty_sessions": pty_sessions.len(),
                         "override_epoch": self.engine.hub.override_epoch(),
+                        "local_ai_control_enabled": self.engine.is_local_ai_control_enabled(),
+                        "remote_control_enabled": self.engine.is_remote_control_enabled(),
+                        "remote_kill_switch_engaged": self.engine.is_kill_switch_engaged(),
                         "cli_installed": cli_status.installed,
                         "cli_on_path": cli_status.on_path,
                     }),
@@ -511,9 +519,21 @@ impl DesktopLocalIpcHandler {
                             "assist.allow requires explicit boolean field 'allow_assist'",
                         );
                     };
+                    let prev_allow = self.engine.is_remote_control_enabled();
+                    if !allow {
+                        self.engine.set_remote_control_enabled(false);
+                    }
                     match client.set_remote_assist_allow_async(allow).await {
-                        Ok(info) => Self::ipc_ok_serialized(id, &info),
-                        Err(e) => LocalIpcResponse::err(id, "assist_allow_failed", e.to_string()),
+                        Ok(info) => {
+                            self.engine.set_remote_control_enabled(info.allow_assist);
+                            Self::ipc_ok_serialized(id, &info)
+                        }
+                        Err(e) => {
+                            if !allow {
+                                self.engine.set_remote_control_enabled(prev_allow);
+                            }
+                            LocalIpcResponse::err(id, "assist_allow_failed", e.to_string())
+                        }
                     }
                 }
                 "assist.start" => match serde_json::from_value::<AssistStartRequest>(p.clone()) {
@@ -528,7 +548,7 @@ impl DesktopLocalIpcHandler {
                     ),
                 },
                 "assist.sessions" => {
-                    let mut combined = self.engine.hub.list_sessions();
+                    let mut combined = self.engine.hub.active_remote_sessions();
                     if let Ok(remote) = client.list_remote_sessions_async().await {
                         for s in remote.sessions {
                             if !combined.iter().any(|x| x.session_id == s.session_id) {

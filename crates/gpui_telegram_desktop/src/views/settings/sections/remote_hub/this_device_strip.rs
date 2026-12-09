@@ -306,6 +306,41 @@ impl SettingsComputersSections {
                             .child(tg_icon(IconName::Copy, 12.0, pal.icon_fg))
                             .child(tr_str(lang, "复制邀请", "Copy Invite")),
                     )
+                    .child({
+                        let local_ai_on = self.local_ai_control_enabled;
+                        div()
+                            .id("this-device-allow-local-ai-toggle")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.input_bg))
+                            .border_1()
+                            .border_color(rgb(pal.border_fg))
+                            .hover(|s| s.bg(rgb(pal.hover_bg)))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = !local_ai_on;
+                                    this.local_ai_control_enabled = next;
+                                    this.pending_event = Some(
+                                        SettingsComputersEvent::SetLocalAiControlEnabled(next),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(lang, "本机 AI", "Local AI")),
+                            )
+                            .child(render_toggle_pill(local_ai_on, pal))
+                    })
                     .child(
                         div()
                             .id("this-device-allow-remote-toggle")
@@ -327,6 +362,9 @@ impl SettingsComputersSections {
                                     if let Some(c) = this.assist_config.as_mut() {
                                         c.allow_assist = next;
                                     }
+                                    if next {
+                                        this.remote_kill_switch_engaged = false;
+                                    }
                                     this.pending_event =
                                         Some(SettingsComputersEvent::SetAssistAllow(next));
                                     cx.notify();
@@ -337,10 +375,35 @@ impl SettingsComputersSections {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(pal.text_primary))
-                                    .child(tr_str(lang, "允许远控", "Allow")),
+                                    .child(tr_str(lang, "允许远控", "Allow Remote")),
                             )
                             .child(render_toggle_pill(allow_remote, pal)),
                     )
+                    .when(self.remote_kill_switch_engaged && allow_remote, |row| {
+                        row.child(
+                            div()
+                                .id("this-device-resume-remote-btn")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.accent))
+                                .hover(|s| s.bg(rgb(pal.accent_hover)))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.active_button_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.remote_kill_switch_engaged = false;
+                                        this.pending_event =
+                                            Some(SettingsComputersEvent::ResumeRemoteControl);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "恢复远控", "Resume Remote")),
+                        )
+                    })
                     .child(
                         div()
                             .id("this-device-host-settings-btn")

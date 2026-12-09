@@ -33,6 +33,15 @@ fn is_exclusive_mode(mode: RemoteControlMode) -> bool {
     )
 }
 
+/// Returns `true` when `dto` represents an in-process local Desktop AI bot or local CLI IPC
+/// session rather than an external remote-control viewer, guest, or remote MCP client.
+pub fn is_local_in_process_session(dto: &RemoteSessionDto) -> bool {
+    dto.controller_id.starts_with("desktop-local-ai:")
+        || dto.controller_id.starts_with("local-cli:")
+        || (dto.controller_kind == RemoteControllerKind::Cli
+            && dto.session_id.starts_with("cli-"))
+}
+
 /// Cancellation/preemption token checked by in-flight remote or AI MCP operations.
 #[derive(Debug, Clone)]
 pub struct PreemptionToken {
@@ -81,6 +90,7 @@ impl PreemptionToken {
 pub struct RemoteControlHub {
     sessions: RwLock<BTreeMap<String, TrackedSession>>,
     override_epoch: AtomicU64,
+    last_kill_switch_epoch: AtomicU64,
     global_epoch: Option<&'static AtomicU64>,
     epoch_lock: Mutex<()>,
     epoch_tx: watch::Sender<u64>,
@@ -101,6 +111,7 @@ impl RemoteControlHub {
         Self {
             sessions: RwLock::new(BTreeMap::new()),
             override_epoch: AtomicU64::new(initial_epoch),
+            last_kill_switch_epoch: AtomicU64::new(0),
             global_epoch,
             epoch_lock: Mutex::new(()),
             epoch_tx,
@@ -125,6 +136,12 @@ impl RemoteControlHub {
             Some(g) => local.max(g.load(Ordering::SeqCst)),
             None => local,
         }
+    }
+
+    /// Monotonic override epoch recorded specifically by explicit `disconnect_all()` kill-switch
+    /// invocations (distinct from ordinary single-session disconnects).
+    pub fn last_kill_switch_epoch(&self) -> u64 {
+        self.last_kill_switch_epoch.load(Ordering::SeqCst)
     }
 
     pub fn bump_user_override(&self) -> u64 {
@@ -270,6 +287,9 @@ impl RemoteControlHub {
                     });
                 }
                 let next_epoch = self.bump_user_override();
+                for preserved in guard.values_mut() {
+                    preserved.acquired_epoch = next_epoch;
+                }
                 tracing::info!(
                     preempting_session_id = %session.session_id,
                     preempting_controller = session.controller_kind.as_str(),
@@ -395,6 +415,34 @@ impl RemoteControlHub {
         Ok(current_epoch)
     }
 
+    /// Atomically verifies `override_epoch` and active session leases under a single read lock,
+    /// succeeding when no session is currently registered (eliminates TOCTOU races between
+    /// checking `!list_sessions().is_empty()` and calling `verify_control_lease`).
+    pub fn verify_control_lease_if_any_active(&self, expected_epoch: Option<u64>) -> EngineResult<u64> {
+        let current_epoch = self.override_epoch();
+        if let Some(expected) = expected_epoch {
+            if expected != current_epoch {
+                return Err(RemoteEngineError::Preempted(format!(
+                    "caller override_epoch ({expected}) does not match current override_epoch ({current_epoch}); re-register session after user override or kill switch"
+                )));
+            }
+        }
+        let guard = self.sessions.read();
+        if guard.is_empty() {
+            return Ok(current_epoch);
+        }
+        if !guard
+            .values()
+            .any(|entry| entry.acquired_epoch == current_epoch)
+        {
+            return Err(RemoteEngineError::Preempted(format!(
+                "all {} active session(s) were preempted by user override (current override_epoch={current_epoch}); re-register or re-acquire lease to resume",
+                guard.len()
+            )));
+        }
+        Ok(current_epoch)
+    }
+
     pub fn touch_session(
         &self,
         session_id: &str,
@@ -438,8 +486,50 @@ impl RemoteControlHub {
         list
     }
 
+    /// Lists only genuine external/remote sessions (excluding local in-process Desktop AI and CLI).
+    pub fn active_remote_sessions(&self) -> Vec<RemoteSessionDto> {
+        self.list_sessions()
+            .into_iter()
+            .filter(|s| !is_local_in_process_session(s))
+            .collect()
+    }
+
+    /// Returns the number of genuine external/remote sessions currently active on this host.
+    pub fn active_remote_count(&self) -> usize {
+        self.sessions
+            .read()
+            .values()
+            .filter(|e| !is_local_in_process_session(&e.dto))
+            .count()
+    }
+
+    /// Returns the blocking session ID if an external human remote-control session
+    /// (`OwnDevice` / `AssistGuest` with exclusive `Desktop` mode) is actively controlling this host.
+    pub fn has_active_remote_human_desktop_session(&self) -> Option<String> {
+        let guard = self.sessions.read();
+        guard
+            .values()
+            .map(|e| &e.dto)
+            .find(|s| {
+                !is_local_in_process_session(s)
+                    && matches!(
+                        s.controller_kind,
+                        RemoteControllerKind::OwnDevice | RemoteControllerKind::AssistGuest
+                    )
+                    && s.mode == RemoteControlMode::Desktop
+            })
+            .map(|s| s.session_id.clone())
+    }
+
     pub fn get_session(&self, session_id: &str) -> Option<RemoteSessionDto> {
         self.sessions.read().get(session_id).map(|e| e.dto.clone())
+    }
+
+    pub fn get_session_with_epoch(&self, session_id: &str) -> Option<(RemoteSessionDto, u64)> {
+        self.sessions
+            .read()
+            .get(session_id)
+            .map(|e| (e.dto.clone(), e.acquired_epoch))
     }
 
     pub fn active_count(&self) -> usize {
@@ -480,6 +570,32 @@ impl RemoteControlHub {
         self.sessions.write().remove(session_id).is_some()
     }
 
+    /// Tears down any active sessions across an account boundary (logout / account switch)
+    /// without engaging the persistent user kill-switch flag on the next signed-in account.
+    pub fn clear_sessions_for_account_teardown(&self) -> usize {
+        let removed_ids: Vec<String> = {
+            let mut guard = self.sessions.write();
+            let ids: Vec<String> = guard.keys().cloned().collect();
+            guard.clear();
+            ids
+        };
+        let count = removed_ids.len();
+        if count > 0 {
+            let epoch = self.bump_user_override();
+            tracing::info!(
+                disconnected_count = count,
+                override_epoch = epoch,
+                "cleared active remote control sessions for account teardown"
+            );
+            for session_id in removed_ids {
+                let _ = self
+                    .event_tx
+                    .send(ControlHubEvent::SessionDisconnected { session_id });
+            }
+        }
+        count
+    }
+
     pub fn disconnect_all(&self) -> usize {
         let count = {
             let mut guard = self.sessions.write();
@@ -488,6 +604,7 @@ impl RemoteControlHub {
             n
         };
         let epoch = self.bump_user_override();
+        self.last_kill_switch_epoch.store(epoch, Ordering::SeqCst);
         tracing::warn!(
             disconnected_count = count,
             override_epoch = epoch,

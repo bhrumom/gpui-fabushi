@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.28.3",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底隔离「本机 AI / CLI 操控」与「外部远程控制」双控制面，根治“本机电脑被停止远程控制拦截、开启允许远控仍无法恢复”的问题：修复登录冷启动误触发 `disconnect_all()` 导致急停自锁的缺陷；本机 Bot 与本机 CLI 现运行于独立的本机控制面，不再受远控开关或远控急停牵连，也不会误亮「本机正在被远程控制」红条，同时严防本地 CLI 静默解除远控急停。",
+            "全面升级桌面端控制开关与远控全链路可靠性：在电脑管理设置页、本机状态条与侧栏新增独立的「本机 AI 控制」与「允许远程控制」双开关，并在远控急停生效时提供一键「恢复远控」；双向同步服务端 `allow_assist` 与本机引擎状态（关闭远控即停心跳下线，P2P 入站前置拦截），并修复远控工作台误伤本机、HTTP 轮询丢弃待审批指令及 Official MCP 急停后无法重新 `initialize` 重连的死锁问题。",
+            "显著提升 macOS 微信/Qt/Electron 桌面应用的辅助功能识别与 CUA 2.0 操控成功率：修复 macOS AX 空布局容器因默认附带 `focus` 动作导致折叠失效、扫描耗尽深度而读不到联系人和消息的根因；补齐后台窗口 `AXWindows[0]` 回退与跨桌面/最小化窗口发现，并将 `computer_use` 纳入首轮桌面场景直出工具与中文窗口/微信意图路由。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Cleanly separated the Local AI / Local CLI Control Plane from the Inbound Remote Control Plane to eliminate local computer-control self-lockouts: fixed the cold-startup sign-in bug that erroneously fired `disconnect_all()` and permanently latched the remote kill switch; local Desktop AI bots and local CLI commands now operate on an independent local control plane unaffected by remote-control disablement or remote kill switches, never trigger false 'Being Remotely Controlled' banners, and can never silently unlatch the remote kill switch.",
+            "Added independent Local AI Control and Allow Remote Control toggles with one-click Resume Remote recovery across Settings, This Device Strip, and the Remote Hub sidebar: switches now synchronize bidirectionally with both the local engine and server `allow_assist` (halting online heartbeats when disabled and gating inbound P2P before approval prompts), while fixing remote-workbench kill-switch scoping, HTTP command poll dedup/pending-approval preservation, and Official MCP post-kill-switch reconnect via fresh `initialize`.",
+            "Fixed macOS Accessibility tree inspection and CUA 2.0 responsiveness for WeChat, Qt, and Electron apps: fixed `is_empty_layout_wrapper` folding (previously defeated by the unconditional `focus` action), added `AXWindows[0]` fallback for background apps and off-screen/minimized window discovery, and exposed `computer_use` directly in Tier-1 desktop/WeChat progressive toolsets."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.2",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.2",

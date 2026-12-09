@@ -177,6 +177,8 @@ pub enum SettingsComputersEvent {
     ResetAssistTempCode,
     SetAssistCustomCode(String),
     SetAssistAllow(bool),
+    SetLocalAiControlEnabled(bool),
+    ResumeRemoteControl,
     CopyAssistInvite {
         invite_text: String,
     },
@@ -232,6 +234,10 @@ pub struct SettingsComputersSections {
     pub input_hub_search: Option<Entity<TextInputController>>,
     pub input_quick_connect: Option<Entity<TextInputController>>,
     pub confirm_delete_node_id: Option<String>,
+
+    // Separated Local AI control plane vs Inbound Remote Control plane state
+    pub local_ai_control_enabled: bool,
+    pub remote_kill_switch_engaged: bool,
 
     // Remote Control / Assist / AI MCP / CLI Hub state
     pub active_sessions: Vec<RemoteSessionDto>,
@@ -312,6 +318,8 @@ impl SettingsComputersSections {
             input_hub_search: None,
             input_quick_connect: None,
             confirm_delete_node_id: None,
+            local_ai_control_enabled: true,
+            remote_kill_switch_engaged: false,
             active_sessions: Vec::new(),
             assist_config: None,
             assist_focus: AssistInputField::None,
@@ -589,6 +597,15 @@ impl SettingsComputersSections {
 
     pub fn sync_assist_config(&mut self, config: Option<RemoteAssistConfigDto>) {
         self.assist_config = config;
+    }
+
+    pub fn sync_control_planes(
+        &mut self,
+        local_ai_enabled: bool,
+        remote_kill_switch_engaged: bool,
+    ) {
+        self.local_ai_control_enabled = local_ai_enabled;
+        self.remote_kill_switch_engaged = remote_kill_switch_engaged;
     }
 
     pub fn sync_mcp_grants(

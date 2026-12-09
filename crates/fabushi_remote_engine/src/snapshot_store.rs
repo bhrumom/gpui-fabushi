@@ -508,6 +508,15 @@ impl SnapshotStore {
         removed
     }
 
+    /// Clears all stored snapshots across every session (e.g. on global kill-switch).
+    pub fn clear_all(&self) -> usize {
+        let mut guard = self.inner.write();
+        let removed: usize = guard.buckets.values().map(VecDeque::len).sum();
+        guard.buckets.clear();
+        guard.session_touched_ms.clear();
+        removed
+    }
+
     /// Returns the number of live snapshots currently stored in `(session_id, pid)`.
     pub fn bucket_len(&self, session_id: &str, pid: u32) -> usize {
         self.inner

@@ -181,13 +181,72 @@ impl SettingsComputersSections {
                         ),
                 ),
             )
-            // 2. Local Host Security Card
+            // 2. Local AI vs Remote Host Security Card
             .child(settings_subsection_title(
-                tr_str(lang, "本机远控与安全策略", "Local Host Security"),
+                tr_str(lang, "本机 AI 控制与远程控制策略", "Local AI & Remote Host Security"),
                 pal,
             ))
             .child(
                 settings_card(pal)
+                    .child({
+                        let local_ai_on = self.local_ai_control_enabled;
+                        div()
+                            .px(px(16.0))
+                            .py(px(13.0))
+                            .border_b_1()
+                            .border_color(pal.separator_rgba())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.text_primary))
+                                            .child(tr_str(
+                                                lang,
+                                                "允许本机 AI 控制本机",
+                                                "Allow Local AI Control",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(tr_str(
+                                                lang,
+                                                "允许本机 Fabushi 助手操作当前电脑的应用、窗口与屏幕（与远程控制完全独立）。",
+                                                "Allows local Fabushi assistants on this computer to inspect windows, screen, and apps (independent of remote control).",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-host-allow-local-ai-toggle")
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let next = !local_ai_on;
+                                            this.local_ai_control_enabled = next;
+                                            this.pending_event = Some(
+                                                SettingsComputersEvent::SetLocalAiControlEnabled(
+                                                    next,
+                                                ),
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(render_toggle_pill(local_ai_on, pal)),
+                            )
+                    })
                     .child(
                         div()
                             .px(px(16.0))
@@ -211,7 +270,7 @@ impl SettingsComputersSections {
                                             .text_color(rgb(pal.text_primary))
                                             .child(tr_str(
                                                 lang,
-                                                "允许远控本机",
+                                                "允许远程控制本机",
                                                 "Allow Remote Control of This Computer",
                                             )),
                                     )
@@ -221,11 +280,11 @@ impl SettingsComputersSections {
                                             .text_color(rgb(pal.text_secondary))
                                             .child(if lang.starts_with("zh") {
                                                 format!(
-                                                    "关闭后将暂停「{host_name}」的远程桌面与协助连接。"
+                                                    "关闭后仅暂停外部设备与远程协助连接「{host_name}」，不影响本机 AI。"
                                                 )
                                             } else {
                                                 format!(
-                                                    "Pauses incoming remote desktop and assist sessions to \"{host_name}\"."
+                                                    "Pauses external remote desktop and assist connections to \"{host_name}\" without affecting local AI."
                                                 )
                                             }),
                                     ),
@@ -241,6 +300,9 @@ impl SettingsComputersSections {
                                             if let Some(c) = this.assist_config.as_mut() {
                                                 c.allow_assist = next;
                                             }
+                                            if next {
+                                                this.remote_kill_switch_engaged = false;
+                                            }
                                             this.pending_event =
                                                 Some(SettingsComputersEvent::SetAssistAllow(next));
                                             cx.notify();
@@ -249,6 +311,59 @@ impl SettingsComputersSections {
                                     .child(render_toggle_pill(allow_remote, pal)),
                             ),
                     )
+                    .when(self.remote_kill_switch_engaged && allow_remote, |card| {
+                        card.child(
+                            div()
+                                .id("settings-remote-kill-switch-recovery-row")
+                                .px(px(16.0))
+                                .py(px(11.0))
+                                .border_b_1()
+                                .border_color(pal.separator_rgba())
+                                .bg(TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.12))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(tr_str(
+                                            lang,
+                                            "远程控制已通过“立即断开”紧急暂停（本机 AI 仍可正常使用）。",
+                                            "Remote control was halted by emergency disconnect (local AI remains unaffected).",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-resume-remote-control-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .px(px(11.0))
+                                        .py(px(5.5))
+                                        .rounded(px(7.0))
+                                        .bg(rgb(pal.accent))
+                                        .hover(|s| s.bg(rgb(pal.accent_hover)))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.active_button_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.remote_kill_switch_engaged = false;
+                                                this.pending_event = Some(
+                                                    SettingsComputersEvent::ResumeRemoteControl,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "恢复远程控制", "Resume Remote")),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .px(px(16.0))

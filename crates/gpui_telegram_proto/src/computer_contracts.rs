@@ -315,6 +315,39 @@ impl InputDeliveryMode {
     }
 }
 
+/// Observation capture mode for `RemoteComputerOp::GetWindowState`.
+///
+/// - `Som` (default): Set-of-Mark hybrid (accessibility tree + single-window screenshot).
+/// - `Ax`: Accessibility tree only (zero screen capture overhead).
+/// - `Vision`: Single-window screenshot only (skip accessibility tree walk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCaptureMode {
+    #[default]
+    Som,
+    Ax,
+    Vision,
+}
+
+impl WindowCaptureMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Som => "som",
+            Self::Ax => "ax",
+            Self::Vision => "vision",
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "som" | "hybrid" | "both" => Some(Self::Som),
+            "ax" | "a11y" | "accessibility" | "tree" => Some(Self::Ax),
+            "vision" | "screenshot" | "image" | "px" => Some(Self::Vision),
+            _ => None,
+        }
+    }
+}
+
 /// Semantic postcondition predicate kind evaluated by `RemoteComputerOp::VerifyState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -462,6 +495,14 @@ pub struct HostCapabilitiesDto {
     pub local_vm: CapabilityEntryDto,
     #[serde(default)]
     pub features: BTreeMap<String, CapabilityEntryDto>,
+    #[serde(default)]
+    pub single_window_capture_supported: bool,
+    #[serde(default)]
+    pub background_pixel_input_supported: bool,
+    #[serde(default)]
+    pub focus_auto_restore_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cua_backend: Option<String>,
 }
 
 /// Multiplayer cursor presence indicator returned by `RemoteComputerOp::ListPresence`.
@@ -716,6 +757,10 @@ pub enum RemoteComputerOp {
         max_depth: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_screenshot: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_mode: Option<WindowCaptureMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop_bounds: Option<[i32; 4]>,
     },
     TargetedAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +775,14 @@ pub enum RemoteComputerOp {
         x: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_y: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1096,12 +1149,39 @@ mod tests {
                 limitation: None,
             },
             features,
+            single_window_capture_supported: true,
+            background_pixel_input_supported: true,
+            focus_auto_restore_supported: true,
+            active_cua_backend: Some("Fabushi Native CUA 2.0 (Background)".to_string()),
         };
         let parsed_caps: HostCapabilitiesDto = serde_json::from_str(
             &serde_json::to_string(&caps).expect("serialize HostCapabilitiesDto"),
         )
         .expect("deserialize HostCapabilitiesDto");
         assert_eq!(parsed_caps, caps);
+
+        let legacy_caps: HostCapabilitiesDto = serde_json::from_str(
+            r#"{"os":"macos","arch":"aarch64","daemon_version":"2.30.0","runtime_kind":"native"}"#,
+        )
+        .expect("legacy HostCapabilitiesDto JSON without new fields must deserialize");
+        assert!(!legacy_caps.single_window_capture_supported);
+        assert!(!legacy_caps.background_pixel_input_supported);
+        assert!(!legacy_caps.focus_auto_restore_supported);
+        assert_eq!(legacy_caps.active_cua_backend, None);
+
+        assert_eq!(WindowCaptureMode::default(), WindowCaptureMode::Som);
+        for (mode, expected) in [
+            (WindowCaptureMode::Som, "\"som\""),
+            (WindowCaptureMode::Ax, "\"ax\""),
+            (WindowCaptureMode::Vision, "\"vision\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize WindowCaptureMode");
+            assert_eq!(encoded, expected);
+            let decoded: WindowCaptureMode =
+                serde_json::from_str(&encoded).expect("deserialize WindowCaptureMode");
+            assert_eq!(decoded, mode);
+            assert_eq!(WindowCaptureMode::parse_opt(mode.as_str()), Some(mode));
+        }
 
         let presence = AgentCursorPresenceDto {
             session_id: "sess-a".to_string(),
@@ -1135,6 +1215,8 @@ mod tests {
                 window_id: Some(88),
                 max_depth: Some(6),
                 include_screenshot: Some(true),
+                capture_mode: Some(WindowCaptureMode::Som),
+                crop_bounds: Some([10, 20, 300, 200]),
             },
             RemoteComputerOp::VerifyState {
                 session_id: Some("sess-a".to_string()),
@@ -1180,6 +1262,23 @@ mod tests {
             assert_eq!(parsed, op);
         }
 
+        let legacy_win_state: RemoteComputerOp = serde_json::from_str(
+            r#"{"op":"get_window_state","pid":512,"window_id":88}"#,
+        )
+        .expect("legacy GetWindowState JSON without capture_mode/crop_bounds must deserialize");
+        assert_eq!(
+            legacy_win_state,
+            RemoteComputerOp::GetWindowState {
+                session_id: None,
+                pid: 512,
+                window_id: Some(88),
+                max_depth: None,
+                include_screenshot: None,
+                capture_mode: None,
+                crop_bounds: None,
+            }
+        );
+
         let targeted = RemoteComputerOp::TargetedAction {
             session_id: Some("sess-a".to_string()),
             target: ActionTarget::Window {
@@ -1187,10 +1286,14 @@ mod tests {
                 window_id: 88,
             },
             delivery: InputDeliveryMode::Background,
-            action: "press".to_string(),
+            action: "drag".to_string(),
             element_token: Some("s00000001:1".to_string()),
-            x: None,
-            y: None,
+            x: Some(10),
+            y: Some(20),
+            end_x: Some(200),
+            end_y: Some(240),
+            scroll_x: Some(0),
+            scroll_y: Some(-120),
             text: None,
             key: None,
             modifiers: vec!["cmd".to_string()],
@@ -1219,6 +1322,10 @@ mod tests {
                 element_token: None,
                 x: Some(100),
                 y: Some(200),
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: None,
                 key: None,
                 modifiers: Vec::new(),

@@ -13,6 +13,7 @@ use crate::theme::assets::{IconName, tg_icon, tg_icon_rgba};
 use crate::theme::openbot_palette::{OpenBotPalette, parse_css_color_to_rgba};
 use crate::theme::palette::TdesktopThemePalette;
 use crate::views::ContextInspector;
+use crate::views::app_shell::fabushi_local_harness::current_local_cua_capability_summary;
 use crate::views::computer_workbench::{decode_data_url_image, render_ime_text_preview};
 use crate::views::drawer::inspector_panels::{
     apple_switch_pill, muse_collapsible_header, muse_icon_row,
@@ -30,6 +31,253 @@ use fabushi_ui_specs::contracts::avatar::{
     AVATAR_COLOR_CHOICES, AvatarColorChoice, AvatarMood, AvatarStyle, BloubExpression, BloubShape,
     avatar_seed_for_face,
 };
+
+fn cua_ax_pill_label(os: &str) -> &'static str {
+    match os.to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => "AX",
+        "windows" => "UIA",
+        "linux" => "AT-SPI",
+        _ => "AX/UIA/AT-SPI",
+    }
+}
+
+fn render_local_cua_status_card_tdesktop(pal: TdesktopThemePalette, lang: &str) -> AnyElement {
+    let summary = current_local_cua_capability_summary();
+    let is_zh = lang.starts_with("zh");
+    let ax_label = cua_ax_pill_label(&summary.os);
+    let pill = |label: &'static str, supported: bool| {
+        div()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(999.0))
+            .bg(if supported {
+                TdesktopThemePalette::rgba_with_alpha(pal.success, 0.14)
+            } else {
+                rgb(pal.input_bg).into()
+            })
+            .border_1()
+            .border_color(if supported {
+                TdesktopThemePalette::rgba_with_alpha(pal.success, 0.42)
+            } else {
+                pal.separator_rgba()
+            })
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(rgb(
+                if supported {
+                    pal.success
+                } else {
+                    pal.text_secondary
+                },
+            )))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if supported {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    }))
+                    .child(label),
+            )
+    };
+
+    let explain = if is_zh {
+        "Fabushi 后台非侵入控制：AI 直接在后台操作目标窗口，不抢占焦点、不移动光标；如少数应用需短暂前台提权，完成后自动还原原窗口与光标。"
+    } else {
+        "Fabushi background control: AI operates windows in the background without stealing focus or moving your cursor, and automatically restores focus if brief foreground escalation is needed."
+    };
+
+    div()
+        .w_full()
+        .p(px(11.0))
+        .rounded(px(12.0))
+        .bg(pal.card_surface_rgba())
+        .border_1()
+        .border_color(pal.separator_rgba())
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.text_primary))
+                        .child(tr_str(lang, "后台电脑控制引擎", "Background CUA Engine")),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.42))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.accent))
+                        .child(summary.active_backend.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(5.0))
+                .child(pill(
+                    if is_zh { "后台输入" } else { "BG Input" },
+                    summary.background_input_supported,
+                ))
+                .child(pill(
+                    if is_zh {
+                        "单窗截图"
+                    } else {
+                        "Window Capture"
+                    },
+                    summary.window_capture_supported,
+                ))
+                .child(pill(
+                    if is_zh {
+                        "焦点还原"
+                    } else {
+                        "Focus Auto-Restore"
+                    },
+                    summary.focus_auto_restore_supported,
+                ))
+                .child(pill(ax_label, summary.a11y_supported)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .line_height(px(15.0))
+                .text_color(rgb(pal.text_secondary))
+                .child(explain),
+        )
+        .when_some(summary.limitation, |col, limit| {
+            col.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(if is_zh {
+                        format!("当前系统提示：{limit}")
+                    } else {
+                        format!("Host note: {limit}")
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_local_cua_status_compact_ob(ob: &OpenBotPalette, lang: &str) -> AnyElement {
+    let summary = current_local_cua_capability_summary();
+    let is_zh = lang.starts_with("zh");
+    let ax_label = cua_ax_pill_label(&summary.os);
+    let pill = |label: &'static str, supported: bool| {
+        div()
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded(px(999.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .gap(px(3.5))
+            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(if supported {
+                ob.success()
+            } else {
+                ob.text_muted()
+            }))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if supported {
+                        ob.text_primary()
+                    } else {
+                        ob.text_muted()
+                    })
+                    .child(label),
+            )
+    };
+
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(8.0))
+        .rounded(px(9.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(summary.active_backend.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if summary.background_input_supported {
+                            ob.success()
+                        } else {
+                            ob.text_muted()
+                        })
+                        .child(if summary.background_input_supported {
+                            tr_str(lang, "后台控制就绪", "BG Ready")
+                        } else {
+                            tr_str(lang, "焦点保护模式", "Focus Guard")
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(pill(
+                    if is_zh { "后台输入" } else { "BG Input" },
+                    summary.background_input_supported,
+                ))
+                .child(pill(
+                    if is_zh {
+                        "单窗截图"
+                    } else {
+                        "Window Capture"
+                    },
+                    summary.window_capture_supported,
+                ))
+                .child(pill(
+                    if is_zh {
+                        "焦点还原"
+                    } else {
+                        "Focus Auto-Restore"
+                    },
+                    summary.focus_auto_restore_supported,
+                ))
+                .child(pill(ax_label, summary.a11y_supported)),
+        )
+        .into_any_element()
+}
 
 fn node_endpoint(node: &ComputerNodeDto) -> &str {
     node.host
@@ -3029,6 +3277,7 @@ pub fn render_bot_computers_subpage(
         .flex()
         .flex_col()
         .gap(px(14.0))
+        .child(render_local_cua_status_card_tdesktop(pal, lang))
         .child(local_section)
         .child(cloud_section)
         .into_any_element()
@@ -6197,13 +6446,16 @@ pub fn render_openbot_bot_settings_root(
                                         .text_color(ob.text_muted())
                                         .child(tr_str(
                                             lang,
-                                            "允许助手控制这台电脑上的应用",
-                                            "Let this agent control apps on this computer",
+                                            "Fabushi 后台操作目标窗口，不抢占焦点、不移动光标（短暂前台提权后自动还原）",
+                                            "Fabushi operates windows in the background without stealing focus or cursor (auto-restores after brief foreground escalation)",
                                         )),
                                 ),
                         )
                         .child(ob_switch_pill(cua, &ob)),
                 )
+                .when(cua, |col| {
+                    col.child(render_local_cua_status_compact_ob(&ob, lang))
+                })
                 .child(
                     div()
                         .id("muse-perm-scripts-toggle")
@@ -8103,9 +8355,28 @@ pub fn render_openbot_bot_subpage(
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .text_color(ob.text_primary())
-                                    .child("Computer Use"),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(ob.text_primary())
+                                            .child("Computer Use"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(ob.text_muted())
+                                            .child(tr_str(
+                                                lang,
+                                                "Fabushi 后台控制窗口，不抢占焦点与光标；短暂前台提权后自动还原",
+                                                "Fabushi background window control without stealing focus or cursor; auto-restores after brief foreground actions",
+                                            )),
+                                    ),
                             )
                             .child(ob_switch_pill(cua, &ob))
                             .into_any_element(),
@@ -8142,6 +8413,7 @@ pub fn render_openbot_bot_subpage(
                             .into_any_element(),
                     ],
                 ))
+                .child(render_local_cua_status_compact_ob(&ob, lang))
                 .into_any_element()
         }
         OpenBotSettingsSubpage::Folders => {

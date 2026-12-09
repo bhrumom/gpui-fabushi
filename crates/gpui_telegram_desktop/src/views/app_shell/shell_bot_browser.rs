@@ -2336,11 +2336,13 @@ impl AppShell {
         host.set_workflow_service(harness.workflow_service());
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
+        harness.spawn_cua_sidecar_probe_on(self.client.runtime().handle());
         let computer_provider = Arc::new(
             super::desktop_computer_provider::DesktopComputerCloudProvider::new(Arc::clone(
                 &self.client,
             ))
-            .with_bot_policies(harness.bot_policies()),
+            .with_bot_policies(harness.bot_policies())
+            .with_computer_use_coordinator(harness.computer_use_coordinator()),
         );
         host.set_computer_provider(computer_provider);
         let im_bridge = Arc::new(
@@ -3284,6 +3286,7 @@ impl AppShell {
             })
             .detach();
         }
+        harness.spawn_cua_sidecar_probe_on(self.client.runtime().handle());
         let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());
     }
 

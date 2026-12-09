@@ -2222,6 +2222,7 @@ impl ComputerWorkbench {
         lang: &str,
     ) -> Option<AnyElement> {
         let caps = self.host_capabilities.as_ref()?;
+        let is_zh = lang.starts_with("zh");
         let cap_pill = |id: &'static str, label: &'static str, supported: bool| {
             let dot_color = if supported { 0x22C55E } else { 0x64748B };
             div()
@@ -2260,12 +2261,41 @@ impl ComputerWorkbench {
                 )
         };
 
+        let active_backend_label: String = caps
+            .active_cua_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "Fabushi Native CUA 2.0".to_string());
+        let is_sidecar_backend = active_backend_label
+            .to_ascii_lowercase()
+            .contains("cua-driver");
+
+        let ax_label: &'static str = match caps.os.to_ascii_lowercase().as_str() {
+            "macos" | "darwin" => "AX",
+            "windows" => "UIA",
+            "linux" => "AT-SPI",
+            _ => "AX/UIA/AT-SPI",
+        };
+        let bg_input_supported =
+            caps.background_input.supported || caps.background_pixel_input_supported;
+        let window_capture_supported =
+            caps.single_window_capture_supported || caps.window_capture.supported;
+        let focus_restore_supported = caps.focus_auto_restore_supported;
+
         let limitation_hint = caps
             .background_input
             .limitation
             .as_deref()
-            .filter(|_| !caps.background_input.supported)
+            .filter(|_| !bg_input_supported)
             .or_else(|| caps.a11y.limitation.as_deref().filter(|_| !caps.a11y.supported))
+            .or_else(|| {
+                caps.window_capture
+                    .limitation
+                    .as_deref()
+                    .filter(|_| !window_capture_supported)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
@@ -2276,12 +2306,27 @@ impl ComputerWorkbench {
                 truncated
             });
 
+        let status_banner_text: Option<&'static str> = if bg_input_supported {
+            Some(if is_zh {
+                "Fabushi 后台非侵入控制 · AI 在后台直接操作窗口，不抢占焦点、不移动光标；需短暂前台提权时自动还原焦点与光标"
+            } else {
+                "Fabushi background control · AI operates windows without stealing focus or moving your cursor, and auto-restores focus on brief foreground escalation"
+            })
+        } else if focus_restore_supported {
+            Some(if is_zh {
+                "Fabushi 焦点保护模式 · 短暂前台操作完成后自动还原您之前的窗口与光标"
+            } else {
+                "Fabushi focus protection · Automatically restores your prior window and cursor after brief foreground actions"
+            })
+        } else {
+            None
+        };
+
         let bottom_offset = if self.stream_settings.privacy_screen {
             46.0
         } else {
             12.0
         };
-        let is_zh = lang.starts_with("zh");
         let hint_prefix = if is_zh { "限制: " } else { "Limit: " };
 
         Some(
@@ -2290,37 +2335,140 @@ impl ComputerWorkbench {
                 .absolute()
                 .bottom(px(bottom_offset))
                 .left(px(12.0))
+                .right(px(12.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(cap_pill("wb-cap-ax", "AX", caps.a11y.supported))
-                .child(cap_pill(
-                    "wb-cap-bg",
-                    "BG",
-                    caps.background_input.supported,
-                ))
-                .child(cap_pill(
-                    "wb-cap-vm",
-                    "LocalVM",
-                    caps.local_vm.supported,
-                ))
-                .when_some(limitation_hint, |row, hint| {
-                    row.child(
+                .when_some(status_banner_text, |col, banner| {
+                    col.child(
                         div()
-                            .id("wb-cap-limitation-pill")
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .bg(rgba(0x0B1120DC))
+                            .id("wb-cua-bg-status-banner")
+                            .max_w(px(640.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0x0B1120E0))
                             .border_1()
-                            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.35))
-                            .text_size(px(9.5))
-                            .text_color(rgb(0xCBD5E1))
-                            .child(format!("{hint_prefix}{hint}")),
+                            .border_color(if bg_input_supported {
+                                rgba(0x22C55E44)
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.35)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(if bg_input_supported {
+                                        0x22C55E
+                                    } else {
+                                        pal.accent
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(banner),
+                            ),
                     )
                 })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id("wb-cap-backend")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x0B1120E6))
+                                .border_1()
+                                .border_color(if is_sidecar_backend {
+                                    rgba(0x38BDF866)
+                                } else {
+                                    TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.5)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(if is_sidecar_backend {
+                                            0x38BDF8
+                                        } else {
+                                            pal.accent
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(active_backend_label),
+                                ),
+                        )
+                        .child(cap_pill("wb-cap-ax", ax_label, caps.a11y.supported))
+                        .child(cap_pill(
+                            "wb-cap-bg",
+                            if is_zh { "后台输入" } else { "BG Input" },
+                            bg_input_supported,
+                        ))
+                        .child(cap_pill(
+                            "wb-cap-win-cap",
+                            if is_zh {
+                                "单窗截图"
+                            } else {
+                                "Window Capture"
+                            },
+                            window_capture_supported,
+                        ))
+                        .child(cap_pill(
+                            "wb-cap-focus-restore",
+                            if is_zh {
+                                "焦点还原"
+                            } else {
+                                "Focus Auto-Restore"
+                            },
+                            focus_restore_supported,
+                        ))
+                        .child(cap_pill(
+                            "wb-cap-vm",
+                            "LocalVM",
+                            caps.local_vm.supported,
+                        ))
+                        .when_some(limitation_hint, |row, hint| {
+                            row.child(
+                                div()
+                                    .id("wb-cap-limitation-pill")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(0x0B1120DC))
+                                    .border_1()
+                                    .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                        pal.accent, 0.35,
+                                    ))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0xCBD5E1))
+                                    .child(format!("{hint_prefix}{hint}")),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }

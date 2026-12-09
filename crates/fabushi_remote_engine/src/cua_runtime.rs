@@ -1,8 +1,10 @@
 //! Unified Computer-Use 2.0 (CUA 2.0) native execution runtime.
 //!
 //! Coordinates control-lease Kill-Switch enforcement (`USER_OVERRIDE_EPOCH`), session-scoped
-//! accessibility snapshots/element tokens, per-PID mutation serialization, focus restoration,
-//! honest delivery-mode refusal, tri-state postcondition verification, and cursor presence.
+//! accessibility snapshots/element tokens, single-window offscreen capture (`som`/`ax`/`vision` +
+//! `zoom` crops), per-PID mutation serialization, true background-first `Window` delivery with
+//! PX->AX promotion, honest structured refusals, guaranteed foreground focus/cursor auto-restore,
+//! tri-state postcondition verification, and cursor presence.
 
 use crate::accessibility::AccessibilityEngine;
 use crate::capabilities::{current_display_server, probe_host_capabilities};
@@ -10,19 +12,22 @@ use crate::capture::{CaptureFormat, ScreenCaptureEngine};
 use crate::control_lease::RemoteControlHub;
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::focus_guard::{FocusGuard, PerPidMutationLock};
-use crate::input::{KeyboardActionParams, MouseActionParams, NativeInputEngine};
+use crate::input::{
+    BackgroundRefusal, KeyboardActionParams, MouseActionParams, NativeInputEngine,
+    WindowBackgroundRequest,
+};
 use crate::presence::CursorPresenceHub;
 use crate::snapshot_store::SnapshotStore;
 use crate::verify_state::{VerifyStateEngine, VerifyStateRequest};
 use gpui_telegram_proto::{
     ActionTarget, AgentCursorPresenceDto, AppInfoDto, HostCapabilitiesDto, InputDeliveryMode,
-    VerifyStateResultDto, WindowInfoDto, WindowStateSnapshotDto,
+    VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Request payload for [`FabushiCuaRuntime::get_window_state`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WindowStateRequest {
     pub session_id: String,
     pub pid: u32,
@@ -32,10 +37,14 @@ pub struct WindowStateRequest {
     pub max_depth: Option<u32>,
     #[serde(default)]
     pub include_screenshot: bool,
+    #[serde(default)]
+    pub capture_mode: Option<WindowCaptureMode>,
+    #[serde(default)]
+    pub crop_bounds: Option<[i32; 4]>,
 }
 
 /// Request payload for [`FabushiCuaRuntime::execute_targeted_action`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TargetedActionRequest {
     #[serde(default)]
     pub session_id: Option<String>,
@@ -52,6 +61,14 @@ pub struct TargetedActionRequest {
     pub x: Option<i32>,
     #[serde(default)]
     pub y: Option<i32>,
+    #[serde(default)]
+    pub end_x: Option<i32>,
+    #[serde(default)]
+    pub end_y: Option<i32>,
+    #[serde(default)]
+    pub scroll_x: Option<i32>,
+    #[serde(default)]
+    pub scroll_y: Option<i32>,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
@@ -75,6 +92,8 @@ pub struct TargetedActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub focus_restored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_route: Option<String>,
     pub detail: String,
 }
 
@@ -214,56 +233,96 @@ impl FabushiCuaRuntime {
         self.accessibility.list_windows(pid)
     }
 
-    /// Captures a session-scoped window state snapshot with minted `s<hex8>:<idx>` tokens
-    /// and an optional JPEG screenshot data URL.
+    /// Captures a session-scoped window state snapshot honoring `capture_mode`
+    /// (`som` = AX tree + single-window screenshot, `ax` = AX tree only with zero screen capture,
+    /// `vision` = single-window screenshot only with zero AX traversal) and optional `crop_bounds`
+    /// for high-detail `zoom` inspection.
     pub fn get_window_state(
         &self,
         req: &WindowStateRequest,
     ) -> EngineResult<WindowStateSnapshotDto> {
-        let mut snapshot = self.accessibility.capture_window_state(
-            &req.session_id,
-            req.pid,
-            req.window_id,
-            req.max_depth,
-            &self.snapshot_store,
-        )?;
-        if req.include_screenshot {
+        let mode = match req.capture_mode {
+            Some(m) => m,
+            None => {
+                if req.include_screenshot || req.crop_bounds.is_some() {
+                    WindowCaptureMode::Som
+                } else {
+                    WindowCaptureMode::Ax
+                }
+            }
+        };
+
+        let mut snapshot = match mode {
+            WindowCaptureMode::Vision => self.accessibility.capture_window_metadata_snapshot(
+                &req.session_id,
+                req.pid,
+                req.window_id,
+                &self.snapshot_store,
+            )?,
+            WindowCaptureMode::Ax => self.accessibility.capture_window_state(
+                &req.session_id,
+                req.pid,
+                req.window_id,
+                req.max_depth,
+                &self.snapshot_store,
+            )?,
+            WindowCaptureMode::Som => match self.accessibility.capture_window_state(
+                &req.session_id,
+                req.pid,
+                req.window_id,
+                req.max_depth,
+                &self.snapshot_store,
+            ) {
+                Ok(snap) => snap,
+                Err(RemoteEngineError::Unavailable(reason)) => {
+                    tracing::debug!(
+                        pid = req.pid,
+                        window_id = ?req.window_id,
+                        reason = %reason,
+                        "AX tree unavailable during SoM window state capture; returning window metadata + single-window screenshot"
+                    );
+                    self.accessibility.capture_window_metadata_snapshot(
+                        &req.session_id,
+                        req.pid,
+                        req.window_id,
+                        &self.snapshot_store,
+                    )?
+                }
+                Err(err) => return Err(err),
+            },
+        };
+
+        let want_screenshot = matches!(mode, WindowCaptureMode::Som | WindowCaptureMode::Vision);
+        if want_screenshot {
             let display_id = self
                 .accessibility
-                .list_windows(Some(req.pid))
+                .find_window_record(snapshot.pid, Some(snapshot.window_id))
                 .ok()
-                .and_then(|wins| {
-                    wins.into_iter()
-                        .find(|w| w.window_id == snapshot.window_id)
-                        .and_then(|w| w.display_id)
-                })
+                .and_then(|w| w.display_id)
                 .unwrap_or(0);
-            let frame = if snapshot.bounds[2] > 0 && snapshot.bounds[3] > 0 {
-                self.capture
-                    .capture_window_region(
-                        display_id,
-                        snapshot.bounds,
-                        Some(1280),
-                        CaptureFormat::Jpeg { quality: 82 },
-                    )
-                    .or_else(|_| {
-                        self.capture.capture_screen_scaled(
-                            display_id,
-                            CaptureFormat::Jpeg { quality: 82 },
-                            Some(1600),
-                            Some(1000),
-                        )
-                    })?
-            } else {
-                self.capture.capture_screen_scaled(
+            let fallback_bounds = (snapshot.bounds[2] > 0 && snapshot.bounds[3] > 0)
+                .then_some(snapshot.bounds);
+            let frame = if let Some(crop) = req.crop_bounds {
+                self.capture.capture_window_crop(
+                    snapshot.window_id,
                     display_id,
+                    fallback_bounds,
+                    crop,
+                    Some(1280),
                     CaptureFormat::Jpeg { quality: 82 },
-                    Some(1600),
-                    Some(1000),
+                )?
+            } else {
+                self.capture.capture_window_by_id(
+                    snapshot.window_id,
+                    display_id,
+                    fallback_bounds,
+                    Some(1280),
+                    CaptureFormat::Jpeg { quality: 82 },
                 )?
             };
             snapshot.frame_data_url = Some(frame.to_data_url());
         }
+
         Ok(snapshot)
     }
 
@@ -313,8 +372,11 @@ impl FabushiCuaRuntime {
     /// Executes a targeted semantic or pixel/HID action while enforcing:
     /// 1. `RemoteControlHub::verify_control_lease` (respecting `USER_OVERRIDE_EPOCH` Kill-Switch).
     /// 2. `expected_frame_id` drift protection (`FrameMismatch`).
-    /// 3. Strict delivery-mode honesty (`UnsupportedDelivery` instead of silent focus theft).
-    /// 4. Per-PID async mutation serialization + `FocusGuard` for background AX actions.
+    /// 3. True background-first delivery ladder for `ActionTarget::Window { pid, window_id }`
+    ///    (AX/UIA/AT-SPI -> PX->AX promotion -> OS-native background window input -> honest
+    ///    structured refusal without silent focus theft).
+    /// 4. Strict `ActionTarget::Desktop + InputDeliveryMode::Background` refusal.
+    /// 5. Guaranteed prior-focus and prior-cursor restoration on `Foreground` delivery.
     pub async fn execute_targeted_action(
         &self,
         req: &TargetedActionRequest,
@@ -334,14 +396,18 @@ impl FabushiCuaRuntime {
         }
         let action_low = action.to_ascii_lowercase();
 
-        // Explicit window activation / focus request (bringing an app like WeChat to the foreground).
+        // Explicit window activation / focus request (intentionally leaves target in foreground).
         if matches!(action_low.as_str(), "activate" | "focus_window" | "raise")
-            && req.element_token.as_deref().is_none_or(|t| t.trim().is_empty())
+            && req
+                .element_token
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
         {
             if req.delivery == InputDeliveryMode::Background {
-                return Err(RemoteEngineError::UnsupportedDelivery(
-                    "window activation brings the target app to foreground; refusing delivery='background' (use delivery='foreground' or 'auto')"
-                        .to_string(),
+                return Err(RemoteEngineError::background_refusal(
+                    "background_unavailable",
+                    "window activation brings the target app to foreground; refusing delivery='background'",
+                    Some("foreground"),
                 ));
             }
             if let ActionTarget::Window { pid, window_id } = &req.target {
@@ -350,7 +416,8 @@ impl FabushiCuaRuntime {
                 self.pid_lock
                     .run_serialized(target_pid, || async {
                         preemption.check()?;
-                        self.focus_guard.activate_pid(target_pid)?;
+                        self.focus_guard
+                            .activate_window(target_pid, Some(target_wid))?;
                         if !crate::is_headless_test_env() {
                             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                         }
@@ -365,6 +432,7 @@ impl FabushiCuaRuntime {
                     window_id: Some(target_wid),
                     pid: Some(target_pid),
                     focus_restored: false,
+                    delivery_route: Some("foreground_activate".to_string()),
                     detail: format!(
                         "activated target application window (pid={target_pid}, window_id={target_wid})"
                     ),
@@ -451,23 +519,23 @@ impl FabushiCuaRuntime {
                         window_id: Some(outcome.record.window_id),
                         pid: Some(outcome.record.pid),
                         focus_restored: outcome.focus_outcome.restored_focus,
+                        delivery_route: Some("ax_semantic_background".to_string()),
                         detail: format!(
                             "executed semantic action '{action}' on element '{}' (pid={}, window_id={})",
                             token, outcome.record.pid, outcome.record.window_id
                         ),
                     });
                 }
-                Err(RemoteEngineError::Unavailable(reason)) => {
-                    if req.delivery == InputDeliveryMode::Background {
-                        return Err(RemoteEngineError::UnsupportedDelivery(format!(
-                            "background semantic delivery is unavailable on this host ({}); refusing to steal foreground focus: {reason}",
-                            current_display_server().as_str()
-                        )));
-                    }
-                    // `InputDeliveryMode::Auto`: only fall back to foreground click when bounds & HID are available.
-                    if is_clickable_semantic_action(action) && self.input.is_available() {
-                        return self
-                            .execute_foreground_element_click(
+                Err(
+                    ax_err @ (RemoteEngineError::Unavailable(_)
+                    | RemoteEngineError::Other(_)
+                    | RemoteEngineError::NotFound(_)),
+                ) => {
+                    // Before giving up or escalating, try OS-native per-window background input
+                    // at the element's center if the action is clickable/input and bounds exist.
+                    if is_clickable_semantic_action(action) && record.bounds.is_some() {
+                        match self
+                            .execute_background_element_fallback(
                                 sid,
                                 override_epoch,
                                 &record.token,
@@ -477,41 +545,58 @@ impl FabushiCuaRuntime {
                                 action,
                                 req.text.as_deref(),
                             )
-                            .await;
+                            .await?
+                        {
+                            Ok(res) => return Ok(res),
+                            Err(refusal) => {
+                                if req.delivery == InputDeliveryMode::Auto
+                                    && refusal.recommended_escalation.as_deref()
+                                        == Some("foreground")
+                                    && self.input.is_available()
+                                {
+                                    tracing::debug!(
+                                        token,
+                                        action,
+                                        code = %refusal.code,
+                                        reason = %refusal.reason,
+                                        "AX and window-background fallback declined under Auto delivery; escalating to foreground with focus/cursor restore"
+                                    );
+                                    return self
+                                        .execute_foreground_element_click(
+                                            sid,
+                                            override_epoch,
+                                            &record.token,
+                                            record.pid,
+                                            record.window_id,
+                                            record.bounds,
+                                            action,
+                                            req.text.as_deref(),
+                                        )
+                                        .await;
+                                }
+                                return Err(refusal.into_engine_error());
+                            }
+                        }
                     }
-                    return Err(RemoteEngineError::Unavailable(reason));
-                }
-                Err(RemoteEngineError::Other(reason)) | Err(RemoteEngineError::NotFound(reason))
-                    if req.delivery == InputDeliveryMode::Auto
-                        && is_clickable_semantic_action(action)
-                        && record.bounds.is_some()
-                        && self.input.is_available() =>
-                {
-                    tracing::debug!(
-                        token,
-                        action,
-                        reason = %reason,
-                        "AX semantic action rejected or unresolvable under Auto delivery; falling back to foreground bounds click"
-                    );
-                    return self
-                        .execute_foreground_element_click(
-                            sid,
-                            override_epoch,
-                            &record.token,
-                            record.pid,
-                            record.window_id,
-                            record.bounds,
-                            action,
-                            req.text.as_deref(),
-                        )
-                        .await;
+
+                    if req.delivery == InputDeliveryMode::Background {
+                        let reason = ax_err.to_string();
+                        return Err(RemoteEngineError::background_refusal(
+                            "background_unavailable",
+                            format!(
+                                "background semantic delivery is unavailable on this host ({}): {reason}",
+                                current_display_server().as_str()
+                            ),
+                            Some("foreground"),
+                        ));
+                    }
+                    return Err(ax_err);
                 }
                 Err(other) => return Err(other),
             }
         }
 
-        // 3. Raw coordinate / keyboard / HID input path (no element_token).
-        // Enforce expected_frame_id if supplied before any delivery or HID call.
+        // 3. Raw coordinate / keyboard / drag / scroll / hotkey path (no element_token).
         if let Some(expected_frame) = req.expected_frame_id {
             let sid = req
                 .session_id
@@ -536,41 +621,177 @@ impl FabushiCuaRuntime {
             }
         }
 
-        // CRITICAL HONESTY INVARIANT: Raw pixel/keyboard HID actions cannot run invisibly in background
-        // on macOS CGEvent / Wayland / X11 enigo / Windows SendInput without stealing foreground focus.
-        if req.delivery == InputDeliveryMode::Background {
-            let display_server = current_display_server();
-            return Err(RemoteEngineError::UnsupportedDelivery(format!(
-                "action '{action}' without an element_token requires foreground HID input on '{}' ({}); refusing delivery='background' to avoid silently stealing focus (use an element_token semantic action or delivery='foreground'/'auto')",
-                std::env::consts::OS,
-                display_server.as_str()
-            )));
+        // Preserve Desktop-scope honesty invariant: raw actions targeting the whole Desktop
+        // cannot be routed to a single background window and MUST refuse `Background`.
+        if matches!(&req.target, ActionTarget::Desktop { .. }) {
+            if req.delivery == InputDeliveryMode::Background {
+                let display_server = current_display_server();
+                return Err(RemoteEngineError::background_refusal(
+                    "background_unavailable",
+                    format!(
+                        "desktop-scoped action '{action}' without a Window target or element_token requires foreground HID input on '{}' ({}); refusing delivery='background' to avoid silently stealing focus (target a specific Window {{ pid, window_id }}, use an element_token, or pass delivery='foreground'/'auto')",
+                        std::env::consts::OS,
+                        display_server.as_str()
+                    ),
+                    Some("foreground"),
+                ));
+            }
+            let (_, _, origin_offset) =
+                self.resolve_target_origin(req.session_id.as_deref(), &req.target);
+            preemption.check()?;
+            let (cursor_pos, detail) = self.dispatch_raw_hid_action(req, origin_offset)?;
+            if let (Some(sid), Some((cx, cy))) = (req.session_id.as_deref(), cursor_pos) {
+                self.record_agent_cursor(sid, cx, cy, action);
+            }
+            return Ok(TargetedActionResult {
+                delivered_mode: InputDeliveryMode::Foreground,
+                action: action.to_string(),
+                override_epoch,
+                element_token: None,
+                window_id: None,
+                pid: None,
+                focus_restored: false,
+                delivery_route: Some("foreground_desktop_hid".to_string()),
+                detail,
+            });
         }
 
-        let (target_pid, target_window_id, origin_offset) =
-            self.resolve_target_origin(req.session_id.as_deref(), &req.target);
-
-        let (cursor_pos, detail) = if let Some(pid) = target_pid {
-            self.pid_lock
-                .run_serialized(pid, || async {
-                    preemption.check()?;
-                    // Bring target application (e.g. WeChat) to foreground so HID events land
-                    // inside the intended window rather than staying on Fabushi.
-                    if self.focus_guard.supports_focus_restore() {
-                        let _ = self.focus_guard.activate_pid(pid);
-                        if !crate::is_headless_test_env() {
-                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                        }
-                    }
-                    preemption.check()?;
-                    self.dispatch_raw_hid_action(req, origin_offset)
-                })
-                .await?
-        } else {
-            preemption.check()?;
-            self.dispatch_raw_hid_action(req, origin_offset)?
+        // ActionTarget::Window { pid, window_id }
+        let ActionTarget::Window { pid, window_id } = &req.target else {
+            unreachable!("Desktop variant handled above");
         };
+        let target_pid = *pid;
+        let target_wid = *window_id;
+        let window_bounds = self.resolve_window_bounds(req.session_id.as_deref(), target_pid, target_wid);
+        let origin_offset = window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
 
+        // 3a. Background & Auto try true non-intrusive background delivery FIRST!
+        if matches!(
+            req.delivery,
+            InputDeliveryMode::Background | InputDeliveryMode::Auto
+        ) {
+            // Step 1: PX->AX background promotion for click actions when coordinates are supplied.
+            if is_px_to_ax_promotable_action(&action_low) {
+                if let (Some(lx), Some(ly)) = (req.x, req.y) {
+                    let screen_x = origin_offset.0.saturating_add(lx);
+                    let screen_y = origin_offset.1.saturating_add(ly);
+                    preemption.check()?;
+                    if let Ok((true, focus_outcome)) = self
+                        .accessibility
+                        .hit_test_and_perform_background(
+                            target_pid,
+                            target_wid,
+                            screen_x,
+                            screen_y,
+                            action,
+                            req.text.as_deref(),
+                            &self.pid_lock,
+                            &self.focus_guard,
+                        )
+                        .await
+                    {
+                        if let Some(sid) = req.session_id.as_deref() {
+                            self.record_agent_cursor(sid, screen_x, screen_y, action);
+                        }
+                        return Ok(TargetedActionResult {
+                            delivered_mode: InputDeliveryMode::Background,
+                            action: action.to_string(),
+                            override_epoch,
+                            element_token: None,
+                            window_id: Some(target_wid),
+                            pid: Some(target_pid),
+                            focus_restored: focus_outcome.restored_focus,
+                            delivery_route: Some("ax_hit_test_background".to_string()),
+                            detail: format!(
+                                "promoted raw '{action}' at ({screen_x}, {screen_y}) to background semantic AX/UIA/AT-SPI execution (pid={target_pid}, window_id={target_wid})"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            // Step 2: OS-native single-window background input (SkyLight / PostMessageW+Pen / XSendEvent).
+            let bg_req = WindowBackgroundRequest {
+                pid: target_pid,
+                window_id: target_wid,
+                action: action.to_string(),
+                x: req.x,
+                y: req.y,
+                end_x: req.end_x,
+                end_y: req.end_y,
+                scroll_x: req.scroll_x,
+                scroll_y: req.scroll_y,
+                text: req.text.clone(),
+                key: req.key.clone(),
+                modifiers: req.modifiers.clone(),
+                window_bounds,
+            };
+
+            let (bg_res, focus_outcome) = self
+                .pid_lock
+                .run_serialized(target_pid, || async {
+                    self.focus_guard
+                        .guard_async(target_pid, || async {
+                            preemption.check()?;
+                            Ok::<_, RemoteEngineError>(self.input.execute_window_background(&bg_req))
+                        })
+                        .await
+                })
+                .await;
+
+            match bg_res? {
+                Ok(outcome) => {
+                    if let (Some(sid), Some((cx, cy))) =
+                        (req.session_id.as_deref(), outcome.cursor_pos)
+                    {
+                        self.record_agent_cursor(sid, cx, cy, action);
+                    }
+                    return Ok(TargetedActionResult {
+                        delivered_mode: InputDeliveryMode::Background,
+                        action: action.to_string(),
+                        override_epoch,
+                        element_token: None,
+                        window_id: Some(target_wid),
+                        pid: Some(target_pid),
+                        focus_restored: focus_outcome.restored_focus || outcome.focus_restored,
+                        delivery_route: Some(outcome.route),
+                        detail: outcome.detail,
+                    });
+                }
+                Err(refusal) => {
+                    let can_auto_escalate = req.delivery == InputDeliveryMode::Auto
+                        && refusal.recommended_escalation.as_deref() == Some("foreground")
+                        && self.input.is_available();
+                    if !can_auto_escalate {
+                        return Err(refusal.into_engine_error());
+                    }
+                    tracing::debug!(
+                        pid = target_pid,
+                        window_id = target_wid,
+                        action,
+                        code = %refusal.code,
+                        reason = %refusal.reason,
+                        "window background input declined with foreground recommendation under Auto delivery; escalating with guaranteed focus+cursor restore"
+                    );
+                }
+            }
+        }
+
+        // 3b. Explicit Foreground (or Auto escalation after structured foreground recommendation):
+        // ALWAYS restore prior foreground app/window AND prior cursor position immediately afterward!
+        let (fg_res, focus_outcome) = self
+            .pid_lock
+            .run_serialized(target_pid, || async {
+                self.focus_guard
+                    .run_with_foreground_restore(target_pid, Some(target_wid), || async {
+                        preemption.check()?;
+                        self.dispatch_raw_hid_action(req, origin_offset)
+                    })
+                    .await
+            })
+            .await;
+
+        let (cursor_pos, detail) = fg_res?;
         if let (Some(sid), Some((cx, cy))) = (req.session_id.as_deref(), cursor_pos) {
             self.record_agent_cursor(sid, cx, cy, action);
         }
@@ -580,11 +801,117 @@ impl FabushiCuaRuntime {
             action: action.to_string(),
             override_epoch,
             element_token: None,
-            window_id: target_window_id,
-            pid: target_pid,
-            focus_restored: false,
+            window_id: Some(target_wid),
+            pid: Some(target_pid),
+            focus_restored: focus_outcome.restored_focus,
+            delivery_route: Some("foreground_hid_restored".to_string()),
             detail,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_background_element_fallback(
+        &self,
+        session_id: &str,
+        override_epoch: u64,
+        token: &str,
+        pid: u32,
+        window_id: u64,
+        bounds: Option<[i32; 4]>,
+        action: &str,
+        text: Option<&str>,
+    ) -> EngineResult<Result<TargetedActionResult, BackgroundRefusal>> {
+        let Some([bx, by, bw, bh]) = bounds else {
+            return Ok(Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!("element '{token}' has no screen bounds for background window fallback"),
+                Some("foreground"),
+            )));
+        };
+        let abs_cx = bx + bw / 2;
+        let abs_cy = by + bh / 2;
+        let window_bounds = self.resolve_window_bounds(Some(session_id), pid, window_id);
+        let origin = window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
+        let local_x = abs_cx.saturating_sub(origin.0);
+        let local_y = abs_cy.saturating_sub(origin.1);
+        let action_low = action.trim().to_ascii_lowercase();
+        let text_owned = text.map(ToString::to_string);
+        let preemption = self.control_hub.preemption_token();
+
+        let click_action = match action_low.as_str() {
+            "right_click" => "right_click",
+            "double_click" => "double_click",
+            _ => "click",
+        };
+        let click_req = WindowBackgroundRequest {
+            pid,
+            window_id,
+            action: click_action.to_string(),
+            x: Some(local_x),
+            y: Some(local_y),
+            window_bounds,
+            ..Default::default()
+        };
+
+        let (exec_res, focus_outcome) = self
+            .pid_lock
+            .run_serialized(pid, || async {
+                self.focus_guard
+                    .guard_async(pid, || async {
+                        preemption.check()?;
+                        let mut outcome = match self.input.execute_window_background(&click_req) {
+                            Ok(o) => o,
+                            Err(refusal) => return Ok(Err(refusal)),
+                        };
+                        if matches!(action_low.as_str(), "set_value" | "type" | "type_string") {
+                            if let Some(ref txt) = text_owned {
+                                preemption.check()?;
+                                let type_req = WindowBackgroundRequest {
+                                    pid,
+                                    window_id,
+                                    action: "type".to_string(),
+                                    text: Some(txt.clone()),
+                                    window_bounds,
+                                    ..Default::default()
+                                };
+                                match self.input.execute_window_background(&type_req) {
+                                    Ok(type_out) => {
+                                        outcome.focus_restored |= type_out.focus_restored;
+                                        outcome.detail = format!(
+                                            "{}; {}",
+                                            outcome.detail, type_out.detail
+                                        );
+                                    }
+                                    Err(refusal) => return Ok(Err(refusal)),
+                                }
+                            }
+                        }
+                        Ok::<_, RemoteEngineError>(Ok(outcome))
+                    })
+                    .await
+            })
+            .await;
+
+        let outcome = match exec_res? {
+            Ok(o) => o,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+
+        self.record_agent_cursor(session_id, abs_cx, abs_cy, action);
+        Ok(Ok(TargetedActionResult {
+            delivered_mode: InputDeliveryMode::Background,
+            action: action.to_string(),
+            override_epoch,
+            element_token: Some(token.to_string()),
+            window_id: Some(window_id),
+            pid: Some(pid),
+            focus_restored: focus_outcome.restored_focus || outcome.focus_restored,
+            delivery_route: Some(outcome.route),
+            detail: format!(
+                "executed background element fallback '{action}' at ({abs_cx}, {abs_cy}) for '{token}': {}",
+                outcome.detail
+            ),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -610,50 +937,49 @@ impl FabushiCuaRuntime {
         let action_low = action.trim().to_ascii_lowercase();
         let text_owned = text.map(ToString::to_string);
 
-        self.pid_lock
+        let (res, focus_outcome) = self
+            .pid_lock
             .run_serialized(pid, || async {
-                preemption.check()?;
-                if self.focus_guard.supports_focus_restore() {
-                    let _ = self.focus_guard.activate_pid(pid);
-                    if !crate::is_headless_test_env() {
-                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                    }
-                }
-                preemption.check()?;
-                self.input.execute_mouse_action(&MouseActionParams {
-                    action: "click".to_string(),
-                    x: Some(cx),
-                    y: Some(cy),
-                    dx: None,
-                    dy: None,
-                    button: Some(if action_low == "right_click" {
-                        "right".to_string()
-                    } else {
-                        "left".to_string()
-                    }),
-                    clicks: Some(if action_low == "double_click" { 2 } else { 1 }),
-                    scroll_x: None,
-                    scroll_y: None,
-                    relative: false,
-                })?;
-                if matches!(action_low.as_str(), "set_value" | "type" | "type_string") {
-                    if let Some(ref txt) = text_owned {
-                        if !crate::is_headless_test_env() {
-                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-                        }
+                self.focus_guard
+                    .run_with_foreground_restore(pid, Some(window_id), || async {
                         preemption.check()?;
-                        self.input.execute_keyboard_action(&KeyboardActionParams {
-                            action: "type".to_string(),
-                            text: Some(txt.clone()),
-                            key: None,
-                            modifiers: Vec::new(),
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action: "click".to_string(),
+                            x: Some(cx),
+                            y: Some(cy),
+                            dx: None,
+                            dy: None,
+                            button: Some(if action_low == "right_click" {
+                                "right".to_string()
+                            } else {
+                                "left".to_string()
+                            }),
+                            clicks: Some(if action_low == "double_click" { 2 } else { 1 }),
+                            scroll_x: None,
+                            scroll_y: None,
+                            relative: false,
                         })?;
-                    }
-                }
-                Ok::<(), RemoteEngineError>(())
+                        if matches!(action_low.as_str(), "set_value" | "type" | "type_string") {
+                            if let Some(ref txt) = text_owned {
+                                if !crate::is_headless_test_env() {
+                                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                                }
+                                preemption.check()?;
+                                self.input.execute_keyboard_action(&KeyboardActionParams {
+                                    action: "type".to_string(),
+                                    text: Some(txt.clone()),
+                                    key: None,
+                                    modifiers: Vec::new(),
+                                })?;
+                            }
+                        }
+                        Ok::<(), RemoteEngineError>(())
+                    })
+                    .await
             })
-            .await?;
+            .await;
 
+        res?;
         self.record_agent_cursor(session_id, cx, cy, action);
         Ok(TargetedActionResult {
             delivered_mode: InputDeliveryMode::Foreground,
@@ -662,11 +988,36 @@ impl FabushiCuaRuntime {
             element_token: Some(token.to_string()),
             window_id: Some(window_id),
             pid: Some(pid),
-            focus_restored: false,
+            focus_restored: focus_outcome.restored_focus,
+            delivery_route: Some("foreground_element_hid_restored".to_string()),
             detail: format!(
                 "executed foreground element action '{action}' at ({cx}, {cy}) for '{token}'"
             ),
         })
+    }
+
+    fn resolve_window_bounds(
+        &self,
+        session_id: Option<&str>,
+        pid: u32,
+        window_id: u64,
+    ) -> Option<[i32; 4]> {
+        session_id
+            .and_then(|sid| {
+                self.snapshot_store
+                    .latest_snapshot_for_window(sid, pid, window_id)
+                    .map(|s| s.bounds)
+            })
+            .or_else(|| {
+                self.accessibility
+                    .list_windows(Some(pid))
+                    .ok()
+                    .and_then(|wins| {
+                        wins.into_iter()
+                            .find(|w| w.window_id == window_id)
+                            .map(|w| w.bounds)
+                    })
+            })
     }
 
     fn resolve_target_origin(
@@ -676,22 +1027,8 @@ impl FabushiCuaRuntime {
     ) -> (Option<u32>, Option<u64>, (i32, i32)) {
         match target {
             ActionTarget::Window { pid, window_id } => {
-                let bounds = session_id
-                    .and_then(|sid| {
-                        self.snapshot_store
-                            .latest_snapshot_for_window(sid, *pid, *window_id)
-                            .map(|s| s.bounds)
-                    })
-                    .or_else(|| {
-                        self.accessibility
-                            .list_windows(Some(*pid))
-                            .ok()
-                            .and_then(|wins| {
-                                wins.into_iter()
-                                    .find(|w| w.window_id == *window_id)
-                                    .map(|w| w.bounds)
-                            })
-                    })
+                let bounds = self
+                    .resolve_window_bounds(session_id, *pid, *window_id)
                     .unwrap_or([0, 0, 0, 0]);
                 (Some(*pid), Some(*window_id), (bounds[0], bounds[1]))
             }
@@ -730,11 +1067,57 @@ impl FabushiCuaRuntime {
         let act = req.action.trim().to_ascii_lowercase();
         let abs_x = req.x.map(|x| origin.0.saturating_add(x));
         let abs_y = req.y.map(|y| origin.1.saturating_add(y));
+        let abs_end_x = req.end_x.map(|x| origin.0.saturating_add(x));
+        let abs_end_y = req.end_y.map(|y| origin.1.saturating_add(y));
 
         match act.as_str() {
+            "drag" if abs_x.is_some() && abs_y.is_some() && abs_end_x.is_some() && abs_end_y.is_some() => {
+                let (sx, sy) = (abs_x.unwrap(), abs_y.unwrap());
+                let (ex, ey) = (abs_end_x.unwrap(), abs_end_y.unwrap());
+                self.input.execute_mouse_action(&MouseActionParams {
+                    action: "down".to_string(),
+                    x: Some(sx),
+                    y: Some(sy),
+                    dx: None,
+                    dy: None,
+                    button: Some("left".to_string()),
+                    clicks: Some(1),
+                    scroll_x: None,
+                    scroll_y: None,
+                    relative: false,
+                })?;
+                self.input.execute_mouse_action(&MouseActionParams {
+                    action: "drag".to_string(),
+                    x: Some(ex),
+                    y: Some(ey),
+                    dx: Some(ex.saturating_sub(sx)),
+                    dy: Some(ey.saturating_sub(sy)),
+                    button: Some("left".to_string()),
+                    clicks: Some(1),
+                    scroll_x: None,
+                    scroll_y: None,
+                    relative: false,
+                })?;
+                self.input.execute_mouse_action(&MouseActionParams {
+                    action: "up".to_string(),
+                    x: Some(ex),
+                    y: Some(ey),
+                    dx: None,
+                    dy: None,
+                    button: Some("left".to_string()),
+                    clicks: Some(1),
+                    scroll_x: None,
+                    scroll_y: None,
+                    relative: false,
+                })?;
+                Ok((
+                    Some((ex, ey)),
+                    format!("executed foreground drag from ({sx}, {sy}) to ({ex}, {ey})"),
+                ))
+            }
             "click" | "left_click" | "right_click" | "middle_click" | "double_click" | "move"
-            | "move_cursor" | "mouse_move" | "down" | "mouse_down" | "up" | "mouse_up" | "drag"
-            | "scroll" | "scroll_wheel" => {
+            | "hover" | "move_cursor" | "mouse_move" | "down" | "mouse_down" | "up" | "mouse_up"
+            | "drag" | "scroll" | "scroll_wheel" => {
                 let is_scroll = act == "scroll" || act == "scroll_wheel";
                 let button = match act.as_str() {
                     "right_click" => Some("right".to_string()),
@@ -742,25 +1125,29 @@ impl FabushiCuaRuntime {
                     _ => Some("left".to_string()),
                 };
                 let mouse_act = match act.as_str() {
-                    "move_cursor" => "move",
+                    "move_cursor" | "hover" => "move",
                     "left_click" => "click",
                     other => other,
                 };
                 let (scroll_x, scroll_y, move_x, move_y) = if is_scroll {
-                    let parsed_text_delta = req
-                        .text
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<i32>().ok());
-                    if let Some(delta_y) = parsed_text_delta {
-                        (None, Some(delta_y), abs_x, abs_y)
-                    } else if req.x.is_some() && req.y.is_some() {
-                        if req.y.unwrap_or(0) < 0 {
-                            (None, req.y, None, None)
-                        } else {
-                            (None, Some(-3), abs_x, abs_y)
-                        }
+                    if req.scroll_x.is_some() || req.scroll_y.is_some() {
+                        (req.scroll_x, req.scroll_y, abs_x, abs_y)
                     } else {
-                        (None, req.y.or(Some(-3)), None, None)
+                        let parsed_text_delta = req
+                            .text
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<i32>().ok());
+                        if let Some(delta_y) = parsed_text_delta {
+                            (None, Some(delta_y), abs_x, abs_y)
+                        } else if req.x.is_some() && req.y.is_some() {
+                            if req.y.unwrap_or(0) < 0 {
+                                (None, req.y, None, None)
+                            } else {
+                                (None, Some(-3), abs_x, abs_y)
+                            }
+                        } else {
+                            (None, req.y.or(Some(-3)), None, None)
+                        }
                     }
                 } else {
                     (None, None, abs_x, abs_y)
@@ -852,6 +1239,10 @@ impl FabushiCuaRuntime {
 fn is_clickable_semantic_action(action: &str) -> bool {
     matches!(
         action.trim().to_ascii_lowercase().as_str(),
-        "press" | "click" | "double_click" | "focus" | "set_value" | "type"
+        "press" | "click" | "right_click" | "double_click" | "focus" | "set_value" | "type"
     )
+}
+
+fn is_px_to_ax_promotable_action(action_low: &str) -> bool {
+    matches!(action_low, "click" | "left_click" | "right_click")
 }

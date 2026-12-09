@@ -32,6 +32,19 @@ pub fn current_display_server() -> DisplayServerKind {
     }
 }
 
+struct PlatformDesktopCaps {
+    a11y: CapabilityEntryDto,
+    background_input: CapabilityEntryDto,
+    window_capture: CapabilityEntryDto,
+    desktop_stream: CapabilityEntryDto,
+    cursor_shape: CapabilityEntryDto,
+    window_discovery: CapabilityEntryDto,
+    single_window_capture_supported: bool,
+    background_pixel_input_supported: bool,
+    focus_restore_entry: CapabilityEntryDto,
+    active_cua_backend: String,
+}
+
 /// Probes host OS, architecture, display server, accessibility, background input,
 /// capture/streaming, hardware video, audio loopback, cursor shape, and local VM runtimes.
 pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
@@ -40,11 +53,12 @@ pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
     let headless = is_headless_test_env();
     let display_server = current_display_server();
 
-    let (a11y, background_input, window_capture, desktop_stream, cursor_shape, window_discovery) =
-        probe_platform_desktop_caps(headless, display_server);
+    let desktop = probe_platform_desktop_caps(headless, display_server);
     let h264_hw = probe_h264_hw(headless);
     let audio_loopback = probe_audio_loopback();
     let local_vm = probe_local_vm_backends();
+
+    let focus_auto_restore_supported = desktop.focus_restore_entry.supported;
 
     let mut features = BTreeMap::new();
     features.insert(
@@ -65,23 +79,19 @@ pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
             },
         },
     );
-    features.insert("window_discovery".to_string(), window_discovery.clone());
     features.insert(
-        "focus_restore".to_string(),
+        "window_discovery".to_string(),
+        desktop.window_discovery.clone(),
+    );
+    features.insert(
+        "single_window_capture".to_string(),
         CapabilityEntryDto {
-            supported: FocusGuard::new().supports_focus_restore(),
-            backend: if cfg!(target_os = "macos") && !headless {
-                Some("macos_ax_frontmost".to_string())
-            } else {
-                None
-            },
-            limitation: if cfg!(target_os = "macos") && !headless {
-                None
-            } else {
-                Some("automatic prior-focus restoration is only active on live macOS hosts with Accessibility trust".to_string())
-            },
+            supported: desktop.single_window_capture_supported,
+            backend: desktop.window_capture.backend.clone(),
+            limitation: desktop.window_capture.limitation.clone(),
         },
     );
+    features.insert("focus_restore".to_string(), desktop.focus_restore_entry);
     features.insert(
         "element_tokens".to_string(),
         CapabilityEntryDto {
@@ -93,9 +103,9 @@ pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
     features.insert(
         "verify_state".to_string(),
         CapabilityEntryDto {
-            supported: a11y.supported || window_discovery.supported,
+            supported: desktop.a11y.supported || desktop.window_discovery.supported,
             backend: Some("tri_state_predicate_poller".to_string()),
-            limitation: if a11y.supported {
+            limitation: if desktop.a11y.supported {
                 None
             } else {
                 Some("element-level predicates report Unknown until host accessibility backend is enabled".to_string())
@@ -112,65 +122,75 @@ pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
         } else {
             "fabushi_remote_engine".to_string()
         },
-        a11y,
-        background_input,
-        window_capture,
-        desktop_stream,
+        a11y: desktop.a11y,
+        background_input: desktop.background_input,
+        window_capture: desktop.window_capture,
+        desktop_stream: desktop.desktop_stream,
         h264_hw,
         audio_loopback,
-        cursor_shape,
+        cursor_shape: desktop.cursor_shape,
         local_vm,
         features,
+        single_window_capture_supported: desktop.single_window_capture_supported,
+        background_pixel_input_supported: desktop.background_pixel_input_supported,
+        focus_auto_restore_supported,
+        active_cua_backend: Some(desktop.active_cua_backend),
     }
 }
 
 fn probe_platform_desktop_caps(
     headless: bool,
     display_server: DisplayServerKind,
-) -> (
-    CapabilityEntryDto,
-    CapabilityEntryDto,
-    CapabilityEntryDto,
-    CapabilityEntryDto,
-    CapabilityEntryDto,
-    CapabilityEntryDto,
-) {
+) -> PlatformDesktopCaps {
+    let focus_restore_supported = FocusGuard::new().supports_focus_restore();
+
     if headless {
-        return (
-            CapabilityEntryDto {
+        return PlatformDesktopCaps {
+            a11y: CapabilityEntryDto {
                 supported: true,
                 backend: Some("headless_test_fixture".to_string()),
                 limitation: Some("running in headless test environment".to_string()),
             },
-            CapabilityEntryDto {
+            background_input: CapabilityEntryDto {
                 supported: true,
-                backend: Some("headless_semantic_only".to_string()),
+                backend: Some("headless_window_background".to_string()),
                 limitation: Some(
-                    "semantic element_token actions execute in background; raw pixel actions require foreground"
+                    "window-targeted semantic and pixel actions run in background; desktop-scoped raw actions require foreground"
                         .to_string(),
                 ),
             },
-            CapabilityEntryDto {
+            window_capture: CapabilityEntryDto {
                 supported: true,
-                backend: Some("headless_rgba".to_string()),
+                backend: Some("headless_single_window_rgba".to_string()),
                 limitation: None,
             },
-            CapabilityEntryDto {
+            desktop_stream: CapabilityEntryDto {
                 supported: true,
                 backend: Some("headless_jpeg_abr".to_string()),
                 limitation: None,
             },
-            CapabilityEntryDto {
+            cursor_shape: CapabilityEntryDto {
                 supported: true,
                 backend: Some("headless_cursor".to_string()),
                 limitation: None,
             },
-            CapabilityEntryDto {
+            window_discovery: CapabilityEntryDto {
                 supported: true,
                 backend: Some("headless_window_fixture".to_string()),
                 limitation: None,
             },
-        );
+            single_window_capture_supported: true,
+            background_pixel_input_supported: true,
+            focus_restore_entry: CapabilityEntryDto {
+                supported: focus_restore_supported,
+                backend: None,
+                limitation: Some(
+                    "automatic host focus restoration is disabled in headless test mode"
+                        .to_string(),
+                ),
+            },
+            active_cua_backend: "Fabushi Native CUA 2.0 (Headless)".to_string(),
+        };
     }
 
     #[cfg(target_os = "macos")]
@@ -179,10 +199,11 @@ fn probe_platform_desktop_caps(
         let ax_trusted = crate::macos_permissions::is_accessibility_trusted();
         let sc_granted = crate::macos_permissions::preflight_screen_capture_access()
             || crate::macos_permissions::is_sck_live_verified();
+        let bg_pixel = crate::input::macos_bg::supports_background_window_input();
 
         let a11y = CapabilityEntryDto {
             supported: ax_trusted,
-            backend: Some("macos_ax".to_string()),
+            backend: Some("macos_ax_window_id".to_string()),
             limitation: if ax_trusted {
                 None
             } else {
@@ -193,20 +214,32 @@ fn probe_platform_desktop_caps(
             },
         };
         let background_input = CapabilityEntryDto {
-            supported: ax_trusted,
-            backend: Some("macos_ax_focus_guard".to_string()),
-            limitation: if ax_trusted {
+            supported: ax_trusted || bg_pixel,
+            backend: Some(if bg_pixel {
+                "macos_skylight_ax_background".to_string()
+            } else {
+                "macos_ax_focus_guard".to_string()
+            }),
+            limitation: if bg_pixel && ax_trusted {
                 Some(
-                    "semantic AX actions run in background with FocusGuard; raw pixel CGEvent HID actions require foreground focus"
+                    "window-targeted AX and SkyLight PID/window background input active without focus steal or cursor warp; Canvas/Tk/VCL and Electron background scroll refuse honestly with foreground auto-restore"
+                        .to_string(),
+                )
+            } else if ax_trusted {
+                Some(
+                    "semantic AX actions run in background with FocusGuard; raw pixel fallback requires foreground with auto-restore"
                         .to_string(),
                 )
             } else {
-                Some("Accessibility TCC permission required for background AX actions".to_string())
+                Some(
+                    "Accessibility TCC permission required for background AX and SkyLight window input"
+                        .to_string(),
+                )
             },
         };
         let window_capture = CapabilityEntryDto {
             supported: sc_granted,
-            backend: Some("screencapturekit".to_string()),
+            backend: Some("screencapturekit_skylight_window".to_string()),
             limitation: if sc_granted {
                 None
             } else {
@@ -242,50 +275,104 @@ fn probe_platform_desktop_caps(
                 Some("window titles of other apps require Screen Recording permission".to_string())
             },
         };
-        (
+        let focus_restore_entry = CapabilityEntryDto {
+            supported: focus_restore_supported,
+            backend: Some("macos_skylight_ax_cursor_restore".to_string()),
+            limitation: if focus_restore_supported {
+                None
+            } else {
+                Some(
+                    "Accessibility trust required for automatic focus and cursor restoration"
+                        .to_string(),
+                )
+            },
+        };
+        let active_cua_backend = if bg_pixel || ax_trusted {
+            "Fabushi Native CUA 2.0 (Background)".to_string()
+        } else {
+            "Fabushi Native CUA 2.0".to_string()
+        };
+        PlatformDesktopCaps {
             a11y,
             background_input,
             window_capture,
             desktop_stream,
             cursor_shape,
             window_discovery,
-        )
+            single_window_capture_supported: sc_granted,
+            background_pixel_input_supported: bg_pixel,
+            focus_restore_entry,
+            active_cua_backend,
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
         let probe = crate::ax_platform::linux::probe_linux_desktop();
+        let is_x11 = display_server == DisplayServerKind::X11;
         let has_display = matches!(
             display_server,
             DisplayServerKind::X11 | DisplayServerKind::Wayland
         );
+        let bg_pixel = crate::input::linux_bg::supports_background_window_input();
+        let cursor_live = is_x11 && crate::input::linux_bg::current_cursor_position().is_some();
+
         let a11y = CapabilityEntryDto {
-            supported: false,
+            supported: probe.atspi_bus_detected,
             backend: if probe.atspi_bus_detected {
-                Some("atspi2_bus_detected".to_string())
+                Some("linux_atspi2_zbus".to_string())
             } else {
                 None
             },
-            limitation: probe.a11y_limitation.clone(),
+            limitation: if probe.atspi_bus_detected {
+                None
+            } else {
+                probe.a11y_limitation.clone()
+            },
+        };
+        let bg_backend = match (probe.atspi_bus_detected, bg_pixel) {
+            (true, true) => Some("linux_atspi2_x11_sendevent".to_string()),
+            (true, false) => Some("linux_atspi2_semantic".to_string()),
+            (false, true) => Some("linux_x11_sendevent".to_string()),
+            (false, false) => None,
+        };
+        let bg_limitation = match display_server {
+            DisplayServerKind::X11 => Some(
+                "AT-SPI2 semantic actions and XSendEvent-compatible X11 windows run in background; GTK3/4/Chromium/Electron raw pixel input refuses honestly with foreground auto-restore"
+                    .to_string(),
+            ),
+            DisplayServerKind::Wayland => Some(
+                if probe.atspi_bus_detected {
+                    "AT-SPI2 semantic background actions are active on Wayland; raw background pixel/keyboard injection is blocked by the Wayland security model"
+                        .to_string()
+                } else {
+                    "Wayland blocks unfocused raw background input and AT-SPI2 bus is not active on this session"
+                        .to_string()
+                },
+            ),
+            _ => probe.background_input_limitation.clone(),
         };
         let background_input = CapabilityEntryDto {
-            supported: false,
-            backend: probe.window_discovery_backend.clone(),
-            limitation: probe.background_input_limitation.clone(),
+            supported: probe.atspi_bus_detected || bg_pixel,
+            backend: bg_backend,
+            limitation: bg_limitation,
         };
         let window_capture = CapabilityEntryDto {
             supported: has_display,
-            backend: if has_display {
-                Some(format!("xcap_{}", display_server.as_str()))
+            backend: if is_x11 {
+                Some("x11_shm_getimage".to_string())
+            } else if display_server == DisplayServerKind::Wayland {
+                Some("xcap_wayland".to_string())
             } else {
                 None
             },
-            limitation: if has_display {
-                if display_server == DisplayServerKind::Wayland {
-                    Some("Wayland screen capture requires xdg-desktop-portal PipeWire consent".to_string())
-                } else {
-                    None
-                }
+            limitation: if is_x11 {
+                None
+            } else if display_server == DisplayServerKind::Wayland {
+                Some(
+                    "Wayland blocks arbitrary single-window offscreen capture without a compositor/portal helper"
+                        .to_string(),
+                )
             } else {
                 Some("no active X11 or Wayland display session detected".to_string())
             },
@@ -304,11 +391,19 @@ fn probe_platform_desktop_caps(
             },
         };
         let cursor_shape = CapabilityEntryDto {
-            supported: false,
-            backend: None,
-            limitation: Some(
-                "native Linux cursor shape/position capture is not active on this host".to_string(),
-            ),
+            supported: cursor_live,
+            backend: cursor_live.then(|| "x11_query_pointer".to_string()),
+            limitation: if cursor_live {
+                Some(
+                    "live X11 pointer coordinates active; custom cursor bitmap shape reports default arrow"
+                        .to_string(),
+                )
+            } else {
+                Some(
+                    "native Linux cursor shape/position capture requires an active X11 display"
+                        .to_string(),
+                )
+            },
         };
         let window_discovery = CapabilityEntryDto {
             supported: probe.window_discovery_backend.is_some(),
@@ -322,34 +417,78 @@ fn probe_platform_desktop_caps(
                 ))
             },
         };
-        (
+        let focus_restore_entry = CapabilityEntryDto {
+            supported: focus_restore_supported,
+            backend: is_x11.then(|| "x11_ewmh_net_active_window".to_string()),
+            limitation: if focus_restore_supported {
+                None
+            } else {
+                Some(
+                    "automatic prior-window focus and cursor restoration requires an X11 session"
+                        .to_string(),
+                )
+            },
+        };
+        let active_cua_backend = if probe.atspi_bus_detected || bg_pixel {
+            "Fabushi Native CUA 2.0 (Background)".to_string()
+        } else {
+            "Fabushi Native CUA 2.0".to_string()
+        };
+        PlatformDesktopCaps {
             a11y,
             background_input,
             window_capture,
             desktop_stream,
             cursor_shape,
             window_discovery,
-        )
+            single_window_capture_supported: is_x11,
+            background_pixel_input_supported: bg_pixel,
+            focus_restore_entry,
+            active_cua_backend,
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
         let _ = display_server;
         let probe = crate::ax_platform::windows::probe_windows_desktop();
+        let bg_pixel = crate::input::windows_bg::supports_background_window_input();
+        let cursor_live = crate::input::windows_bg::current_cursor_position().is_some();
+
         let a11y = CapabilityEntryDto {
             supported: probe.uia_com_linked,
-            backend: Some("win32_enum_only".to_string()),
+            backend: Some(if probe.uia_com_linked {
+                "windows_uia_com".to_string()
+            } else {
+                "win32_enum_only".to_string()
+            }),
             limitation: probe.a11y_limitation,
         };
         let background_input = CapabilityEntryDto {
-            supported: false,
-            backend: None,
-            limitation: probe.background_input_limitation,
+            supported: probe.uia_com_linked || bg_pixel,
+            backend: Some(if bg_pixel && probe.uia_com_linked {
+                "windows_uia_postmessage_pen".to_string()
+            } else if bg_pixel {
+                "windows_postmessage_pen".to_string()
+            } else {
+                "windows_uia_com".to_string()
+            }),
+            limitation: if probe.uia_com_linked || bg_pixel {
+                Some(
+                    "UIA COM semantic actions (with focus-steal shield) and Win32 PostMessageW / unoccluded synthetic pen run in background; elevated UIPI targets and occluded Chromium/WPF windows refuse honestly with foreground auto-restore"
+                        .to_string(),
+                )
+            } else {
+                probe.background_input_limitation
+            },
         };
         let window_capture = CapabilityEntryDto {
             supported: true,
-            backend: Some("xcap_win32".to_string()),
-            limitation: None,
+            backend: Some("win32_printwindow_wgc_dwm".to_string()),
+            limitation: Some(
+                "minimized iconic windows refuse screenshot capture honestly while UIA tree inspection remains active"
+                    .to_string(),
+            ),
         };
         let desktop_stream = CapabilityEntryDto {
             supported: true,
@@ -357,23 +496,40 @@ fn probe_platform_desktop_caps(
             limitation: None,
         };
         let cursor_shape = CapabilityEntryDto {
-            supported: false,
-            backend: None,
-            limitation: Some("native Win32 cursor shape capture is not active".to_string()),
+            supported: cursor_live,
+            backend: cursor_live.then(|| "win32_getcursorpos".to_string()),
+            limitation: Some(
+                "live Win32 pointer coordinates active; custom cursor bitmap shape reports default arrow"
+                    .to_string(),
+            ),
         };
         let window_discovery = CapabilityEntryDto {
             supported: probe.win32_window_enum_available,
             backend: Some("win32_enum_windows".to_string()),
             limitation: None,
         };
-        (
+        let focus_restore_entry = CapabilityEntryDto {
+            supported: focus_restore_supported,
+            backend: Some("win32_foreground_cursor_restore".to_string()),
+            limitation: None,
+        };
+        let active_cua_backend = if probe.uia_com_linked || bg_pixel {
+            "Fabushi Native CUA 2.0 (Background)".to_string()
+        } else {
+            "Fabushi Native CUA 2.0".to_string()
+        };
+        PlatformDesktopCaps {
             a11y,
             background_input,
             window_capture,
             desktop_stream,
             cursor_shape,
             window_discovery,
-        )
+            single_window_capture_supported: true,
+            background_pixel_input_supported: bg_pixel,
+            focus_restore_entry,
+            active_cua_backend,
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -384,14 +540,18 @@ fn probe_platform_desktop_caps(
             backend: None,
             limitation: Some("unsupported host OS for native GUI automation".to_string()),
         };
-        (
-            unsupported.clone(),
-            unsupported.clone(),
-            unsupported.clone(),
-            unsupported.clone(),
-            unsupported.clone(),
-            unsupported,
-        )
+        PlatformDesktopCaps {
+            a11y: unsupported.clone(),
+            background_input: unsupported.clone(),
+            window_capture: unsupported.clone(),
+            desktop_stream: unsupported.clone(),
+            cursor_shape: unsupported.clone(),
+            window_discovery: unsupported.clone(),
+            single_window_capture_supported: false,
+            background_pixel_input_supported: false,
+            focus_restore_entry: unsupported,
+            active_cua_backend: "Fabushi CUA Unavailable".to_string(),
+        }
     }
 }
 

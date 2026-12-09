@@ -16,7 +16,9 @@ use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::{handle_terminal_ipc_method, PtyMuxServer};
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use fabushi_remote_engine::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode, StatePredicateDto};
+use gpui_telegram_proto::computer_contracts::{
+    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+};
 use gpui_telegram_proto::remote_control_contracts::{
     ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, PowerActionKind, RemoteSessionDto,
 };
@@ -833,12 +835,52 @@ impl LocalIpcHandler for DaemonServices {
                             return LocalIpcResponse::err(req.id, "invalid_params", msg);
                         }
                     };
+                    let capture_mode = match optional_str(p, "capture_mode") {
+                        Ok(Some(raw)) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else if let Some(parsed) = WindowCaptureMode::parse_opt(trimmed) {
+                                Some(parsed)
+                            } else {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!(
+                                        "invalid 'capture_mode' value '{trimmed}': expected som|ax|vision"
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let crop_bounds = if let Some(cb) =
+                        p.get("crop_bounds").filter(|v| !v.is_null())
+                    {
+                        match serde_json::from_value::<[i32; 4]>(cb.clone()) {
+                            Ok(bounds) => Some(bounds),
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'crop_bounds': {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let state_req = WindowStateRequest {
                         session_id,
                         pid,
                         window_id,
                         max_depth,
                         include_screenshot,
+                        capture_mode,
+                        crop_bounds,
                     };
                     match self.cua_runtime.get_window_state(&state_req) {
                         Ok(snapshot) => match serde_json::to_value(snapshot) {
@@ -953,6 +995,22 @@ impl LocalIpcHandler for DaemonServices {
                         Ok(v) => v,
                         Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
                     };
+                    let end_x = match parse_opt_i32("end_x") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let end_y = match parse_opt_i32("end_y") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let scroll_x = match parse_opt_i32("scroll_x") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let scroll_y = match parse_opt_i32("scroll_y") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
                     let text = match optional_str(p, "text") {
                         Ok(v) => v.map(ToString::to_string),
                         Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
@@ -991,6 +1049,10 @@ impl LocalIpcHandler for DaemonServices {
                         element_token,
                         x,
                         y,
+                        end_x,
+                        end_y,
+                        scroll_x,
+                        scroll_y,
                         text,
                         key,
                         modifiers,
@@ -2027,6 +2089,89 @@ mod tests {
         assert_eq!(
             unsupported_bg.error.as_ref().unwrap().code,
             "unsupported_delivery"
+        );
+
+        // Verify capture_mode + crop_bounds forwarding and fail-closed validation on cua.get_window_state.
+        let vision_snap = client
+            .call(
+                "cua.get_window_state",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "capture_mode": "vision",
+                    "crop_bounds": [0, 0, 120, 80]
+                }),
+            )
+            .await
+            .expect("vision get_window_state");
+        assert!(
+            vision_snap.success,
+            "vision capture_mode failed: {:?}",
+            vision_snap.error
+        );
+        let vision_data = vision_snap.data.as_ref().unwrap();
+        assert!(vision_data["tree"].is_null());
+        assert!(vision_data["frame_data_url"].is_string());
+
+        let bad_capture = client
+            .call(
+                "cua.get_window_state",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "capture_mode": "unsupported_mode"
+                }),
+            )
+            .await
+            .expect("invalid capture_mode");
+        assert!(!bad_capture.success);
+        assert_eq!(bad_capture.error.as_ref().unwrap().code, "invalid_params");
+
+        // Verify Window + Background raw drag & scroll forwarding via JSON-RPC.
+        let bg_drag = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "drag",
+                    "x": 15,
+                    "y": 25,
+                    "end_x": 115,
+                    "end_y": 125
+                }),
+            )
+            .await
+            .expect("window background drag");
+        assert!(
+            bg_drag.success,
+            "window background drag failed: {:?}",
+            bg_drag.error
+        );
+
+        let bg_scroll = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "scroll",
+                    "x": 40,
+                    "y": 50,
+                    "scroll_x": 0,
+                    "scroll_y": -4
+                }),
+            )
+            .await
+            .expect("window background scroll");
+        assert!(
+            bg_scroll.success,
+            "window background scroll failed: {:?}",
+            bg_scroll.error
         );
 
         // 4. Unified Kill-Switch (`sessions.disconnect_all`) immediately blocks cua.targeted_action!

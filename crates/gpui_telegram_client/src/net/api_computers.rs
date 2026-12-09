@@ -3084,6 +3084,8 @@ async fn execute_local_computer_op_with_origin(
             window_id,
             max_depth,
             include_screenshot,
+            capture_mode,
+            crop_bounds,
         } => {
             let effective_session = session_id
                 .as_deref()
@@ -3097,6 +3099,8 @@ async fn execute_local_computer_op_with_origin(
                 window_id: *window_id,
                 max_depth: *max_depth,
                 include_screenshot: include_screenshot.unwrap_or(false),
+                capture_mode: *capture_mode,
+                crop_bounds: *crop_bounds,
             };
             match engine.cua_runtime.get_window_state(&req) {
                 Ok(snapshot) => {
@@ -3116,6 +3120,10 @@ async fn execute_local_computer_op_with_origin(
             element_token,
             x,
             y,
+            end_x,
+            end_y,
+            scroll_x,
+            scroll_y,
             text,
             key,
             modifiers,
@@ -3130,6 +3138,10 @@ async fn execute_local_computer_op_with_origin(
                 element_token: element_token.clone(),
                 x: *x,
                 y: *y,
+                end_x: *end_x,
+                end_y: *end_y,
+                scroll_x: *scroll_x,
+                scroll_y: *scroll_y,
                 text: text.clone(),
                 key: key.clone(),
                 modifiers: modifiers.clone(),
@@ -3430,6 +3442,8 @@ impl HttpClient {
                     window_id: req.window_id,
                     max_depth: req.max_depth,
                     include_screenshot: Some(req.include_screenshot),
+                    capture_mode: req.capture_mode,
+                    crop_bounds: req.crop_bounds,
                 },
             )
             .await?;
@@ -3453,6 +3467,10 @@ impl HttpClient {
                 element_token: req.element_token.clone(),
                 x: req.x,
                 y: req.y,
+                end_x: req.end_x,
+                end_y: req.end_y,
+                scroll_x: req.scroll_x,
+                scroll_y: req.scroll_y,
                 text: req.text.clone(),
                 key: req.key.clone(),
                 modifiers: req.modifiers.clone(),
@@ -4324,6 +4342,8 @@ mod tests {
                 window_id: Some(win.window_id),
                 max_depth: Some(6),
                 include_screenshot: Some(true),
+                capture_mode: None,
+                crop_bounds: None,
             },
         )
         .await;
@@ -4353,6 +4373,10 @@ mod tests {
                 element_token: Some(tf_token.clone()),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: Some("blocked".into()),
                 key: None,
                 modifiers: vec![],
@@ -4391,6 +4415,10 @@ mod tests {
                 element_token: None,
                 x: Some(100),
                 y: Some(200),
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: None,
                 key: None,
                 modifiers: vec![],
@@ -4416,6 +4444,10 @@ mod tests {
                 element_token: Some(tf_token.clone()),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: Some("client-wired-ok".into()),
                 key: None,
                 modifiers: vec![],
@@ -4583,6 +4615,8 @@ mod tests {
                 window_id: Some(win.window_id),
                 max_depth: Some(6),
                 include_screenshot: Some(true),
+                capture_mode: None,
+                crop_bounds: None,
             },
         )
         .await;
@@ -4614,6 +4648,10 @@ mod tests {
                     element_token: Some(text_field_token.clone()),
                     x: None,
                     y: None,
+                    end_x: None,
+                    end_y: None,
+                    scroll_x: None,
+                    scroll_y: None,
                     text: Some((*val).to_string()),
                     key: None,
                     modifiers: Vec::new(),
@@ -4662,6 +4700,10 @@ mod tests {
                 element_token: Some(text_field_token.clone()),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: None,
                 key: None,
                 modifiers: Vec::new(),
@@ -4690,6 +4732,10 @@ mod tests {
                 element_token: Some(text_field_token),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: None,
                 key: None,
                 modifiers: Vec::new(),
@@ -4783,6 +4829,8 @@ mod tests {
                 window_id: Some(win.window_id),
                 max_depth: Some(4),
                 include_screenshot: Some(false),
+                capture_mode: None,
+                crop_bounds: None,
             },
         )
         .await;
@@ -4813,6 +4861,10 @@ mod tests {
                 element_token: Some(field_token.clone()),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: Some("hello-local".to_string()),
                 key: None,
                 modifiers: Vec::new(),
@@ -4908,6 +4960,10 @@ mod tests {
                 element_token: Some(field_token),
                 x: None,
                 y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
                 text: None,
                 key: None,
                 modifiers: Vec::new(),
@@ -4920,6 +4976,150 @@ mod tests {
         engine.hub.disconnect_session(&human_sid);
 
         engine.set_local_ai_control_enabled(true);
+        engine.reset_kill_switch();
+    }
+
+    #[tokio::test]
+    async fn window_background_raw_actions_and_capture_modes_forward_end_to_end() {
+        use gpui_telegram_proto::computer_contracts::{
+            ActionTarget, InputDeliveryMode, WindowCaptureMode,
+        };
+        let _guard = test_engine_guard();
+        fabushi_remote_engine::accessibility::reset_headless_fixture_state();
+        let engine = shared_remote_engine();
+        engine.set_local_ai_control_enabled(true);
+        engine.reset_kill_switch();
+
+        let wins_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-bg-wins",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::ListWindows { pid: None },
+        )
+        .await;
+        assert!(wins_res.ok, "ListWindows failed: {}", wins_res.stderr);
+        let wins: Vec<WindowInfoDto> = serde_json::from_str(&wins_res.stdout).unwrap();
+        let win = wins.first().expect("expected headless window");
+        let sess = format!("cua-bg-forward-{}", uuid::Uuid::new_v4().simple());
+
+        // 1. capture_mode = Ax returns AX tree without screenshot.
+        let ax_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-cap-ax",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some(sess.clone()),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                max_depth: Some(6),
+                include_screenshot: Some(true),
+                capture_mode: Some(WindowCaptureMode::Ax),
+                crop_bounds: None,
+            },
+        )
+        .await;
+        assert!(ax_res.ok, "Ax capture_mode failed: {}", ax_res.stderr);
+        let ax_snap: WindowStateSnapshotDto = serde_json::from_str(&ax_res.stdout).unwrap();
+        assert!(ax_snap.tree.is_some(), "Ax mode must include AX tree");
+        assert!(
+            ax_snap.frame_data_url.is_none() && ax_res.frame_data_url.is_none(),
+            "Ax mode must skip screenshot capture"
+        );
+
+        // 2. capture_mode = Vision with crop_bounds returns screenshot without AX tree.
+        let vision_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-cap-vision",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some(sess.clone()),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                max_depth: Some(6),
+                include_screenshot: Some(false),
+                capture_mode: Some(WindowCaptureMode::Vision),
+                crop_bounds: Some([0, 0, 120, 80]),
+            },
+        )
+        .await;
+        assert!(
+            vision_res.ok,
+            "Vision capture_mode failed: {}",
+            vision_res.stderr
+        );
+        let vision_snap: WindowStateSnapshotDto =
+            serde_json::from_str(&vision_res.stdout).unwrap();
+        assert!(vision_snap.tree.is_none(), "Vision mode must skip AX tree");
+        assert!(
+            vision_snap.frame_data_url.is_some() && vision_res.frame_data_url.is_some(),
+            "Vision mode must include cropped window screenshot"
+        );
+
+        // 3. ActionTarget::Window + InputDeliveryMode::Background raw drag & scroll succeed!
+        let drag_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-bg-drag",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess.clone()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "drag".to_string(),
+                element_token: None,
+                x: Some(20),
+                y: Some(30),
+                end_x: Some(120),
+                end_y: Some(130),
+                scroll_x: None,
+                scroll_y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(
+            drag_res.ok,
+            "Window + Background drag must succeed: {}",
+            drag_res.stderr
+        );
+
+        let scroll_res = execute_desktop_local_ai_op(
+            "local:1:dev",
+            "cmd-bg-scroll",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "scroll".to_string(),
+                element_token: None,
+                x: Some(50),
+                y: Some(60),
+                end_x: None,
+                end_y: None,
+                scroll_x: Some(0),
+                scroll_y: Some(-3),
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(
+            scroll_res.ok,
+            "Window + Background scroll must succeed: {}",
+            scroll_res.stderr
+        );
+
         engine.reset_kill_switch();
     }
 }

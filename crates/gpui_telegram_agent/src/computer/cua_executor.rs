@@ -1,5 +1,7 @@
 use gpui_telegram_core::error::{Result, TelegramError};
-use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode, StatePredicateDto};
+use gpui_telegram_proto::computer_contracts::{
+    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+};
 use serde::{Deserialize, Serialize};
 
 pub use mahayana_host_protocol::{
@@ -19,6 +21,119 @@ use super::lease::ComputerControlLease;
 pub const CUA_BACKEND_UNAVAILABLE_ERR: &str =
     "Computer control backend unavailable: ensure local desktop computer control is enabled or bind an online computer via computer_bind";
 
+/// Canonical structured refusal decoded from a CUA driver/runtime error for actionable LLM recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredCuaRefusal {
+    pub code: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_escalation: Option<String>,
+    pub guidance: String,
+}
+
+/// Parses canonical CUA background/runtime refusal codes from raw driver/provider error messages.
+pub fn parse_structured_cua_refusal(raw_error: &str) -> Option<StructuredCuaRefusal> {
+    let trimmed = raw_error.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (code, recommended_escalation, guidance): (&str, Option<&str>, &str) =
+        if lower.contains("background_uipi_blocked") {
+            (
+                "background_uipi_blocked",
+                None,
+                "Target process runs at a higher privilege/integrity level (UIPI blocked). Do not retry with `foreground` unless Fabushi runs elevated; use a non-elevated target or inform the user.",
+            )
+        } else if lower.contains("background_occluded") {
+            (
+                "background_occluded",
+                Some("foreground"),
+                "Target coordinates are occluded by another window during background injection. Prefer an `element_token` semantic action from `computer_window_state`, or escalate ONLY this single action with `delivery=\"foreground\"` (the driver will automatically restore the user's prior foreground window and cursor afterward).",
+            )
+        } else if lower.contains("background_unavailable") {
+            (
+                "background_unavailable",
+                Some("foreground"),
+                "Target window toolkit does not accept this background event directly. Prefer an `element_token` semantic action from `computer_window_state`, or escalate ONLY this single action with `delivery=\"foreground\"` (the driver will automatically restore the user's prior foreground window and cursor afterward).",
+            )
+        } else if lower.contains("off_space_or_ax_unresolved") {
+            (
+                "off_space_or_ax_unresolved",
+                Some("foreground"),
+                "Window is on another Space or its accessibility tree is unresolved. Visual inspection via `computer_window_state` still works; escalate a mutation to `delivery=\"foreground\"` only when needed (prior focus and cursor auto-restore).",
+            )
+        } else if lower.contains("minimized_or_hidden_window") {
+            (
+                "minimized_or_hidden_window",
+                None,
+                "Target window is minimized or hidden; raw pointer/keyboard input is refused. Use semantic `element_token` actions if available, or unminimize the window first.",
+            )
+        } else if lower.contains("same_pid_keyboard_ambiguity") {
+            (
+                "same_pid_keyboard_ambiguity",
+                Some("foreground"),
+                "Target PID owns multiple eligible top-level windows without unambiguous background key routing. Use `set_value` on an `element_token` or escalate ONLY this single action with `delivery=\"foreground\"`.",
+            )
+        } else if lower.contains("owner_pid_mismatch") {
+            (
+                "owner_pid_mismatch",
+                None,
+                "Target window is owned by a different process ID. Re-run `computer_windows` and `computer_window_state` to refresh window handles.",
+            )
+        } else if lower.contains("window_not_found") {
+            (
+                "window_not_found",
+                None,
+                "Target window no longer exists or closed. Re-run `computer_windows` to discover current windows.",
+            )
+        } else if lower.contains("screen_locked") {
+            (
+                "screen_locked",
+                None,
+                "Host screen is locked. Never escalate to `foreground` while locked; wait for the user to unlock the session.",
+            )
+        } else if lower.contains("app_unresponsive") {
+            (
+                "app_unresponsive",
+                None,
+                "Target application main thread is unresponsive past timeout. Wait briefly and re-inspect via `computer_windows` before retrying.",
+            )
+        } else if lower.contains("unsupported_delivery") {
+            (
+                "unsupported_delivery",
+                Some("foreground"),
+                "Requested delivery mode is unsupported for this target scope. For window actions, use `target={\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"background\"`, or escalate a single action to `delivery=\"foreground\"` (auto-restores focus/cursor).",
+            )
+        } else {
+            return None;
+        };
+
+    Some(StructuredCuaRefusal {
+        code: code.to_string(),
+        reason: trimmed.to_string(),
+        recommended_escalation: recommended_escalation.map(ToString::to_string),
+        guidance: guidance.to_string(),
+    })
+}
+
+/// Formats a raw CUA error string with structured refusal guidance when a canonical code matches.
+pub fn format_cua_refusal_for_llm(raw_error: &str) -> (String, Option<StructuredCuaRefusal>) {
+    if let Some(refusal) = parse_structured_cua_refusal(raw_error) {
+        let escalation_note = match refusal.recommended_escalation.as_deref() {
+            Some(mode) => format!(" Recommended escalation: delivery=\"{mode}\"."),
+            None => String::new(),
+        };
+        let msg = format!(
+            "[{}] {} Guidance: {}{}",
+            refusal.code, refusal.reason, refusal.guidance, escalation_note
+        );
+        (msg, Some(refusal))
+    } else {
+        (raw_error.to_string(), None)
+    }
+}
+
 /// Structured Computer-Use 2.0 targeted action payload routed via
 /// [`CuaExecutor::execute_targeted_action_via_provider`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +149,14 @@ pub struct TargetedCuaRequest {
     pub x: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,14 +430,60 @@ impl CuaExecutor {
         max_depth: Option<u32>,
         include_screenshot: Option<bool>,
     ) -> Result<AgentComputerExecOutput> {
+        Self::get_window_state_with_mode_via_provider(
+            provider,
+            user_id,
+            bot_id,
+            node_id,
+            session_id,
+            pid,
+            window_id,
+            max_depth,
+            include_screenshot,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Captures a session-scoped window snapshot with explicit `capture_mode` (`som` | `ax` | `vision`)
+    /// and optional `crop_bounds` (`[x, y, width, height]`) for zoomed region inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_window_state_with_mode_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        session_id: String,
+        pid: u32,
+        window_id: Option<u64>,
+        max_depth: Option<u32>,
+        include_screenshot: Option<bool>,
+        capture_mode: Option<WindowCaptureMode>,
+        crop_bounds: Option<[i32; 4]>,
+    ) -> Result<AgentComputerExecOutput> {
         if pid == 0 {
             return Err(TelegramError::Validation(
                 "pid must be a positive process ID".into(),
             ));
         }
+        if let Some([_, _, w, h]) = crop_bounds {
+            if w <= 0 || h <= 0 {
+                return Err(TelegramError::Validation(
+                    "crop_bounds width and height must be positive integers".into(),
+                ));
+            }
+        }
         let resolved_node =
             Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
                 .await?;
+        let effective_include_screenshot = match (include_screenshot, capture_mode, crop_bounds) {
+            (Some(explicit), _, _) => Some(explicit),
+            (None, Some(WindowCaptureMode::Ax), None) => Some(false),
+            (None, Some(WindowCaptureMode::Som | WindowCaptureMode::Vision), _) => Some(true),
+            (None, _, Some(_)) => Some(true),
+            (None, None, None) => None,
+        };
         let req = AgentComputerExecInput {
             node_id: Some(resolved_node),
             caller_bot_id: bot_id,
@@ -323,14 +492,16 @@ impl CuaExecutor {
             pid: Some(pid),
             window_id,
             max_depth: max_depth.map(|d| d.clamp(1, 24)),
-            include_screenshot,
+            include_screenshot: effective_include_screenshot,
+            capture_mode: capture_mode.map(|m| m.as_str().to_string()),
+            crop_bounds,
             ..Default::default()
         };
         provider.execute_on_computer(user_id, req).await
     }
 
     /// Executes a generation-fenced CUA 2.0 targeted action (Window/Desktop, Background/Foreground/Auto,
-    /// anti-stale `element_token`, and optional `expected_frame_id` drift check).
+    /// anti-stale `element_token`, drag/scroll deltas, and optional `expected_frame_id` drift check).
     pub async fn execute_targeted_action_via_provider(
         request: &TargetedCuaRequest,
         lease: &ComputerControlLease,
@@ -387,6 +558,10 @@ impl CuaExecutor {
             element_token: request.element_token.clone(),
             x: request.x,
             y: request.y,
+            end_x: request.end_x,
+            end_y: request.end_y,
+            scroll_x: request.scroll_x,
+            scroll_y: request.scroll_y,
             text: request.text.clone(),
             key: request.key.clone(),
             modifiers: request.modifiers.clone(),
@@ -734,10 +909,14 @@ mod tests {
                 window_id: 99,
             },
             delivery: InputDeliveryMode::Background,
-            action: "press".to_string(),
+            action: "drag".to_string(),
             element_token: Some("s00000001:3".to_string()),
-            x: None,
-            y: None,
+            x: Some(12),
+            y: Some(24),
+            end_x: Some(140),
+            end_y: Some(220),
+            scroll_x: Some(0),
+            scroll_y: Some(-60),
             text: None,
             key: None,
             modifiers: Vec::new(),
@@ -761,6 +940,10 @@ mod tests {
         assert_eq!(recorded[0].op, "targeted_action");
         assert_eq!(recorded[0].delivery_mode.as_deref(), Some("background"));
         assert_eq!(recorded[0].element_token.as_deref(), Some("s00000001:3"));
+        assert_eq!(recorded[0].end_x, Some(140));
+        assert_eq!(recorded[0].end_y, Some(220));
+        assert_eq!(recorded[0].scroll_x, Some(0));
+        assert_eq!(recorded[0].scroll_y, Some(-60));
         assert_eq!(recorded[0].expected_frame_id, Some(7));
         drop(recorded);
 
@@ -779,6 +962,81 @@ mod tests {
         .unwrap_err();
         assert!(blocked.to_string().contains("Stale lease generation"));
         assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_window_state_with_mode_forwards_capture_mode_and_crop_bounds() {
+        let provider = StubProvider::new(vec![online_node()]);
+        let res = CuaExecutor::get_window_state_with_mode_via_provider(
+            &provider,
+            1,
+            None,
+            None,
+            "sess-zoom".into(),
+            4242,
+            Some(99),
+            Some(6),
+            None,
+            Some(WindowCaptureMode::Vision),
+            Some([10, 20, 320, 240]),
+        )
+        .await
+        .expect("window state with mode ok");
+        assert!(res.ok);
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls[0].capture_mode.as_deref(), Some("vision"));
+        assert_eq!(calls[0].crop_bounds, Some([10, 20, 320, 240]));
+        assert_eq!(calls[0].include_screenshot, Some(true));
+        drop(calls);
+
+        // Invalid crop bounds (zero width/height) fail validation immediately.
+        let bad = CuaExecutor::get_window_state_with_mode_via_provider(
+            &provider,
+            1,
+            None,
+            None,
+            "sess-zoom".into(),
+            4242,
+            Some(99),
+            None,
+            None,
+            Some(WindowCaptureMode::Som),
+            Some([0, 0, 0, 100]),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad.to_string().contains("crop_bounds"));
+    }
+
+    #[test]
+    fn structured_cua_refusal_parses_canonical_codes_and_escalation_safety() {
+        let unavail =
+            parse_structured_cua_refusal("[background_unavailable] toolkit drops PostMessage")
+                .expect("background_unavailable");
+        assert_eq!(unavail.code, "background_unavailable");
+        assert_eq!(unavail.recommended_escalation.as_deref(), Some("foreground"));
+
+        let occluded = parse_structured_cua_refusal("background_occluded: target covered")
+            .expect("background_occluded");
+        assert_eq!(occluded.code, "background_occluded");
+        assert_eq!(occluded.recommended_escalation.as_deref(), Some("foreground"));
+
+        // UIPI & screen_locked MUST NOT recommend foreground escalation.
+        let uipi = parse_structured_cua_refusal("[background_uipi_blocked] elevated target")
+            .expect("background_uipi_blocked");
+        assert_eq!(uipi.code, "background_uipi_blocked");
+        assert_eq!(uipi.recommended_escalation, None);
+
+        let locked = parse_structured_cua_refusal("screen_locked: session locked")
+            .expect("screen_locked");
+        assert_eq!(locked.code, "screen_locked");
+        assert_eq!(locked.recommended_escalation, None);
+
+        let (formatted, parsed) =
+            format_cua_refusal_for_llm("[background_occluded] covered by another window");
+        assert!(parsed.is_some());
+        assert!(formatted.contains("[background_occluded]"));
+        assert!(formatted.contains("delivery=\"foreground\""));
     }
 
     #[tokio::test]

@@ -5,19 +5,27 @@
 //! `gpui_telegram_client::net::api_computers::execute_local_computer_op` without a cloud round-trip.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use fabushi_harness::computer_use::{
+    ComputerDeliveryMode, ComputerExecutionBackend, CuaToolActionClass,
+    LiveComputerUseCoordinator, RouteRefusalCode, RouteRequest, RouteTargetSpec,
+    SidecarDriverError, classify_computer_tool,
+};
 use gpui_telegram_agent::computer::cloud_bridge::BoxFuture;
 use gpui_telegram_agent::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
     AgentComputerNodeSummary, ComputerCloudProvider,
 };
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_client::net::api_computers::execute_desktop_local_ai_op;
+use gpui_telegram_client::net::api_computers::{
+    execute_desktop_local_ai_op, shared_remote_engine,
+};
 use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
     ActionTarget, CloudAuthMethod, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
-    InputDeliveryMode, RemoteComputerCommandRequest, RemoteComputerOp, StatePredicateDto,
-    UpdateBotComputerRequest, UpsertCloudComputerRequest,
+    HostCapabilitiesDto, InputDeliveryMode, RemoteComputerCommandRequest, RemoteComputerOp,
+    StatePredicateDto, UpdateBotComputerRequest, UpsertCloudComputerRequest, WindowCaptureMode,
 };
 use uuid::Uuid;
 
@@ -31,6 +39,8 @@ const MAX_READ_BYTES_CAP: usize = 128 * 1024;
 pub struct DesktopComputerCloudProvider {
     client: Arc<TelegramClient>,
     bot_policies: Option<Arc<fabushi_harness::security::BotPolicyStore>>,
+    computer_use: Option<Arc<LiveComputerUseCoordinator>>,
+    sidecar_probed: Arc<AtomicBool>,
 }
 
 impl DesktopComputerCloudProvider {
@@ -38,6 +48,8 @@ impl DesktopComputerCloudProvider {
         Self {
             client,
             bot_policies: None,
+            computer_use: None,
+            sidecar_probed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -46,6 +58,14 @@ impl DesktopComputerCloudProvider {
         bot_policies: Arc<fabushi_harness::security::BotPolicyStore>,
     ) -> Self {
         self.bot_policies = Some(bot_policies);
+        self
+    }
+
+    pub fn with_computer_use_coordinator(
+        mut self,
+        coordinator: Arc<LiveComputerUseCoordinator>,
+    ) -> Self {
+        self.computer_use = Some(coordinator);
         self
     }
 
@@ -121,6 +141,365 @@ impl DesktopComputerCloudProvider {
             run_policy: ComputerRunPolicy::AlwaysAllowAuthorized.as_str().to_string(),
             tier_badge: ComputerNodeKind::LocalDevice.default_tier_badge().to_string(),
         }
+    }
+
+    async fn ensure_coordinator_synced(&self, coord: &LiveComputerUseCoordinator) {
+        if !self.sidecar_probed.swap(true, Ordering::AcqRel) {
+            let _ = coord.probe_and_refresh_sidecar().await;
+        }
+        let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
+        coord.update_native_capabilities(
+            native_caps.a11y.supported,
+            native_caps.background_input.supported || native_caps.background_pixel_input_supported,
+            native_caps.single_window_capture_supported || native_caps.window_capture.supported,
+        );
+    }
+
+    async fn execute_local_with_coordinator(
+        &self,
+        node_id: &str,
+        caller_label: &str,
+        remote_op: &RemoteComputerOp,
+    ) -> AgentComputerExecOutput {
+        let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
+
+        if matches!(remote_op, RemoteComputerOp::GetCapabilities) {
+            if let Some(coord) = self.computer_use.as_ref() {
+                self.ensure_coordinator_synced(coord).await;
+            }
+            let mut res =
+                execute_desktop_local_ai_op(node_id, &cmd_id, caller_label, remote_op).await;
+            if res.ok {
+                if let Some(coord) = self.computer_use.as_ref() {
+                    if let Ok(mut caps) = serde_json::from_str::<HostCapabilitiesDto>(&res.stdout) {
+                        coord.update_native_capabilities(
+                            caps.a11y.supported,
+                            caps.background_input.supported
+                                || caps.background_pixel_input_supported,
+                            caps.single_window_capture_supported || caps.window_capture.supported,
+                        );
+                        caps.active_cua_backend = Some(coord.active_backend_label());
+                        if let Ok(enriched) = serde_json::to_string(&caps) {
+                            res.stdout = enriched;
+                        }
+                    }
+                }
+            }
+            return AgentComputerExecOutput {
+                node_id: res.node_id,
+                ok: res.ok,
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                entries: res.entries,
+                frame_data_url: res.frame_data_url,
+                executed_by: res.executed_by,
+            };
+        }
+
+        if let Some(coord) = self.computer_use.as_ref() {
+            if let Some((route_req, sidecar_tool, sidecar_args)) =
+                build_cua_route_request(remote_op)
+            {
+                self.ensure_coordinator_synced(coord).await;
+                match coord.plan_action(&route_req) {
+                    Ok(decision) => {
+                        if decision.backend == ComputerExecutionBackend::CuaDriverSidecar
+                            && coord.is_sidecar_available()
+                        {
+                            match coord
+                                .try_call_sidecar_if_routed(
+                                    &decision,
+                                    &sidecar_tool,
+                                    &sidecar_args,
+                                )
+                                .await
+                            {
+                                Ok(Some(val)) => {
+                                    let frame_data_url = val
+                                        .get("frame_data_url")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(ToString::to_string);
+                                    return AgentComputerExecOutput {
+                                        node_id: node_id.to_string(),
+                                        ok: true,
+                                        exit_code: 0,
+                                        stdout: serde_json::to_string(&val).unwrap_or_default(),
+                                        stderr: String::new(),
+                                        entries: Vec::new(),
+                                        frame_data_url,
+                                        executed_by: "cua-driver-sidecar".to_string(),
+                                    };
+                                }
+                                Err(SidecarDriverError::PolicyDenied { code, reason }) => {
+                                    return AgentComputerExecOutput {
+                                        node_id: node_id.to_string(),
+                                        ok: false,
+                                        exit_code: 403,
+                                        stdout: String::new(),
+                                        stderr: format!("{code}: {reason}"),
+                                        entries: Vec::new(),
+                                        frame_data_url: None,
+                                        executed_by: "local-policy".to_string(),
+                                    };
+                                }
+                                Ok(None) | Err(_) => {
+                                    // Transparent fallback to native FabushiCuaRuntime when
+                                    // sidecar is unavailable, uninitialized, or lacks the tool.
+                                }
+                            }
+                        }
+                    }
+                    Err(refusal) => match refusal.code {
+                        RouteRefusalCode::BlockedBrowserShadow | RouteRefusalCode::PolicyDenied => {
+                            return AgentComputerExecOutput {
+                                node_id: node_id.to_string(),
+                                ok: false,
+                                exit_code: 403,
+                                stdout: String::new(),
+                                stderr: format!("{}: {}", refusal.detail_code, refusal),
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: "local-policy".to_string(),
+                            };
+                        }
+                        RouteRefusalCode::UnsupportedBackgroundDelivery => {
+                            return AgentComputerExecOutput {
+                                node_id: node_id.to_string(),
+                                ok: false,
+                                exit_code: 400,
+                                stdout: String::new(),
+                                stderr: format!("unsupported_delivery: {refusal}"),
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: "cua-router".to_string(),
+                            };
+                        }
+                        RouteRefusalCode::UnsupportedPlatformRuntime
+                        | RouteRefusalCode::InvalidTarget
+                        | RouteRefusalCode::IsolationRequired => {
+                            return AgentComputerExecOutput {
+                                node_id: node_id.to_string(),
+                                ok: false,
+                                exit_code: 400,
+                                stdout: String::new(),
+                                stderr: refusal.to_string(),
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: "cua-router".to_string(),
+                            };
+                        }
+                        RouteRefusalCode::ApprovalRequired
+                        | RouteRefusalCode::BackendUnavailable
+                        | RouteRefusalCode::UnknownCloudNode => {
+                            // Desktop's FabushiBotHost already enforced LiveToolApprovalGate &
+                            // BotPolicyStore; fall through cleanly to native FabushiCuaRuntime.
+                        }
+                    },
+                }
+            }
+        }
+
+        let res = execute_desktop_local_ai_op(node_id, &cmd_id, caller_label, remote_op).await;
+        AgentComputerExecOutput {
+            node_id: res.node_id,
+            ok: res.ok,
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            entries: res.entries,
+            frame_data_url: res.frame_data_url,
+            executed_by: res.executed_by,
+        }
+    }
+}
+
+pub(crate) fn build_cua_route_request(
+    remote_op: &RemoteComputerOp,
+) -> Option<(RouteRequest, String, serde_json::Value)> {
+    match remote_op {
+        RemoteComputerOp::ListApps => {
+            let args = serde_json::json!({});
+            let req = RouteRequest::new(
+                "fabushi-desktop-local",
+                "list_apps",
+                args.clone(),
+                RouteTargetSpec::HostDesktop,
+            );
+            Some((req, "list_apps".to_string(), args))
+        }
+        RemoteComputerOp::ListWindows { pid } => {
+            let args = serde_json::json!({ "pid": pid });
+            let req = RouteRequest::new(
+                "fabushi-desktop-local",
+                "list_windows",
+                args.clone(),
+                RouteTargetSpec::HostDesktop,
+            );
+            Some((req, "list_windows".to_string(), args))
+        }
+        RemoteComputerOp::GetWindowState {
+            session_id,
+            pid,
+            window_id,
+            max_depth,
+            include_screenshot,
+            capture_mode,
+            crop_bounds,
+        } => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("fabushi-desktop-local");
+            let args = serde_json::json!({
+                "pid": pid,
+                "window_id": window_id,
+                "max_depth": max_depth,
+                "include_screenshot": include_screenshot,
+                "capture_mode": capture_mode.map(|m| m.as_str()),
+                "crop_bounds": crop_bounds,
+            });
+            let mut req = RouteRequest::new(
+                sid,
+                "get_window_state",
+                args.clone(),
+                RouteTargetSpec::HostWindow {
+                    app_id: None,
+                    requires_background_delivery: false,
+                },
+            );
+            req.requires_screenshot = include_screenshot.unwrap_or(false)
+                || matches!(
+                    capture_mode,
+                    Some(WindowCaptureMode::Som | WindowCaptureMode::Vision)
+                );
+            Some((req, "get_window_state".to_string(), args))
+        }
+        RemoteComputerOp::TargetedAction {
+            session_id,
+            target,
+            delivery,
+            action,
+            element_token,
+            x,
+            y,
+            end_x,
+            end_y,
+            scroll_x,
+            scroll_y,
+            text,
+            key,
+            modifiers,
+            expected_frame_id,
+        } => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("fabushi-desktop-local");
+            let action_norm = action.trim().to_ascii_lowercase();
+            // Preserve browser-shadow tool names verbatim so policy blocks them immediately.
+            let tool_name =
+                if classify_computer_tool(&action_norm) == CuaToolActionClass::BlockedBrowserShadow
+                {
+                    action_norm
+                } else if matches!(
+                    action_norm.as_str(),
+                    "click"
+                        | "left_click"
+                        | "right_click"
+                        | "double_click"
+                        | "middle_click"
+                        | "move"
+                        | "scroll"
+                        | "drag"
+                        | "type"
+                        | "key"
+                        | "hotkey"
+                ) {
+                    action_norm
+                } else {
+                    "targeted_action".to_string()
+                };
+            let args = serde_json::json!({
+                "target": target,
+                "delivery": delivery,
+                "action": action,
+                "element_token": element_token,
+                "x": x,
+                "y": y,
+                "end_x": end_x,
+                "end_y": end_y,
+                "scroll_x": scroll_x,
+                "scroll_y": scroll_y,
+                "text": text,
+                "key": key,
+                "modifiers": modifiers,
+                "expected_frame_id": expected_frame_id,
+            });
+            let route_target = match target {
+                ActionTarget::Window { .. } => RouteTargetSpec::HostWindow {
+                    app_id: None,
+                    requires_background_delivery: *delivery == InputDeliveryMode::Background,
+                },
+                ActionTarget::Desktop { .. } => RouteTargetSpec::HostDesktop,
+            };
+            let mut req = RouteRequest::new(sid, tool_name.clone(), args.clone(), route_target);
+            req.delivery_mode = match delivery {
+                InputDeliveryMode::Background => Some(ComputerDeliveryMode::Background),
+                InputDeliveryMode::Foreground => Some(ComputerDeliveryMode::Foreground),
+                InputDeliveryMode::Auto => None,
+            };
+            req.is_pixel_fallback = element_token.is_none();
+            Some((req, tool_name, args))
+        }
+        RemoteComputerOp::VerifyState {
+            session_id,
+            pid,
+            window_id,
+            predicates,
+            timeout_ms,
+            stable_samples,
+            include_screenshot,
+        } => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("fabushi-desktop-local");
+            let args = serde_json::json!({
+                "pid": pid,
+                "window_id": window_id,
+                "predicates": predicates,
+                "timeout_ms": timeout_ms,
+                "stable_samples": stable_samples,
+                "include_screenshot": include_screenshot,
+            });
+            let mut req = RouteRequest::new(
+                sid,
+                "verify_state",
+                args.clone(),
+                RouteTargetSpec::HostWindow {
+                    app_id: None,
+                    requires_background_delivery: false,
+                },
+            );
+            req.verify_predicate_count = Some(predicates.len());
+            req.requires_screenshot = include_screenshot.unwrap_or(false);
+            Some((req, "verify_state".to_string(), args))
+        }
+        RemoteComputerOp::ListPresence => {
+            let args = serde_json::json!({});
+            let req = RouteRequest::new(
+                "fabushi-desktop-local",
+                "list_presence",
+                args.clone(),
+                RouteTargetSpec::HostDesktop,
+            );
+            Some((req, "list_presence".to_string(), args))
+        }
+        _ => None,
     }
 }
 
@@ -281,12 +660,27 @@ pub(crate) fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResu
             let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
                 TelegramError::Validation("Missing positive pid for get_window_state".to_string())
             })?;
+            let capture_mode = match req
+                .capture_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(WindowCaptureMode::parse_opt(raw).ok_or_else(|| {
+                    TelegramError::Validation(format!(
+                        "Unsupported capture_mode `{raw}`; expected som|ax|vision"
+                    ))
+                })?),
+                None => None,
+            };
             Ok(RemoteComputerOp::GetWindowState {
                 session_id: req.session_id.clone(),
                 pid,
                 window_id: req.window_id,
                 max_depth: req.max_depth.map(|d| d.clamp(1, 24)),
                 include_screenshot: req.include_screenshot,
+                capture_mode,
+                crop_bounds: req.crop_bounds,
             })
         }
         "targeted_action" => {
@@ -372,6 +766,10 @@ pub(crate) fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResu
                 element_token: req.element_token.clone(),
                 x: req.x,
                 y: req.y,
+                end_x: req.end_x,
+                end_y: req.end_y,
+                scroll_x: req.scroll_x,
+                scroll_y: req.scroll_y,
                 text: req.text.clone(),
                 key: req.key.clone(),
                 modifiers: req.modifiers.clone(),
@@ -639,24 +1037,9 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                             }
                         }
                     }
-                    let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                    let res = execute_desktop_local_ai_op(
-                        target,
-                        &cmd_id,
-                        &caller_label,
-                        &remote_op,
-                    )
-                    .await;
-                    return Ok(AgentComputerExecOutput {
-                        node_id: res.node_id,
-                        ok: res.ok,
-                        exit_code: res.exit_code,
-                        stdout: res.stdout,
-                        stderr: res.stderr,
-                        entries: res.entries,
-                        frame_data_url: res.frame_data_url,
-                        executed_by: res.executed_by,
-                    });
+                    return Ok(self
+                        .execute_local_with_coordinator(target, &caller_label, &remote_op)
+                        .await);
                 }
             }
 
@@ -771,24 +1154,9 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                         executed_by: "local-policy".to_string(),
                     });
                 }
-                let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                let res = execute_desktop_local_ai_op(
-                    &resolved_node_id,
-                    &cmd_id,
-                    &caller_label,
-                    &remote_op,
-                )
-                .await;
-                return Ok(AgentComputerExecOutput {
-                    node_id: res.node_id,
-                    ok: res.ok,
-                    exit_code: res.exit_code,
-                    stdout: res.stdout,
-                    stderr: res.stderr,
-                    entries: res.entries,
-                    frame_data_url: res.frame_data_url,
-                    executed_by: res.executed_by,
-                });
+                return Ok(self
+                    .execute_local_with_coordinator(&resolved_node_id, &caller_label, &remote_op)
+                    .await);
             }
 
             let token = self.require_session_token()?;
@@ -822,6 +1190,7 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabushi_harness::computer_use::SidecarAvailability;
 
     #[test]
     fn local_device_target_matches_aliases_and_device_id() {
@@ -865,5 +1234,91 @@ mod tests {
             ..Default::default()
         });
         assert!(missing_cmd.is_err());
+    }
+
+    #[test]
+    fn agent_input_to_remote_op_maps_cua_capture_mode_crop_drag_scroll_and_blocks_browser_shadow() {
+        let state_op = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "get_window_state".to_string(),
+            pid: Some(42),
+            window_id: Some(101),
+            capture_mode: Some("ax".to_string()),
+            crop_bounds: Some([10, 20, 400, 300]),
+            ..Default::default()
+        })
+        .expect("valid get_window_state");
+        assert!(matches!(
+            state_op,
+            RemoteComputerOp::GetWindowState {
+                capture_mode: Some(WindowCaptureMode::Ax),
+                crop_bounds: Some([10, 20, 400, 300]),
+                ..
+            }
+        ));
+
+        let bad_mode = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "get_window_state".to_string(),
+            pid: Some(42),
+            capture_mode: Some("invalid_mode".to_string()),
+            ..Default::default()
+        });
+        assert!(bad_mode.is_err());
+
+        let drag_op = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "targeted_action".to_string(),
+            target_kind: Some("window".to_string()),
+            pid: Some(42),
+            window_id: Some(101),
+            delivery_mode: Some("background".to_string()),
+            action: Some("drag".to_string()),
+            x: Some(10),
+            y: Some(20),
+            end_x: Some(120),
+            end_y: Some(240),
+            scroll_x: Some(1),
+            scroll_y: Some(-4),
+            ..Default::default()
+        })
+        .expect("valid drag targeted_action");
+        assert!(matches!(
+            drag_op,
+            RemoteComputerOp::TargetedAction {
+                delivery: InputDeliveryMode::Background,
+                end_x: Some(120),
+                end_y: Some(240),
+                scroll_x: Some(1),
+                scroll_y: Some(-4),
+                ..
+            }
+        ));
+
+        // Verify browser-shadow action names are unconditionally rejected by LiveComputerUseCoordinator.
+        let browser_shadow_op = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "targeted_action".to_string(),
+            target_kind: Some("window".to_string()),
+            pid: Some(42),
+            window_id: Some(101),
+            delivery_mode: Some("background".to_string()),
+            action: Some("browser_eval".to_string()),
+            ..Default::default()
+        })
+        .expect("syntactically valid op");
+        let (route_req, _, _) =
+            build_cua_route_request(&browser_shadow_op).expect("route request");
+        let host_caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "not installed".to_string(),
+                install_hint: String::new(),
+            },
+        );
+        let coordinator = LiveComputerUseCoordinator::from_env_and_capabilities(host_caps);
+        let refusal = coordinator
+            .plan_action(&route_req)
+            .expect_err("browser shadow action must be refused");
+        assert_eq!(refusal.code, RouteRefusalCode::BlockedBrowserShadow);
     }
 }

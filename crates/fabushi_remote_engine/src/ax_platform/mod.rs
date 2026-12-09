@@ -18,6 +18,8 @@ const PROBE_ENV_ALLOWLIST: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "XDG_SESSION_TYPE",
     "DBUS_SESSION_BUS_ADDRESS",
+    "AT_SPI_BUS_ADDRESS",
+    "NO_AT_BRIDGE",
     "HYPRLAND_INSTANCE_SIGNATURE",
     "SWAYSOCK",
     "XAUTHORITY",
@@ -299,4 +301,93 @@ fn kill_child_process_group(child: &mut std::process::Child) {
         }
     }
     let _ = child.kill();
+}
+
+/// Captures the accessibility tree for a specific `(pid, window_id)` across macOS (AXUIElement),
+/// Windows (IUIAutomation COM), and Linux (AT-SPI2 D-Bus).
+pub fn capture_window_ax_tree_for_window(
+    win: &PlatformWindowRecord,
+    max_depth: u32,
+) -> EngineResult<PlatformAxNode> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_window_ax_tree_for_window(win.pid, win.window_id, Some(win.bounds), max_depth)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::capture_window_ax_tree(win.pid, win.window_id, max_depth)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::capture_window_ax_tree(win.pid, win.window_id, max_depth)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (win, max_depth);
+        Err(RemoteEngineError::Unavailable(
+            "native accessibility inspection is not supported on this host OS".to_string(),
+        ))
+    }
+}
+
+/// Executes an accessibility path action against a specific `(target_pid, window_id)` across
+/// macOS (AXUIElement), Windows (IUIAutomation COM), and Linux (AT-SPI2 D-Bus).
+pub fn perform_ax_path_action_for_window(
+    target_pid: u32,
+    window_id: Option<u64>,
+    path: &str,
+    action: &str,
+    value: Option<&str>,
+) -> EngineResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::perform_ax_path_action_for_window(target_pid as i32, window_id, path, action, value)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::perform_ax_path_action_for_window(target_pid, window_id, path, action, value)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::perform_ax_path_action_for_window(target_pid, window_id, path, action, value)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (target_pid, window_id, path, action, value);
+        Err(RemoteEngineError::Unavailable(format!(
+            "native semantic token action is not supported on {}",
+            std::env::consts::OS
+        )))
+    }
+}
+
+/// Performs an OS-native accessibility hit-test at screen-absolute `(screen_x, screen_y)` inside
+/// `(target_pid, window_id)` and executes `action` semantically in the background when an
+/// actionable node is present. Returns `Ok(true)` if executed, `Ok(false)` if caller should fall
+/// through to window-targeted background input.
+pub fn hit_test_and_perform_background(
+    target_pid: u32,
+    window_id: u64,
+    screen_x: i32,
+    screen_y: i32,
+    action: &str,
+    value: Option<&str>,
+) -> EngineResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::hit_test_and_perform_background(target_pid, window_id, screen_x, screen_y, action, value)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::hit_test_and_perform_background(target_pid, window_id, screen_x, screen_y, action, value)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::hit_test_and_perform_background(target_pid, window_id, screen_x, screen_y, action, value)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (target_pid, window_id, screen_x, screen_y, action, value);
+        Ok(false)
+    }
 }

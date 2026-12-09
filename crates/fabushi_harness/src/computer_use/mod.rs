@@ -13,6 +13,7 @@
 //!   components; optional external binaries (`cua-driver`, `lume`, `docker`, `podman`) are
 //!   probed honestly and invoked shell-free under process-group supervision.
 
+pub mod live_coordinator;
 pub mod policy;
 pub mod router;
 pub mod sidecar_driver;
@@ -27,6 +28,7 @@ mod tests_sandbox_router;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use live_coordinator::{LiveComputerUseCoordinator, RouteError};
 pub use policy::{
     ComputerCapabilityManifest, ComputerDeliveryMode, ComputerPolicyDecision,
     ComputerToolEvalRequest, ComputerUsePolicyGate, CuaToolActionClass,

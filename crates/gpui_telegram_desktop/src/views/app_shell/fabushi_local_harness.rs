@@ -15,6 +15,9 @@ use fabushi_harness::brand::{
     BRAND_NAME, BRAND_SLUG, BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy,
     ResolvedEnvVar, ResolvedPath,
 };
+use fabushi_harness::computer_use::{
+    CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, LiveComputerUseCoordinator, SidecarAvailability,
+};
 use fabushi_harness::feed::FabushiFeedService;
 use fabushi_harness::mcp::StdioMcpPool;
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
@@ -27,6 +30,8 @@ use fabushi_harness::workflows::{
     WorkflowServiceError,
 };
 use gpui_telegram_agent::hermes::DynamicBotBrowserWorkflowBackend;
+use gpui_telegram_client::net::api_computers::shared_remote_engine;
+use gpui_telegram_proto::computer_contracts::HostCapabilitiesDto;
 use parking_lot::RwLock;
 
 use crate::views::app_shell::shell_bot_browser::{user_bot_browser_dir, user_local_fabushi_dir};
@@ -52,6 +57,97 @@ pub const FABUSHI_WORKFLOW_EXPORT_FORMAT: &str = "fabushi.workflow";
 pub const LEGACY_WORKFLOW_EXPORT_FORMAT: &str = "openbot.workflow";
 
 static EPHEMERAL_HARNESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Non-blocking snapshot of the current Desktop host's CUA 2.0 backend and background control
+/// capabilities, published by [`FabushiLocalHarness`] for UI surfaces without blocking render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCuaCapabilitySummary {
+    pub active_backend: String,
+    pub os: String,
+    pub a11y_supported: bool,
+    pub background_input_supported: bool,
+    pub window_capture_supported: bool,
+    pub focus_auto_restore_supported: bool,
+    pub sidecar_available: bool,
+    pub limitation: Option<String>,
+}
+
+static PUBLISHED_LOCAL_CUA_SUMMARY: RwLock<Option<LocalCuaCapabilitySummary>> = RwLock::new(None);
+
+fn build_local_cua_summary(
+    native_caps: &HostCapabilitiesDto,
+    coordinator: Option<&LiveComputerUseCoordinator>,
+) -> LocalCuaCapabilitySummary {
+    let sidecar_available = coordinator.is_some_and(LiveComputerUseCoordinator::is_sidecar_available);
+    let bg_input_supported = native_caps.background_input.supported
+        || native_caps.background_pixel_input_supported
+        || sidecar_available;
+    let window_capture_supported =
+        native_caps.single_window_capture_supported || native_caps.window_capture.supported;
+    let active_backend = coordinator
+        .map(LiveComputerUseCoordinator::active_backend_label)
+        .or_else(|| {
+            native_caps
+                .active_cua_backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| {
+            if bg_input_supported {
+                "Fabushi Native CUA 2.0 (Background)".to_string()
+            } else {
+                "Fabushi Native CUA 2.0".to_string()
+            }
+        });
+    let limitation = native_caps
+        .background_input
+        .limitation
+        .as_deref()
+        .filter(|_| !bg_input_supported)
+        .or_else(|| {
+            native_caps
+                .a11y
+                .limitation
+                .as_deref()
+                .filter(|_| !native_caps.a11y.supported)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    LocalCuaCapabilitySummary {
+        active_backend,
+        os: native_caps.os.clone(),
+        a11y_supported: native_caps.a11y.supported,
+        background_input_supported: bg_input_supported,
+        window_capture_supported,
+        focus_auto_restore_supported: native_caps.focus_auto_restore_supported,
+        sidecar_available,
+        limitation,
+    }
+}
+
+fn publish_local_cua_summary(
+    native_caps: &HostCapabilitiesDto,
+    coordinator: &LiveComputerUseCoordinator,
+) -> LocalCuaCapabilitySummary {
+    let summary = build_local_cua_summary(native_caps, Some(coordinator));
+    *PUBLISHED_LOCAL_CUA_SUMMARY.write() = Some(summary.clone());
+    summary
+}
+
+/// Returns the latest non-blocking [`LocalCuaCapabilitySummary`] published by
+/// [`FabushiLocalHarness`] (falling back directly to the native CUA runtime's capabilities if
+/// the local harness has not yet booted).
+pub fn current_local_cua_capability_summary() -> LocalCuaCapabilitySummary {
+    if let Some(cached) = PUBLISHED_LOCAL_CUA_SUMMARY.read().as_ref() {
+        return cached.clone();
+    }
+    let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
+    build_local_cua_summary(&native_caps, None)
+}
 
 fn is_path_inside_temp_dir(path: &Path) -> bool {
     let temp_dir = std::env::temp_dir();
@@ -170,6 +266,8 @@ pub struct FabushiLocalHarness {
     approvals: Arc<ApprovalLedger>,
     bot_policies: Arc<fabushi_harness::security::BotPolicyStore>,
     stdio_mcp_pool: Arc<StdioMcpPool>,
+    computer_use: Arc<LiveComputerUseCoordinator>,
+    cua_sidecar_probe_started: Arc<AtomicBool>,
     keyring_policy: KeyringServicePolicy,
     app_root_dir: PathBuf,
     storage_root: PathBuf,
@@ -199,6 +297,7 @@ impl std::fmt::Debug for FabushiLocalHarness {
                 "feed_scheduler_started",
                 &self.feed_scheduler_started.load(Ordering::Relaxed),
             )
+            .field("active_cua_backend", &self.computer_use.active_backend_label())
             .field("ephemeral_state_db", &self.ephemeral_state_db)
             .finish()
     }
@@ -340,6 +439,34 @@ impl FabushiLocalHarness {
         let bot_policies = Arc::new(fabushi_harness::security::BotPolicyStore::new(Arc::clone(
             &state_db,
         )));
+        let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
+        let sidecar_cfg = CuaDriverSidecarConfig::default();
+        let initial_sidecar = if sidecar_cfg.discover_binary().is_some() {
+            SidecarAvailability::Unavailable {
+                reason: "cua-driver binary detected; awaiting async probe verification".to_string(),
+                install_hint: "Install MIT `cua-driver` on PATH or set `FABUSHI_CUA_DRIVER_BIN`, or use Fabushi Native CUA 2.0.".to_string(),
+            }
+        } else {
+            SidecarAvailability::Unavailable {
+                reason: "cua-driver binary not found on PATH or FABUSHI_CUA_DRIVER_BIN".to_string(),
+                install_hint: "Install MIT `cua-driver` on PATH or set `FABUSHI_CUA_DRIVER_BIN`, or use Fabushi Native CUA 2.0.".to_string(),
+            }
+        };
+        let host_caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            native_caps.a11y.supported,
+            native_caps.background_input.supported || native_caps.background_pixel_input_supported,
+            native_caps.single_window_capture_supported || native_caps.window_capture.supported,
+            initial_sidecar,
+        );
+        let explicit_sidecar_bin = std::env::var(ENV_CUA_DRIVER_BIN)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let computer_use = Arc::new(
+            LiveComputerUseCoordinator::from_env_with_approvals(Arc::clone(&approvals), host_caps)
+                .with_prefer_sidecar(explicit_sidecar_bin),
+        );
+        publish_local_cua_summary(&native_caps, &computer_use);
         let harness = Self {
             brand_paths,
             state_db,
@@ -355,6 +482,8 @@ impl FabushiLocalHarness {
             approvals,
             bot_policies,
             stdio_mcp_pool: Arc::new(StdioMcpPool::new()),
+            computer_use,
+            cua_sidecar_probe_started: Arc::new(AtomicBool::new(false)),
             keyring_policy,
             app_root_dir,
             storage_root,
@@ -432,6 +561,62 @@ impl FabushiLocalHarness {
     /// Returns the shared process-multiplexed [`StdioMcpPool`] used by local desktop STDIO MCP connectors.
     pub fn stdio_mcp_pool(&self) -> Arc<StdioMcpPool> {
         Arc::clone(&self.stdio_mcp_pool)
+    }
+
+    /// Returns the live Layer-1 Computer-Use coordinator ([`LiveComputerUseCoordinator`]) uniting
+    /// policy enforcement, capability-aware backend routing, and optional lazy `cua-driver` sidecar
+    /// execution for local desktop agents.
+    pub fn computer_use_coordinator(&self) -> Arc<LiveComputerUseCoordinator> {
+        Arc::clone(&self.computer_use)
+    }
+
+    /// Returns the honest, live human-readable label for the active host CUA backend.
+    pub fn active_cua_backend_label(&self) -> String {
+        self.computer_use.active_backend_label()
+    }
+
+    /// Re-probes native `FabushiCuaRuntime` host capabilities, updates the live coordinator, and
+    /// publishes a fresh non-blocking UI summary snapshot.
+    pub fn refresh_computer_use_capabilities(&self) -> LocalCuaCapabilitySummary {
+        let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
+        self.computer_use.update_native_capabilities(
+            native_caps.a11y.supported,
+            native_caps.background_input.supported || native_caps.background_pixel_input_supported,
+            native_caps.single_window_capture_supported || native_caps.window_capture.supported,
+        );
+        publish_local_cua_summary(&native_caps, &self.computer_use)
+    }
+
+    /// Asynchronously probes the optional `cua-driver` binary (`FABUSHI_CUA_DRIVER_BIN` / PATH),
+    /// refreshes live native capabilities, and updates the published UI summary snapshot.
+    pub async fn probe_computer_use_sidecar(&self) -> SidecarAvailability {
+        let availability = self.computer_use.probe_and_refresh_sidecar().await;
+        let _ = self.refresh_computer_use_capabilities();
+        availability
+    }
+
+    /// Idempotently spawns a background Tokio task to probe the optional `cua-driver` sidecar
+    /// without ever blocking GPUI's UI thread.
+    pub fn spawn_cua_sidecar_probe_on(&self, handle: &tokio::runtime::Handle) {
+        if self
+            .cua_sidecar_probe_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let coordinator = Arc::clone(&self.computer_use);
+        handle.spawn(async move {
+            let _ = coordinator.probe_and_refresh_sidecar().await;
+            let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
+            coordinator.update_native_capabilities(
+                native_caps.a11y.supported,
+                native_caps.background_input.supported
+                    || native_caps.background_pixel_input_supported,
+                native_caps.single_window_capture_supported || native_caps.window_capture.supported,
+            );
+            publish_local_cua_summary(&native_caps, &coordinator);
+        });
     }
 
     /// Managed internal workflow scripts & workdir root (`<storage_root>/workflows`).
@@ -766,5 +951,28 @@ mod tests {
         write_cli_discovery_breadcrumb_at(&breadcrumb, persistent);
         let recorded = std::fs::read_to_string(&breadcrumb).expect("read breadcrumb");
         assert_eq!(recorded.as_str(), persistent.to_string_lossy().as_ref());
+    }
+
+    #[tokio::test]
+    async fn fabushi_local_harness_wires_live_cua_coordinator_honestly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open ephemeral FabushiLocalHarness");
+        let coord = harness.computer_use_coordinator();
+        let caps = coord.capabilities();
+        assert!(caps.native_engine_available);
+        // Before probing, sidecar is never faked as available.
+        assert!(!coord.is_sidecar_available());
+
+        let label = harness.active_cua_backend_label();
+        assert!(
+            label.starts_with("Fabushi Native CUA 2.0"),
+            "unexpected initial CUA backend label: {label}"
+        );
+
+        let probed = harness.probe_computer_use_sidecar().await;
+        let summary = current_local_cua_capability_summary();
+        assert_eq!(summary.sidecar_available, probed.is_available());
+        assert!(!summary.active_backend.is_empty());
     }
 }

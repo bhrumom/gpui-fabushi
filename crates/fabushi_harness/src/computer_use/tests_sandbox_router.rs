@@ -319,3 +319,216 @@ fn router_selects_optimal_backends_and_returns_exact_honest_refusals() {
     assert_eq!(mac_bg.backend, ComputerExecutionBackend::CuaDriverSidecar);
     assert_eq!(ledger.pending_single_use_count("sess-1"), 0);
 }
+
+#[test]
+fn router_supports_background_routing_across_macos_windows_and_linux() {
+    let ledger = Arc::new(ApprovalLedger::new());
+    let unrestricted =
+        ComputerUsePermissionMode::unrestricted(LaunchAcknowledgement::DANGEROUSLY_BYPASS_APPROVALS)
+            .expect("unrestricted");
+    let gate = Arc::new(ComputerUsePolicyGate::new(unrestricted, ledger).expect("gate"));
+
+    let mk_window_bg = || {
+        let mut req = RouteRequest::new(
+            "sess-xplat",
+            "targeted_action",
+            json!({"action": "click", "x": 40, "y": 24}),
+            RouteTargetSpec::HostWindow {
+                app_id: Some("notepad".to_string()),
+                requires_background_delivery: true,
+            },
+        );
+        req.delivery_mode = Some(ComputerDeliveryMode::Background);
+        req
+    };
+
+    // Windows + Linux with native background input supported route to NativeRemoteEngine.
+    for os in [HostOs::MacOs, HostOs::Windows, HostOs::Linux] {
+        let caps = HostComputerCapabilities {
+            os: os.clone(),
+            native_engine_available: true,
+            native_a11y_supported: true,
+            native_background_input_supported: true,
+            native_window_capture_supported: true,
+            sidecar_availability: SidecarAvailability::Unavailable {
+                reason: "not installed".to_string(),
+                install_hint: "install".to_string(),
+            },
+            sandbox_runtimes: HostSandboxRuntimes {
+                lume: None,
+                docker: None,
+                podman: None,
+                runsc: None,
+            },
+            available_cloud_nodes: Vec::new(),
+        };
+        let router = ComputerUseRouter::new(Arc::clone(&gate), caps);
+        let dec = router.plan_route(&mk_window_bg()).expect("native bg route");
+        assert_eq!(dec.backend, ComputerExecutionBackend::NativeRemoteEngine);
+
+        // HostDesktop + Background MUST remain refused honestly on every OS.
+        let mut desktop_bg = RouteRequest::new(
+            "sess-xplat",
+            "targeted_action",
+            json!({"action": "click", "x": 10, "y": 10}),
+            RouteTargetSpec::HostDesktop,
+        );
+        desktop_bg.delivery_mode = Some(ComputerDeliveryMode::Background);
+        let err = router
+            .plan_route(&desktop_bg)
+            .expect_err("HostDesktop + Background must refuse");
+        assert_eq!(err.code, RouteRefusalCode::UnsupportedBackgroundDelivery);
+        assert_eq!(err.detail_code, "background_delivery_requires_window_target");
+    }
+
+    // Windows + Linux without native bg input but WITH cua-driver sidecar route to CuaDriverSidecar.
+    for os in [HostOs::Windows, HostOs::Linux] {
+        let caps = HostComputerCapabilities {
+            os,
+            native_engine_available: true,
+            native_a11y_supported: false,
+            native_background_input_supported: false,
+            native_window_capture_supported: true,
+            sidecar_availability: SidecarAvailability::Available {
+                binary_path: PathBuf::from("/usr/local/bin/cua-driver"),
+                version: Some("0.5.0".to_string()),
+            },
+            sandbox_runtimes: HostSandboxRuntimes {
+                lume: None,
+                docker: None,
+                podman: None,
+                runsc: None,
+            },
+            available_cloud_nodes: Vec::new(),
+        };
+        let router = ComputerUseRouter::new(Arc::clone(&gate), caps);
+        let dec = router.plan_route(&mk_window_bg()).expect("sidecar bg route");
+        assert_eq!(dec.backend, ComputerExecutionBackend::CuaDriverSidecar);
+    }
+
+    // Unknown/unsupported OS with sidecar still refuses background honestly.
+    let other_caps = HostComputerCapabilities {
+        os: HostOs::Other("freebsd".to_string()),
+        native_engine_available: true,
+        native_a11y_supported: false,
+        native_background_input_supported: false,
+        native_window_capture_supported: false,
+        sidecar_availability: SidecarAvailability::Available {
+            binary_path: PathBuf::from("/usr/local/bin/cua-driver"),
+            version: None,
+        },
+        sandbox_runtimes: HostSandboxRuntimes {
+            lume: None,
+            docker: None,
+            podman: None,
+            runsc: None,
+        },
+        available_cloud_nodes: Vec::new(),
+    };
+    let other_router = ComputerUseRouter::new(gate, other_caps);
+    let err = other_router
+        .plan_route(&mk_window_bg())
+        .expect_err("other OS sidecar bg unsupported");
+    assert_eq!(err.code, RouteRefusalCode::UnsupportedBackgroundDelivery);
+}
+
+#[tokio::test]
+async fn live_coordinator_updates_capabilities_labels_and_keeps_sidecar_lazy_and_safe() {
+    let ledger = Arc::new(ApprovalLedger::new());
+    let gate = Arc::new(
+        ComputerUsePolicyGate::new(ComputerUsePermissionMode::Standard, Arc::clone(&ledger))
+            .expect("gate"),
+    );
+    let initial_caps = HostComputerCapabilities {
+        os: HostOs::Windows,
+        native_engine_available: true,
+        native_a11y_supported: false,
+        native_background_input_supported: false,
+        native_window_capture_supported: false,
+        sidecar_availability: SidecarAvailability::Unavailable {
+            reason: "not installed".to_string(),
+            install_hint: "install".to_string(),
+        },
+        sandbox_runtimes: HostSandboxRuntimes {
+            lume: None,
+            docker: None,
+            podman: None,
+            runsc: None,
+        },
+        available_cloud_nodes: Vec::new(),
+    };
+
+    let coord = LiveComputerUseCoordinator::new(
+        gate,
+        initial_caps,
+        CuaDriverSidecarConfig::default(),
+    );
+    assert_eq!(coord.active_backend_label(), "Fabushi Native CUA 2.0");
+    assert!(!coord.capabilities().native_background_input_supported);
+
+    // Upgrade native capabilities dynamically -> router & label reflect Background immediately.
+    coord.update_native_capabilities(true, true, true);
+    assert_eq!(
+        coord.active_backend_label(),
+        "Fabushi Native CUA 2.0 (Background)"
+    );
+    assert!(coord.capabilities().native_a11y_supported);
+    assert!(coord.capabilities().native_window_capture_supported);
+
+    // Read-only route selects NativeRemoteEngine; try_call_sidecar_if_routed returns Ok(None)
+    // without touching or spawning any sidecar process.
+    let decision = coord
+        .plan_action(&RouteRequest::new(
+            "sess-live",
+            "list_windows",
+            json!({}),
+            RouteTargetSpec::HostDesktop,
+        ))
+        .expect("list_windows route");
+    assert_eq!(decision.backend, ComputerExecutionBackend::NativeRemoteEngine);
+    let sidecar_res = coord
+        .try_call_sidecar_if_routed(&decision, "list_windows", &json!({}))
+        .await
+        .expect("native route must short-circuit with Ok(None)");
+    assert_eq!(sidecar_res, None);
+
+    // Browser shadow tool is unconditionally denied even when passed directly to try_call_sidecar_if_routed.
+    let shadow_err = coord
+        .try_call_sidecar_if_routed(&decision, "browser_navigate", &json!({"url": "https://example.com"}))
+        .await
+        .expect_err("browser shadow tool must be blocked");
+    assert!(matches!(
+        shadow_err,
+        SidecarDriverError::PolicyDenied { ref code, .. } if code == "blocked_browser_shadow"
+    ));
+
+    // When native bg is false and sidecar is available, label reports sidecar background.
+    coord.update_native_capabilities(false, false, true);
+    coord.update_sidecar_availability(SidecarAvailability::Available {
+        binary_path: PathBuf::from("/nonexistent/cua-driver"),
+        version: Some("0.5.0".to_string()),
+    });
+    assert_eq!(
+        coord.active_backend_label(),
+        "cua-driver Sidecar (Background)"
+    );
+
+    // Explicit `from_env_and_capabilities` smoke check.
+    let env_coord = LiveComputerUseCoordinator::from_env_and_capabilities(
+        LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "not installed".to_string(),
+                install_hint: "install".to_string(),
+            },
+        ),
+    );
+    assert_eq!(
+        env_coord.active_backend_label(),
+        "Fabushi Native CUA 2.0 (Background)"
+    );
+}
+

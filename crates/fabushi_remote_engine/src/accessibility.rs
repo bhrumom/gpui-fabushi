@@ -256,21 +256,10 @@ fn platform_capture_window_ax(
     let mut tree = if is_headless_test_env() {
         crate::ax_platform::linux::capture_window_ax_tree(win.pid, win.window_id, max_depth)?
     } else {
-        crate::ax_platform::macos::capture_window_ax_tree(win.pid, Some(win.bounds), max_depth)?
+        crate::ax_platform::capture_window_ax_tree_for_window(win, max_depth)?
     };
-    #[cfg(target_os = "linux")]
-    let mut tree =
-        crate::ax_platform::linux::capture_window_ax_tree(win.pid, win.window_id, max_depth)?;
-    #[cfg(target_os = "windows")]
-    let mut tree =
-        crate::ax_platform::windows::capture_window_ax_tree(win.pid, win.window_id, max_depth)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let mut tree: PlatformAxNode = {
-        let _ = (win, max_depth);
-        return Err(RemoteEngineError::Unavailable(
-            "native accessibility inspection is not supported on this host OS".to_string(),
-        ));
-    };
+    #[cfg(not(target_os = "macos"))]
+    let mut tree = crate::ax_platform::capture_window_ax_tree_for_window(win, max_depth)?;
 
     apply_headless_overrides(win.pid, win.window_id, &mut tree);
     Ok(tree)
@@ -399,6 +388,69 @@ impl AccessibilityEngine {
             .collect())
     }
 
+    /// Resolves a specific `(pid, window_id)` (or the focused/first window for `pid`).
+    pub fn find_window_record(
+        &self,
+        pid: u32,
+        window_id: Option<u64>,
+    ) -> EngineResult<PlatformWindowRecord> {
+        let windows = platform_list_windows(Some(pid))?;
+        match window_id {
+            Some(wid) => windows
+                .into_iter()
+                .find(|w| w.window_id == wid)
+                .ok_or_else(|| {
+                    RemoteEngineError::NotFound(format!("window {wid} for pid {pid} not found"))
+                }),
+            None => windows
+                .iter()
+                .find(|w| w.is_focused)
+                .or_else(|| windows.first())
+                .cloned()
+                .ok_or_else(|| {
+                    RemoteEngineError::NotFound(format!("no accessible window found for pid {pid}"))
+                }),
+        }
+    }
+
+    /// Captures window metadata and registers a fresh session frame without walking the AX tree
+    /// (used for `WindowCaptureMode::Vision` screenshot-only inspection).
+    pub fn capture_window_metadata_snapshot(
+        &self,
+        session_id: &str,
+        pid: u32,
+        window_id: Option<u64>,
+        store: &SnapshotStore,
+    ) -> EngineResult<WindowStateSnapshotDto> {
+        let win = self.find_window_record(pid, window_id)?;
+        let stored = store.insert_snapshot(SnapshotInsertRequest {
+            session_id: session_id.to_string(),
+            pid: win.pid,
+            window_id: win.window_id,
+            frame_id: None,
+            scale_factor_x100: win.scale_factor_x100,
+            bounds: win.bounds,
+            elements: Vec::new(),
+        })?;
+        Ok(WindowStateSnapshotDto {
+            snapshot_id: stored.snapshot_id,
+            frame_id: stored.frame_id,
+            session_id: stored.session_id,
+            pid: win.pid,
+            window_id: win.window_id,
+            title: win.title,
+            bounds: win.bounds,
+            scale_factor_x100: win.scale_factor_x100,
+            logical_width: win.bounds[2].max(0) as u32,
+            logical_height: win.bounds[3].max(0) as u32,
+            focused: win.is_focused,
+            minimized: win.is_minimized,
+            tree: None,
+            frame_data_url: None,
+            captured_at_ms: stored.captured_at_ms,
+        })
+    }
+
     /// Captures a session-scoped window state snapshot, minting `s<hex8>:<idx>` element tokens
     /// on every accessibility node and storing them in `store` without touching other sessions.
     pub fn capture_window_state(
@@ -409,23 +461,7 @@ impl AccessibilityEngine {
         max_depth: Option<u32>,
         store: &SnapshotStore,
     ) -> EngineResult<WindowStateSnapshotDto> {
-        let windows = platform_list_windows(Some(pid))?;
-        let win = match window_id {
-            Some(wid) => windows
-                .into_iter()
-                .find(|w| w.window_id == wid)
-                .ok_or_else(|| {
-                    RemoteEngineError::NotFound(format!("window {wid} for pid {pid} not found"))
-                })?,
-            None => windows
-                .iter()
-                .find(|w| w.is_focused)
-                .or_else(|| windows.first())
-                .cloned()
-                .ok_or_else(|| {
-                    RemoteEngineError::NotFound(format!("no accessible window found for pid {pid}"))
-                })?,
-        };
+        let win = self.find_window_record(pid, window_id)?;
 
         let raw_tree = platform_capture_window_ax(&win, max_depth.unwrap_or(6).clamp(1, 16))?;
         let mut flat_elements = Vec::new();
@@ -465,7 +501,8 @@ impl AccessibilityEngine {
     }
 
     /// Resolves a session-scoped element token and executes a semantic accessibility action
-    /// serialized by [`PerPidMutationLock`] and protected by [`FocusGuard`].
+    /// targeting the token's exact `(pid, window_id)`, serialized by [`PerPidMutationLock`] and
+    /// protected by [`FocusGuard`].
     pub async fn perform_token_action(
         &self,
         session_id: &str,
@@ -497,23 +534,13 @@ impl AccessibilityEngine {
                                 value_owned.as_deref(),
                             );
                         }
-                        #[cfg(target_os = "macos")]
-                        {
-                            crate::ax_platform::macos::perform_ax_path_action(
-                                record_clone.pid as i32,
-                                &record_clone.ax_path,
-                                &action_owned,
-                                value_owned.as_deref(),
-                            )
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            Err(RemoteEngineError::Unavailable(format!(
-                                "native semantic token action '{}' is not supported on {} without an active accessibility driver",
-                                action_owned,
-                                std::env::consts::OS
-                            )))
-                        }
+                        crate::ax_platform::perform_ax_path_action_for_window(
+                            record_clone.pid,
+                            Some(record_clone.window_id),
+                            &record_clone.ax_path,
+                            &action_owned,
+                            value_owned.as_deref(),
+                        )
                     })
                     .await
             })
@@ -524,5 +551,51 @@ impl AccessibilityEngine {
             record,
             focus_outcome,
         })
+    }
+
+    /// Attempts a non-intrusive PX->AX/UIA/AT-SPI background hit-test at screen-absolute
+    /// `(screen_x, screen_y)` inside `(pid, window_id)` and performs the semantic action when an
+    /// actionable node sits at that coordinate.
+    ///
+    /// Returns `Ok((true, focus_outcome))` when handled semantically in the background, or
+    /// `Ok((false, focus_outcome))` when no actionable node matched so callers can fall through
+    /// to native window-targeted background input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hit_test_and_perform_background(
+        &self,
+        pid: u32,
+        window_id: u64,
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+        value: Option<&str>,
+        pid_lock: &PerPidMutationLock,
+        focus_guard: &FocusGuard,
+    ) -> EngineResult<(bool, FocusRestoreOutcome)> {
+        if is_headless_test_env() {
+            return Ok((false, FocusRestoreOutcome::default()));
+        }
+        let action_owned = action.trim().to_string();
+        if action_owned.is_empty() {
+            return Ok((false, FocusRestoreOutcome::default()));
+        }
+        let value_owned = value.map(ToString::to_string);
+        let (result, focus_outcome) = pid_lock
+            .run_serialized(pid, || async {
+                focus_guard
+                    .guard_async(pid, || async {
+                        crate::ax_platform::hit_test_and_perform_background(
+                            pid,
+                            window_id,
+                            screen_x,
+                            screen_y,
+                            &action_owned,
+                            value_owned.as_deref(),
+                        )
+                    })
+                    .await
+            })
+            .await;
+        Ok((result?, focus_outcome))
     }
 }

@@ -228,6 +228,10 @@ impl ComputerUseRouter {
         &self.host_caps
     }
 
+    pub fn update_host_capabilities(&mut self, host_caps: HostComputerCapabilities) {
+        self.host_caps = host_caps;
+    }
+
     /// Evaluates policy preflight, selects a genuinely capable backend (or returns an exact honest
     /// refusal), and atomically checks/consumes value-bound approvals ONLY after backend feasibility
     /// is verified.
@@ -402,9 +406,25 @@ impl ComputerUseRouter {
                 }
 
                 let needs_background = effective_delivery == Some(ComputerDeliveryMode::Background);
+                if matches!(req.target, RouteTargetSpec::HostDesktop) && needs_background {
+                    return Err(RouteRefusal {
+                        code: RouteRefusalCode::UnsupportedBackgroundDelivery,
+                        detail_code: "background_delivery_requires_window_target".to_string(),
+                        reason: "Requested `background` delivery on `host_desktop` target is unsupported; background delivery requires an explicit window target (`HostWindow`).".to_string(),
+                        args_sha256: None,
+                        remediation_hint: Some(
+                            "Target a specific window (`HostWindow`) for background delivery, or use `foreground` / `auto` delivery for full desktop actions."
+                                .to_string(),
+                        ),
+                    });
+                }
+
                 let sidecar_supports_background =
                     self.host_caps.sidecar_availability.is_available()
-                        && self.host_caps.os == HostOs::MacOs;
+                        && matches!(
+                            self.host_caps.os,
+                            HostOs::MacOs | HostOs::Windows | HostOs::Linux
+                        );
 
                 if let Some(preferred) = &req.preferred_backend {
                     return self.validate_preferred_host_backend(
@@ -420,15 +440,19 @@ impl ComputerUseRouter {
                     {
                         return Ok((
                             ComputerExecutionBackend::NativeRemoteEngine,
-                            "Selected native Fabushi remote engine with background delivery support"
-                                .to_string(),
+                            format!(
+                                "Selected native Fabushi remote engine with {} background delivery support",
+                                self.host_caps.os.as_str()
+                            ),
                         ));
                     }
                     if sidecar_supports_background {
                         return Ok((
                             ComputerExecutionBackend::CuaDriverSidecar,
-                            "Selected MIT cua-driver sidecar for macOS background window delivery"
-                                .to_string(),
+                            format!(
+                                "Selected MIT cua-driver sidecar for {} background window delivery",
+                                self.host_caps.os.as_str()
+                            ),
                         ));
                     }
                     return Err(RouteRefusal {

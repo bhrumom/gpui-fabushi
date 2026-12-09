@@ -52,6 +52,59 @@ impl RemoteEngineError {
             Self::Other(_) => "engine_error",
         }
     }
+
+    /// Formats a structured background-delivery refusal carrying a canonical CUA refusal code
+    /// (e.g. `background_unavailable`, `background_occluded`, `background_uipi_blocked`)
+    /// plus an optional recovery escalation recommendation (e.g. `foreground`).
+    pub fn background_refusal(
+        code: impl AsRef<str>,
+        reason: impl AsRef<str>,
+        recommended_escalation: Option<&str>,
+    ) -> Self {
+        let code = code.as_ref().trim();
+        let reason = reason.as_ref().trim();
+        let escalation_hint = match recommended_escalation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(esc) => format!(" (recommended_escalation={esc})"),
+            None => String::new(),
+        };
+        if code.is_empty() {
+            Self::UnsupportedDelivery(format!("{reason}{escalation_hint}"))
+        } else {
+            Self::UnsupportedDelivery(format!("[{code}] {reason}{escalation_hint}"))
+        }
+    }
+
+    /// Extracts a canonical bracketed CUA refusal code (such as `background_unavailable` or
+    /// `background_occluded`) when present on an `UnsupportedDelivery` or `Unavailable` error.
+    pub fn refusal_code(&self) -> Option<&str> {
+        let msg = match self {
+            Self::UnsupportedDelivery(m) | Self::Unavailable(m) => m.as_str(),
+            _ => return None,
+        };
+        let rest = msg.trim_start().strip_prefix('[')?;
+        let end = rest.find(']')?;
+        let code = rest[..end].trim();
+        (!code.is_empty()).then_some(code)
+    }
+
+    /// Extracts a `recommended_escalation=<mode>` recovery hint when present on an error.
+    pub fn recommended_escalation(&self) -> Option<&str> {
+        let msg = match self {
+            Self::UnsupportedDelivery(m) | Self::Unavailable(m) => m.as_str(),
+            _ => return None,
+        };
+        let marker = "recommended_escalation=";
+        let idx = msg.find(marker)?;
+        let tail = &msg[idx + marker.len()..];
+        let end = tail
+            .find(|c: char| c == ')' || c.is_whitespace() || c == ',' || c == ';')
+            .unwrap_or(tail.len());
+        let esc = tail[..end].trim();
+        (!esc.is_empty()).then_some(esc)
+    }
 }
 
 impl fmt::Display for RemoteEngineError {

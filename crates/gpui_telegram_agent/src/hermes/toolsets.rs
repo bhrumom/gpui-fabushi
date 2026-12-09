@@ -2586,7 +2586,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_use",
             ToolsetId::ComputerUse,
-            "Acquire/release ComputerControlLease and execute generation-fenced Remote/Local Computer CUA actions on the user's current desktop or bound computer. Supports legacy actions (click/move_cursor/key_press/type_string/screenshot/wait) and CUA 2.0 targeted window/element actions (activate/focus_window/hotkey/click/double_click/right_click/press/focus/set_value/scroll/targeted_action with target, delivery=background|foreground|auto, element_token, expected_frame_id). For desktop apps like WeChat/DingTalk/Feishu where AX trees may be sparse, use computer_windows -> computer_window_state(include_screenshot=true) to visually read the window, then action='activate' + 'hotkey' (e.g. key='f', modifiers=['cmd']) or 'click'/'type_string' with delivery='foreground'. Omitting lease_id auto-acquires a lease transparently.",
+            "Execute non-intrusive, background-first CUA 2.0 actions on the user's local desktop or bound computer (and manage ComputerControlLease). Workflow: call `computer_windows` -> `computer_window_state(pid, window_id, capture_mode=\"som\"|\"ax\"|\"vision\")` -> target `{\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"background\"` (DEFAULT for windows: never steals focus, never moves the user's cursor, works even when covered or on another macOS Space). Prefer semantic `element_token` actions (`press`/`click`/`set_value`/`focus`), then window-local background actions (`click`/`right_click`/`double_click`/`move`/`scroll`/`drag`/`type`/`key`/`hotkey`), `zoom` (`crop_bounds`), and `verify_state`. NEVER preemptively pass `delivery=\"foreground\"` or call `action=\"activate\"` just because an app is Electron/WeChat/DingTalk/Feishu/Chrome; ONLY escalate a single action to `delivery=\"foreground\"` if the driver explicitly returns a structured refusal (`background_unavailable` / `background_occluded` / `same_pid_keyboard_ambiguity`) recommending `foreground` — and the driver will automatically restore the user's prior foreground window and cursor immediately afterward. Omitting lease_id auto-acquires a lease transparently.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2598,20 +2598,26 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                             "emergency_takeover",
                             "lease_status",
                             "click",
+                            "right_click",
+                            "double_click",
+                            "move",
                             "move_cursor",
+                            "scroll",
+                            "drag",
+                            "type",
+                            "type_string",
+                            "key",
                             "key_press",
                             "hotkey",
-                            "type_string",
+                            "press",
+                            "set_value",
+                            "focus",
+                            "zoom",
+                            "verify_state",
                             "screenshot",
                             "wait",
                             "activate",
                             "focus_window",
-                            "press",
-                            "focus",
-                            "set_value",
-                            "double_click",
-                            "right_click",
-                            "scroll",
                             "targeted_action"
                         ]
                     },
@@ -2621,7 +2627,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "lease_id": {"type": "string"},
                     "target": {
                         "type": "object",
-                        "description": "Optional CUA 2.0 target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+                        "description": "CUA 2.0 target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} (preferred — defaults to non-intrusive background delivery) or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
                         "properties": {
                             "kind": {"type": "string", "enum": ["window", "desktop"]},
                             "pid": {"type": "integer"},
@@ -2632,11 +2638,11 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "delivery": {
                         "type": "string",
                         "enum": ["background", "foreground", "auto"],
-                        "description": "Preferred input delivery mode; 'background' refuses honestly if only foreground input is supported. Use 'foreground' or 'auto' for keyboard/hotkey/pixel actions on apps like WeChat."
+                        "description": "Input delivery mode. Defaults to 'background' for target.kind='window' (never steals focus or moves cursor) and 'auto' for target.kind='desktop'. NEVER pass 'foreground' preemptively; escalate a single action to 'foreground' ONLY after a structured driver refusal (`background_unavailable`/`background_occluded`) recommends it (prior focus and cursor auto-restore)."
                     },
                     "element_token": {
                         "type": "string",
-                        "description": "Session-scoped anti-stale AX element token (s<hex8>:<idx>) from computer_window_state."
+                        "description": "Session-scoped anti-stale AX/UIA/AT-SPI element token (s<hex8>:<idx>) from computer_window_state."
                     },
                     "expected_frame_id": {
                         "type": "integer",
@@ -2645,9 +2651,32 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "sub_action": {"type": "string", "description": "Required when action='targeted_action'."},
                     "x": {"type": "integer", "description": "Logical X coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
                     "y": {"type": "integer", "description": "Logical Y coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
+                    "end_x": {"type": "integer", "description": "Destination logical X coordinate for action='drag'."},
+                    "end_y": {"type": "integer", "description": "Destination logical Y coordinate for action='drag'."},
+                    "scroll_x": {"type": "integer", "description": "Horizontal scroll delta (pixels/units) for action='scroll'."},
+                    "scroll_y": {"type": "integer", "description": "Vertical scroll delta (negative=down, positive=up) for action='scroll'."},
+                    "capture_mode": {
+                        "type": "string",
+                        "enum": ["som", "ax", "vision"],
+                        "description": "Observation capture mode for action='zoom' ('vision' default for zoom; 'som' = AX + screenshot, 'ax' = AX only)."
+                    },
+                    "crop_bounds": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Window-relative crop rectangle [x, y, width, height] for action='zoom'."
+                    },
+                    "predicates": {
+                        "type": "array",
+                        "description": "1..=8 ANDed semantic postcondition predicates when action='verify_state'."
+                    },
+                    "timeout_ms": {"type": "integer", "description": "Optional verification polling timeout in ms (<= 30000) when action='verify_state'."},
+                    "stable_samples": {"type": "integer", "description": "Consecutive matching samples (1..=5) when action='verify_state'."},
+                    "include_screenshot": {"type": "boolean", "description": "Optional screenshot attachment flag for action='zoom' or 'verify_state'."},
                     "button": {"type": "string"},
                     "key": {"type": "string"},
-                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys for hotkey/key_press, e.g. [\"cmd\"] on macOS or [\"ctrl\"] on Windows/Linux."},
+                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys for hotkey/key/key_press, e.g. [\"cmd\"] on macOS or [\"ctrl\"] on Windows/Linux."},
                     "text": {"type": "string"},
                     "value": {"type": "string"},
                     "wait_ms": {"type": "integer"}
@@ -2660,7 +2689,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_capabilities",
             ToolsetId::ComputerUse,
-            "Inspect self-describing host capabilities and limitations (a11y, background_input, window_capture, desktop_stream, local_vm) before choosing background vs foreground delivery.",
+            "Inspect self-describing host capabilities, active CUA backend, single-window capture, background input, focus auto-restore, and OS limitations (a11y, background_input, window_capture, desktop_stream, local_vm).",
             json!({
                 "type": "object",
                 "properties": {
@@ -2674,7 +2703,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_windows",
             ToolsetId::ComputerUse,
-            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) on the current local computer or bound remote computer so actions can target exact windows without blind clicking.",
+            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) on the current local computer or bound remote computer so actions can target exact windows in the background without stealing focus.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2690,16 +2719,28 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_window_state",
             ToolsetId::ComputerUse,
-            "Capture a session-scoped accessibility tree snapshot with anti-stale element tokens (s<hex8>:<idx>), frame_id, bounds, and an optional cropped window screenshot. When include_screenshot=true, the screenshot is attached directly as a visual image for you to read chat messages, contacts, and UI elements even in apps with sparse AX trees (such as macOS WeChat/Qt/Electron).",
+            "Capture a non-intrusive session-scoped snapshot of a specific window by (pid, window_id) without raising or activating it — works even when occluded or on another Space. Supports capture_mode='som' (default: AX tree with anti-stale element tokens s<hex8>:<idx> + unobstructed single-window screenshot), 'ax' (AX tree only, zero screen capture), or 'vision' (single-window screenshot only), plus optional crop_bounds=[x,y,width,height] to zoom into a sub-region.",
             json!({
                 "type": "object",
                 "properties": {
                     "node_id": {"type": "string"},
                     "computer_id": {"type": "string"},
                     "pid": {"type": "integer", "description": "Target process ID from computer_windows."},
-                    "window_id": {"type": "integer", "description": "Optional target window ID."},
-                    "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=20)."},
-                    "include_screenshot": {"type": "boolean", "description": "Attach a cropped visual screenshot of the window alongside the AX tree (recommended true when reading WeChat or custom UI apps)."}
+                    "window_id": {"type": "integer", "description": "Target window ID from computer_windows (strongly recommended for offscreen/occluded single-window capture)."},
+                    "capture_mode": {
+                        "type": "string",
+                        "enum": ["som", "ax", "vision"],
+                        "description": "Observation mode: 'som' (default: AX tree + single-window screenshot), 'ax' (AX tree only), or 'vision' (single-window screenshot only)."
+                    },
+                    "crop_bounds": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional window-relative crop rectangle [x, y, width, height] for zooming into a region of the window screenshot."
+                    },
+                    "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=24)."},
+                    "include_screenshot": {"type": "boolean", "description": "Explicitly override whether a single-window screenshot is attached (inferred from capture_mode when omitted)."}
                 },
                 "required": ["pid"]
             }),
@@ -5714,10 +5755,14 @@ async fn execute_computer_use_tool(
     let is_fenced_cua = matches!(
         cua_action.as_str(),
         "click"
+            | "move"
             | "move_cursor"
+            | "key"
             | "key_press"
             | "hotkey"
+            | "type"
             | "type_string"
+            | "drag"
             | "screenshot"
             | "wait"
             | "activate"
@@ -7557,15 +7602,58 @@ mod tests {
             "computer_use must be exposed directly in Tier-1 computer_use scene"
         );
         let spec = find_tool_spec_ref("computer_use").expect("computer_use spec");
+        assert!(
+            !spec.description.contains("delivery='foreground'"),
+            "computer_use description must never coach preemptive foreground delivery"
+        );
         let actions: Vec<&str> = spec.parameters_schema["properties"]["action"]["enum"]
             .as_array()
             .expect("action enum")
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(actions.contains(&"hotkey"));
-        assert!(actions.contains(&"activate"));
-        assert!(actions.contains(&"focus_window"));
+        for required_action in [
+            "click",
+            "right_click",
+            "double_click",
+            "move",
+            "scroll",
+            "drag",
+            "type",
+            "key",
+            "hotkey",
+            "press",
+            "set_value",
+            "focus",
+            "zoom",
+            "verify_state",
+            "activate",
+            "focus_window",
+        ] {
+            assert!(
+                actions.contains(&required_action),
+                "missing CUA action `{required_action}` in computer_use schema"
+            );
+        }
+        let props = spec.parameters_schema["properties"]
+            .as_object()
+            .expect("computer_use properties");
+        for prop in [
+            "end_x",
+            "end_y",
+            "scroll_x",
+            "scroll_y",
+            "capture_mode",
+            "crop_bounds",
+        ] {
+            assert!(props.contains_key(prop), "missing computer_use property `{prop}`");
+        }
+        let ws_spec = find_tool_spec_ref("computer_window_state").expect("computer_window_state");
+        let ws_props = ws_spec.parameters_schema["properties"]
+            .as_object()
+            .expect("computer_window_state properties");
+        assert!(ws_props.contains_key("capture_mode"));
+        assert!(ws_props.contains_key("crop_bounds"));
     }
 
     #[tokio::test]

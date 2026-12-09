@@ -127,23 +127,73 @@ impl PerPidMutationLock {
     }
 }
 
-/// Result metadata emitted by [`FocusGuard`] after wrapping a background AX mutation.
+/// Result metadata emitted by [`FocusGuard`] after wrapping a background or escalated mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FocusRestoreOutcome {
     pub prior_frontmost_pid: Option<u32>,
     pub post_action_frontmost_pid: Option<u32>,
+    pub prior_frontmost_window_id: Option<u64>,
+    pub prior_cursor_pos: Option<(i32, i32)>,
     pub restored_focus: bool,
+    pub restored_cursor: bool,
     pub supported: bool,
 }
 
-/// Platform focus query and restoration controller used by [`FocusGuard`].
+/// Type-erased handle for an active OS-native reactive focus-steal guard.
+pub trait BackgroundFocusStealGuardHandle: Send {
+    fn finish(self: Box<Self>) -> bool;
+}
+
+/// Platform focus query, cursor save/restore, and activation controller used by [`FocusGuard`].
 pub trait FocusController: Send + Sync {
     fn frontmost_pid(&self) -> Option<u32>;
     fn activate_pid(&self, pid: u32) -> EngineResult<()>;
     fn supports_focus_restore(&self) -> bool;
+
+    /// Returns the currently active top-level window ID (HWND on Windows, X11 XID on Linux) when available.
+    fn frontmost_window_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Activates a specific window when `window_id` is known, falling back to `activate_pid`.
+    fn activate_window(&self, pid: u32, _window_id: Option<u64>) -> EngineResult<()> {
+        self.activate_pid(pid)
+    }
+
+    /// Restores a previously saved foreground application/window.
+    fn restore_foreground(
+        &self,
+        prior_pid: Option<u32>,
+        prior_window_id: Option<u64>,
+    ) -> EngineResult<()> {
+        if let Some(pid) = prior_pid {
+            self.activate_window(pid, prior_window_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Captures the current OS pointer coordinates `(x, y)` before foreground escalation.
+    fn current_cursor_position(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Restores the OS pointer coordinates `(x, y)` after brief foreground escalation.
+    fn restore_cursor_position(&self, _x: i32, _y: i32) -> EngineResult<()> {
+        Ok(())
+    }
+
+    /// Installs an OS-native reactive focus-steal guard during a background mutation when supported.
+    fn begin_background_focus_steal_guard(
+        &self,
+        _target_pid: u32,
+        _prior_frontmost_pid: Option<u32>,
+    ) -> Option<Box<dyn BackgroundFocusStealGuardHandle>> {
+        None
+    }
 }
 
-/// No-op focus controller used on non-macOS platforms and headless test environments.
+/// No-op focus controller used in headless test environments and unsupported display servers.
 #[derive(Debug, Default)]
 pub struct NoopFocusController;
 
@@ -197,11 +247,54 @@ mod macos_focus {
         static kCFBooleanTrue: *const c_void;
     }
 
+    struct MacOsStealGuardAdapter(crate::input::macos_bg::FocusStealGuard);
+
+    impl BackgroundFocusStealGuardHandle for MacOsStealGuardAdapter {
+        fn finish(self: Box<Self>) -> bool {
+            self.0.finish()
+        }
+    }
+
     #[derive(Debug, Default)]
     pub struct MacOsFocusController;
 
+    impl MacOsFocusController {
+        fn activate_via_ax_frontmost(pid: u32) -> EngineResult<()> {
+            if !unsafe { AXIsProcessTrusted() } {
+                return Err(RemoteEngineError::PermissionDenied(
+                    "Accessibility permission required to restore frontmost application focus"
+                        .to_string(),
+                ));
+            }
+            let app = unsafe { AXUIElementCreateApplication(pid as i32) };
+            if app.is_null() {
+                return Err(RemoteEngineError::NotFound(format!(
+                    "failed to open AXUIElement for PID {pid}"
+                )));
+            }
+            let attr = CFString::new("AXFrontmost");
+            let rc = unsafe {
+                AXUIElementSetAttributeValue(
+                    app,
+                    attr.as_concrete_TypeRef(),
+                    kCFBooleanTrue as CFTypeRef,
+                )
+            };
+            unsafe { CFRelease(app as CFTypeRef) };
+            if rc == AX_OK {
+                return Ok(());
+            }
+            Err(RemoteEngineError::Other(format!(
+                "failed to restore focus to PID {pid} via AXFrontmost (status={rc})"
+            )))
+        }
+    }
+
     impl FocusController for MacOsFocusController {
         fn frontmost_pid(&self) -> Option<u32> {
+            if let Some(pid) = crate::input::macos_bg::frontmost_pid_live() {
+                return Some(pid);
+            }
             if !unsafe { AXIsProcessTrusted() } {
                 return None;
             }
@@ -229,44 +322,205 @@ mod macos_focus {
         }
 
         fn activate_pid(&self, pid: u32) -> EngineResult<()> {
-            if !unsafe { AXIsProcessTrusted() } {
-                return Err(RemoteEngineError::PermissionDenied(
-                    "Accessibility permission required to restore frontmost application focus"
-                        .to_string(),
-                ));
-            }
-            let app = unsafe { AXUIElementCreateApplication(pid as i32) };
-            if app.is_null() {
-                return Err(RemoteEngineError::NotFound(format!(
-                    "failed to open AXUIElement for prior frontmost PID {pid}"
-                )));
-            }
-            let attr = CFString::new("AXFrontmost");
-            let rc = unsafe {
-                AXUIElementSetAttributeValue(
-                    app,
-                    attr.as_concrete_TypeRef(),
-                    kCFBooleanTrue as CFTypeRef,
-                )
-            };
-            unsafe { CFRelease(app as CFTypeRef) };
-            if rc == AX_OK {
+            if Self::activate_via_ax_frontmost(pid).is_ok() {
                 return Ok(());
             }
-            Err(RemoteEngineError::Other(format!(
-                "failed to restore focus to PID {pid} via AXFrontmost (status={rc})"
-            )))
+            crate::input::macos_bg::make_exact_window_key(pid, None)
+        }
+
+        fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+            if window_id.is_some()
+                && crate::input::macos_bg::make_exact_window_key(pid, window_id).is_ok()
+            {
+                return Ok(());
+            }
+            self.activate_pid(pid)
         }
 
         fn supports_focus_restore(&self) -> bool {
-            unsafe { AXIsProcessTrusted() }
+            unsafe { AXIsProcessTrusted() } || crate::input::macos_bg::frontmost_pid_live().is_some()
+        }
+
+        fn current_cursor_position(&self) -> Option<(i32, i32)> {
+            crate::input::macos_bg::current_cursor_position()
+        }
+
+        fn restore_cursor_position(&self, x: i32, y: i32) -> EngineResult<()> {
+            crate::input::macos_bg::restore_cursor_position(x, y)
+        }
+
+        fn begin_background_focus_steal_guard(
+            &self,
+            target_pid: u32,
+            prior_frontmost_pid: Option<u32>,
+        ) -> Option<Box<dyn BackgroundFocusStealGuardHandle>> {
+            crate::input::macos_bg::install_focus_steal_guard(target_pid, prior_frontmost_pid)
+                .map(|g| Box::new(MacOsStealGuardAdapter(g)) as Box<dyn BackgroundFocusStealGuardHandle>)
         }
     }
 }
 
-/// Guards a background accessibility mutation so that if the target application reflexively
-/// steals frontmost focus from a different user application, focus is restored after a brief
-/// settle window (50ms on live macOS, 0ms in headless tests).
+#[cfg(target_os = "windows")]
+mod windows_focus {
+    use super::*;
+    use crate::error::RemoteEngineError;
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+    }
+
+    #[derive(Debug, Default)]
+    pub struct WindowsFocusController;
+
+    impl FocusController for WindowsFocusController {
+        fn frontmost_pid(&self) -> Option<u32> {
+            let wid = crate::input::windows_bg::current_foreground_window()?;
+            let mut pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(wid as usize as *mut c_void, &mut pid);
+            }
+            (pid > 0).then_some(pid)
+        }
+
+        fn frontmost_window_id(&self) -> Option<u64> {
+            crate::input::windows_bg::current_foreground_window()
+        }
+
+        fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+            let wins = crate::ax_platform::windows::list_windows(Some(pid))?;
+            let target = wins
+                .iter()
+                .find(|w| w.is_visible && !w.is_minimized)
+                .or_else(|| wins.first())
+                .ok_or_else(|| {
+                    RemoteEngineError::NotFound(format!("no top-level window found for PID {pid}"))
+                })?;
+            crate::input::windows_bg::force_foreground_window(target.window_id)
+        }
+
+        fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+            if let Some(wid) = window_id {
+                crate::input::windows_bg::force_foreground_window(wid)
+            } else {
+                self.activate_pid(pid)
+            }
+        }
+
+        fn restore_foreground(
+            &self,
+            prior_pid: Option<u32>,
+            prior_window_id: Option<u64>,
+        ) -> EngineResult<()> {
+            if let Some(wid) = prior_window_id {
+                if crate::input::windows_bg::force_foreground_window(wid).is_ok() {
+                    return Ok(());
+                }
+            }
+            if let Some(pid) = prior_pid {
+                self.activate_pid(pid)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn supports_focus_restore(&self) -> bool {
+            true
+        }
+
+        fn current_cursor_position(&self) -> Option<(i32, i32)> {
+            crate::input::windows_bg::current_cursor_position()
+        }
+
+        fn restore_cursor_position(&self, x: i32, y: i32) -> EngineResult<()> {
+            crate::input::windows_bg::restore_cursor_position(x, y)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_focus {
+    use super::*;
+    use crate::ax_platform::DisplayServerKind;
+    use crate::error::RemoteEngineError;
+
+    #[derive(Debug, Default)]
+    pub struct LinuxX11FocusController;
+
+    impl FocusController for LinuxX11FocusController {
+        fn frontmost_pid(&self) -> Option<u32> {
+            let wid = crate::input::linux_bg::current_active_window_x11()?;
+            crate::ax_platform::linux::list_windows(None)
+                .ok()?
+                .into_iter()
+                .find(|w| w.window_id == wid)
+                .map(|w| w.pid)
+        }
+
+        fn frontmost_window_id(&self) -> Option<u64> {
+            crate::input::linux_bg::current_active_window_x11()
+        }
+
+        fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+            let wins = crate::ax_platform::linux::list_windows(Some(pid))?;
+            let target = wins
+                .iter()
+                .find(|w| w.is_visible && !w.is_minimized)
+                .or_else(|| wins.first())
+                .ok_or_else(|| {
+                    RemoteEngineError::NotFound(format!("no X11 window found for PID {pid}"))
+                })?;
+            crate::input::linux_bg::activate_window_x11(target.window_id)
+        }
+
+        fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+            if let Some(wid) = window_id {
+                crate::input::linux_bg::activate_window_x11(wid)
+            } else {
+                self.activate_pid(pid)
+            }
+        }
+
+        fn restore_foreground(
+            &self,
+            prior_pid: Option<u32>,
+            prior_window_id: Option<u64>,
+        ) -> EngineResult<()> {
+            if let Some(wid) = prior_window_id {
+                if crate::input::linux_bg::activate_window_x11(wid).is_ok() {
+                    return Ok(());
+                }
+            }
+            if let Some(pid) = prior_pid {
+                self.activate_pid(pid)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn supports_focus_restore(&self) -> bool {
+            crate::ax_platform::linux::probe_linux_desktop().display_server
+                == DisplayServerKind::X11
+        }
+
+        fn current_cursor_position(&self) -> Option<(i32, i32)> {
+            crate::input::linux_bg::current_cursor_position()
+        }
+
+        fn restore_cursor_position(&self, x: i32, y: i32) -> EngineResult<()> {
+            crate::input::linux_bg::restore_cursor_position(x, y)
+        }
+    }
+}
+
+fn foreground_escalation_lock() -> &'static AsyncMutex<()> {
+    static LOCK: std::sync::OnceLock<AsyncMutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+/// Guards background mutations against reflexive focus theft and provides serialized
+/// foreground escalation with guaranteed prior app/window and mouse cursor restoration.
 pub struct FocusGuard {
     controller: Arc<dyn FocusController>,
     settle_delay: Duration,
@@ -299,7 +553,21 @@ impl FocusGuard {
                 Duration::from_millis(DEFAULT_FOCUS_SETTLE_MS),
             )
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Self::with_controller(
+                Arc::new(windows_focus::WindowsFocusController),
+                Duration::from_millis(DEFAULT_FOCUS_SETTLE_MS),
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::with_controller(
+                Arc::new(linux_focus::LinuxX11FocusController),
+                Duration::from_millis(DEFAULT_FOCUS_SETTLE_MS),
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             Self::with_controller(Arc::new(NoopFocusController), Duration::ZERO)
         }
@@ -326,8 +594,14 @@ impl FocusGuard {
         self.controller.activate_pid(pid)
     }
 
-    /// Executes an async mutation targeting `target_pid` and restores prior focus if `target_pid`
-    /// reflexively stole frontmost focus from a different PID.
+    /// Explicitly activates / raises a specific target window (or its owning `pid`) when supported.
+    pub fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+        self.controller.activate_window(pid, window_id)
+    }
+
+    /// Executes an async mutation targeting `target_pid` in the background, installing any
+    /// OS-native reactive focus-steal guard and restoring prior focus if `target_pid` reflexively
+    /// stole foreground focus from a different user application/window.
     pub async fn guard_async<F, Fut, T>(
         &self,
         target_pid: u32,
@@ -342,36 +616,51 @@ impl FocusGuard {
             return (
                 res,
                 FocusRestoreOutcome {
-                    prior_frontmost_pid: None,
-                    post_action_frontmost_pid: None,
-                    restored_focus: false,
                     supported: false,
+                    ..Default::default()
                 },
             );
         }
 
         let prior = self.controller.frontmost_pid();
+        let prior_window_id = self.controller.frontmost_window_id();
+        let prior_cursor = self.controller.current_cursor_position();
+        let steal_guard = self
+            .controller
+            .begin_background_focus_steal_guard(target_pid, prior);
+
         let res = op().await;
 
         let mut post = prior;
         let mut restored_focus = false;
-        if let Some(prior_pid) = prior {
-            if prior_pid != target_pid {
-                if !self.settle_delay.is_zero() {
-                    tokio::time::sleep(self.settle_delay).await;
-                }
-                post = self.controller.frontmost_pid();
-                if post == Some(target_pid) {
-                    if let Err(err) = self.controller.activate_pid(prior_pid) {
-                        tracing::debug!(
-                            prior_pid,
-                            target_pid,
-                            error = %err,
-                            "FocusGuard failed to restore prior frontmost PID"
-                        );
-                    } else {
-                        restored_focus = true;
-                    }
+        let snapped_by_observer = steal_guard.map(|g| g.finish()).unwrap_or(false);
+        if snapped_by_observer {
+            restored_focus = true;
+        }
+
+        let should_check_restore = match prior {
+            Some(prior_pid) => prior_pid != target_pid,
+            None => prior_window_id.is_some(),
+        };
+        if should_check_restore {
+            if !self.settle_delay.is_zero() {
+                tokio::time::sleep(self.settle_delay).await;
+            }
+            post = self.controller.frontmost_pid();
+            let post_wid = self.controller.frontmost_window_id();
+            let drifted = post == Some(target_pid)
+                || (prior_window_id.is_some() && post_wid.is_some() && post_wid != prior_window_id);
+            if drifted {
+                if let Err(err) = self.controller.restore_foreground(prior, prior_window_id) {
+                    tracing::debug!(
+                        prior_pid = ?prior,
+                        prior_window_id = ?prior_window_id,
+                        target_pid,
+                        error = %err,
+                        "FocusGuard failed to restore prior foreground focus"
+                    );
+                } else {
+                    restored_focus = true;
                 }
             }
         }
@@ -381,8 +670,117 @@ impl FocusGuard {
             FocusRestoreOutcome {
                 prior_frontmost_pid: prior,
                 post_action_frontmost_pid: post,
+                prior_frontmost_window_id: prior_window_id,
+                prior_cursor_pos: prior_cursor,
                 restored_focus,
+                restored_cursor: false,
                 supported: true,
+            },
+        )
+    }
+
+    /// Executes an explicit foreground-escalated action against `(target_pid, target_window_id)`
+    /// while serialized globally across foreground turns:
+    /// 1. Captures prior frontmost application/window AND prior mouse cursor position.
+    /// 2. Briefly activates the target window.
+    /// 3. Runs `op`.
+    /// 4. **ALWAYS restores prior frontmost app/window AND prior cursor position** before returning
+    ///    (even when `op` returns an error), reporting `restored_focus` / `restored_cursor`.
+    pub async fn run_with_foreground_restore<F, Fut, T>(
+        &self,
+        target_pid: u32,
+        target_window_id: Option<u64>,
+        op: F,
+    ) -> (EngineResult<T>, FocusRestoreOutcome)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = EngineResult<T>>,
+    {
+        let _fg_lock = foreground_escalation_lock().lock().await;
+        let supported = self.controller.supports_focus_restore();
+        let prior_pid = if supported {
+            self.controller.frontmost_pid()
+        } else {
+            None
+        };
+        let prior_window_id = if supported {
+            self.controller.frontmost_window_id()
+        } else {
+            None
+        };
+        let prior_cursor = self.controller.current_cursor_position();
+
+        if supported {
+            let _ = self
+                .controller
+                .activate_window(target_pid, target_window_id);
+            if !is_headless_test_env() {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+
+        let res = op().await;
+
+        if supported && !self.settle_delay.is_zero() {
+            tokio::time::sleep(self.settle_delay).await;
+        }
+
+        let post_pid = if supported {
+            self.controller.frontmost_pid()
+        } else {
+            None
+        };
+
+        let mut restored_cursor = false;
+        if let Some((cx, cy)) = prior_cursor {
+            if let Err(err) = self.controller.restore_cursor_position(cx, cy) {
+                tracing::debug!(
+                    cx,
+                    cy,
+                    error = %err,
+                    "FocusGuard failed to restore prior cursor position"
+                );
+            } else {
+                restored_cursor = true;
+            }
+        }
+
+        let mut restored_focus = false;
+        if supported {
+            let need_restore = match (prior_pid, prior_window_id) {
+                (Some(p), _) if p != target_pid => true,
+                (_, Some(w)) if target_window_id.is_some_and(|tw| tw != w) => true,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if need_restore {
+                if let Err(err) = self
+                    .controller
+                    .restore_foreground(prior_pid, prior_window_id)
+                {
+                    tracing::debug!(
+                        prior_pid = ?prior_pid,
+                        prior_window_id = ?prior_window_id,
+                        target_pid,
+                        error = %err,
+                        "FocusGuard failed to restore prior foreground app/window after foreground escalation"
+                    );
+                } else {
+                    restored_focus = true;
+                }
+            }
+        }
+
+        (
+            res,
+            FocusRestoreOutcome {
+                prior_frontmost_pid: prior_pid,
+                post_action_frontmost_pid: post_pid,
+                prior_frontmost_window_id: prior_window_id,
+                prior_cursor_pos: prior_cursor,
+                restored_focus,
+                restored_cursor,
+                supported,
             },
         )
     }
@@ -397,36 +795,46 @@ impl FocusGuard {
             return (
                 res,
                 FocusRestoreOutcome {
-                    prior_frontmost_pid: None,
-                    post_action_frontmost_pid: None,
-                    restored_focus: false,
                     supported: false,
+                    ..Default::default()
                 },
             );
         }
 
         let prior = self.controller.frontmost_pid();
+        let prior_window_id = self.controller.frontmost_window_id();
+        let prior_cursor = self.controller.current_cursor_position();
+        let steal_guard = self
+            .controller
+            .begin_background_focus_steal_guard(target_pid, prior);
+
         let res = op();
 
         let mut post = prior;
-        let mut restored_focus = false;
-        if let Some(prior_pid) = prior {
-            if prior_pid != target_pid {
-                if !self.settle_delay.is_zero() {
-                    std::thread::sleep(self.settle_delay);
-                }
-                post = self.controller.frontmost_pid();
-                if post == Some(target_pid) {
-                    if let Err(err) = self.controller.activate_pid(prior_pid) {
-                        tracing::debug!(
-                            prior_pid,
-                            target_pid,
-                            error = %err,
-                            "FocusGuard failed to restore prior frontmost PID"
-                        );
-                    } else {
-                        restored_focus = true;
-                    }
+        let mut restored_focus = steal_guard.map(|g| g.finish()).unwrap_or(false);
+        let should_check_restore = match prior {
+            Some(prior_pid) => prior_pid != target_pid,
+            None => prior_window_id.is_some(),
+        };
+        if should_check_restore {
+            if !self.settle_delay.is_zero() {
+                std::thread::sleep(self.settle_delay);
+            }
+            post = self.controller.frontmost_pid();
+            let post_wid = self.controller.frontmost_window_id();
+            let drifted = post == Some(target_pid)
+                || (prior_window_id.is_some() && post_wid.is_some() && post_wid != prior_window_id);
+            if drifted {
+                if let Err(err) = self.controller.restore_foreground(prior, prior_window_id) {
+                    tracing::debug!(
+                        prior_pid = ?prior,
+                        prior_window_id = ?prior_window_id,
+                        target_pid,
+                        error = %err,
+                        "FocusGuard failed to restore prior foreground focus"
+                    );
+                } else {
+                    restored_focus = true;
                 }
             }
         }
@@ -436,7 +844,10 @@ impl FocusGuard {
             FocusRestoreOutcome {
                 prior_frontmost_pid: prior,
                 post_action_frontmost_pid: post,
+                prior_frontmost_window_id: prior_window_id,
+                prior_cursor_pos: prior_cursor,
                 restored_focus,
+                restored_cursor: false,
                 supported: true,
             },
         )

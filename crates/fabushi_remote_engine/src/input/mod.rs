@@ -1,3 +1,10 @@
+#[cfg(target_os = "macos")]
+pub mod macos_bg;
+#[cfg(target_os = "windows")]
+pub mod windows_bg;
+#[cfg(target_os = "linux")]
+pub mod linux_bg;
+
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
 use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
@@ -5,6 +12,136 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Request payload for OS-native single-window background input delivery without stealing focus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WindowBackgroundRequest {
+    pub pid: u32,
+    pub window_id: u64,
+    pub action: String,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub end_x: Option<i32>,
+    #[serde(default)]
+    pub end_y: Option<i32>,
+    #[serde(default)]
+    pub scroll_x: Option<i32>,
+    #[serde(default)]
+    pub scroll_y: Option<i32>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    #[serde(default)]
+    pub window_bounds: Option<[i32; 4]>,
+}
+
+/// Successful background window input delivery metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundInputOutcome {
+    pub cursor_pos: Option<(i32, i32)>,
+    pub focus_restored: bool,
+    pub route: String,
+    pub detail: String,
+}
+
+/// Honest refusal when a target window/toolkit/OS cannot safely receive background input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundRefusal {
+    pub code: String,
+    pub reason: String,
+    pub recommended_escalation: Option<String>,
+}
+
+impl BackgroundRefusal {
+    pub fn new(
+        code: impl Into<String>,
+        reason: impl Into<String>,
+        recommended_escalation: Option<impl Into<String>>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            reason: reason.into(),
+            recommended_escalation: recommended_escalation.map(Into::into),
+        }
+    }
+
+    pub fn into_engine_error(self) -> RemoteEngineError {
+        RemoteEngineError::background_refusal(
+            &self.code,
+            &self.reason,
+            self.recommended_escalation.as_deref(),
+        )
+    }
+}
+
+/// Logical typing segment used by macOS CGEvent keyboard delivery so UTF-16 payloads stay within
+/// the 20-unit `CGEventKeyboardSetUnicodeString` hardware cap (`<= 16` UTF-16 units) and newline/tab
+/// characters are emitted as real virtual keycodes (`0x24` Return / `0x30` Tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacOsTextSegment {
+    Return,
+    Tab,
+    TextChunk(String),
+}
+
+/// Splits arbitrary Unicode text into `<= 16` UTF-16 code unit chunks without splitting surrogate
+/// pairs, converting `\r\n`, `\n`, `\r` to [`MacOsTextSegment::Return`] and `\t` to
+/// [`MacOsTextSegment::Tab`].
+pub fn split_text_for_macos_cgevent(text: &str) -> Vec<MacOsTextSegment> {
+    const MAX_UTF16_UNITS_PER_CHUNK: usize = 16;
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut buf_utf16_len = 0usize;
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if !buf.is_empty() {
+                    out.push(MacOsTextSegment::TextChunk(std::mem::take(&mut buf)));
+                    buf_utf16_len = 0;
+                }
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push(MacOsTextSegment::Return);
+            }
+            '\n' => {
+                if !buf.is_empty() {
+                    out.push(MacOsTextSegment::TextChunk(std::mem::take(&mut buf)));
+                    buf_utf16_len = 0;
+                }
+                out.push(MacOsTextSegment::Return);
+            }
+            '\t' => {
+                if !buf.is_empty() {
+                    out.push(MacOsTextSegment::TextChunk(std::mem::take(&mut buf)));
+                    buf_utf16_len = 0;
+                }
+                out.push(MacOsTextSegment::Tab);
+            }
+            other => {
+                let u16_len = other.len_utf16();
+                if buf_utf16_len + u16_len > MAX_UTF16_UNITS_PER_CHUNK && !buf.is_empty() {
+                    out.push(MacOsTextSegment::TextChunk(std::mem::take(&mut buf)));
+                    buf_utf16_len = 0;
+                }
+                buf.push(other);
+                buf_utf16_len += u16_len;
+            }
+        }
+    }
+    if !buf.is_empty() {
+        out.push(MacOsTextSegment::TextChunk(buf));
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GamepadStateFrame {
@@ -231,6 +368,14 @@ pub trait NativeInputBackend: Send + Sync {
     fn is_available(&self) -> bool {
         true
     }
+    /// Optional backend override for single-window background input delivery (used by
+    /// headless/mock tests and custom backends). Returning `None` delegates to the OS driver.
+    fn execute_window_background(
+        &self,
+        _req: &WindowBackgroundRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -244,6 +389,70 @@ impl HeadlessInputBackend {
         out.sort();
         out
     }
+}
+
+fn execute_headless_window_background(
+    req: &WindowBackgroundRequest,
+) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+    let act = req.action.trim().to_ascii_lowercase();
+    if act.is_empty() {
+        return Err(BackgroundRefusal::new(
+            "invalid_argument",
+            "background window action must not be empty",
+            None::<String>,
+        ));
+    }
+    let supported = matches!(
+        act.as_str(),
+        "click"
+            | "left_click"
+            | "right_click"
+            | "middle_click"
+            | "double_click"
+            | "move"
+            | "hover"
+            | "mouse_move"
+            | "move_cursor"
+            | "down"
+            | "mouse_down"
+            | "up"
+            | "mouse_up"
+            | "drag"
+            | "scroll"
+            | "scroll_wheel"
+            | "type"
+            | "type_string"
+            | "text"
+            | "key"
+            | "key_press"
+            | "press"
+            | "hotkey"
+            | "key_down"
+            | "key_up"
+            | "release_all"
+    );
+    if !supported {
+        return Err(BackgroundRefusal::new(
+            "background_unavailable",
+            format!("unsupported background window action '{act}'"),
+            Some("foreground"),
+        ));
+    }
+    let origin = req.window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
+    let local_pos = match (req.end_x, req.end_y) {
+        (Some(ex), Some(ey)) if act == "drag" => Some((ex, ey)),
+        _ => req.x.zip(req.y),
+    };
+    let cursor_pos = local_pos.map(|(lx, ly)| (origin.0.saturating_add(lx), origin.1.saturating_add(ly)));
+    Ok(BackgroundInputOutcome {
+        cursor_pos,
+        focus_restored: false,
+        route: "headless_window_background".to_string(),
+        detail: format!(
+            "executed headless background window action '{act}' (pid={}, window_id={})",
+            req.pid, req.window_id
+        ),
+    })
 }
 
 impl NativeInputBackend for HeadlessInputBackend {
@@ -297,6 +506,13 @@ impl NativeInputBackend for HeadlessInputBackend {
         self.held_modifiers.lock().clear();
         Ok(())
     }
+
+    fn execute_window_background(
+        &self,
+        req: &WindowBackgroundRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        Some(execute_headless_window_background(req))
+    }
 }
 
 /// Fail-closed backend used in production whenever the native OS HID driver cannot initialize.
@@ -336,6 +552,17 @@ impl NativeInputBackend for UnavailableInputBackend {
 
     fn is_available(&self) -> bool {
         false
+    }
+
+    fn execute_window_background(
+        &self,
+        _req: &WindowBackgroundRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        Some(Err(BackgroundRefusal::new(
+            "background_unavailable",
+            self.reason.clone(),
+            Some("foreground"),
+        )))
     }
 }
 
@@ -548,15 +775,65 @@ mod macos_input {
                 "release_all" => self.release_all_modifiers(),
                 "type" => {
                     let text = params.text.as_deref().unwrap_or("");
-                    for chunk in text.chars().collect::<Vec<_>>().chunks(20) {
-                        let s: String = chunk.iter().collect();
-                        let down = CGEvent::new_keyboard_event(Self::source()?, 0, true)
-                            .map_err(|_| RemoteEngineError::Other("CGEvent keyboard failed".into()))?;
-                        down.set_string(&s);
-                        down.post(CGEventTapLocation::HID);
-                        let up = CGEvent::new_keyboard_event(Self::source()?, 0, false)
-                            .map_err(|_| RemoteEngineError::Other("CGEvent keyboard failed".into()))?;
-                        up.post(CGEventTapLocation::HID);
+                    for segment in split_text_for_macos_cgevent(text) {
+                        match segment {
+                            MacOsTextSegment::Return => {
+                                let down =
+                                    CGEvent::new_keyboard_event(Self::source()?, 0x24, true)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other(
+                                                "CGEvent Return key down failed".into(),
+                                            )
+                                        })?;
+                                down.set_flags(CGEventFlags::CGEventFlagNull);
+                                down.post(CGEventTapLocation::HID);
+                                let up =
+                                    CGEvent::new_keyboard_event(Self::source()?, 0x24, false)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other(
+                                                "CGEvent Return key up failed".into(),
+                                            )
+                                        })?;
+                                up.set_flags(CGEventFlags::CGEventFlagNull);
+                                up.post(CGEventTapLocation::HID);
+                            }
+                            MacOsTextSegment::Tab => {
+                                let down =
+                                    CGEvent::new_keyboard_event(Self::source()?, 0x30, true)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other(
+                                                "CGEvent Tab key down failed".into(),
+                                            )
+                                        })?;
+                                down.set_flags(CGEventFlags::CGEventFlagNull);
+                                down.post(CGEventTapLocation::HID);
+                                let up =
+                                    CGEvent::new_keyboard_event(Self::source()?, 0x30, false)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other(
+                                                "CGEvent Tab key up failed".into(),
+                                            )
+                                        })?;
+                                up.set_flags(CGEventFlags::CGEventFlagNull);
+                                up.post(CGEventTapLocation::HID);
+                            }
+                            MacOsTextSegment::TextChunk(chunk) => {
+                                let down = CGEvent::new_keyboard_event(Self::source()?, 0, true)
+                                    .map_err(|_| {
+                                        RemoteEngineError::Other("CGEvent keyboard failed".into())
+                                    })?;
+                                down.set_string(&chunk);
+                                down.set_flags(CGEventFlags::CGEventFlagNull);
+                                down.post(CGEventTapLocation::HID);
+                                let up = CGEvent::new_keyboard_event(Self::source()?, 0, false)
+                                    .map_err(|_| {
+                                        RemoteEngineError::Other("CGEvent keyboard failed".into())
+                                    })?;
+                                up.set_string(&chunk);
+                                up.set_flags(CGEventFlags::CGEventFlagNull);
+                                up.post(CGEventTapLocation::HID);
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -990,5 +1267,67 @@ impl NativeInputEngine {
 
     pub fn release_all_modifiers(&self) -> EngineResult<()> {
         self.backend.release_all_modifiers()
+    }
+
+    /// Reports whether this host's native driver can deliver non-intrusive background input
+    /// directly to a target window without stealing focus or warping the user's mouse cursor.
+    pub fn supports_background_window_input(&self) -> bool {
+        if is_headless_test_env() {
+            return self.backend.is_available();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_bg::supports_background_window_input()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_bg::supports_background_window_input()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_bg::supports_background_window_input()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Executes an OS-native single-window background input action (`click`, `double_click`,
+    /// `right_click`, `move`, `scroll`, `drag`, `type`, `key`, `hotkey`) without stealing focus
+    /// or moving the user's cursor.
+    pub fn execute_window_background(
+        &self,
+        req: &WindowBackgroundRequest,
+    ) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+        if let Some(res) = self.backend.execute_window_background(req) {
+            return res;
+        }
+        if is_headless_test_env() {
+            return execute_headless_window_background(req);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_bg::execute_window_background(req)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_bg::execute_window_background(req)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_bg::execute_window_background(req)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!(
+                    "native background window input is not supported on {}",
+                    std::env::consts::OS
+                ),
+                Some("foreground"),
+            ))
+        }
     }
 }

@@ -1,15 +1,21 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Security/Security.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <mach-o/dyld.h>
+#include <dlfcn.h>
+#include <libproc.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 @interface FabushiSckShotBox : NSObject
@@ -30,11 +36,12 @@ enum {
     FABUSHI_SCK_ERROR = 4,
 };
 
-// Format enum matching Rust CaptureFormat
+// Format enum matching Rust CaptureFormat (plus internal straight-alpha RGBA8)
 enum {
     FABUSHI_FMT_PNG = 0,
     FABUSHI_FMT_JPEG = 1,
     FABUSHI_FMT_BGRA8 = 2,
+    FABUSHI_FMT_RGBA8 = 3,
 };
 
 typedef struct {
@@ -672,3 +679,990 @@ FabushiMacSigningInfoC fabushi_copy_signing_info(void) {
 
     return info;
 }
+
+// ============================================================================
+// CUA 2.0 Single-Window Offscreen Capture (SCK + SkyLight CGImage + CG Fallback)
+// ============================================================================
+
+static bool fabushi_encode_cgimage_window_impl(
+    CGImageRef image,
+    int32_t format,
+    uint8_t jpeg_quality,
+    uint32_t max_width,
+    uint8_t **out_data,
+    size_t *out_len,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!image) {
+        strlcpy(err_buf, "Window CGImageRef was NULL", err_buf_len);
+        return false;
+    }
+    const size_t kMaxDim = 16384;
+    size_t width = CGImageGetWidth(image);
+    size_t height = CGImageGetHeight(image);
+    if (width == 0 || height == 0 || width > kMaxDim || height > kMaxDim) {
+        snprintf(
+            err_buf,
+            err_buf_len,
+            "Captured window CGImage has invalid dimensions %zux%zu",
+            width,
+            height
+        );
+        return false;
+    }
+
+    size_t dst_w = width;
+    size_t dst_h = height;
+    if (max_width > 0 && dst_w > (size_t)max_width) {
+        double scale = (double)max_width / (double)dst_w;
+        dst_w = (size_t)max_width;
+        dst_h = (size_t)((double)dst_h * scale + 0.5);
+        if (dst_h < 1) {
+            dst_h = 1;
+        }
+    }
+
+    size_t bytes_per_row = dst_w * 4;
+    size_t total_bytes = bytes_per_row * dst_h;
+    uint8_t *buf = (uint8_t *)calloc(dst_h, bytes_per_row);
+    if (!buf) {
+        strlcpy(err_buf, "Out of memory allocating window capture buffer", err_buf_len);
+        return false;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo bitmapInfo = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate(buf, dst_w, dst_h, 8, bytes_per_row, cs, bitmapInfo);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        strlcpy(err_buf, "Failed to create CGBitmapContext for window capture", err_buf_len);
+        return false;
+    }
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dst_w, (CGFloat)dst_h), image);
+
+    // Reject fully transparent images (WindowServer returns blank backing stores for
+    // windows with no rendered content).
+    bool has_visible = false;
+    for (size_t i = 3; i < total_bytes; i += 4) {
+        if (buf[i] != 0) {
+            has_visible = true;
+            break;
+        }
+    }
+    if (!has_visible) {
+        CGContextRelease(ctx);
+        free(buf);
+        strlcpy(
+            err_buf,
+            "Captured window image is fully transparent (no window content)",
+            err_buf_len
+        );
+        return false;
+    }
+
+    if (format == FABUSHI_FMT_RGBA8) {
+        CGContextRelease(ctx);
+        // Unpremultiply alpha in place to straight RGBA8.
+        for (size_t i = 0; i < total_bytes; i += 4) {
+            uint32_t a = buf[i + 3];
+            if (a > 0 && a < 255) {
+                uint32_t r = ((uint32_t)buf[i + 0] * 255u + (a / 2u)) / a;
+                uint32_t g = ((uint32_t)buf[i + 1] * 255u + (a / 2u)) / a;
+                uint32_t b = ((uint32_t)buf[i + 2] * 255u + (a / 2u)) / a;
+                buf[i + 0] = (uint8_t)(r > 255u ? 255u : r);
+                buf[i + 1] = (uint8_t)(g > 255u ? 255u : g);
+                buf[i + 2] = (uint8_t)(b > 255u ? 255u : b);
+            }
+        }
+        *out_width = (uint32_t)dst_w;
+        *out_height = (uint32_t)dst_h;
+        *out_data = buf;
+        *out_len = total_bytes;
+        return true;
+    }
+
+    if (format == FABUSHI_FMT_BGRA8) {
+        CGContextRelease(ctx);
+        for (size_t i = 0; i < total_bytes; i += 4) {
+            uint8_t tmp = buf[i + 0];
+            buf[i + 0] = buf[i + 2];
+            buf[i + 2] = tmp;
+        }
+        *out_width = (uint32_t)dst_w;
+        *out_height = (uint32_t)dst_h;
+        *out_data = buf;
+        *out_len = total_bytes;
+        return true;
+    }
+
+    // Keep `ctx` and `buf` alive until AFTER `finalImg` is encoded and released.
+    CGImageRef finalImg = CGBitmapContextCreateImage(ctx);
+    bool ok = false;
+    if (finalImg) {
+        ok = fabushi_encode_cgimage(
+            finalImg,
+            format,
+            jpeg_quality,
+            out_data,
+            out_len,
+            out_width,
+            out_height,
+            err_buf,
+            err_buf_len
+        );
+        CGImageRelease(finalImg);
+    } else {
+        strlcpy(err_buf, "CGBitmapContextCreateImage failed", err_buf_len);
+    }
+    CGContextRelease(ctx);
+    free(buf);
+    return ok;
+}
+
+FabushiSckCaptureResultC fabushi_sck_capture_window(
+    uint32_t window_id,
+    int32_t format,
+    uint8_t jpeg_quality,
+    uint32_t max_width
+) {
+    FabushiSckCaptureResultC out;
+    memset(&out, 0, sizeof(out));
+    out.status = FABUSHI_SCK_UNAVAILABLE;
+
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            strlcpy(
+                out.error_msg,
+                "Screen Recording permission not granted (CGPreflightScreenCaptureAccess=false)",
+                sizeof(out.error_msg)
+            );
+            out.status = FABUSHI_SCK_PERMISSION_DENIED;
+            return out;
+        }
+
+        if (@available(macOS 14.0, *)) {
+            Class scContentCls = NSClassFromString(@"SCShareableContent");
+            Class scShotCls = NSClassFromString(@"SCScreenshotManager");
+            if (!scContentCls || !scShotCls) {
+                strlcpy(out.error_msg, "ScreenCaptureKit SCScreenshotManager unavailable", sizeof(out.error_msg));
+                out.status = FABUSHI_SCK_UNAVAILABLE;
+                return out;
+            }
+
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            __block SCShareableContent *capturedContent = nil;
+            __block NSError *contentErr = nil;
+
+            // `onScreenWindowsOnly:NO` so occluded or background windows remain capturable.
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                capturedContent = content;
+                contentErr = error;
+                dispatch_semaphore_signal(contentSem);
+            }];
+
+            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC))) != 0) {
+                strlcpy(out.error_msg, "Timed out querying SCShareableContent for window capture", sizeof(out.error_msg));
+                out.status = FABUSHI_SCK_ERROR;
+                return out;
+            }
+
+            if (contentErr) {
+                NSString *msg = [NSString stringWithFormat:@"ScreenCaptureKit window shareable content error [%@ %ld]: %@",
+                                 contentErr.domain ?: @"unknown",
+                                 (long)contentErr.code,
+                                 contentErr.localizedDescription ?: @"unknown"];
+                fabushi_copy_cstr(out.error_msg, sizeof(out.error_msg), msg);
+                out.status = fabushi_is_tcc_denied_error(contentErr)
+                    ? FABUSHI_SCK_PERMISSION_DENIED
+                    : FABUSHI_SCK_ERROR;
+                return out;
+            }
+
+            SCWindow *targetWin = nil;
+            for (SCWindow *w in capturedContent.windows) {
+                if ((uint32_t)w.windowID == window_id) {
+                    targetWin = w;
+                    break;
+                }
+            }
+            if (!targetWin) {
+                snprintf(
+                    out.error_msg,
+                    sizeof(out.error_msg),
+                    "Window %u not found in SCShareableContent",
+                    window_id
+                );
+                out.status = FABUSHI_SCK_NOT_FOUND;
+                return out;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+            if (!filter) {
+                strlcpy(out.error_msg, "SCContentFilter initWithDesktopIndependentWindow returned nil", sizeof(out.error_msg));
+                out.status = FABUSHI_SCK_ERROR;
+                return out;
+            }
+
+            CGRect rect = filter.contentRect;
+            if (!(isfinite(rect.size.width) && isfinite(rect.size.height) &&
+                  rect.size.width > 0.0 && rect.size.height > 0.0)) {
+                rect = targetWin.frame;
+            }
+            double scale = (double)filter.pointPixelScale;
+            if (!isfinite(scale) || scale < 1.0) {
+                scale = 2.0;
+            }
+            size_t pixelW = (size_t)(rect.size.width * scale + 0.5);
+            size_t pixelH = (size_t)(rect.size.height * scale + 0.5);
+            if (pixelW == 0 || pixelH == 0 || pixelW > 16384 || pixelH > 16384) {
+                snprintf(
+                    out.error_msg,
+                    sizeof(out.error_msg),
+                    "Window %u reported invalid pixel dimensions %zux%zu",
+                    window_id,
+                    pixelW,
+                    pixelH
+                );
+                out.status = FABUSHI_SCK_ERROR;
+                return out;
+            }
+
+            if (max_width > 0 && pixelW > (size_t)max_width) {
+                double down = (double)max_width / (double)pixelW;
+                pixelW = (size_t)max_width;
+                pixelH = (size_t)((double)pixelH * down + 0.5);
+                if (pixelH < 1) {
+                    pixelH = 1;
+                }
+            }
+
+            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+            config.width = pixelW;
+            config.height = pixelH;
+            // CRITICAL: keep cursor excluded so an outside pointer never shrinks/offsets the window frame.
+            config.showsCursor = NO;
+            config.scalesToFit = YES;
+
+            dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
+            FabushiSckShotBox *shotBox = [[FabushiSckShotBox alloc] init];
+
+            [SCScreenshotManager captureImageWithFilter:filter
+                                          configuration:config
+                                      completionHandler:^(CGImageRef _Nullable image, NSError * _Nullable error) {
+                @synchronized(shotBox) {
+                    if (!shotBox.timedOut) {
+                        if (image) {
+                            shotBox.capturedImage = CGImageRetain(image);
+                        }
+                        shotBox.shotErr = error;
+                    }
+                }
+                dispatch_semaphore_signal(shotSem);
+            }];
+
+            if (dispatch_semaphore_wait(shotSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC))) != 0) {
+                CGImageRef staleImage = NULL;
+                @synchronized(shotBox) {
+                    shotBox.timedOut = YES;
+                    staleImage = shotBox.capturedImage;
+                    shotBox.capturedImage = NULL;
+                }
+                if (staleImage) {
+                    CGImageRelease(staleImage);
+                }
+                strlcpy(out.error_msg, "Timed out capturing window screenshot via SCScreenshotManager", sizeof(out.error_msg));
+                out.status = FABUSHI_SCK_ERROR;
+                return out;
+            }
+
+            CGImageRef capturedImage = NULL;
+            NSError *shotErr = nil;
+            @synchronized(shotBox) {
+                capturedImage = shotBox.capturedImage;
+                shotBox.capturedImage = NULL;
+                shotErr = shotBox.shotErr;
+            }
+
+            if (shotErr || !capturedImage) {
+                if (capturedImage) {
+                    CGImageRelease(capturedImage);
+                }
+                if (shotErr) {
+                    NSString *msg = [NSString stringWithFormat:@"SCScreenshotManager window capture failed [%@ %ld]: %@",
+                                     shotErr.domain ?: @"unknown",
+                                     (long)shotErr.code,
+                                     shotErr.localizedDescription ?: @"unknown"];
+                    fabushi_copy_cstr(out.error_msg, sizeof(out.error_msg), msg);
+                    out.status = fabushi_is_tcc_denied_error(shotErr)
+                        ? FABUSHI_SCK_PERMISSION_DENIED
+                        : FABUSHI_SCK_ERROR;
+                } else {
+                    strlcpy(out.error_msg, "SCScreenshotManager returned NULL window image", sizeof(out.error_msg));
+                    out.status = FABUSHI_SCK_ERROR;
+                }
+                return out;
+            }
+
+            bool ok = fabushi_encode_cgimage_window_impl(
+                capturedImage,
+                format,
+                jpeg_quality,
+                max_width,
+                &out.data,
+                &out.data_len,
+                &out.width,
+                &out.height,
+                out.error_msg,
+                sizeof(out.error_msg)
+            );
+            CGImageRelease(capturedImage);
+
+            out.status = ok ? FABUSHI_SCK_OK : FABUSHI_SCK_ERROR;
+            return out;
+        }
+
+        strlcpy(out.error_msg, "SCScreenshotManager requires macOS 14.0+", sizeof(out.error_msg));
+        out.status = FABUSHI_SCK_UNAVAILABLE;
+        return out;
+    }
+}
+
+FabushiSckCaptureResultC fabushi_encode_cgimage_window(
+    const void *cg_image_ptr,
+    int32_t format,
+    uint8_t jpeg_quality,
+    uint32_t max_width
+) {
+    FabushiSckCaptureResultC out;
+    memset(&out, 0, sizeof(out));
+    out.status = FABUSHI_SCK_ERROR;
+
+    @autoreleasepool {
+        if (!cg_image_ptr) {
+            strlcpy(out.error_msg, "CGImageRef pointer was NULL", sizeof(out.error_msg));
+            return out;
+        }
+        bool ok = fabushi_encode_cgimage_window_impl(
+            (CGImageRef)cg_image_ptr,
+            format,
+            jpeg_quality,
+            max_width,
+            &out.data,
+            &out.data_len,
+            &out.width,
+            &out.height,
+            out.error_msg,
+            sizeof(out.error_msg)
+        );
+        out.status = ok ? FABUSHI_SCK_OK : FABUSHI_SCK_ERROR;
+        return out;
+    }
+}
+
+typedef CGImageRef (*FabushiCGWindowListCreateImageFn)(
+    CGRect screenBounds,
+    uint32_t listOption,
+    uint32_t windowID,
+    uint32_t imageOption
+);
+
+static FabushiCGWindowListCreateImageFn fabushi_resolve_cg_window_list_create_image(void) {
+    static dispatch_once_t onceToken = 0;
+    static FabushiCGWindowListCreateImageFn fn = NULL;
+    dispatch_once(&onceToken, ^{
+        fn = (FabushiCGWindowListCreateImageFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    });
+    return fn;
+}
+
+FabushiSckCaptureResultC fabushi_cg_capture_window_fallback(
+    uint32_t window_id,
+    int32_t format,
+    uint8_t jpeg_quality,
+    uint32_t max_width
+) {
+    FabushiSckCaptureResultC out;
+    memset(&out, 0, sizeof(out));
+    out.status = FABUSHI_SCK_ERROR;
+
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            strlcpy(
+                out.error_msg,
+                "Screen Recording permission not granted (CGPreflightScreenCaptureAccess=false)",
+                sizeof(out.error_msg)
+            );
+            out.status = FABUSHI_SCK_PERMISSION_DENIED;
+            return out;
+        }
+
+        FabushiCGWindowListCreateImageFn createImg = fabushi_resolve_cg_window_list_create_image();
+        if (!createImg) {
+            strlcpy(
+                out.error_msg,
+                "CGWindowListCreateImage symbol unavailable on this macOS version",
+                sizeof(out.error_msg)
+            );
+            out.status = FABUSHI_SCK_UNAVAILABLE;
+            return out;
+        }
+
+        // Raw CoreGraphics bitflags (avoids macOS 15 SDK API_UNAVAILABLE compile errors):
+        // kCGWindowListOptionIncludingWindow = (1u << 3)
+        // kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution = (1u << 0) | (1u << 4)
+        CGImageRef img = createImg(
+            CGRectNull,
+            (uint32_t)(1u << 3),
+            window_id,
+            (uint32_t)((1u << 0) | (1u << 4))
+        );
+        if (!img) {
+            snprintf(
+                out.error_msg,
+                sizeof(out.error_msg),
+                "CGWindowListCreateImage returned NULL for window %u",
+                window_id
+            );
+            out.status = FABUSHI_SCK_NOT_FOUND;
+            return out;
+        }
+
+        bool ok = fabushi_encode_cgimage_window_impl(
+            img,
+            format,
+            jpeg_quality,
+            max_width,
+            &out.data,
+            &out.data_len,
+            &out.width,
+            &out.height,
+            out.error_msg,
+            sizeof(out.error_msg)
+        );
+        CGImageRelease(img);
+        out.status = ok ? FABUSHI_SCK_OK : FABUSHI_SCK_ERROR;
+        return out;
+    }
+}
+
+// ============================================================================
+// AppKit Focus-Steal Guard (Private Serial Background NSOperationQueue)
+// ============================================================================
+
+#define FABUSHI_MAX_FOCUS_GUARDS 64
+
+typedef struct {
+    bool active;
+    uint64_t lease_id;
+    int32_t target_pid;   // >0 matches specific pid; 0 = wildcard (any pid != restore_pid)
+    int32_t restore_pid;
+    uint64_t deadline_ns;
+    bool restored;
+} FabushiFocusGuardSlot;
+
+static pthread_mutex_t g_focus_guard_mutex = PTHREAD_MUTEX_INITIALIZER;
+static FabushiFocusGuardSlot g_focus_guard_slots[FABUSHI_MAX_FOCUS_GUARDS];
+static uint64_t g_focus_guard_next_id = 1;
+static dispatch_once_t g_focus_observer_once = 0;
+static NSOperationQueue *g_focus_observer_queue = nil;
+static id g_focus_observer_token = nil;
+
+static uint64_t fabushi_monotonic_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static bool fabushi_user_switched_recently(void) {
+    const double kUserSwitchWindowSec = 1.0;
+    const CGEventType kTypes[3] = {
+        kCGEventLeftMouseDown,
+        kCGEventRightMouseDown,
+        kCGEventFlagsChanged,
+    };
+    for (int i = 0; i < 3; i++) {
+        CFTimeInterval since = CGEventSourceSecondsSinceLastEventType(
+            kCGEventSourceStateHIDSystemState,
+            kTypes[i]
+        );
+        if (isfinite(since) && since >= 0.0 && since < kUserSwitchWindowSec) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void fabushi_ensure_focus_observer_installed(void) {
+    dispatch_once(&g_focus_observer_once, ^{
+        @autoreleasepool {
+            // Private background serial queue (NEVER mainQueue or nil) so notifications
+            // fire reliably even when no AppKit main run loop is pumping.
+            NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+            queue.name = @"com.fabushi.cua.focus-steal-guard";
+            queue.maxConcurrentOperationCount = 1;
+            g_focus_observer_queue = queue;
+
+            NSNotificationCenter *center = [[NSWorkspace sharedWorkspace] notificationCenter];
+            g_focus_observer_token = [center
+                addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                            object:nil
+                             queue:queue
+                        usingBlock:^(NSNotification *note) {
+                @autoreleasepool {
+                    NSDictionary *info = note.userInfo;
+                    NSRunningApplication *app = info ? info[NSWorkspaceApplicationKey] : nil;
+                    if (!app) {
+                        return;
+                    }
+                    int32_t activated_pid = (int32_t)app.processIdentifier;
+                    if (activated_pid <= 0) {
+                        return;
+                    }
+
+                    // Do not fight an intentional human app switch (physical click or Cmd+Tab).
+                    if (fabushi_user_switched_recently()) {
+                        return;
+                    }
+
+                    int32_t restore_pids[FABUSHI_MAX_FOCUS_GUARDS];
+                    size_t restore_count = 0;
+                    uint64_t now_ns = fabushi_monotonic_ns();
+
+                    pthread_mutex_lock(&g_focus_guard_mutex);
+                    for (size_t i = 0; i < FABUSHI_MAX_FOCUS_GUARDS; i++) {
+                        FabushiFocusGuardSlot *slot = &g_focus_guard_slots[i];
+                        if (!slot->active) {
+                            continue;
+                        }
+                        if (now_ns >= slot->deadline_ns) {
+                            slot->active = false;
+                            continue;
+                        }
+                        bool matched = (slot->target_pid > 0)
+                            ? (slot->target_pid == activated_pid)
+                            : (activated_pid != slot->restore_pid);
+                        if (matched && slot->restore_pid > 0 && slot->restore_pid != activated_pid) {
+                            slot->restored = true;
+                            bool dup = false;
+                            for (size_t j = 0; j < restore_count; j++) {
+                                if (restore_pids[j] == slot->restore_pid) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup && restore_count < FABUSHI_MAX_FOCUS_GUARDS) {
+                                restore_pids[restore_count++] = slot->restore_pid;
+                            }
+                        }
+                    }
+                    pthread_mutex_unlock(&g_focus_guard_mutex);
+
+                    for (size_t i = 0; i < restore_count; i++) {
+                        NSRunningApplication *prev =
+                            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)restore_pids[i]];
+                        if (prev && !prev.terminated) {
+                            [prev activateWithOptions:(NSApplicationActivationOptions)0];
+                        }
+                    }
+                }
+            }];
+        }
+    });
+}
+
+uint64_t fabushi_focus_steal_guard_begin(
+    int32_t target_pid,
+    int32_t restore_pid,
+    uint64_t timeout_ms
+) {
+    if (restore_pid <= 0 || (target_pid > 0 && target_pid == restore_pid)) {
+        return 0;
+    }
+    fabushi_ensure_focus_observer_installed();
+
+    uint64_t clamped_ms = timeout_ms;
+    if (clamped_ms < 200) {
+        clamped_ms = 200;
+    } else if (clamped_ms > 15000) {
+        clamped_ms = 15000;
+    }
+    uint64_t now_ns = fabushi_monotonic_ns();
+    uint64_t deadline_ns = now_ns + clamped_ms * 1000000ULL;
+    uint64_t assigned_id = 0;
+
+    pthread_mutex_lock(&g_focus_guard_mutex);
+    for (size_t i = 0; i < FABUSHI_MAX_FOCUS_GUARDS; i++) {
+        if (g_focus_guard_slots[i].active && now_ns >= g_focus_guard_slots[i].deadline_ns) {
+            g_focus_guard_slots[i].active = false;
+        }
+    }
+    for (size_t i = 0; i < FABUSHI_MAX_FOCUS_GUARDS; i++) {
+        if (!g_focus_guard_slots[i].active) {
+            assigned_id = g_focus_guard_next_id++;
+            if (assigned_id == 0) {
+                assigned_id = g_focus_guard_next_id++;
+            }
+            g_focus_guard_slots[i].active = true;
+            g_focus_guard_slots[i].lease_id = assigned_id;
+            g_focus_guard_slots[i].target_pid = target_pid;
+            g_focus_guard_slots[i].restore_pid = restore_pid;
+            g_focus_guard_slots[i].deadline_ns = deadline_ns;
+            g_focus_guard_slots[i].restored = false;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_focus_guard_mutex);
+    return assigned_id;
+}
+
+bool fabushi_focus_steal_guard_did_restore(uint64_t lease_id) {
+    if (lease_id == 0) {
+        return false;
+    }
+    bool restored = false;
+    pthread_mutex_lock(&g_focus_guard_mutex);
+    for (size_t i = 0; i < FABUSHI_MAX_FOCUS_GUARDS; i++) {
+        if (g_focus_guard_slots[i].active && g_focus_guard_slots[i].lease_id == lease_id) {
+            restored = g_focus_guard_slots[i].restored;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_focus_guard_mutex);
+    return restored;
+}
+
+bool fabushi_focus_steal_guard_end(uint64_t lease_id) {
+    if (lease_id == 0) {
+        return false;
+    }
+    bool restored = false;
+    pthread_mutex_lock(&g_focus_guard_mutex);
+    for (size_t i = 0; i < FABUSHI_MAX_FOCUS_GUARDS; i++) {
+        if (g_focus_guard_slots[i].active && g_focus_guard_slots[i].lease_id == lease_id) {
+            restored = g_focus_guard_slots[i].restored;
+            g_focus_guard_slots[i].active = false;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_focus_guard_mutex);
+    return restored;
+}
+
+bool fabushi_ns_activate_pid(int32_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (!app || app.terminated) {
+            return false;
+        }
+        return [app activateWithOptions:(NSApplicationActivationOptions)0] ? true : false;
+    }
+}
+
+int32_t fabushi_ns_frontmost_pid(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        return front ? (int32_t)front.processIdentifier : 0;
+    }
+}
+
+// ============================================================================
+// AppKit NSEvent Helpers for GTK3 Quartz Background Activation & Mouse Events
+// ============================================================================
+
+typedef void (*FabushiSetWindowLocationFn)(CGEventRef, CGPoint);
+
+static FabushiSetWindowLocationFn fabushi_resolve_set_window_location(void) {
+    static dispatch_once_t onceToken = 0;
+    static FabushiSetWindowLocationFn fn = NULL;
+    dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
+        fn = (FabushiSetWindowLocationFn)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
+    });
+    return fn;
+}
+
+bool fabushi_post_appkit_defined_event(int32_t pid, uint32_t window_id, int16_t subtype) {
+    if (pid <= 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeAppKitDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0.0
+                                     windowNumber:(NSInteger)window_id
+                                          context:nil
+                                          subtype:subtype
+                                            data1:0
+                                            data2:0];
+        if (!ev) {
+            return false;
+        }
+        CGEventRef cg = ev.CGEvent;
+        if (!cg) {
+            return false;
+        }
+        CGEventPostToPid((pid_t)pid, cg);
+        return true;
+    }
+}
+
+// kind: 0 = MouseMoved, 1 = LeftMouseDown, 2 = LeftMouseUp
+bool fabushi_post_ns_mouse_event(
+    int32_t pid,
+    uint32_t window_id,
+    int32_t kind,
+    double screen_x,
+    double screen_y,
+    double local_x,
+    double local_y,
+    double window_height,
+    int64_t click_count,
+    float pressure
+) {
+    if (pid <= 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSEventType nsType = NSEventTypeMouseMoved;
+        if (kind == 1) {
+            nsType = NSEventTypeLeftMouseDown;
+        } else if (kind == 2) {
+            nsType = NSEventTypeLeftMouseUp;
+        }
+        NSTimeInterval uptime = [[NSProcessInfo processInfo] systemUptime];
+        NSPoint winPt = NSMakePoint(local_x, window_height - local_y);
+        NSEvent *ev = [NSEvent mouseEventWithType:nsType
+                                         location:winPt
+                                    modifierFlags:0
+                                        timestamp:uptime
+                                     windowNumber:(NSInteger)window_id
+                                          context:nil
+                                      eventNumber:0
+                                       clickCount:(NSInteger)click_count
+                                         pressure:pressure];
+        if (!ev) {
+            return false;
+        }
+        CGEventRef cg = ev.CGEvent;
+        if (!cg) {
+            return false;
+        }
+        CGEventSetLocation(cg, CGPointMake(screen_x, screen_y));
+        FabushiSetWindowLocationFn setWinLoc = fabushi_resolve_set_window_location();
+        if (setWinLoc) {
+            setWinLoc(cg, CGPointMake(local_x, local_y));
+        }
+        CGEventSetIntegerValueField(cg, (CGEventField)91, (int64_t)window_id);
+        CGEventSetIntegerValueField(cg, (CGEventField)92, (int64_t)window_id);
+        CGEventPostToPid((pid_t)pid, cg);
+        return true;
+    }
+}
+
+// ============================================================================
+// Process Introspection (libproc + NSRunningApplication)
+// ============================================================================
+
+#ifndef PROC_PIDREGIONPATHINFO2
+#define PROC_PIDREGIONPATHINFO2 22
+#endif
+
+bool fabushi_proc_start_time(int32_t pid, uint64_t *out_sec, uint64_t *out_usec) {
+    if (pid <= 0 || !out_sec || !out_usec) {
+        return false;
+    }
+    struct proc_bsdinfo info;
+    memset(&info, 0, sizeof(info));
+    int filled = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+    if (filled != (int)sizeof(info)) {
+        return false;
+    }
+    *out_sec = info.pbi_start_tvsec;
+    *out_usec = info.pbi_start_tvusec;
+    return true;
+}
+
+// Return codes: 0 = none, 1 = Tk, 2 = LibreOffice VCL, 3 = GTK3 Quartz, 4 = Canvas/Game (Blender/Unity/Unreal/Godot)
+static int32_t fabushi_classify_mapped_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+    if (strstr(path, "/Tk.framework/") != NULL) {
+        return 1;
+    }
+    if (strstr(path, "/Blender.app/") != NULL ||
+        strstr(path, "/UnityPlayer.dylib") != NULL ||
+        strstr(path, "/Unity.app/") != NULL ||
+        strstr(path, "/UnrealEditor.app/") != NULL ||
+        strstr(path, "/Godot.app/") != NULL) {
+        return 4;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *file = slash ? (slash + 1) : path;
+    size_t len = strlen(file);
+    if (len == 0 || len >= 256) {
+        return 0;
+    }
+    char lower[256];
+    for (size_t i = 0; i < len; i++) {
+        char c = file[i];
+        lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    lower[len] = '\0';
+
+    if (strncmp(lower, "libvclplug_osx", 14) == 0 && len > 6 && strcmp(lower + len - 6, ".dylib") == 0) {
+        return 2;
+    }
+    if (strncmp(lower, "libgdk-3", 8) == 0 && len > 6 && strcmp(lower + len - 6, ".dylib") == 0) {
+        return 3;
+    }
+    if (strncmp(lower, "_tkinter", 8) == 0 && len > 3 && strcmp(lower + len - 3, ".so") == 0) {
+        return 1;
+    }
+    if (strcmp(lower, "blender") == 0 || strcmp(lower, "unityplayer.dylib") == 0) {
+        return 4;
+    }
+    if (len > 6 && strcmp(lower + len - 6, ".dylib") == 0 && strncmp(lower, "lib", 3) == 0) {
+        const char *rest = lower + 3;
+        if (strncmp(rest, "tcl", 3) == 0) {
+            const char *after_tcl = rest + 3;
+            size_t digits = 0;
+            while (after_tcl[digits] >= '0' && after_tcl[digits] <= '9') {
+                digits++;
+            }
+            if (digits > 0) {
+                rest = after_tcl + digits;
+            }
+        }
+        if (strncmp(rest, "tk", 2) == 0 && rest[2] >= '0' && rest[2] <= '9') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t fabushi_walk_proc_regions(int32_t pid, int flavor, bool *out_read_any) {
+    uint64_t address = 0;
+    *out_read_any = false;
+    for (size_t i = 0; i < 65536; i++) {
+        struct proc_regionwithpathinfo info;
+        memset(&info, 0, sizeof(info));
+        int written = proc_pidinfo(pid, flavor, address, &info, (int)sizeof(info));
+        if (written <= 0 || (size_t)written < sizeof(info)) {
+            break;
+        }
+        *out_read_any = true;
+        int32_t cls = fabushi_classify_mapped_path(info.prp_vip.vip_path);
+        if (cls != 0) {
+            return cls;
+        }
+        uint64_t next = info.prp_prinfo.pri_address + info.prp_prinfo.pri_size;
+        if (next <= address) {
+            break;
+        }
+        address = next;
+    }
+    return 0;
+}
+
+int32_t fabushi_detect_pointer_toolkit(int32_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    char exec_buf[PROC_PIDPATHINFO_MAXSIZE];
+    memset(exec_buf, 0, sizeof(exec_buf));
+    if (proc_pidpath(pid, exec_buf, (uint32_t)sizeof(exec_buf)) > 0) {
+        int32_t exec_cls = fabushi_classify_mapped_path(exec_buf);
+        if (exec_cls != 0) {
+            return exec_cls;
+        }
+    }
+    bool read_any = false;
+    int32_t found = fabushi_walk_proc_regions(pid, PROC_PIDREGIONPATHINFO2, &read_any);
+    if (found != 0 || read_any) {
+        return found;
+    }
+    return fabushi_walk_proc_regions(pid, PROC_PIDREGIONPATHINFO, &read_any);
+}
+
+bool fabushi_pid_app_metadata(
+    int32_t pid,
+    char *bundle_id_out,
+    size_t bundle_id_len,
+    char *exec_path_out,
+    size_t exec_path_len,
+    bool *out_is_electron
+) {
+    if (bundle_id_out && bundle_id_len > 0) {
+        bundle_id_out[0] = '\0';
+    }
+    if (exec_path_out && exec_path_len > 0) {
+        exec_path_out[0] = '\0';
+    }
+    if (out_is_electron) {
+        *out_is_electron = false;
+    }
+    if (pid <= 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        NSString *bundleId = app ? app.bundleIdentifier : nil;
+        NSString *execPath = app ? app.executableURL.path : nil;
+        NSString *bundlePath = app ? app.bundleURL.path : nil;
+
+        if (!execPath || execPath.length == 0) {
+            char buf[PROC_PIDPATHINFO_MAXSIZE];
+            memset(buf, 0, sizeof(buf));
+            if (proc_pidpath(pid, buf, (uint32_t)sizeof(buf)) > 0) {
+                execPath = [NSString stringWithUTF8String:buf];
+            }
+        }
+        if (bundleId.length > 0 && bundle_id_out && bundle_id_len > 0) {
+            fabushi_copy_cstr(bundle_id_out, bundle_id_len, bundleId);
+        }
+        if (execPath.length > 0 && exec_path_out && exec_path_len > 0) {
+            fabushi_copy_cstr(exec_path_out, exec_path_len, execPath);
+        }
+
+        if (out_is_electron) {
+            NSString *appRoot = bundlePath;
+            if ((!appRoot || appRoot.length == 0) && execPath.length > 0) {
+                NSString *cursor = execPath;
+                while (cursor.length > 1) {
+                    if ([[cursor pathExtension] caseInsensitiveCompare:@"app"] == NSOrderedSame) {
+                        appRoot = cursor;
+                        break;
+                    }
+                    NSString *parent = [cursor stringByDeletingLastPathComponent];
+                    if ([parent isEqualToString:cursor]) {
+                        break;
+                    }
+                    cursor = parent;
+                }
+            }
+            if (appRoot.length > 0) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *electronFw = [appRoot stringByAppendingPathComponent:@"Contents/Frameworks/Electron Framework.framework"];
+                NSString *cefFw = [appRoot stringByAppendingPathComponent:@"Contents/Frameworks/Chromium Embedded Framework.framework"];
+                if ([fm fileExistsAtPath:electronFw] || [fm fileExistsAtPath:cefFw]) {
+                    *out_is_electron = true;
+                }
+            }
+        }
+        return (bundleId.length > 0 || execPath.length > 0);
+    }
+}
+

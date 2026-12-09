@@ -28,7 +28,7 @@ use gpui_telegram_proto::computer_contracts::{
     ComputerRunPolicy, HostCapabilitiesDto, InputDeliveryMode, PendingComputerCommandDto,
     RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
     RemoteComputerOp, StatePredicateDto, UpdateBotComputerRequest, UpdateComputerPolicyRequest,
-    UpsertCloudComputerRequest,
+    UpsertCloudComputerRequest, WindowCaptureMode,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
@@ -1810,12 +1810,27 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
             let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
                 TelegramError::Validation("Missing positive pid for get_window_state".to_string())
             })?;
+            let capture_mode = match req
+                .capture_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(WindowCaptureMode::parse_opt(raw).ok_or_else(|| {
+                    TelegramError::Validation(format!(
+                        "Unsupported capture_mode `{raw}`; expected som|ax|vision"
+                    ))
+                })?),
+                None => None,
+            };
             Ok(RemoteComputerOp::GetWindowState {
                 session_id: req.session_id.clone(),
                 pid,
                 window_id: req.window_id,
                 max_depth: req.max_depth.map(|d| d.clamp(1, 24)),
                 include_screenshot: req.include_screenshot,
+                capture_mode,
+                crop_bounds: req.crop_bounds,
             })
         }
         "targeted_action" => {
@@ -1901,6 +1916,10 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
                 element_token: req.element_token.clone(),
                 x: req.x,
                 y: req.y,
+                end_x: req.end_x,
+                end_y: req.end_y,
+                scroll_x: req.scroll_x,
+                scroll_y: req.scroll_y,
                 text: req.text.clone(),
                 key: req.key.clone(),
                 modifiers: req.modifiers.clone(),
@@ -3010,6 +3029,10 @@ async fn execute_local_fs_and_shell_op(
                 cursor_shape: unavailable("Cursor tracking unavailable in headless sandbox"),
                 local_vm: unavailable("Nested VM runtime unavailable inside cloud sandbox"),
                 features: std::collections::BTreeMap::new(),
+                single_window_capture_supported: false,
+                background_pixel_input_supported: false,
+                focus_auto_restore_supported: false,
+                active_cua_backend: None,
             };
             RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
@@ -5235,6 +5258,8 @@ mod tests {
                 window_id: Some(7),
                 max_depth: Some(6),
                 include_screenshot: Some(false),
+                capture_mode: None,
+                crop_bounds: None,
             },
             RemoteComputerOp::VerifyState {
                 session_id: Some("s1".into()),
@@ -5267,6 +5292,10 @@ mod tests {
             element_token: Some("s00000001:0".into()),
             x: None,
             y: None,
+            end_x: None,
+            end_y: None,
+            scroll_x: None,
+            scroll_y: None,
             text: None,
             key: None,
             modifiers: Vec::new(),
@@ -5285,6 +5314,35 @@ mod tests {
         .expect("get_capabilities");
         assert!(matches!(mapped_caps, RemoteComputerOp::GetCapabilities));
 
+        let mapped_state = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "get_window_state".into(),
+            pid: Some(42),
+            window_id: Some(7),
+            capture_mode: Some("vision".into()),
+            crop_bounds: Some([10, 20, 300, 200]),
+            ..Default::default()
+        })
+        .expect("get_window_state with capture_mode and crop_bounds");
+        assert!(matches!(
+            mapped_state,
+            RemoteComputerOp::GetWindowState {
+                capture_mode: Some(WindowCaptureMode::Vision),
+                crop_bounds: Some([10, 20, 300, 200]),
+                ..
+            }
+        ));
+
+        let bad_capture_mode = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "get_window_state".into(),
+            pid: Some(42),
+            capture_mode: Some("hologram".into()),
+            ..Default::default()
+        });
+        assert!(
+            bad_capture_mode.is_err(),
+            "unknown capture_mode must fail closed"
+        );
+
         let mapped_targeted = agent_input_to_remote_op(&AgentComputerExecInput {
             op: "targeted_action".into(),
             session_id: Some("s1".into()),
@@ -5292,7 +5350,13 @@ mod tests {
             pid: Some(42),
             window_id: Some(7),
             delivery_mode: Some("background".into()),
-            action: Some("press".into()),
+            action: Some("drag".into()),
+            x: Some(10),
+            y: Some(20),
+            end_x: Some(110),
+            end_y: Some(220),
+            scroll_x: Some(0),
+            scroll_y: Some(-5),
             element_token: Some("s00000001:0".into()),
             expected_frame_id: Some(3),
             ..Default::default()
@@ -5302,6 +5366,10 @@ mod tests {
             mapped_targeted,
             RemoteComputerOp::TargetedAction {
                 delivery: InputDeliveryMode::Background,
+                end_x: Some(110),
+                end_y: Some(220),
+                scroll_x: Some(0),
+                scroll_y: Some(-5),
                 ..
             }
         ));

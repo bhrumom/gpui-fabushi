@@ -69,8 +69,8 @@ impl Default for AgentCloudServerConfigInput {
 /// - `"get_capabilities"`
 /// - `"list_apps"`
 /// - `"list_windows"` (optional `pid`)
-/// - `"get_window_state"` (`session_id`, `pid`, optional `window_id`, `max_depth`, `include_screenshot`)
-/// - `"targeted_action"` (`session_id`, `target_kind`, `pid`/`window_id`/`display_id`, `delivery_mode`, `action`, `element_token`, `x`, `y`, `text`, `key`, `modifiers`, `expected_frame_id`)
+/// - `"get_window_state"` (`session_id`, `pid`, optional `window_id`, `max_depth`, `include_screenshot`, `capture_mode`, `crop_bounds`)
+/// - `"targeted_action"` (`session_id`, `target_kind`, `pid`/`window_id`/`display_id`, `delivery_mode`, `action`, `element_token`, `x`, `y`, `end_x`, `end_y`, `scroll_x`, `scroll_y`, `text`, `key`, `modifiers`, `expected_frame_id`)
 /// - `"verify_state"` (`session_id`, `pid`, `window_id`, `predicates_json`, optional `timeout_ms`, `stable_samples`, `include_screenshot`)
 /// - `"list_presence"`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -85,6 +85,14 @@ pub struct AgentComputerExecInput {
     pub content: Option<String>,
     pub x: Option<i32>,
     pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<i32>,
     pub text: Option<String>,
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +111,10 @@ pub struct AgentComputerExecInput {
     pub predicates_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_screenshot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_bounds: Option<[i32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

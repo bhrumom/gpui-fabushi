@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.33.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线跨平台「真后台优先」电脑操控（Fabushi Native CUA 2.0），覆盖 macOS、Windows 与 Linux，告别执行桌面操作时抢占用户当前窗口与鼠标焦点：macOS 新增 ScreenCaptureKit 独立单窗截图 + SkyLight 离屏/跨桌面工作区截图与 `SLEventPostToPid` 后台输入引擎（含焦点防抢占守卫与 16 UTF-16 分片防乱码）；Windows 新增 `PrintWindow` + `Windows.Graphics.Capture` 遮挡检测截图、UIPI 权限预检、`PostMessageW`/合成笔输入后台派发与原生 `IUIAutomation` COM 语义操控；Linux 新增 X11 MIT-SHM/`XGetImage` 单窗截图、`XSendEvent` 后台输入与原生 AT-SPI2（X11/Wayland）语义操控。",
+            "新增完整的 CUA 2.0 工具操作词汇与灵活观测模式：支持 `capture_mode`（`som` / `ax` / `vision`）、局部放大截图 `zoom`（`crop_bounds`）、`drag` 拖拽、`scroll` 滚动、`hover` 悬停、`hotkey` 组合键与 `verify_state` 状态校验；窗口级操作默认启用 `background` 后台投递，仅在遇到 UIPI 提权隔离、窗口遮挡或不可后台渲染引擎时诚实返回结构化拒绝码与升级建议，且显式切入 `foreground` 前台操作后自动无感恢复用户先前活跃应用、窗口与鼠标位置。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "打通 Fabushi 本地内核 `LiveComputerUseCoordinator` 与电脑工作台 / Bot 电脑检查器实时状态可视化：原生探活本机单窗截图、后台像素输入、焦点自动恢复与跨平台无障碍（AX / UIA / AT-SPI）能力，按需懒加载可选 `cua-driver` 旁路并自动回退至 Fabushi 原生 CUA 2.0，同时在工作台 HUD 与右侧边栏实时展示当前活跃后端与非侵入后台操控能力徽章。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched full cross-platform Background-First Computer Use (Fabushi Native CUA 2.0) across macOS, Windows, and Linux so automated desktop tasks no longer steal your active window or cursor: macOS adds ScreenCaptureKit desktop-independent window capture, SkyLight off-Space capture, `SLEventPostToPid` background input with a reactive focus-steal guard and 16-unit UTF-16 chunking, and `_AXUIElementGetWindow` + Chromium AX support; Windows adds `PrintWindow` + `Windows.Graphics.Capture` occlusion-safe capture, UIPI preflight checks, deepest-child `PostMessageW` / synthetic pen background input, and native `IUIAutomation` COM control; Linux adds X11 MIT-SHM / `XGetImage` single-window capture, `XSendEvent` background input, and native AT-SPI2 (X11 & Wayland) semantic actions.",
+            "Expanded the CUA 2.0 action and observation vocabulary across Protocol, Agent, Daemon, Server, and Desktop: supports `capture_mode` (`som` / `ax` / `vision`), targeted `zoom` (`crop_bounds`), `drag`, `scroll`, `hover`, `hotkey`, and `verify_state`; window-targeted actions now default to `background` delivery, return honest structured refusal codes when foreground escalation is required (such as UIPI elevation or unsupported toolkits), and automatically restore your prior active app, window, and cursor position whenever explicit `foreground` execution runs."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Wired `LiveComputerUseCoordinator` into the Fabushi local harness, Computer Workbench HUD, and Bot Computer Inspector: probes live single-window capture, background pixel input, focus auto-restore, and native accessibility (`AX` / `UIA` / `AT-SPI`) capabilities, supports lazy on-demand sidecar routing with transparent fallback to Fabushi Native CUA 2.0, and surfaces live active-backend and non-intrusive background control status badges in the UI."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.32.1",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.32.1",

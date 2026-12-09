@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
-use crate::computer::cua_executor::TargetedCuaRequest;
+use crate::computer::cua_executor::{TargetedCuaRequest, format_cua_refusal_for_llm};
 use crate::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
     CUA_BACKEND_UNAVAILABLE_ERR, ComputerCloudProvider, CuaAction, CuaExecutor,
@@ -16,7 +16,9 @@ use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
 use crate::tasks::{CronExecutionRecord, CronRoutine};
 use fabushi_harness::sanitize_tool_arguments;
-use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode, StatePredicateDto};
+use gpui_telegram_proto::computer_contracts::{
+    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+};
 
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -1741,20 +1743,97 @@ fn parse_cua_target_arg(args: &Value) -> std::result::Result<ActionTarget, Strin
     Ok(ActionTarget::Desktop { display_id })
 }
 
-fn parse_cua_delivery_arg(args: &Value) -> std::result::Result<InputDeliveryMode, String> {
+fn parse_cua_delivery_arg(
+    args: &Value,
+    target: &ActionTarget,
+) -> std::result::Result<InputDeliveryMode, String> {
     let raw = args
         .get("delivery")
         .or_else(|| args.get("delivery_mode"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
     match raw.as_deref() {
-        None | Some("") | Some("auto") => Ok(InputDeliveryMode::Auto),
+        None | Some("") => match target {
+            ActionTarget::Window { .. } => Ok(InputDeliveryMode::Background),
+            ActionTarget::Desktop { .. } => Ok(InputDeliveryMode::Auto),
+        },
+        Some("auto") => Ok(InputDeliveryMode::Auto),
         Some("background") => Ok(InputDeliveryMode::Background),
         Some("foreground") => Ok(InputDeliveryMode::Foreground),
         Some(other) => Err(format!(
             "Unsupported delivery mode '{other}'; expected background|foreground|auto"
         )),
     }
+}
+
+fn parse_capture_mode_arg(args: &Value) -> std::result::Result<Option<WindowCaptureMode>, String> {
+    match args.get("capture_mode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return Err(
+                    "Invalid 'capture_mode' parameter: expected string 'som', 'ax', or 'vision'"
+                        .into(),
+                );
+            };
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            WindowCaptureMode::parse_opt(raw).map(Some).ok_or_else(|| {
+                format!(
+                    "Unsupported capture_mode '{}'; expected 'som', 'ax', or 'vision'",
+                    raw.trim()
+                )
+            })
+        }
+    }
+}
+
+fn parse_crop_bounds_arg(args: &Value) -> std::result::Result<Option<[i32; 4]>, String> {
+    let Some(val) = args.get("crop_bounds") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("Invalid 'crop_bounds': expected [x, y, width, height] integer array".into());
+    };
+    if arr.len() != 4 {
+        return Err(format!(
+            "Invalid 'crop_bounds': expected 4 integers [x, y, width, height], got {}",
+            arr.len()
+        ));
+    }
+    let mut out = [0i32; 4];
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(num) = item.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+            return Err(format!(
+                "Invalid 'crop_bounds[{idx}]': expected 32-bit integer"
+            ));
+        };
+        out[idx] = num;
+    }
+    if out[2] <= 0 || out[3] <= 0 {
+        return Err("Invalid 'crop_bounds': width and height must be positive integers".into());
+    }
+    Ok(Some(out))
+}
+
+fn build_cua_error_result(tool_name: &str, raw_err: &str) -> HermesToolResult {
+    let safe_err = redact_cloud_secrets(raw_err);
+    let (formatted, refusal) = format_cua_refusal_for_llm(&safe_err);
+    let mut res = HermesToolResult::err(tool_name, formatted);
+    if let Some(r) = refusal {
+        res.structured = Some(json!({
+            "ok": false,
+            "refusal_code": r.code,
+            "recommended_escalation": r.recommended_escalation,
+            "escalation_guidance": r.guidance,
+            "error": safe_err,
+        }));
+    }
+    res
 }
 
 fn extract_node_id_arg(args: &Value) -> Option<String> {
@@ -1839,22 +1918,104 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 Some(json!({ "active": active, "generation": generation, "lease": lease })),
             )
         }
+        "zoom" => {
+            let (provider, user_id, bot_id) =
+                match require_computer_provider_and_user("computer_use", ctx) {
+                    Ok(v) => v,
+                    Err(err_res) => return err_res,
+                };
+            let target = match parse_cua_target_arg(&args) {
+                Ok(t) => t,
+                Err(msg) => return HermesToolResult::err("computer_use", msg),
+            };
+            let (pid, window_id) = match target {
+                ActionTarget::Window { pid, window_id } => (pid, Some(window_id)),
+                ActionTarget::Desktop { .. } => {
+                    let Some(pid) = args
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&p| p > 0)
+                    else {
+                        return HermesToolResult::err(
+                            "computer_use",
+                            "action='zoom' requires target={kind:'window', pid, window_id} or positive 'pid'",
+                        );
+                    };
+                    (pid, args.get("window_id").and_then(Value::as_u64))
+                }
+            };
+            let capture_mode = match parse_capture_mode_arg(&args) {
+                Ok(Some(m)) => Some(m),
+                Ok(None) => Some(WindowCaptureMode::Vision),
+                Err(msg) => return HermesToolResult::err("computer_use", msg),
+            };
+            let crop_bounds = match parse_crop_bounds_arg(&args) {
+                Ok(b) => b,
+                Err(msg) => return HermesToolResult::err("computer_use", msg),
+            };
+            let max_depth = args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .map(|d| d.clamp(1, 24));
+            let include_screenshot = args
+                .get("include_screenshot")
+                .and_then(Value::as_bool)
+                .or(Some(true));
+            let node_id = extract_node_id_arg(&args);
+            match CuaExecutor::get_window_state_with_mode_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                node_id,
+                ctx.session_id.clone(),
+                pid,
+                window_id,
+                max_depth,
+                include_screenshot,
+                capture_mode,
+                crop_bounds,
+            )
+            .await
+            {
+                Ok(out) => cua_json_output_to_tool_result("computer_use", "snapshot", out),
+                Err(err) => build_cua_error_result("computer_use", &err.to_string()),
+            }
+        }
+        "verify_state" => {
+            let mut verify_args = args.clone();
+            if let Ok(ActionTarget::Window { pid, window_id }) = parse_cua_target_arg(&args) {
+                if let Some(map) = verify_args.as_object_mut() {
+                    map.entry("pid".to_string()).or_insert_with(|| json!(pid));
+                    map.entry("window_id".to_string())
+                        .or_insert_with(|| json!(window_id));
+                }
+            }
+            let mut res = tool_computer_verify_state(verify_args, ctx).await;
+            res.tool_name = "computer_use".to_string();
+            res
+        }
         "click"
+        | "right_click"
+        | "double_click"
+        | "move"
         | "move_cursor"
+        | "scroll"
+        | "drag"
+        | "type"
+        | "type_string"
+        | "key"
         | "key_press"
         | "hotkey"
-        | "type_string"
+        | "press"
+        | "set_value"
+        | "focus"
         | "screenshot"
         | "wait"
         | "activate"
         | "focus_window"
         | "raise"
-        | "press"
-        | "focus"
-        | "set_value"
-        | "double_click"
-        | "right_click"
-        | "scroll"
         | "targeted_action" => {
             let has_cua_v2_params = args.get("target").is_some_and(|v| !v.is_null())
                 || args.get("delivery").is_some_and(|v| !v.is_null())
@@ -1863,13 +2024,21 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 || args.get("expected_frame_id").is_some_and(|v| !v.is_null())
                 || args.get("pid").is_some_and(|v| !v.is_null())
                 || args.get("window_id").is_some_and(|v| !v.is_null())
+                || args.get("end_x").is_some_and(|v| !v.is_null())
+                || args.get("end_y").is_some_and(|v| !v.is_null())
+                || args.get("scroll_x").is_some_and(|v| !v.is_null())
+                || args.get("scroll_y").is_some_and(|v| !v.is_null())
                 || args
                     .get("modifiers")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
                 || matches!(
                     action_name,
-                    "hotkey"
+                    "move"
+                        | "type"
+                        | "key"
+                        | "drag"
+                        | "hotkey"
                         | "activate"
                         | "focus_window"
                         | "raise"
@@ -1938,7 +2107,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     Ok(t) => t,
                     Err(msg) => return HermesToolResult::err("computer_use", msg),
                 };
-                let delivery = match parse_cua_delivery_arg(&args) {
+                let delivery = match parse_cua_delivery_arg(&args, &target) {
                     Ok(d) => d,
                     Err(msg) => return HermesToolResult::err("computer_use", msg),
                 };
@@ -1952,7 +2121,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     else {
                         return HermesToolResult::err(
                             "computer_use",
-                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, type, hotkey, activate, focus, set_value)",
+                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, right_click, double_click, move, scroll, drag, type, key, hotkey, focus, set_value)",
                         );
                     };
                     sub.to_string()
@@ -1976,6 +2145,22 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     .and_then(|v| i32::try_from(v).ok());
                 let y = args
                     .get("y")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let end_x = args
+                    .get("end_x")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let end_y = args
+                    .get("end_y")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let scroll_x = args
+                    .get("scroll_x")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let scroll_y = args
+                    .get("scroll_y")
                     .and_then(Value::as_i64)
                     .and_then(|v| i32::try_from(v).ok());
                 let text = args
@@ -2029,6 +2214,10 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     element_token,
                     x,
                     y,
+                    end_x,
+                    end_y,
+                    scroll_x,
+                    scroll_y,
                     text,
                     key,
                     modifiers,
@@ -2058,10 +2247,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                         }
                         res
                     }
-                    Err(e) => HermesToolResult::err(
-                        "computer_use",
-                        redact_cloud_secrets(&e.to_string()),
-                    ),
+                    Err(e) => build_cua_error_result("computer_use", &e.to_string()),
                 };
             }
 
@@ -2766,7 +2952,7 @@ fn cua_json_output_to_tool_result(
     let safe_stdout = redact_cloud_secrets(&out.stdout);
     let safe_stderr = redact_cloud_secrets(&out.stderr);
     if !out.ok {
-        let err_msg = if !safe_stderr.trim().is_empty() {
+        let base_err = if !safe_stderr.trim().is_empty() {
             format!(
                 "exit_code={} on {}: {}",
                 out.exit_code,
@@ -2779,16 +2965,21 @@ fn cua_json_output_to_tool_result(
                 out.exit_code, out.node_id
             )
         };
-        let payload = json!({
-            "node_id": out.node_id,
-            "ok": false,
-            "exit_code": out.exit_code,
-            "stdout": safe_stdout,
-            "stderr": safe_stderr,
-            "executed_by": out.executed_by,
-        });
+        let (err_msg, refusal) = format_cua_refusal_for_llm(&base_err);
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert("node_id".into(), json!(out.node_id));
+        payload_map.insert("ok".into(), json!(false));
+        payload_map.insert("exit_code".into(), json!(out.exit_code));
+        payload_map.insert("stdout".into(), json!(safe_stdout));
+        payload_map.insert("stderr".into(), json!(safe_stderr));
+        payload_map.insert("executed_by".into(), json!(out.executed_by));
+        if let Some(r) = refusal {
+            payload_map.insert("refusal_code".into(), json!(r.code));
+            payload_map.insert("recommended_escalation".into(), json!(r.recommended_escalation));
+            payload_map.insert("escalation_guidance".into(), json!(r.guidance));
+        }
         let mut res = HermesToolResult::err(tool_name, err_msg);
-        res.structured = Some(payload);
+        res.structured = Some(Value::Object(payload_map));
         return res;
     }
 
@@ -2829,10 +3020,7 @@ async fn tool_computer_capabilities(raw_args: Value, ctx: &HermesToolContext) ->
         .await
     {
         Ok(out) => cua_json_output_to_tool_result("computer_capabilities", "capabilities", out),
-        Err(err) => HermesToolResult::err(
-            "computer_capabilities",
-            redact_cloud_secrets(&err.to_string()),
-        ),
+        Err(err) => build_cua_error_result("computer_capabilities", &err.to_string()),
     }
 }
 
@@ -2872,10 +3060,7 @@ async fn tool_computer_windows(raw_args: Value, ctx: &HermesToolContext) -> Herm
     {
         Ok(out) => out,
         Err(err) => {
-            return HermesToolResult::err(
-                "computer_windows",
-                redact_cloud_secrets(&err.to_string()),
-            );
+            return build_cua_error_result("computer_windows", &err.to_string());
         }
     };
 
@@ -2943,9 +3128,17 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
         .and_then(|n| u32::try_from(n).ok())
         .map(|d| d.clamp(1, 24));
     let include_screenshot = args.get("include_screenshot").and_then(Value::as_bool);
+    let capture_mode = match parse_capture_mode_arg(&args) {
+        Ok(m) => m,
+        Err(msg) => return HermesToolResult::err("computer_window_state", msg),
+    };
+    let crop_bounds = match parse_crop_bounds_arg(&args) {
+        Ok(b) => b,
+        Err(msg) => return HermesToolResult::err("computer_window_state", msg),
+    };
     let node_id = extract_node_id_arg(&args);
 
-    match CuaExecutor::get_window_state_via_provider(
+    match CuaExecutor::get_window_state_with_mode_via_provider(
         provider.as_ref(),
         user_id,
         bot_id,
@@ -2955,14 +3148,13 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
         window_id,
         max_depth,
         include_screenshot,
+        capture_mode,
+        crop_bounds,
     )
     .await
     {
         Ok(out) => cua_json_output_to_tool_result("computer_window_state", "snapshot", out),
-        Err(err) => HermesToolResult::err(
-            "computer_window_state",
-            redact_cloud_secrets(&err.to_string()),
-        ),
+        Err(err) => build_cua_error_result("computer_window_state", &err.to_string()),
     }
 }
 
@@ -3042,10 +3234,7 @@ async fn tool_computer_verify_state(raw_args: Value, ctx: &HermesToolContext) ->
     .await
     {
         Ok(out) => cua_json_output_to_tool_result("computer_verify_state", "verification", out),
-        Err(err) => HermesToolResult::err(
-            "computer_verify_state",
-            redact_cloud_secrets(&err.to_string()),
-        ),
+        Err(err) => build_cua_error_result("computer_verify_state", &err.to_string()),
     }
 }
 
@@ -3060,7 +3249,7 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
         frame_data_url: out.frame_data_url,
         executed_by: out.executed_by,
     };
-    let structured_payload = serde_json::to_value(&safe_out).unwrap_or_else(|_| {
+    let mut structured_payload = serde_json::to_value(&safe_out).unwrap_or_else(|_| {
         json!({"node_id": safe_out.node_id, "ok": safe_out.ok, "exit_code": safe_out.exit_code, })
     });
 
@@ -3078,7 +3267,7 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
         }
         HermesToolResult::ok(tool_name, text_payload.to_string(), Some(structured_payload))
     } else {
-        let err_msg = if !safe_out.stderr.trim().is_empty() {
+        let base_err = if !safe_out.stderr.trim().is_empty() {
             format!(
                 "exit_code={} on {}: {}",
                 safe_out.exit_code,
@@ -3091,6 +3280,12 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
                 safe_out.node_id, safe_out.exit_code
             )
         };
+        let (err_msg, refusal) = format_cua_refusal_for_llm(&base_err);
+        if let (Some(r), Some(map)) = (refusal, structured_payload.as_object_mut()) {
+            map.insert("refusal_code".into(), json!(r.code));
+            map.insert("recommended_escalation".into(), json!(r.recommended_escalation));
+            map.insert("escalation_guidance".into(), json!(r.guidance));
+        }
         let mut res = HermesToolResult::err(tool_name, err_msg);
         res.structured = Some(structured_payload);
         res
@@ -4912,6 +5107,178 @@ mod cua_v2_tests {
                 .and_then(|v| v.get("frame_data_url"))
                 .and_then(Value::as_str),
             Some(fake_b64)
+        );
+    }
+
+    #[tokio::test]
+    async fn cua_background_first_defaults_full_vocabulary_and_refusals() {
+        let win_target = ActionTarget::Window {
+            pid: 4242,
+            window_id: 77,
+        };
+        let desk_target = ActionTarget::Desktop {
+            display_id: "primary".into(),
+        };
+        assert_eq!(
+            parse_cua_delivery_arg(&json!({}), &win_target).unwrap(),
+            InputDeliveryMode::Background
+        );
+        assert_eq!(
+            parse_cua_delivery_arg(&json!({}), &desk_target).unwrap(),
+            InputDeliveryMode::Auto
+        );
+        assert_eq!(
+            parse_cua_delivery_arg(&json!({"delivery": "foreground"}), &win_target).unwrap(),
+            InputDeliveryMode::Foreground
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingComputerProvider::new());
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.session_id = "sess-bg-first".into();
+        ctx.user_id = Some(42);
+        ctx.computer_provider = Some(provider.clone());
+
+        let lease = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "acquire_lease", "device_id": "local:mac-test" }),
+            &ctx,
+        )
+        .await;
+        assert!(lease.success);
+
+        // 1. Window click omitting `delivery` MUST default to `background`.
+        let click_res = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "click",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "x": 120,
+                "y": 80
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(click_res.success, "window click failed: {:?}", click_res.error);
+        assert_eq!(
+            click_res.structured.as_ref().and_then(|s| s.get("delivery")).and_then(Value::as_str),
+            Some("background")
+        );
+
+        // 2. Drag + scroll forward end_x/end_y/scroll_x/scroll_y.
+        let drag_res = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "drag",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "x": 10,
+                "y": 20,
+                "end_x": 300,
+                "end_y": 240
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(drag_res.success, "drag failed: {:?}", drag_res.error);
+
+        let scroll_res = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "scroll",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "x": 50,
+                "y": 60,
+                "scroll_x": 0,
+                "scroll_y": -180
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(scroll_res.success, "scroll failed: {:?}", scroll_res.error);
+
+        // 3. Zoom & capture_mode + verify_state through computer_use & computer_window_state.
+        let zoom_res = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "zoom",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "crop_bounds": [10, 20, 200, 150]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(zoom_res.success, "zoom failed: {:?}", zoom_res.error);
+
+        let ax_state = execute_agentic_tool(
+            "computer_window_state",
+            json!({ "pid": 4242, "window_id": 77, "capture_mode": "ax" }),
+            &ctx,
+        )
+        .await;
+        assert!(ax_state.success, "ax window_state failed: {:?}", ax_state.error);
+
+        let verify_res = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "verify_state",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "predicates": [{ "kind": "window_exists" }]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(verify_res.success, "verify_state failed: {:?}", verify_res.error);
+
+        let recorded = provider.calls.lock().unwrap();
+        let drag_call = recorded
+            .iter()
+            .find(|c| c.action.as_deref() == Some("drag"))
+            .expect("recorded drag");
+        assert_eq!(drag_call.delivery_mode.as_deref(), Some("background"));
+        assert_eq!(drag_call.end_x, Some(300));
+        assert_eq!(drag_call.end_y, Some(240));
+
+        let scroll_call = recorded
+            .iter()
+            .find(|c| c.action.as_deref() == Some("scroll"))
+            .expect("recorded scroll");
+        assert_eq!(scroll_call.scroll_x, Some(0));
+        assert_eq!(scroll_call.scroll_y, Some(-180));
+
+        let zoom_call = recorded
+            .iter()
+            .find(|c| c.crop_bounds == Some([10, 20, 200, 150]))
+            .expect("recorded zoom");
+        assert_eq!(zoom_call.capture_mode.as_deref(), Some("vision"));
+
+        let ax_call = recorded
+            .iter()
+            .find(|c| c.capture_mode.as_deref() == Some("ax"))
+            .expect("recorded ax state");
+        assert_eq!(ax_call.include_screenshot, Some(false));
+        drop(recorded);
+
+        // 4. Structured refusal propagation includes code + escalation guidance.
+        let refused_out = AgentComputerExecOutput {
+            node_id: "local:win-1".into(),
+            ok: false,
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "[background_occluded] target point covered by another window".into(),
+            entries: Vec::new(),
+            frame_data_url: None,
+            executed_by: "native_cua".into(),
+        };
+        let refused = exec_output_to_tool_result("computer_use", refused_out);
+        assert!(!refused.success);
+        let st = refused.structured.expect("structured refusal");
+        assert_eq!(st["refusal_code"], "background_occluded");
+        assert_eq!(st["recommended_escalation"], "foreground");
+        assert!(
+            st["escalation_guidance"]
+                .as_str()
+                .unwrap_or("")
+                .contains("automatically restore")
         );
     }
 }

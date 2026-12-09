@@ -266,9 +266,22 @@ impl VerifyStateEngine {
 
         let frame_data_url = if req.include_screenshot {
             capture.and_then(|cap| {
-                cap.capture_screen(0, CaptureFormat::Jpeg { quality: 75 })
+                let win_info = self
+                    .probe
+                    .list_windows(req.pid)
                     .ok()
-                    .map(|f| f.to_data_url())
+                    .and_then(|wins| wins.into_iter().find(|w| w.window_id == req.window_id));
+                let display_id = win_info.as_ref().and_then(|w| w.display_id).unwrap_or(0);
+                let fallback_bounds = win_info.as_ref().map(|w| w.bounds);
+                cap.capture_window_by_id(
+                    req.window_id,
+                    display_id,
+                    fallback_bounds,
+                    Some(1280),
+                    CaptureFormat::Jpeg { quality: 75 },
+                )
+                .ok()
+                .map(|f| f.to_data_url())
             })
         } else {
             None

@@ -1,3 +1,10 @@
+#[cfg(target_os = "macos")]
+pub mod macos_window;
+#[cfg(target_os = "windows")]
+pub mod windows_window;
+#[cfg(target_os = "linux")]
+pub mod linux_window;
+
 use crate::codec::{
     compute_dirty_rects, compute_frame_hash, AbrController, AbrDecision, NetworkMetricsSample,
 };
@@ -85,6 +92,12 @@ pub trait ScreenCaptureBackend: Send + Sync {
         self.capture_display(display_index, format)
     }
 
+    /// Optional backend-provided single-window RGBA capture (used by headless/mock tests and
+    /// custom backends overriding OS single-window capture).
+    fn capture_window_rgba(&self, _window_id: u64) -> EngineResult<Option<RgbaImage>> {
+        Ok(None)
+    }
+
     /// Captures the current OS cursor normalized against `display`'s logical bounds when supported.
     fn capture_cursor(&self, _display: &DisplayInfoDto) -> Option<RemoteCursorDto> {
         None
@@ -138,7 +151,7 @@ pub(crate) fn encode_rgba_image(
     })
 }
 
-fn downscale_rgba_if_needed(
+pub(crate) fn downscale_rgba_if_needed(
     img: RgbaImage,
     max_width: Option<u32>,
     max_height: Option<u32>,
@@ -248,6 +261,21 @@ impl ScreenCaptureBackend for HeadlessMockCaptureBackend {
 
     fn capture_rgba(&self, _display_index: u32) -> EngineResult<Option<RgbaImage>> {
         Ok(Some(self.build_mock_rgba()))
+    }
+
+    fn capture_window_rgba(&self, window_id: u64) -> EngineResult<Option<RgbaImage>> {
+        let mut img = self.build_mock_rgba();
+        // Stamp a deterministic per-window marker in the top-left 8x8 tile so tests can
+        // distinguish single-window captures from full-display captures.
+        let r = ((window_id.wrapping_mul(37)) & 0xff) as u8;
+        let g = ((window_id.wrapping_mul(73)) & 0xff) as u8;
+        let b = ((window_id.wrapping_mul(131)) & 0xff) as u8;
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                img.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        Ok(Some(img))
     }
 
     fn capture_cursor(&self, _display: &DisplayInfoDto) -> Option<RemoteCursorDto> {
@@ -797,6 +825,224 @@ impl ScreenCaptureEngine {
         encode_rgba_image(final_img, format, display_index, seq)
     }
 
+    /// Captures a single window directly by OS `window_id` (ScreenCaptureKit / SkyLight on macOS,
+    /// `PrintWindow` / WGC on Windows, X11 MIT-SHM / `XGetImage` on Linux) so occluded or
+    /// off-Space background windows return crisp, unobstructed frames without raising or stealing
+    /// focus.
+    ///
+    /// Never silently returns an occluded desktop crop when the OS driver reports an honest
+    /// single-window refusal (`minimized_or_hidden_window`, `background_occluded`, etc.).
+    pub fn capture_window_by_id(
+        &self,
+        window_id: u64,
+        display_index: u32,
+        fallback_bounds: Option<[i32; 4]>,
+        max_width: Option<u32>,
+        format: CaptureFormat,
+    ) -> EngineResult<CapturedFrame> {
+        if let Some(rgba) = self.backend.capture_window_rgba(window_id)? {
+            let final_img = downscale_rgba_if_needed(rgba, max_width, None);
+            let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            return encode_rgba_image(final_img, format, display_index, seq);
+        }
+
+        if is_headless_test_env() {
+            if let Some(bounds) = fallback_bounds.filter(|b| b[2] > 0 && b[3] > 0) {
+                return self.capture_window_region(display_index, bounds, max_width, format);
+            }
+            return self.capture_screen_scaled(display_index, format, max_width, None);
+        }
+
+        let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = fallback_bounds;
+            let mut frame = macos_window::capture_window_by_id(window_id, max_width, format, seq)?;
+            frame.display_id = display_index;
+            return Ok(frame);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = fallback_bounds;
+            let mut frame =
+                windows_window::capture_window_by_id(window_id, max_width, format, seq)?;
+            frame.display_id = display_index;
+            return Ok(frame);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            match linux_window::capture_window_by_id(window_id, max_width, format, seq) {
+                Ok(mut frame) => {
+                    frame.display_id = display_index;
+                    return Ok(frame);
+                }
+                Err(RemoteEngineError::Unavailable(msg))
+                    if !is_honest_window_capture_refusal(&msg) =>
+                {
+                    if let Some(bounds) = fallback_bounds.filter(|b| b[2] > 0 && b[3] > 0) {
+                        return self.capture_window_region(
+                            display_index,
+                            bounds,
+                            max_width,
+                            format,
+                        );
+                    }
+                    return Err(RemoteEngineError::Unavailable(msg));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = seq;
+            if let Some(bounds) = fallback_bounds.filter(|b| b[2] > 0 && b[3] > 0) {
+                return self.capture_window_region(display_index, bounds, max_width, format);
+            }
+            Err(RemoteEngineError::Unavailable(format!(
+                "single-window capture for window_id={window_id} is unsupported on {}",
+                std::env::consts::OS
+            )))
+        }
+    }
+
+    /// Captures a single window directly by `window_id` and crops a window-local sub-rectangle
+    /// `crop_bounds = [x, y, width, height]` (used for `zoom` inspection).
+    ///
+    /// When `window_bounds` is supplied, `crop_bounds` is interpreted in window-local logical
+    /// coordinates and mapped cleanly onto the captured backing pixel dimensions.
+    pub fn capture_window_crop(
+        &self,
+        window_id: u64,
+        display_index: u32,
+        window_bounds: Option<[i32; 4]>,
+        crop_bounds: [i32; 4],
+        max_width: Option<u32>,
+        format: CaptureFormat,
+    ) -> EngineResult<CapturedFrame> {
+        let [cx, cy, cw, ch] = crop_bounds;
+        if cw <= 0 || ch <= 0 {
+            return Err(RemoteEngineError::InvalidArgument(
+                "crop_bounds width and height must be positive".to_string(),
+            ));
+        }
+
+        let rgba = self.capture_window_rgba_for_crop(window_id, display_index, window_bounds)?;
+        let img_w = rgba.width();
+        let img_h = rgba.height();
+        if img_w == 0 || img_h == 0 {
+            return Err(RemoteEngineError::Other(format!(
+                "single-window capture for window_id={window_id} produced an empty image"
+            )));
+        }
+
+        let (scale_x, scale_y) = match window_bounds {
+            Some([_, _, ww, wh]) if ww > 0 && wh > 0 => {
+                (f64::from(img_w) / f64::from(ww), f64::from(img_h) / f64::from(wh))
+            }
+            _ => (1.0, 1.0),
+        };
+
+        let px0 = (f64::from(cx.max(0)) * scale_x)
+            .floor()
+            .clamp(0.0, f64::from(img_w.saturating_sub(1))) as u32;
+        let py0 = (f64::from(cy.max(0)) * scale_y)
+            .floor()
+            .clamp(0.0, f64::from(img_h.saturating_sub(1))) as u32;
+        let raw_w = (f64::from(cw) * scale_x).ceil().max(1.0) as u32;
+        let raw_h = (f64::from(ch) * scale_y).ceil().max(1.0) as u32;
+        let crop_w = raw_w.min(img_w.saturating_sub(px0)).max(1);
+        let crop_h = raw_h.min(img_h.saturating_sub(py0)).max(1);
+
+        let cropped = image::imageops::crop_imm(&rgba, px0, py0, crop_w, crop_h).to_image();
+        let final_img = downscale_rgba_if_needed(cropped, max_width, None);
+        let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        encode_rgba_image(final_img, format, display_index, seq)
+    }
+
+    fn capture_window_rgba_for_crop(
+        &self,
+        window_id: u64,
+        display_index: u32,
+        fallback_bounds: Option<[i32; 4]>,
+    ) -> EngineResult<RgbaImage> {
+        if let Some(rgba) = self.backend.capture_window_rgba(window_id)? {
+            return Ok(rgba);
+        }
+        if is_headless_test_env() {
+            if let Some(rgba) = self.backend.capture_rgba(display_index)? {
+                return Ok(rgba);
+            }
+            let frame = self.capture_window_by_id(
+                window_id,
+                display_index,
+                fallback_bounds,
+                None,
+                CaptureFormat::Png,
+            )?;
+            return image::load_from_memory(&frame.data)
+                .map(|img| img.to_rgba8())
+                .map_err(|e| RemoteEngineError::Other(format!("window capture decode error: {e}")));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (display_index, fallback_bounds);
+            return macos_window::capture_window_rgba_by_id(window_id);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (display_index, fallback_bounds);
+            return windows_window::capture_window_rgba_by_id(window_id);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            match linux_window::capture_window_rgba_by_id(window_id) {
+                Ok(rgba) => return Ok(rgba),
+                Err(RemoteEngineError::Unavailable(msg))
+                    if !is_honest_window_capture_refusal(&msg) =>
+                {
+                    if let Some(bounds) = fallback_bounds.filter(|b| b[2] > 0 && b[3] > 0) {
+                        let region = self.capture_window_region(
+                            display_index,
+                            bounds,
+                            None,
+                            CaptureFormat::Png,
+                        )?;
+                        return image::load_from_memory(&region.data)
+                            .map(|img| img.to_rgba8())
+                            .map_err(|e| {
+                                RemoteEngineError::Other(format!(
+                                    "window region decode error: {e}"
+                                ))
+                            });
+                    }
+                    return Err(RemoteEngineError::Unavailable(msg));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let frame = self.capture_window_by_id(
+                window_id,
+                display_index,
+                fallback_bounds,
+                None,
+                CaptureFormat::Png,
+            )?;
+            image::load_from_memory(&frame.data)
+                .map(|img| img.to_rgba8())
+                .map_err(|e| RemoteEngineError::Other(format!("window capture decode error: {e}")))
+        }
+    }
+
     /// Captures an adaptive remote stream frame with dirty-frame hash skip (`unchanged: true`),
     /// aspect-preserving resolution downscaling, dirty tile rects, cursor metadata, and ABR tracking.
     pub fn capture_adaptive_frame(
@@ -1010,4 +1256,17 @@ impl ScreenCaptureEngine {
         self.cache.write().clear();
         self.last_rgba.write().clear();
     }
+}
+
+/// Returns `true` when an error message represents an honest single-window capture refusal
+/// (such as a minimized window or an occluded window) that MUST NOT be masked by silently
+/// returning a desktop-cropped screenshot showing another covering window.
+pub fn is_honest_window_capture_refusal(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("minimized_or_hidden_window")
+        || low.contains("background_occluded")
+        || low.contains("background_unavailable")
+        || low.contains("window_not_found")
+        || low.contains("off_space")
+        || low.contains("screen_locked")
 }

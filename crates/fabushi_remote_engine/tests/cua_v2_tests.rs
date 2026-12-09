@@ -5,12 +5,19 @@ use fabushi_remote_engine::ax_platform::linux::{
     parse_hyprctl_clients_json, parse_wmctrl_lpg_output,
 };
 use fabushi_remote_engine::capabilities::probe_host_capabilities;
+use fabushi_remote_engine::capture::{CaptureFormat, ScreenCaptureEngine};
+use fabushi_remote_engine::control_lease::RemoteControlHub;
 use fabushi_remote_engine::cua_runtime::{
     FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
 };
 use fabushi_remote_engine::error::{EngineResult, RemoteEngineError};
 use fabushi_remote_engine::focus_guard::{
     FocusController, FocusGuard, NoopFocusController, PerPidMutationLock,
+};
+use fabushi_remote_engine::input::{
+    BackgroundInputOutcome, BackgroundRefusal, GamepadStateFrame, KeyboardActionParams,
+    MacOsTextSegment, MouseActionParams, NativeInputBackend, NativeInputEngine,
+    WindowBackgroundRequest, split_text_for_macos_cgevent,
 };
 use fabushi_remote_engine::presence::{
     AGENT_CURSOR_TTL_MS, CursorPresenceHub, HUMAN_CURSOR_TTL_MS,
@@ -27,7 +34,7 @@ use fabushi_remote_engine::verify_state::{
 use gpui_telegram_proto::{
     AccessibilityNodeDto, ActionTarget, AgentCursorPresenceDto, InputDeliveryMode,
     RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StatePredicateDto,
-    StatePredicateKind, VerifyOutcome, WindowInfoDto,
+    StatePredicateKind, VerifyOutcome, WindowCaptureMode, WindowInfoDto,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -760,6 +767,7 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
             window_id: Some(target_win.window_id),
             max_depth: Some(6),
             include_screenshot: true,
+            ..Default::default()
         })
         .unwrap();
     assert!(snap.snapshot_id.starts_with('s'));
@@ -791,12 +799,9 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
             delivery: InputDeliveryMode::Background,
             action: "set_value".to_string(),
             element_token: Some(tf_token.clone()),
-            x: None,
-            y: None,
             text: Some("hello world".to_string()),
-            key: None,
-            modifiers: Vec::new(),
             expected_frame_id: Some(snap.frame_id),
+            ..Default::default()
         })
         .await
         .expect_err("unregistered session must be blocked");
@@ -808,34 +813,30 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
         .control_hub()
         .register_session(make_session("cua-sess-1"));
 
-    // 4. Raw coordinate action requesting Background delivery MUST be refused honestly!
+    // 4. Raw coordinate action targeting Desktop in Background delivery MUST be refused honestly!
     let bg_refusal = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some("cua-sess-1".to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Desktop {
                 display_id: "primary".to_string(),
             },
             delivery: InputDeliveryMode::Background,
             action: "click".to_string(),
-            element_token: None,
             x: Some(120),
             y: Some(240),
-            text: None,
-            key: None,
-            modifiers: Vec::new(),
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
-        .expect_err("raw pixel action in background mode must refuse with UnsupportedDelivery");
+        .expect_err("raw pixel action on Desktop in background mode must refuse with UnsupportedDelivery");
     assert!(matches!(bg_refusal, RemoteEngineError::UnsupportedDelivery(_)));
     assert_eq!(bg_refusal.error_code(), "unsupported_delivery");
+    assert_eq!(bg_refusal.refusal_code(), Some("background_unavailable"));
+    assert_eq!(bg_refusal.recommended_escalation(), Some("foreground"));
 
     // 5. Frame drift mismatch MUST fail with FrameMismatch!
     let drift_err = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some("cua-sess-1".to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: target_win.pid,
                 window_id: target_win.window_id,
@@ -843,12 +844,9 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
             delivery: InputDeliveryMode::Background,
             action: "set_value".to_string(),
             element_token: Some(tf_token.clone()),
-            x: None,
-            y: None,
             text: Some("stale frame".to_string()),
-            key: None,
-            modifiers: Vec::new(),
             expected_frame_id: Some(snap.frame_id + 999),
+            ..Default::default()
         })
         .await
         .expect_err("mismatched expected_frame_id must fail with FrameMismatch");
@@ -859,7 +857,6 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
     let res = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some("cua-sess-1".to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: target_win.pid,
                 window_id: target_win.window_id,
@@ -867,12 +864,9 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
             delivery: InputDeliveryMode::Background,
             action: "set_value".to_string(),
             element_token: Some(tf_token.clone()),
-            x: None,
-            y: None,
             text: Some("verified-cua-2".to_string()),
-            key: None,
-            modifiers: Vec::new(),
             expected_frame_id: Some(snap.frame_id),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -913,7 +907,6 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
     let killed_err = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some("cua-sess-1".to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: target_win.pid,
                 window_id: target_win.window_id,
@@ -921,12 +914,7 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
             delivery: InputDeliveryMode::Background,
             action: "press".to_string(),
             element_token: Some(tf_token),
-            x: None,
-            y: None,
-            text: None,
-            key: None,
-            modifiers: Vec::new(),
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
         .expect_err("Kill-Switch disconnect_all must immediately block CUA mutations");
@@ -939,13 +927,13 @@ async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
     reset_headless_fixture_state();
 
     // 1. ScreenCaptureEngine::capture_window_region crops and scales cleanly in headless mode.
-    let cap = fabushi_remote_engine::capture::ScreenCaptureEngine::new();
+    let cap = ScreenCaptureEngine::new();
     let region = cap
         .capture_window_region(
             0,
             [100, 100, 800, 600],
             Some(400),
-            fabushi_remote_engine::capture::CaptureFormat::Jpeg { quality: 82 },
+            CaptureFormat::Jpeg { quality: 82 },
         )
         .expect("capture_window_region must succeed in headless mode");
     assert!(region.width > 0 && region.width <= 400);
@@ -963,65 +951,48 @@ async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
     let bg_activate = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some(sid.to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: win.pid,
                 window_id: win.window_id,
             },
             delivery: InputDeliveryMode::Background,
             action: "activate".to_string(),
-            element_token: None,
-            x: None,
-            y: None,
-            text: None,
-            key: None,
-            modifiers: Vec::new(),
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
         .expect_err("activate must be refused in strict Background delivery mode");
     assert!(matches!(bg_activate, RemoteEngineError::UnsupportedDelivery(_)));
+    assert_eq!(bg_activate.refusal_code(), Some("background_unavailable"));
 
     let fg_activate = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some(sid.to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: win.pid,
                 window_id: win.window_id,
             },
             delivery: InputDeliveryMode::Auto,
             action: "activate".to_string(),
-            element_token: None,
-            x: None,
-            y: None,
-            text: None,
-            key: None,
-            modifiers: Vec::new(),
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
         .expect("activate must succeed in Auto/Foreground delivery mode");
     assert_eq!(fg_activate.delivered_mode, InputDeliveryMode::Foreground);
+    assert!(!fg_activate.focus_restored);
 
     // 3. Hotkey & key_press normalization in Foreground HID dispatch.
     let hk = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some(sid.to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: win.pid,
                 window_id: win.window_id,
             },
             delivery: InputDeliveryMode::Foreground,
             action: "hotkey".to_string(),
-            element_token: None,
-            x: None,
-            y: None,
-            text: None,
             key: Some("f".to_string()),
             modifiers: vec!["cmd".to_string()],
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
         .expect("hotkey with modifiers must succeed in headless Foreground mode");
@@ -1030,20 +1001,14 @@ async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
     let kp = runtime
         .execute_targeted_action(&TargetedActionRequest {
             session_id: Some(sid.to_string()),
-            expected_override_epoch: None,
             target: ActionTarget::Window {
                 pid: win.pid,
                 window_id: win.window_id,
             },
             delivery: InputDeliveryMode::Foreground,
             action: "key_press".to_string(),
-            element_token: None,
-            x: None,
-            y: None,
-            text: None,
             key: Some("Return".to_string()),
-            modifiers: Vec::new(),
-            expected_frame_id: None,
+            ..Default::default()
         })
         .await
         .expect("key_press alias must normalize cleanly");
@@ -1057,6 +1022,7 @@ async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
             window_id: Some(win.window_id),
             max_depth: Some(6),
             include_screenshot: true,
+            ..Default::default()
         })
         .expect("get_window_state");
     assert!(snap.frame_data_url.is_some());
@@ -1071,4 +1037,568 @@ async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
         runtime.snapshot_store().resolve_token(sid, first_token).is_ok(),
         "ephemeral lease release must NOT wipe SnapshotStore tokens"
     );
+}
+
+struct TrackingFocusAndCursorController {
+    frontmost_pid: AtomicU32,
+    frontmost_window_id: Mutex<Option<u64>>,
+    cursor_pos: Mutex<(i32, i32)>,
+    activated_windows: Mutex<Vec<(u32, Option<u64>)>>,
+    restored_cursors: Mutex<Vec<(i32, i32)>>,
+}
+
+impl TrackingFocusAndCursorController {
+    fn new(initial_pid: u32, initial_window_id: u64, initial_cursor: (i32, i32)) -> Self {
+        Self {
+            frontmost_pid: AtomicU32::new(initial_pid),
+            frontmost_window_id: Mutex::new(Some(initial_window_id)),
+            cursor_pos: Mutex::new(initial_cursor),
+            activated_windows: Mutex::new(Vec::new()),
+            restored_cursors: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_cursor(&self, x: i32, y: i32) {
+        *self.cursor_pos.lock() = (x, y);
+    }
+
+    fn activations(&self) -> Vec<(u32, Option<u64>)> {
+        self.activated_windows.lock().clone()
+    }
+
+    fn restored_cursors(&self) -> Vec<(i32, i32)> {
+        self.restored_cursors.lock().clone()
+    }
+}
+
+impl FocusController for TrackingFocusAndCursorController {
+    fn frontmost_pid(&self) -> Option<u32> {
+        Some(self.frontmost_pid.load(Ordering::SeqCst))
+    }
+
+    fn frontmost_window_id(&self) -> Option<u64> {
+        *self.frontmost_window_id.lock()
+    }
+
+    fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+        self.frontmost_pid.store(pid, Ordering::SeqCst);
+        self.activated_windows.lock().push((pid, None));
+        Ok(())
+    }
+
+    fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+        self.frontmost_pid.store(pid, Ordering::SeqCst);
+        *self.frontmost_window_id.lock() = window_id;
+        self.activated_windows.lock().push((pid, window_id));
+        Ok(())
+    }
+
+    fn supports_focus_restore(&self) -> bool {
+        true
+    }
+
+    fn current_cursor_position(&self) -> Option<(i32, i32)> {
+        Some(*self.cursor_pos.lock())
+    }
+
+    fn restore_cursor_position(&self, x: i32, y: i32) -> EngineResult<()> {
+        *self.cursor_pos.lock() = (x, y);
+        self.restored_cursors.lock().push((x, y));
+        Ok(())
+    }
+}
+
+struct ProgrammableInputBackend {
+    bg_refusal: Mutex<Option<BackgroundRefusal>>,
+    recorded_bg: Mutex<Vec<WindowBackgroundRequest>>,
+    recorded_fg_mouse: Mutex<Vec<MouseActionParams>>,
+    recorded_fg_kb: Mutex<Vec<KeyboardActionParams>>,
+    fail_fg_mouse: Mutex<bool>,
+    cursor_tracker: Option<Arc<TrackingFocusAndCursorController>>,
+}
+
+impl ProgrammableInputBackend {
+    fn new(
+        bg_refusal: Option<BackgroundRefusal>,
+        cursor_tracker: Option<Arc<TrackingFocusAndCursorController>>,
+    ) -> Self {
+        Self {
+            bg_refusal: Mutex::new(bg_refusal),
+            recorded_bg: Mutex::new(Vec::new()),
+            recorded_fg_mouse: Mutex::new(Vec::new()),
+            recorded_fg_kb: Mutex::new(Vec::new()),
+            fail_fg_mouse: Mutex::new(false),
+            cursor_tracker,
+        }
+    }
+
+    fn set_bg_refusal(&self, refusal: Option<BackgroundRefusal>) {
+        *self.bg_refusal.lock() = refusal;
+    }
+
+    fn set_fail_fg_mouse(&self, fail: bool) {
+        *self.fail_fg_mouse.lock() = fail;
+    }
+
+    fn bg_calls(&self) -> Vec<WindowBackgroundRequest> {
+        self.recorded_bg.lock().clone()
+    }
+
+    fn fg_mouse_calls(&self) -> Vec<MouseActionParams> {
+        self.recorded_fg_mouse.lock().clone()
+    }
+}
+
+impl NativeInputBackend for ProgrammableInputBackend {
+    fn execute_mouse(&self, params: &MouseActionParams) -> EngineResult<()> {
+        self.recorded_fg_mouse.lock().push(params.clone());
+        if let (Some(tracker), Some(x), Some(y)) = (&self.cursor_tracker, params.x, params.y) {
+            tracker.set_cursor(x, y);
+        }
+        if *self.fail_fg_mouse.lock() {
+            return Err(RemoteEngineError::Other(
+                "simulated foreground HID failure".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()> {
+        self.recorded_fg_kb.lock().push(params.clone());
+        Ok(())
+    }
+
+    fn set_relative_mouse(&self, _enabled: bool) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn inject_gamepad(&self, _frame: &GamepadStateFrame) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn release_all_modifiers(&self) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn execute_window_background(
+        &self,
+        req: &WindowBackgroundRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        self.recorded_bg.lock().push(req.clone());
+        if let Some(refusal) = self.bg_refusal.lock().clone() {
+            return Some(Err(refusal));
+        }
+        Some(Ok(BackgroundInputOutcome {
+            cursor_pos: req.end_x.zip(req.end_y).or_else(|| req.x.zip(req.y)),
+            focus_restored: false,
+            route: "programmable_window_background".to_string(),
+            detail: format!("bg {} on window {}", req.action, req.window_id),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn cua_window_background_raw_actions_drag_scroll_hotkey_and_auto_prefers_background() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    let focus_ctrl = Arc::new(TrackingFocusAndCursorController::new(9001, 555_001, (320, 240)));
+    let input_backend = Arc::new(ProgrammableInputBackend::new(None, Some(focus_ctrl.clone())));
+    let runtime = FabushiCuaRuntime::with_components(
+        Arc::new(RemoteControlHub::new()),
+        Arc::new(SnapshotStore::new()),
+        Arc::new(PerPidMutationLock::new()),
+        Arc::new(FocusGuard::with_controller(focus_ctrl.clone(), Duration::ZERO)),
+        Arc::new(AccessibilityEngine),
+        Arc::new(ScreenCaptureEngine::headless()),
+        Arc::new(NativeInputEngine::with_backend(input_backend.clone())),
+        Arc::new(CursorPresenceHub::new()),
+        "2.31.0-test",
+    );
+
+    let sid = "cua-bg-raw";
+    runtime.control_hub().register_session(make_session(sid));
+    let wins = runtime.list_windows(None).unwrap();
+    let target = &wins[0];
+    let win_target = ActionTarget::Window {
+        pid: target.pid,
+        window_id: target.window_id,
+    };
+
+    // 1. Raw click, right_click, double_click, hover, drag, scroll, type, key, hotkey all run in Background!
+    let actions = vec![
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            x: Some(45),
+            y: Some(60),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "right_click".to_string(),
+            x: Some(50),
+            y: Some(70),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "double_click".to_string(),
+            x: Some(55),
+            y: Some(75),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "hover".to_string(),
+            x: Some(80),
+            y: Some(90),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "drag".to_string(),
+            x: Some(10),
+            y: Some(20),
+            end_x: Some(210),
+            end_y: Some(220),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "scroll".to_string(),
+            x: Some(100),
+            y: Some(120),
+            scroll_x: Some(2),
+            scroll_y: Some(-5),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "type".to_string(),
+            text: Some("hello background".to_string()),
+            ..Default::default()
+        },
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "hotkey".to_string(),
+            key: Some("k".to_string()),
+            modifiers: vec!["cmd".to_string()],
+            ..Default::default()
+        },
+        // Auto on Window target MUST also prefer Background FIRST without stealing focus!
+        TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Auto,
+            action: "click".to_string(),
+            x: Some(120),
+            y: Some(140),
+            ..Default::default()
+        },
+    ];
+
+    for req in &actions {
+        let res = runtime
+            .execute_targeted_action(req)
+            .await
+            .unwrap_or_else(|e| panic!("action '{}' failed: {e}", req.action));
+        assert_eq!(res.delivered_mode, InputDeliveryMode::Background);
+        assert_eq!(res.delivery_route.as_deref(), Some("programmable_window_background"));
+    }
+
+    assert_eq!(input_backend.bg_calls().len(), actions.len());
+    // Verify drag and scroll parameters were passed cleanly into WindowBackgroundRequest.
+    let drag_call = &input_backend.bg_calls()[4];
+    assert_eq!(drag_call.end_x, Some(210));
+    assert_eq!(drag_call.end_y, Some(220));
+    let scroll_call = &input_backend.bg_calls()[5];
+    assert_eq!(scroll_call.scroll_x, Some(2));
+    assert_eq!(scroll_call.scroll_y, Some(-5));
+
+    // User's prior frontmost app & cursor were NEVER touched!
+    assert!(focus_ctrl.activations().is_empty());
+    assert_eq!(focus_ctrl.frontmost_pid(), Some(9001));
+    assert_eq!(focus_ctrl.current_cursor_position(), Some((320, 240)));
+    assert!(input_backend.fg_mouse_calls().is_empty());
+}
+
+#[tokio::test]
+async fn cua_structured_refusals_and_foreground_focus_cursor_auto_restore() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    let focus_ctrl = Arc::new(TrackingFocusAndCursorController::new(9001, 555_001, (640, 360)));
+    let input_backend = Arc::new(ProgrammableInputBackend::new(None, Some(focus_ctrl.clone())));
+    let runtime = FabushiCuaRuntime::with_components(
+        Arc::new(RemoteControlHub::new()),
+        Arc::new(SnapshotStore::new()),
+        Arc::new(PerPidMutationLock::new()),
+        Arc::new(FocusGuard::with_controller(focus_ctrl.clone(), Duration::ZERO)),
+        Arc::new(AccessibilityEngine),
+        Arc::new(ScreenCaptureEngine::headless()),
+        Arc::new(NativeInputEngine::with_backend(input_backend.clone())),
+        Arc::new(CursorPresenceHub::new()),
+        "2.31.0-test",
+    );
+
+    let sid = "cua-refusal-restore";
+    runtime.control_hub().register_session(make_session(sid));
+    let wins = runtime.list_windows(None).unwrap();
+    let target = &wins[0];
+    let win_target = ActionTarget::Window {
+        pid: target.pid,
+        window_id: target.window_id,
+    };
+
+    // 1. Strict Background refuses `background_occluded` honestly and NEVER steals focus!
+    input_backend.set_bg_refusal(Some(BackgroundRefusal::new(
+        "background_occluded",
+        "target coordinate is covered by another window",
+        Some("foreground"),
+    )));
+    let occ_err = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            x: Some(100),
+            y: Some(120),
+            ..Default::default()
+        })
+        .await
+        .expect_err("strict Background must refuse background_occluded");
+    assert!(matches!(occ_err, RemoteEngineError::UnsupportedDelivery(_)));
+    assert_eq!(occ_err.refusal_code(), Some("background_occluded"));
+    assert_eq!(occ_err.recommended_escalation(), Some("foreground"));
+    assert!(focus_ctrl.activations().is_empty());
+
+    // 2. Under Auto, `background_uipi_blocked` (recommended_escalation: None) MUST NOT escalate!
+    input_backend.set_bg_refusal(Some(BackgroundRefusal::new(
+        "background_uipi_blocked",
+        "target window runs at higher integrity level than Fabushi daemon",
+        None::<String>,
+    )));
+    let uipi_err = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Auto,
+            action: "click".to_string(),
+            x: Some(100),
+            y: Some(120),
+            ..Default::default()
+        })
+        .await
+        .expect_err("Auto must NOT escalate when recommended_escalation is None");
+    assert_eq!(uipi_err.refusal_code(), Some("background_uipi_blocked"));
+    assert_eq!(uipi_err.recommended_escalation(), None);
+    assert!(focus_ctrl.activations().is_empty());
+
+    // 3. Under Auto, `background_unavailable` WITH `recommended_escalation = Some("foreground")`
+    // escalates briefly AND immediately restores prior frontmost app/window AND cursor position!
+    input_backend.set_bg_refusal(Some(BackgroundRefusal::new(
+        "background_unavailable",
+        "toolkit drops background synthetic input",
+        Some("foreground"),
+    )));
+    let escalated = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target.clone(),
+            delivery: InputDeliveryMode::Auto,
+            action: "drag".to_string(),
+            x: Some(20),
+            y: Some(30),
+            end_x: Some(200),
+            end_y: Some(240),
+            ..Default::default()
+        })
+        .await
+        .expect("Auto should escalate when foreground is recommended");
+    assert_eq!(escalated.delivered_mode, InputDeliveryMode::Foreground);
+    assert!(escalated.focus_restored);
+    assert_eq!(focus_ctrl.frontmost_pid(), Some(9001));
+    assert_eq!(focus_ctrl.frontmost_window_id(), Some(555_001));
+    assert_eq!(focus_ctrl.current_cursor_position(), Some((640, 360)));
+    assert_eq!(focus_ctrl.restored_cursors(), vec![(640, 360)]);
+    assert_eq!(
+        focus_ctrl.activations(),
+        vec![(target.pid, Some(target.window_id)), (9001, Some(555_001))]
+    );
+    // Verify foreground drag decomposed into down -> drag -> up.
+    let fg_mouse = input_backend.fg_mouse_calls();
+    assert_eq!(fg_mouse.len(), 3);
+    assert_eq!(fg_mouse[0].action, "down");
+    assert_eq!(fg_mouse[1].action, "drag");
+    assert_eq!(fg_mouse[2].action, "up");
+
+    // 4. Even when a Foreground action FAILS, prior app/window AND cursor are STILL restored!
+    input_backend.set_fail_fg_mouse(true);
+    let fg_fail = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            target: win_target,
+            delivery: InputDeliveryMode::Foreground,
+            action: "click".to_string(),
+            x: Some(50),
+            y: Some(60),
+            ..Default::default()
+        })
+        .await
+        .expect_err("simulated foreground failure should propagate");
+    assert!(matches!(fg_fail, RemoteEngineError::Other(_)));
+    assert_eq!(focus_ctrl.frontmost_pid(), Some(9001));
+    assert_eq!(focus_ctrl.frontmost_window_id(), Some(555_001));
+    assert_eq!(focus_ctrl.current_cursor_position(), Some((640, 360)));
+}
+
+#[test]
+fn cua_window_capture_modes_som_ax_vision_and_zoom_crop() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    let runtime = FabushiCuaRuntime::headless();
+    let wins = runtime.list_windows(None).unwrap();
+    let target = &wins[0];
+
+    // 1. SoM mode: BOTH AX tree and single-window screenshot.
+    let som = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: "cap-modes".to_string(),
+            pid: target.pid,
+            window_id: Some(target.window_id),
+            max_depth: Some(6),
+            include_screenshot: false,
+            capture_mode: Some(WindowCaptureMode::Som),
+            crop_bounds: None,
+        })
+        .unwrap();
+    assert!(som.tree.is_some());
+    assert!(som
+        .frame_data_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+    // 2. Ax mode: AX tree ONLY, zero screen capture.
+    let ax_only = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: "cap-modes".to_string(),
+            pid: target.pid,
+            window_id: Some(target.window_id),
+            max_depth: Some(6),
+            include_screenshot: true,
+            capture_mode: Some(WindowCaptureMode::Ax),
+            crop_bounds: None,
+        })
+        .unwrap();
+    assert!(ax_only.tree.is_some());
+    assert!(ax_only.frame_data_url.is_none());
+
+    // 3. Vision mode: single-window screenshot ONLY, zero AX tree traversal.
+    let vision_only = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: "cap-modes".to_string(),
+            pid: target.pid,
+            window_id: Some(target.window_id),
+            max_depth: Some(6),
+            include_screenshot: false,
+            capture_mode: Some(WindowCaptureMode::Vision),
+            crop_bounds: None,
+        })
+        .unwrap();
+    assert!(vision_only.tree.is_none());
+    assert!(vision_only
+        .frame_data_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+    // 4. Zoom crop (`crop_bounds`) produces a cropped sub-frame from single-window capture.
+    let zoomed = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: "cap-modes".to_string(),
+            pid: target.pid,
+            window_id: Some(target.window_id),
+            max_depth: Some(6),
+            include_screenshot: false,
+            capture_mode: Some(WindowCaptureMode::Vision),
+            crop_bounds: Some([100, 80, 320, 180]),
+        })
+        .unwrap();
+    assert!(zoomed.tree.is_none());
+    assert!(zoomed.frame_data_url.is_some());
+
+    let crop_frame = runtime
+        .capture()
+        .capture_window_crop(
+            target.window_id,
+            0,
+            Some(target.bounds),
+            [100, 80, 320, 180],
+            Some(640),
+            CaptureFormat::Png,
+        )
+        .expect("capture_window_crop must succeed");
+    assert!(crop_frame.width > 0 && crop_frame.width < 320);
+    assert!(crop_frame.height > 0 && crop_frame.height < 180);
+}
+
+#[test]
+fn macos_cgevent_utf16_chunking_and_capabilities_v2_fields() {
+    init_headless();
+
+    // 1. UTF-16 <= 16 code unit chunking, surrogate-pair safety, and Return/Tab splitting.
+    // 9 emoji = 18 UTF-16 code units -> must split into 8 emoji (16 units) + 1 emoji (2 units)!
+    let input = "😀😀😀😀😀😀😀😀😀\r\nhello\tworld\nline3\rline4";
+    let segments = split_text_for_macos_cgevent(input);
+    assert_eq!(
+        segments,
+        vec![
+            MacOsTextSegment::TextChunk("😀😀😀😀😀😀😀😀".to_string()),
+            MacOsTextSegment::TextChunk("😀".to_string()),
+            MacOsTextSegment::Return,
+            MacOsTextSegment::TextChunk("hello".to_string()),
+            MacOsTextSegment::Tab,
+            MacOsTextSegment::TextChunk("world".to_string()),
+            MacOsTextSegment::Return,
+            MacOsTextSegment::TextChunk("line3".to_string()),
+            MacOsTextSegment::Return,
+            MacOsTextSegment::TextChunk("line4".to_string()),
+        ]
+    );
+    for seg in &segments {
+        if let MacOsTextSegment::TextChunk(s) = seg {
+            assert!(
+                s.encode_utf16().count() <= 16,
+                "chunk exceeded 16 UTF-16 units: {s:?}"
+            );
+        }
+    }
+
+    // 2. Capabilities report new CUA 2.0 fields truthfully.
+    let caps = probe_host_capabilities("2.31.0");
+    assert!(caps.single_window_capture_supported);
+    assert!(caps.background_pixel_input_supported);
+    assert!(caps.features.contains_key("single_window_capture"));
+    assert!(caps
+        .active_cua_backend
+        .as_deref()
+        .is_some_and(|b| b.contains("Fabushi")));
 }

@@ -4555,3 +4555,37 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+
+### 2026-12-09 — Fabushi v2.33.0: Full Cross-Platform Background-First Computer Use (Fabushi Native CUA 2.0) & Live Sidecar Routing (Append-Only)
+
+- **Scope (`41` core source/test files across `gpui_telegram_proto`, `fabushi_remote_engine`, `fabushi_harness`, `gpui_telegram_agent`, `gpui_telegram_client`, `fabushi_remote_daemon`, `gpui_telegram_server`, `gpui_telegram_desktop`)**:
+  - **Protocol & Contracts (`crates/gpui_telegram_proto/src/computer_contracts.rs`)**: Added `WindowCaptureMode` (`Som` [default], `Ax`, `Vision`) and backward-compatible `#[serde(default)]` fields (`capture_mode`, `crop_bounds`, `end_x`, `end_y`, `scroll_x`, `scroll_y`, `single_window_capture_supported`, `background_pixel_input_supported`, `focus_auto_restore_supported`, `active_cua_backend`).
+  - **Cross-OS Native Background Drivers (`crates/fabushi_remote_engine`)**:
+    - **macOS**: ScreenCaptureKit `desktopIndependentWindow` + SkyLight `SLSHWCaptureWindowList` off-Space window capture (dynamic `dlsym` for `CGWindowListCreateImage` so macOS 15 SDK compiles cleanly); `SLEventPostToPid` background input with metaclass-checked `SLSEventAuthenticationMessage` inside RAII `AutoreleasePoolGuard`, 16-unit UTF-16 chunking, reactive private-queue `FocusStealGuard`, and `OnceLock` + `dlsym` `_AXUIElementGetWindow` / `_AXUIElementCreateWithRemoteToken` + Chromium AX flush.
+    - **Windows (`windows = "0.61"`)**: PMv2 DPI-aware `PrintWindow(PW_RENDERFULLCONTENT)` + `Windows.Graphics.Capture` occlusion-safe capture; UIPI preflight (`background_uipi_blocked`), synthetic pen (`CreateSyntheticPointerDevice`) & deepest-child `PostMessageW` under `NoActivateGuard`, and native `IUIAutomation` COM semantic control.
+    - **Linux (`x11rb` / `memmap2` / `zbus`)**: X11 MIT-SHM + `XGetImage` single-window capture, honest Wayland/toolkit refusal & `XSendEvent` background delivery, `_NET_ACTIVE_WINDOW` focus restore, and native AT-SPI2 semantic actions across X11 & Wayland.
+    - **Core Runtime (`cua_runtime.rs`, `focus_guard.rs`, `capture/mod.rs`, `input/mod.rs`, `verify_state.rs`, `capabilities.rs`)**: Background-first `ActionTarget::Window` ladder, honest `ActionTarget::Desktop + Background` refusal, globally serialized `run_with_foreground_restore` (guaranteed app/window + cursor restore even on error), `capture_mode` (`som`/`ax`/`vision`) + `zoom` (`crop_bounds`), and `verify_state` single-window capture.
+  - **Harness, Agent, Client, Daemon, Server & Desktop Wiring**:
+    - Implemented `LiveComputerUseCoordinator` (`crates/fabushi_harness/src/computer_use/live_coordinator.rs`) with cross-OS background routing, browser-shadow blocking, single-use approval binding, and lazy on-demand `cua-driver` sidecar probing.
+    - Updated `gpui_telegram_agent` (`cua_executor.rs`, `cloud_bridge.rs`, `hermes/{toolsets,tools_agentic,context}.rs`) with Background-First Doctrine, `Window` default `Background` delivery, full CUA 2.0 action vocabulary, and structured refusal escalation propagation.
+    - Wired full CUA 2.0 parameters end-to-end through `gpui_telegram_client`, `fabushi_remote_daemon`, `gpui_telegram_server`, `FabushiLocalHarness`, `DesktopComputerCloudProvider`, Computer Workbench HUD, and Bot Computer Inspector.
+- **Automated Verification & Cross-OS Static Audit (`CARGO_BUILD_JOBS=2`, `--offline`, `-- --test-threads=2`)**:
+  - `cargo check --workspace --lib --bins --offline`: **PASS** (`0` errors, `0` new compiler warnings across all 41 modified/new files, re-verified post-rebase atop `v2.32.1` `2c666488`).
+  - `gpui_telegram_proto --lib computer_contracts`: **4 / 4 PASS**.
+  - `fabushi_remote_engine` (`--lib` + `--test cua_v2_tests` + `--test engine_tests`): **34 / 34 PASS** (`0` + `13` + `21`, `0` warnings).
+  - `fabushi_harness --lib computer_use`: **11 / 11 PASS**.
+  - `gpui_telegram_agent --lib computer hermes::toolsets hermes::tools_agentic`: **17 / 17 PASS**.
+  - `gpui_telegram_client --lib api_computers`: **8 / 8 PASS**.
+  - `fabushi_remote_daemon --bin fabushi-remote-daemon`: **7 / 7 PASS** (`0` warnings).
+  - `gpui_telegram_server --lib routes::computers`: **6 / 6 PASS**.
+  - `gpui_telegram_desktop --lib fabushi_local_harness settings_computers desktop_computer_provider computer_workbench bot_computer_inspector`: **10 / 10 PASS** (re-verified post-rebase atop `2c666488`).
+  - **Total Verified: 97 / 97 PASS (`0` failures)** + independent Cross-OS Static Compiler Audit verified all macOS (`macos-15` / Xcode 16 SDK / `core-foundation-0.10.0` / `core-graphics-0.25.0` / ObjC FFI) and Windows (`windows-0.61.3` 25 features / COM / WGC / UIA) paths.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.33.0` atop `v2.32.1` (`2c666488`) across `Cargo.toml`, `Cargo.lock` (workspace crates `2.32.1 -> 2.33.0` + 4 already-locked `fabushi_remote_engine` dep links, `0` new external crate versions), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`137` entries, `2.33.0` at index `0`).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (`17` E2E Python files).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.

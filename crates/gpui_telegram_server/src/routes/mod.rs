@@ -29,6 +29,7 @@ pub mod fabushi_moments;
 pub mod fabushi_shop;
 pub mod fabushi_workflows;
 pub mod fapp_apps;
+pub mod fapp_moderation;
 pub mod fapp_repo;
 pub mod hermes;
 pub mod hermes_opencode;

@@ -11,7 +11,25 @@ use crate::cli_parser::{
 use crate::error::CliError;
 use crate::unified_parser::{AppOp, UnifiedCommand, UnifiedParseOutcome};
 
-const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync";
+const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|domain-challenge|domain-verify|domains|review-queue|review-decision|shortcuts|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutsCliAction {
+    List,
+    Add {
+        shortcut_id: Option<String>,
+        url: String,
+        title: Option<String>,
+        icon_url: Option<String>,
+        icon_emoji: Option<String>,
+        category: Option<String>,
+        description: Option<String>,
+        pinned: bool,
+    },
+    Remove {
+        shortcut_id: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FappCliOp {
@@ -120,6 +138,27 @@ pub enum FappCliOp {
     },
     Republish {
         app_id: String,
+    },
+    DomainChallenge {
+        host_or_url: String,
+    },
+    DomainVerify {
+        challenge_id: String,
+        method: Option<String>,
+    },
+    Domains,
+    ReviewQueue {
+        status: Option<String>,
+    },
+    ReviewDecision {
+        app_id: String,
+        decision: String,
+        notes: Option<String>,
+        reason_codes: Vec<String>,
+        version: Option<String>,
+    },
+    Shortcuts {
+        action: ShortcutsCliAction,
     },
     Pull {
         app_id: String,
@@ -288,6 +327,12 @@ pub fn parse_app_command(
         "submissions" => parse_submissions(args, idx, opts, help),
         "unpublish" => parse_unpublish(args, idx, opts, help),
         "republish" => parse_republish(args, idx, opts, help),
+        "domain-challenge" => parse_domain_challenge(args, idx, opts, help),
+        "domain-verify" => parse_domain_verify(args, idx, opts, help),
+        "domains" => parse_domains(args, idx, opts, help),
+        "review-queue" => parse_review_queue(args, idx, opts, help),
+        "review-decision" => parse_review_decision(args, idx, opts, help),
+        "shortcuts" => parse_shortcuts(args, idx, opts, help),
         "pull" => parse_pull(args, idx, opts, help),
         "push" => parse_push(args, idx, opts, help),
         "history" => parse_history(args, idx, opts, help),
@@ -1849,4 +1894,436 @@ fn parse_key_sync(
             data_dir,
         }),
     }))
+}
+
+fn parse_domain_challenge(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut host_or_url = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app domain-challenge'",
+                args[idx]
+            )));
+        } else if host_or_url.is_none() {
+            host_or_url = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app domain-challenge'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let host_or_url = host_or_url
+        .ok_or_else(|| CliError::Usage("'app domain-challenge' requires <HOST_OR_URL>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::DomainChallenge { host_or_url }),
+    }))
+}
+
+fn parse_domain_verify(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut challenge_id = None;
+    let mut method = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--method" | "-m" => method = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app domain-verify'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if challenge_id.is_none() {
+            challenge_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app domain-verify'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let challenge_id = challenge_id
+        .ok_or_else(|| CliError::Usage("'app domain-verify' requires <CHALLENGE_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::DomainVerify {
+            challenge_id,
+            method,
+        }),
+    }))
+}
+
+fn parse_domains(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app domains'",
+                args[idx]
+            )));
+        }
+        return Err(CliError::Usage(format!(
+            "Unexpected argument '{}' for 'app domains'",
+            args[idx]
+        )));
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Domains),
+    }))
+}
+
+fn parse_review_queue(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut status = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--status" => status = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app review-queue'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app review-queue'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::ReviewQueue { status }),
+    }))
+}
+
+fn parse_review_decision(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut decision = None;
+    let mut notes = None;
+    let mut reason_codes: Vec<String> = Vec::new();
+    let mut app_version = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            if matches!(flag, "--app-version" | "--target-version") {
+                app_version = Some(take_flag_val(args, &mut idx, flag, eq)?);
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            match flag {
+                "--decision" | "-d" => decision = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--notes" | "--note" => notes = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--reason" | "--reason-code" | "--reason-codes" => {
+                    let raw = take_flag_val(args, &mut idx, flag, eq)?;
+                    for piece in raw.split(',') {
+                        let cleaned = piece.trim().to_string();
+                        if !cleaned.is_empty() && !reason_codes.iter().any(|r| r == &cleaned) {
+                            reason_codes.push(cleaned);
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app review-decision'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app review-decision'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id = app_id.ok_or_else(|| {
+        CliError::Usage(
+            "'app review-decision' requires <APP_ID> --decision <approve|request_changes|reject|suspend|revoke>"
+                .into(),
+        )
+    })?;
+    let decision = decision.ok_or_else(|| {
+        CliError::Usage(
+            "'app review-decision' requires --decision <approve|request_changes|reject|suspend|revoke>"
+                .into(),
+        )
+    })?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::ReviewDecision {
+            app_id,
+            decision,
+            notes,
+            reason_codes,
+            version: app_version,
+        }),
+    }))
+}
+
+fn parse_shortcuts(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    while idx < args.len() && args[idx].starts_with('-') {
+        if !consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app shortcuts'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+
+    let action_token = args.get(idx).map(String::as_str).unwrap_or("list");
+    if idx < args.len() {
+        idx += 1;
+    }
+
+    match action_token {
+        "list" | "ls" => {
+            while idx < args.len() {
+                if args[idx].starts_with('-') {
+                    if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                        continue;
+                    }
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app shortcuts list'",
+                        args[idx]
+                    )));
+                }
+                return Err(CliError::Usage(format!(
+                    "Unexpected argument '{}' for 'app shortcuts list'",
+                    args[idx]
+                )));
+            }
+            if version {
+                return Ok(UnifiedParseOutcome::Version);
+            }
+            if help {
+                return Ok(UnifiedParseOutcome::Help("app".into()));
+            }
+            Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::List,
+                }),
+            }))
+        }
+        "add" | "upsert" => {
+            let mut shortcut_id = None;
+            let mut url = None;
+            let mut title = None;
+            let mut icon_url = None;
+            let mut icon_emoji = None;
+            let mut category = None;
+            let mut description = None;
+            let mut pinned = false;
+            while idx < args.len() {
+                if args[idx].starts_with('-') {
+                    if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                        continue;
+                    }
+                    let (flag, eq) = split_flag_eq(&args[idx]);
+                    match flag {
+                        "--id" | "--shortcut-id" => {
+                            shortcut_id = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                        }
+                        "--url" => url = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                        "--title" | "--name" => {
+                            title = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                        }
+                        "--icon-url" => icon_url = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                        "--icon-emoji" => {
+                            icon_emoji = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                        }
+                        "--category" => category = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                        "--description" | "--desc" => {
+                            description = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                        }
+                        "--pinned" | "--pin" if eq.is_none() => pinned = true,
+                        _ => {
+                            return Err(CliError::Usage(format!(
+                                "Unknown flag '{}' for 'app shortcuts add'",
+                                args[idx]
+                            )));
+                        }
+                    }
+                    idx += 1;
+                } else if url.is_none() {
+                    url = Some(args[idx].clone());
+                    idx += 1;
+                } else if title.is_none() {
+                    title = Some(args[idx].clone());
+                    idx += 1;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "Unexpected argument '{}' for 'app shortcuts add'",
+                        args[idx]
+                    )));
+                }
+            }
+            if version {
+                return Ok(UnifiedParseOutcome::Version);
+            }
+            if help {
+                return Ok(UnifiedParseOutcome::Help("app".into()));
+            }
+            let url = url.ok_or_else(|| {
+                CliError::Usage("'app shortcuts add' requires <URL> [--title TITLE] [--id ID]".into())
+            })?;
+            Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::Add {
+                        shortcut_id,
+                        url,
+                        title,
+                        icon_url,
+                        icon_emoji,
+                        category,
+                        description,
+                        pinned,
+                    },
+                }),
+            }))
+        }
+        "remove" | "rm" | "delete" => {
+            let mut shortcut_id = None;
+            while idx < args.len() {
+                if args[idx].starts_with('-') {
+                    if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                        continue;
+                    }
+                    let (flag, eq) = split_flag_eq(&args[idx]);
+                    match flag {
+                        "--id" | "--shortcut-id" => {
+                            shortcut_id = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                        }
+                        _ => {
+                            return Err(CliError::Usage(format!(
+                                "Unknown flag '{}' for 'app shortcuts remove'",
+                                args[idx]
+                            )));
+                        }
+                    }
+                    idx += 1;
+                } else if shortcut_id.is_none() {
+                    shortcut_id = Some(args[idx].clone());
+                    idx += 1;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "Unexpected argument '{}' for 'app shortcuts remove'",
+                        args[idx]
+                    )));
+                }
+            }
+            if version {
+                return Ok(UnifiedParseOutcome::Version);
+            }
+            if help {
+                return Ok(UnifiedParseOutcome::Help("app".into()));
+            }
+            let shortcut_id = shortcut_id.ok_or_else(|| {
+                CliError::Usage("'app shortcuts remove' requires <SHORTCUT_ID>".into())
+            })?;
+            Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::Remove { shortcut_id },
+                }),
+            }))
+        }
+        other => Err(CliError::Usage(format!(
+            "Unknown 'app shortcuts' action '{other}' (expected: list|add|remove)"
+        ))),
+    }
 }

@@ -148,13 +148,41 @@ impl AppShell {
         self.miniapps.fapp_installed_records = installed_records.clone();
         self.miniapps.pending_fapp_permission_diff = host.pending_permission_diff();
 
-        // Remove stale offline-only `.fapp` entries that are no longer installed.
+        // Remove stale offline-only `.fapp` and locally-projected `hostedUrl` entries that are no longer active.
+        let hosted_records = host.list_hosted_installed_records();
         let active_fapp_ids: std::collections::HashSet<&str> = installed_records
             .iter()
             .map(|r| r.app_id.as_str())
             .collect();
+        let active_hosted_ids: std::collections::HashSet<&str> = hosted_records
+            .iter()
+            .map(|r| r.app_id.as_str())
+            .collect();
         self.miniapps.installed_miniapps.retain(|e| {
-            !is_fabushi_app_uri(&e.web_url) || active_fapp_ids.contains(e.app_id.as_str())
+            if is_fabushi_app_uri(&e.web_url) {
+                return active_fapp_ids.contains(e.app_id.as_str());
+            }
+            if crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                &e.bot_username,
+            )
+            .is_none()
+            {
+                return active_hosted_ids.contains(e.app_id.as_str());
+            }
+            true
+        });
+        self.miniapps.catalog_miniapps.retain(|e| {
+            if is_fabushi_app_uri(&e.web_url) {
+                return true;
+            }
+            if crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                &e.bot_username,
+            )
+            .is_none()
+            {
+                return active_hosted_ids.contains(e.app_id.as_str());
+            }
+            true
         });
         for cat in &mut self.miniapps.catalog_miniapps {
             if is_fabushi_app_uri(&cat.web_url) && !active_fapp_ids.contains(cat.app_id.as_str()) {
@@ -302,10 +330,9 @@ impl AppShell {
         });
 
         let hub_records = self.miniapps.fapp_installed_records.clone();
-        let hub_hosted_records = host.list_hosted_installed_records();
         self.content_hub.update(cx, |hub, hcx| {
             hub.installed_fapp_records = hub_records;
-            hub.installed_hosted_records = hub_hosted_records;
+            hub.installed_hosted_records = hosted_records;
             hcx.notify();
         });
         self.sync_local_miniapps_to_content_hub(cx);
@@ -1648,12 +1675,58 @@ impl AppShell {
                 }
             },
             FappManageAction::Uninstall { app_id, purge_data } => {
-                self.close_running_offline_fapp_instances(&app_id, cx);
+                let fapp_rec = host.get_installed(&app_id);
+                let hosted_rec = if fapp_rec.is_none() {
+                    host.get_hosted_installed(&app_id)
+                } else {
+                    None
+                };
+                let is_hosted_only = hosted_rec.is_some();
+                let display_name = fapp_rec
+                    .as_ref()
+                    .map(|r| r.name.clone())
+                    .or_else(|| hosted_rec.as_ref().map(|r| r.name.clone()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| app_id.clone());
+                if !is_hosted_only {
+                    self.close_running_offline_fapp_instances(&app_id, cx);
+                }
                 match host.uninstall_app(&app_id, purge_data) {
                     Ok(true) => {
-                        self.miniapps
-                            .installed_miniapps
-                            .retain(|e| e.app_id != app_id || !is_fabushi_app_uri(&e.web_url));
+                        self.miniapps.installed_miniapps.retain(|e| {
+                            if e.app_id == app_id {
+                                return !is_hosted_only && !is_fabushi_app_uri(&e.web_url);
+                            }
+                            if let Some(ref hrec) = hosted_rec {
+                                let is_botless = crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                                    &e.bot_username,
+                                )
+                                .is_none();
+                                if is_botless
+                                    && (e.short_name.eq_ignore_ascii_case(&hrec.slug)
+                                        || browser_policy::destination_origin(&e.web_url)
+                                            .is_some_and(|o| {
+                                                o.eq_ignore_ascii_case(&hrec.canonical_origin)
+                                            }))
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if is_hosted_only {
+                            self.miniapps.catalog_miniapps.retain(|e| {
+                                if e.app_id == app_id
+                                    && crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                                        &e.bot_username,
+                                    )
+                                    .is_none()
+                                {
+                                    return false;
+                                }
+                                true
+                            });
+                        }
                         for cat in &mut self.miniapps.catalog_miniapps {
                             if cat.app_id == app_id {
                                 cat.is_installed = false;
@@ -1667,10 +1740,12 @@ impl AppShell {
                         {
                             self.miniapps.pending_launch_mode_choice = None;
                         }
-                        let msg = if purge_data {
-                            format!("已卸载 {app_id} 并清除本地数据")
+                        let msg = if is_hosted_only {
+                            format!("已移除网页快捷方式「{display_name}」")
+                        } else if purge_data {
+                            format!("已卸载插件 {display_name} 并清除本地数据")
                         } else {
-                            format!("已卸载 {app_id}")
+                            format!("已卸载插件 {display_name}")
                         };
                         self.miniapps.fapp_status_notice = Some(msg.clone());
                         self.show_toast(msg, 3_500, cx);
@@ -1680,7 +1755,11 @@ impl AppShell {
                         self.sync_fapp_contributions(cx);
                     }
                     Err(err) => {
-                        let msg = format!("卸载失败: {err}");
+                        let msg = if is_hosted_only {
+                            format!("移除快捷方式失败: {err}")
+                        } else {
+                            format!("卸载失败: {err}")
+                        };
                         self.miniapps.fapp_status_notice = Some(msg.clone());
                         self.show_toast(msg, 4_000, cx);
                     }

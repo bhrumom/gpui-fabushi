@@ -1254,7 +1254,7 @@ impl AppShell {
                 | ContentHubEvent::SubmitReviewDecision { .. }
                 | ContentHubEvent::SubmitCreationReview { .. }
                 | ContentHubEvent::SubmitGameScore { .. }
-                | ContentHubEvent::UninstallOnlineMiniApp { .. }
+                | ContentHubEvent::RemoveSavedOnlineMiniApp { .. }
                 | ContentHubEvent::ReportStoreMiniApp { .. }
                 | ContentHubEvent::ForkStoreMiniAppWithBot { .. }
                 | ContentHubEvent::OpenMiniAppPublishStudio { .. }
@@ -1272,7 +1272,12 @@ impl AppShell {
                 | ContentHubEvent::MiniAppStudioLoadRepoDiff { .. }
                 | ContentHubEvent::MiniAppStudioRevertRevision { .. }
                 | ContentHubEvent::MiniAppStudioBumpVersion { .. }
-                | ContentHubEvent::MiniAppStudioPrepareRepoRelease { .. } => {
+                | ContentHubEvent::MiniAppStudioPrepareRepoRelease { .. }
+                | ContentHubEvent::MiniAppRefreshMySubmissionsAndDomains
+                | ContentHubEvent::MiniAppCreateDomainChallenge { .. }
+                | ContentHubEvent::MiniAppVerifyDomainChallenge { .. }
+                | ContentHubEvent::MiniAppRefreshAdminQueue { .. }
+                | ContentHubEvent::MiniAppSubmitAdminDecision { .. } => {
                     let _ = self.require_auth_or_prompt_login(
                         "登录后即可发布与管理云端创作",
                         "Sign in to publish and manage cloud creations",
@@ -1532,16 +1537,52 @@ impl AppShell {
                     cx,
                 );
             }
-            ContentHubEvent::UninstallOnlineMiniApp {
+            ContentHubEvent::RemoveSavedOnlineMiniApp {
                 bot_username,
                 short_name,
             } => {
-                let Some(fence) = self.capture_client_fence() else {
-                    return;
-                };
                 let bot_un = bot_username.clone();
                 let short = short_name.clone();
                 let lang_c = self.active_lang_id().to_string();
+                let clean_bot =
+                    crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                        &bot_un,
+                    )
+                    .map(str::to_string);
+                if clean_bot.is_none() {
+                    // Botless locally-projected web shortcut fallback: evict locally & via hosted_installer.
+                    let host = self.ensure_fapp_host();
+                    let matched_hosted: Vec<String> = host
+                        .list_hosted_installed_records()
+                        .into_iter()
+                        .filter(|r| {
+                            r.slug.eq_ignore_ascii_case(short.trim())
+                                || r.app_id.eq_ignore_ascii_case(short.trim())
+                        })
+                        .map(|r| r.app_id)
+                        .collect();
+                    for aid in matched_hosted {
+                        let _ = host.uninstall_hosted_app(&aid);
+                    }
+                    self.miniapps.installed_miniapps.retain(|m| {
+                        !(crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                            &m.bot_username,
+                        )
+                        .is_none()
+                            && m.short_name.eq_ignore_ascii_case(&short))
+                    });
+                    self.show_toast(
+                        tr_str(&lang_c, "已移出常用", "Removed from My Apps"),
+                        2600,
+                        cx,
+                    );
+                    self.sync_fapp_contributions(cx);
+                    cx.notify();
+                    return;
+                }
+                let Some(fence) = self.capture_client_fence() else {
+                    return;
+                };
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -1560,21 +1601,24 @@ impl AppShell {
                             return;
                         }
                         match res {
-                            Ok(r) => {
+                            Ok(_) => {
                                 shell.miniapps.installed_miniapps.retain(|m| {
                                     !(m.bot_username.eq_ignore_ascii_case(&bot_un)
                                         && m.short_name.eq_ignore_ascii_case(&short))
                                 });
-                                let msg = r.toast.unwrap_or_else(|| {
-                                    tr_str(&lang_c, "已卸载小程序", "Uninstalled Mini App")
-                                        .to_string()
-                                });
+                                let msg = tr_str(&lang_c, "已移出常用", "Removed from My Apps")
+                                    .to_string();
                                 shell.show_toast(msg, 2600, cx);
                                 shell.sync_local_miniapps_to_content_hub(cx);
                                 shell.refresh_miniapps_catalog(None, cx);
                             }
                             Err(e) => {
-                                shell.show_toast(format!("卸载失败: {e}"), 3200, cx);
+                                let msg = if lang_c.starts_with("zh") {
+                                    format!("移出常用失败: {e}")
+                                } else {
+                                    format!("Failed to remove from My Apps: {e}")
+                                };
+                                shell.show_toast(msg, 3200, cx);
                             }
                         }
                         cx.notify();
@@ -1686,6 +1730,44 @@ impl AppShell {
             }
             ContentHubEvent::MiniAppStudioCopyText { text, label } => {
                 self.miniapp_studio_copy_text(text.clone(), label.clone(), cx);
+            }
+            ContentHubEvent::SavePersonalWebShortcut { url, title } => {
+                self.miniapp_studio_save_personal_web_shortcut(url.clone(), title.clone(), cx);
+            }
+            ContentHubEvent::MiniAppRefreshMySubmissionsAndDomains => {
+                self.miniapp_studio_refresh_submissions_and_domains(cx);
+            }
+            ContentHubEvent::MiniAppCreateDomainChallenge { host_or_url } => {
+                self.miniapp_studio_create_domain_challenge(host_or_url.clone(), cx);
+            }
+            ContentHubEvent::MiniAppVerifyDomainChallenge {
+                challenge_id,
+                method,
+            } => {
+                self.miniapp_studio_verify_domain_challenge(
+                    challenge_id.clone(),
+                    method.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppRefreshAdminQueue { status } => {
+                self.miniapp_studio_refresh_admin_queue(status.clone(), true, cx);
+            }
+            ContentHubEvent::MiniAppSubmitAdminDecision {
+                app_id,
+                version,
+                decision,
+                reason_codes,
+                notes,
+            } => {
+                self.miniapp_studio_submit_admin_decision(
+                    app_id.clone(),
+                    version.clone(),
+                    decision.clone(),
+                    reason_codes.clone(),
+                    notes.clone(),
+                    cx,
+                );
             }
             ContentHubEvent::MiniAppStudioContinueWithBot {
                 app_id,
@@ -2142,6 +2224,19 @@ impl AppShell {
 
 impl AppShell {
     pub(crate) fn sync_local_miniapps_to_content_hub(&mut self, cx: &mut Context<Self>) {
+        let format_deep_link = |m: &gpui_telegram_proto::miniapp_contracts::MiniAppEntry| {
+            if let Some(handle) =
+                crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                    &m.bot_username,
+                )
+            {
+                format!("tg://miniapp/{handle}/{}", m.short_name)
+            } else if !m.short_name.trim().is_empty() {
+                format!("fabushi://apps/{}", m.short_name.trim())
+            } else {
+                m.web_url.clone()
+            }
+        };
         let fallback: Vec<AppStoreMiniAppEntry> = self
             .miniapps
             .catalog_miniapps
@@ -2154,7 +2249,7 @@ impl AppShell {
                 description: m.description.clone(),
                 web_url: m.web_url.clone(),
                 icon_url: None,
-                deep_link: format!("tg://miniapp/{}/{}", m.bot_username, m.short_name),
+                deep_link: format_deep_link(m),
             })
             .collect();
         let installed: Vec<AppStoreMiniAppEntry> = self
@@ -2169,7 +2264,7 @@ impl AppShell {
                 description: m.description.clone(),
                 web_url: m.web_url.clone(),
                 icon_url: None,
-                deep_link: format!("tg://miniapp/{}/{}", m.bot_username, m.short_name),
+                deep_link: format_deep_link(m),
             })
             .collect();
         let fapp_records = self.miniapps.fapp_installed_records.clone();
@@ -2392,6 +2487,16 @@ impl AppShell {
                         hcx.notify();
                     });
                     shell.sync_moments_vertical_snapshots(cx);
+                    if shell.is_authenticated
+                        && shell.content_hub.read(cx).miniapp_gov.admin_access
+                            == ReviewerAccessState::Unknown
+                    {
+                        shell.miniapp_studio_refresh_admin_queue(
+                            Some("pending_admin_review".to_string()),
+                            false,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 });
             } else {

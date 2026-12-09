@@ -13642,6 +13642,23 @@ impl AppShell {
             BotAssistCardAction::MiniAppReviewOpenSettings => {
                 self.miniapp_studio_open_settings_providers(cx);
             }
+            BotAssistCardAction::MiniAppReviewVerifyDomain {
+                card_id,
+                draft_id,
+                challenge_id,
+                method,
+            } => {
+                self.handle_miniapp_review_card_verify_domain(
+                    card_id,
+                    draft_id,
+                    challenge_id,
+                    method,
+                    cx,
+                );
+            }
+            BotAssistCardAction::MiniAppReviewCopyText { text, label } => {
+                self.miniapp_studio_copy_text(text, label, cx);
+            }
         }
     }
 

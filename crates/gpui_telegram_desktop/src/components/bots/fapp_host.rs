@@ -1240,6 +1240,8 @@ pub fn builtin_flagship_catalog_item(
         allow_remix,
         forked_from,
         release_notes,
+        publisher_username: Some("fabushi_bot".to_string()),
+        publisher_display_name: Some("Fabushi Official".to_string()),
         ..Default::default()
     }
 }

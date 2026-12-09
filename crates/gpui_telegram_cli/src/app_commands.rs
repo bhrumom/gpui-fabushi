@@ -888,7 +888,13 @@ pub async fn execute_fapp_op(
         | FappCliOp::Publish { .. }
         | FappCliOp::Submissions
         | FappCliOp::Unpublish { .. }
-        | FappCliOp::Republish { .. }) => {
+        | FappCliOp::Republish { .. }
+        | FappCliOp::DomainChallenge { .. }
+        | FappCliOp::DomainVerify { .. }
+        | FappCliOp::Domains
+        | FappCliOp::ReviewQueue { .. }
+        | FappCliOp::ReviewDecision { .. }
+        | FappCliOp::Shortcuts { .. }) => {
             crate::app_store_commands::execute_app_store_op(opts, backend, store_op).await
         }
         repo_op @ (FappCliOp::Pull { .. }

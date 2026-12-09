@@ -1661,6 +1661,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::fabushi_moments::router())
         .merge(routes::fabushi_shop::router())
         .merge(routes::fapp_apps::router())
+        .merge(routes::fapp_moderation::router())
         .merge(routes::fapp_repo::router())
         .merge(routes::miniapp_auth::router())
         .merge(routes::miniapp_payments::router())

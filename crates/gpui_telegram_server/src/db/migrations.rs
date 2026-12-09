@@ -128,6 +128,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             crate::db::moments_store::MIGRATION_V62_FABUSHI_MOMENTS,
         ),
         (63, crate::db::shop_store::MIGRATION_V63_FABUSHI_SHOP),
+        (
+            64,
+            crate::db::fapp_domain_verify_store::MIGRATION_V64_MINIAPP_DOMAIN_VERIFY_AND_MODERATION,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

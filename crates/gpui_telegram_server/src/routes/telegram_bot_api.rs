@@ -4273,6 +4273,21 @@ async fn handle_publish_mini_app(
     };
     let manifest_url = param_str(params, "manifest_url");
 
+    let web_url_opt = if raw_web_url.is_empty() {
+        None
+    } else {
+        Some(raw_web_url)
+    };
+    let is_published_allowed = match crate::routes::bots_miniapps::validate_and_gate_legacy_miniapp_url(
+        state,
+        bot.owner_user_id,
+        web_url_opt,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: {msg}")),
+    };
+
     let app = match state.db.create_or_upsert_mini_app_with_options(
         bot.bot_user_id,
         &bot.username,
@@ -4281,13 +4296,9 @@ async fn handle_publish_mini_app(
         description,
         category,
         icon_emoji,
-        if raw_web_url.is_empty() {
-            None
-        } else {
-            Some(raw_web_url)
-        },
+        web_url_opt,
         &ui_schema_json,
-        true,
+        is_published_allowed,
         param_bool(params, "is_attach_enabled").unwrap_or(false) || bot.allow_attach_menu,
         false,
         &header_color,

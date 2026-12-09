@@ -2774,6 +2774,521 @@ impl AppShell {
         })
         .detach();
     }
+
+    /// Saves a private Personal Web Shortcut locally via Layer-1 `FabushiHostedAppInstaller`
+    /// (and syncs to server `PUT /api/v1/fabushi/apps/shortcuts/{id}` when authenticated).
+    /// Private shortcuts NEVER enter the public Fabushi App Store.
+    pub fn miniapp_studio_save_personal_web_shortcut(
+        &mut self,
+        url: String,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let normalized = match fabushi_harness::apps::normalize_public_https_url(&url) {
+            Ok(n) => n,
+            Err(err) => {
+                let msg = if is_zh {
+                    format!("请输入有效的公开 HTTPS 网址: {err}")
+                } else {
+                    format!("Please enter a valid public HTTPS URL: {err}")
+                };
+                self.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.shortcut_saving = false;
+                    h.miniapp_gov.shortcut_error = Some(msg);
+                    hcx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let (app_id, slug) = fabushi_harness::apps::derive_third_party_app_id(&normalized.host);
+        let clean_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| normalized.host.clone());
+        let attribution = if is_zh {
+            format!("个人网页快捷方式 · {} · 仅自己可见", normalized.host)
+        } else {
+            format!("Personal Web Shortcut · {} · Private", normalized.host)
+        };
+        let manifest = fabushi_harness::apps::FabushiAppManifestV1 {
+            schema: fabushi_harness::apps::FABUSHI_APP_SCHEMA_V1.to_string(),
+            id: app_id.clone(),
+            slug: slug.clone(),
+            name: clean_title.clone(),
+            version: "1.0.0".to_string(),
+            description: attribution.clone(),
+            author: fabushi_harness::apps::AppAuthorSpec {
+                name: normalized.host.clone(),
+                url: Some(normalized.canonical_origin.clone()),
+                public_key_id: None,
+            },
+            icon_emoji: Some("🌐".to_string()),
+            category: "tool".to_string(),
+            trust_tier: fabushi_harness::apps::AppTrustTier::Community,
+            platforms: vec![
+                fabushi_harness::apps::AppPlatform::Desktop,
+                fabushi_harness::apps::AppPlatform::Web,
+            ],
+            distribution_kind: HarnessDistributionKind::HostedUrl,
+            hosted_web: Some(fabushi_harness::apps::HostedWebAppSpec {
+                launch_url: normalized.normalized_url.clone(),
+                canonical_origin: normalized.canonical_origin.clone(),
+                allowed_nav_origins: vec![normalized.canonical_origin.clone()],
+                ownership_mode: fabushi_harness::apps::HostedWebOwnershipMode::ThirdPartyDirectory,
+                attribution_text: attribution.clone(),
+                bridge_injection: fabushi_harness::apps::HostedWebBridgeMode::None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let host = self.ensure_fapp_host();
+        if let Err(err) = host.install_hosted_url_app(&manifest) {
+            let msg = if is_zh {
+                format!("保存个人快捷方式失败: {err}")
+            } else {
+                format!("Failed to save personal shortcut: {err}")
+            };
+            self.content_hub.update(cx, |h, hcx| {
+                h.miniapp_gov.shortcut_saving = false;
+                h.miniapp_gov.shortcut_error = Some(msg);
+                hcx.notify();
+            });
+            cx.notify();
+            return;
+        }
+
+        self.sync_fapp_contributions(cx);
+        let ok_msg = if is_zh {
+            format!("已保存个人网页快捷方式「{clean_title}」（仅自己可见）")
+        } else {
+            format!("Saved personal web shortcut '{clean_title}' (private)")
+        };
+        self.content_hub.update(cx, |h, hcx| {
+            h.miniapp_gov.shortcut_saving = false;
+            h.miniapp_gov.shortcut_error = None;
+            h.miniapp_gov.shortcut_notice = Some(ok_msg.clone());
+            h.miniapp_gov.shortcut_url.clear();
+            h.miniapp_gov.shortcut_title.clear();
+            hcx.notify();
+        });
+        self.show_non_chat_toast(ok_msg, 3_000, cx);
+
+        // Best-effort private cloud sync when authenticated.
+        if self.is_authenticated {
+            let client = Arc::clone(&self.client);
+            let tokio_handle = self.client.runtime().handle().clone();
+            let shortcut_id = slug;
+            let req = gpui_telegram_proto::miniapp_package_contracts::UpsertPersonalWebShortcutRequest {
+                shortcut_id: Some(shortcut_id.clone()),
+                title: clean_title,
+                url: normalized.normalized_url,
+                icon_url: None,
+                icon_emoji: Some("🌐".to_string()),
+                category: Some("tool".to_string()),
+                description: Some(attribution),
+                pinned: Some(false),
+            };
+            cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                let _ = tokio_handle
+                    .spawn(async move {
+                        let _ = client.upsert_personal_web_shortcut(&shortcut_id, &req).await;
+                    })
+                    .await;
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Refreshes both My Submissions and My Verified Domains for the inline governance panel.
+    pub fn miniapp_studio_refresh_submissions_and_domains(&mut self, cx: &mut Context<Self>) {
+        self.miniapp_studio_refresh_submissions(cx);
+        if !self.is_authenticated {
+            return;
+        }
+        self.content_hub.update(cx, |h, hcx| {
+            h.miniapp_gov.is_loading_domains = true;
+            hcx.notify();
+        });
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .list_my_fapp_verified_domains()
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Failed listing verified domains: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.is_loading_domains = false;
+                    if let Ok(resp) = outcome {
+                        h.miniapp_gov.verified_domains = resp.domains;
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Issues a cryptographic domain-ownership challenge (`POST /api/v1/fabushi/apps/domain-challenges`).
+    pub fn miniapp_studio_create_domain_challenge(
+        &mut self,
+        host_or_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let is_zh = self.active_lang_id().starts_with("zh");
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .create_fapp_domain_challenge(&host_or_url)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Challenge request failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.is_creating_challenge = false;
+                    match outcome {
+                        Ok(chg) => {
+                            let host = chg.normalized_host.clone();
+                            h.miniapp_gov.active_challenge = Some(chg);
+                            h.miniapp_gov.domain_verify_error = None;
+                            h.miniapp_gov.domain_verify_notice = Some(if is_zh {
+                                format!("已为 {host} 生成验证令牌，请按下方任一方式部署后点击「立即验证域名」")
+                            } else {
+                                format!("Generated verification token for {host} — deploy using any method below, then click Verify Domain Now")
+                            });
+                        }
+                        Err(err) => {
+                            h.miniapp_gov.domain_verify_error = Some(err);
+                            h.miniapp_gov.domain_verify_notice = None;
+                        }
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Verifies a domain-ownership challenge via live `.well-known` / DNS TXT / HTML `<meta>` probe.
+    pub fn miniapp_studio_verify_domain_challenge(
+        &mut self,
+        challenge_id: String,
+        method: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let is_zh = self.active_lang_id().starts_with("zh");
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .verify_fapp_domain_challenge(&challenge_id, method.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Verification request failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let mut verified_ok = false;
+                shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.is_verifying_domain = false;
+                    match outcome {
+                        Ok(resp) if resp.verified => {
+                            verified_ok = true;
+                            h.miniapp_gov.active_challenge = None;
+                            h.miniapp_gov.domain_host_input.clear();
+                            h.miniapp_gov.domain_verify_error = None;
+                            h.miniapp_gov.domain_verify_notice = Some(if is_zh {
+                                format!(
+                                    "✓ 域名 {} 所有权验证成功（{}），现在可以提交公开发布审核！",
+                                    resp.normalized_host, resp.method
+                                )
+                            } else {
+                                format!(
+                                    "✓ Domain {} verified via {} — ready for public store submission!",
+                                    resp.normalized_host, resp.method
+                                )
+                            });
+                        }
+                        Ok(resp) => {
+                            h.miniapp_gov.domain_verify_error = Some(if resp.message.trim().is_empty() {
+                                if is_zh {
+                                    "未检测到匹配的验证令牌，请确认已部署并稍后重试".to_string()
+                                } else {
+                                    "Matching verification token not detected yet — check placement and retry".to_string()
+                                }
+                            } else {
+                                resp.message
+                            });
+                            h.miniapp_gov.domain_verify_notice = None;
+                        }
+                        Err(err) => {
+                            h.miniapp_gov.domain_verify_error = Some(err);
+                            h.miniapp_gov.domain_verify_notice = None;
+                        }
+                    }
+                    hcx.notify();
+                });
+                if verified_ok {
+                    shell.miniapp_studio_refresh_submissions_and_domains(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Probes or refreshes the role-gated Fabushi Mini App Admin Review Queue.
+    pub fn miniapp_studio_refresh_admin_queue(
+        &mut self,
+        status: Option<String>,
+        user_initiated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_authenticated {
+            return;
+        }
+        self.content_hub.update(cx, |h, hcx| {
+            h.miniapp_gov.is_loading_admin_queue = true;
+            if user_initiated {
+                h.miniapp_gov.admin_queue_error = None;
+            }
+            hcx.notify();
+        });
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .list_fapp_admin_review_queue(status.as_deref())
+                        .await
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.is_loading_admin_queue = false;
+                    match res {
+                        Ok(Ok(queue)) => {
+                            h.miniapp_gov.admin_access =
+                                crate::views::content_hub::ReviewerAccessState::Allowed;
+                            h.miniapp_gov.admin_queue_items = queue.items;
+                            h.miniapp_gov.admin_queue_error = None;
+                        }
+                        Ok(Err(gpui_telegram_client::net::HttpClientError::Api {
+                            status: 401 | 403,
+                            ..
+                        })) => {
+                            h.miniapp_gov.admin_access =
+                                crate::views::content_hub::ReviewerAccessState::Forbidden;
+                            h.miniapp_gov.admin_queue_items.clear();
+                            h.miniapp_gov.admin_queue_open = false;
+                            if user_initiated {
+                                h.miniapp_gov.admin_queue_error = Some(
+                                    "当前账号没有管理员审核权限 (HTTP 403)".to_string(),
+                                );
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            if user_initiated {
+                                h.miniapp_gov.admin_queue_error = Some(err.to_string());
+                            }
+                        }
+                        Err(e) => {
+                            if user_initiated {
+                                h.miniapp_gov.admin_queue_error =
+                                    Some(format!("加载审核队列失败: {e}"));
+                            }
+                        }
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Submits an explicit moderator review decision (`approve | request_changes | reject | suspend | revoke`).
+    pub fn miniapp_studio_submit_admin_decision(
+        &mut self,
+        app_id: String,
+        version: Option<String>,
+        decision: String,
+        reason_codes: Vec<String>,
+        notes: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content_hub.update(cx, |h, hcx| {
+            h.miniapp_gov.admin_busy_app_id = Some(app_id.clone());
+            h.miniapp_gov.admin_queue_error = None;
+            hcx.notify();
+        });
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let req = gpui_telegram_proto::miniapp_submission_contracts::AdminReviewDecisionRequest {
+            decision: decision.clone(),
+            reason_codes,
+            notes,
+            version,
+        };
+        let app_id_req = app_id.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .submit_fapp_admin_review_decision(&app_id_req, &req)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Moderation decision task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let next_filter = shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_gov.admin_busy_app_id = None;
+                    if let Err(ref err) = outcome {
+                        h.miniapp_gov.admin_queue_error = Some(err.clone());
+                    } else {
+                        h.miniapp_gov.admin_review_notes.clear();
+                    }
+                    hcx.notify();
+                    (h.miniapp_gov.admin_status_filter != "all")
+                        .then(|| h.miniapp_gov.admin_status_filter.clone())
+                });
+                match outcome {
+                    Ok(resp) => {
+                        let msg = if !resp.message.trim().is_empty() {
+                            resp.message
+                        } else {
+                            format!("审核操作已完成: {} -> {}", resp.app_id, resp.status)
+                        };
+                        shell.show_non_chat_toast(msg, 3_400, cx);
+                        shell.miniapp_studio_refresh_admin_queue(next_filter, false, cx);
+                        shell.miniapp_studio_refresh_submissions_and_domains(cx);
+                        shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                    }
+                    Err(err) => {
+                        shell.show_non_chat_toast(format!("审核操作失败: {err}"), 4_000, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Handles 1-click "Verify Domain Now" on an inline chat [`MiniAppReviewAuthCard`].
+    pub fn handle_miniapp_review_card_verify_domain(
+        &mut self,
+        card_id: String,
+        draft_id: String,
+        challenge_id: String,
+        method: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((cid, mut card)) = self.find_miniapp_review_card(&draft_id, &card_id, cx) else {
+            return;
+        };
+        card.is_verifying_domain = true;
+        card.domain_verify_error = None;
+        self.upsert_miniapp_review_auth_card(cid, card, cx);
+
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let is_zh = self.active_lang_id().starts_with("zh");
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .verify_fapp_domain_challenge(&challenge_id, method.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Domain verification failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                if let Some((chat_id, mut updated_card)) =
+                    shell.find_miniapp_review_card(&draft_id, &card_id, cx)
+                {
+                    updated_card.is_verifying_domain = false;
+                    match outcome {
+                        Ok(resp) if resp.verified => {
+                            updated_card.domain_verified = true;
+                            updated_card.domain_verify_method = Some(resp.method.clone());
+                            updated_card.domain_verify_error = None;
+                            updated_card.phase = MiniAppReviewCardPhase::AwaitingConsent;
+                            updated_card.live_step_label = if is_zh {
+                                format!(
+                                    "✓ 域名 {} 所有权验证成功，请继续授权 AI 辅助评估并提交人工审核",
+                                    resp.normalized_host
+                                )
+                            } else {
+                                format!(
+                                    "✓ Domain {} verified — authorize advisory AI screening to submit for human review",
+                                    resp.normalized_host
+                                )
+                            };
+                            shell.upsert_miniapp_review_auth_card(chat_id, updated_card, cx);
+                            shell.miniapp_studio_refresh_submissions_and_domains(cx);
+                        }
+                        Ok(resp) => {
+                            updated_card.domain_verify_error = Some(if resp.message.trim().is_empty() {
+                                if is_zh {
+                                    "尚未检测到匹配的验证令牌，请确认已正确部署后再试".to_string()
+                                } else {
+                                    "Verification token not yet detected — check deployment and retry".to_string()
+                                }
+                            } else {
+                                resp.message
+                            });
+                            shell.upsert_miniapp_review_auth_card(chat_id, updated_card, cx);
+                        }
+                        Err(err) => {
+                            updated_card.domain_verify_error = Some(err);
+                            shell.upsert_miniapp_review_auth_card(chat_id, updated_card, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 fn resolve_existing_local_workspace(slug: &str) -> Option<PathBuf> {

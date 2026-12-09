@@ -2028,6 +2028,20 @@ pub async fn handle_botfather_message(
                     }
                     serde_json::to_string(&bp.ui_schema).unwrap_or_else(|_| "{}".into())
                 };
+                let web_url_opt = if web_url_raw.is_empty() {
+                    None
+                } else {
+                    Some(web_url_raw.as_str())
+                };
+                let is_published_allowed = match validate_and_gate_legacy_miniapp_url(
+                    state,
+                    uid,
+                    web_url_opt,
+                    true,
+                ) {
+                    Ok(v) => v,
+                    Err(msg) => return (format!("❌ Mini App URL 无效：{msg}"), Vec::new()),
+                };
                 return match state.db.create_or_upsert_mini_app_with_options(
                     bot_id,
                     &bot_un,
@@ -2036,13 +2050,9 @@ pub async fn handle_botfather_message(
                     &desc,
                     "apps",
                     "🧩",
-                    if web_url_raw.is_empty() {
-                        None
-                    } else {
-                        Some(&web_url_raw)
-                    },
+                    web_url_opt,
                     &schema_str,
-                    true,
+                    is_published_allowed,
                     true,
                     false,
                     "",
@@ -2061,13 +2071,18 @@ pub async fn handle_botfather_message(
                         } else {
                             "已自动为你开启伴生机器人的 Menu Button 并设为 Main Mini App！"
                         };
+                        let publish_note = if is_published_allowed {
+                            "✅ **Mini App 创建并发布成功！**"
+                        } else {
+                            "🔒 **Mini App 已创建（私有测试状态，未公开上架商店）**\n提示：外部网站需先完成域名所有权验证并通过人工审核后方可公开上架 Fabushi 商店。"
+                        };
                         let link = format_miniapp_public_link(
                             state.config.normalized_public_base_url(),
                             &app.bot_username,
                             &app.short_name,
                         );
                         let reply = format!(
-                            "✅ **Mini App 创建并发布成功！**\n\n{} **{}**\n🔗 链接：`{}`\n🌐 URL：`{}`\n{}",
+                            "{publish_note}\n\n{} **{}**\n🔗 链接：`{}`\n🌐 URL：`{}`\n{}",
                             app.icon_emoji, app.title, link, app.web_url, menu_note
                         );
                         let kb = vec![vec![InlineKeyboardButton {
@@ -6761,6 +6776,45 @@ pub async fn fabushi_bot_patch(
     (StatusCode::OK, Json(summary)).into_response()
 }
 
+/// Validates an optional legacy Mini App `web_url` (allowing internal `/...` and `fabushi-app://`
+/// URIs, requiring public `https://` without private/loopback hosts for external URLs) and gates
+/// public catalog visibility (`is_published`) behind active cryptographic domain verification
+/// for non-admin callers.
+pub(crate) fn validate_and_gate_legacy_miniapp_url(
+    state: &AppState,
+    owner_uid: i64,
+    raw_web_url: Option<&str>,
+    requested_publish: bool,
+) -> Result<bool, String> {
+    let Some(u) = raw_web_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(requested_publish);
+    };
+    let lower = u.to_ascii_lowercase();
+    if (u.starts_with('/') && !u.starts_with("//")) || lower.starts_with("fabushi-app://") {
+        return Ok(requested_publish);
+    }
+    if !lower.starts_with("https://") || !fabushi_harness::browser_policy::is_public_http_url(u) {
+        return Err(
+            "External Mini App web_url must be a public `https://` URL without private, loopback, or credentialed hosts"
+                .to_string(),
+        );
+    }
+    let host = fabushi_harness::apps::canonicalize_verifiable_domain(u)
+        .map_err(|e| format!("Invalid external Mini App domain: {e}"))?;
+    if owner_uid > 0 && crate::routes::hermes::caller_is_admin(state, UserId(owner_uid as u64)) {
+        return Ok(requested_publish);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if state
+        .db
+        .has_active_verified_domain_for_user(owner_uid, &host, now_ms)
+    {
+        Ok(requested_publish)
+    } else {
+        Ok(false)
+    }
+}
+
 /// POST /api/v1/miniapps
 pub async fn miniapps_create(
     auth: AuthBearer,
@@ -6768,6 +6822,13 @@ pub async fn miniapps_create(
     Json(req): Json<CreateMiniAppRequest>,
 ) -> Response {
     let slug = normalize_bot_slug(&req.bot_username);
+    if fabushi_harness::apps::sanitize_publisher_username(Some(&slug)).is_none() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_bot_username",
+            "Companion bot_username cannot be empty or malformed",
+        );
+    }
     let Some(bot) = state.db.get_bot_by_username(&slug).ok().flatten() else {
         return err_resp(
             StatusCode::NOT_FOUND,
@@ -6782,6 +6843,16 @@ pub async fn miniapps_create(
             "Only the bot owner can register Mini Apps under this bot",
         );
     }
+
+    let is_published_allowed = match validate_and_gate_legacy_miniapp_url(
+        &state,
+        auth.user_id.0 as i64,
+        req.web_url.as_deref(),
+        true,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_web_url", &msg),
+    };
 
     let bp = synthesize_nl_blueprint(&format!("{} {}", req.title, req.description));
     let schema = match req.ui_schema {
@@ -6823,7 +6894,7 @@ pub async fn miniapps_create(
         },
         req.web_url.as_deref(),
         &schema_str,
-        true,
+        is_published_allowed,
         req.is_attach_enabled,
         false,
     ) {

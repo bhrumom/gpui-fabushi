@@ -278,6 +278,12 @@ impl AppShell {
                     | ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
                         h.marketplace.has_any_preedit()
                     }
+                    ContentHubInputTarget::MiniAppShortcutUrl
+                    | ContentHubInputTarget::MiniAppShortcutTitle
+                    | ContentHubInputTarget::MiniAppDomainHost
+                    | ContentHubInputTarget::MiniAppAdminNotes => {
+                        h.miniapp_gov.has_any_preedit()
+                    }
                     ContentHubInputTarget::None => false,
                 };
                 let game_needs_ticks = h

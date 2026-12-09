@@ -5370,18 +5370,7 @@ pub fn render_marketplace_hub_view(
                 .child(tr_str(&lang, "小程序", "Mini Apps")),
         );
 
-    let online_miniapp_count = ws.installed_hosted_records.len()
-        + ws.remote_fapp_catalog
-            .iter()
-            .filter(|i| {
-                i.distribution_kind
-                    == gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind::HostedUrl
-            })
-            .count()
-        + ws.installed_miniapps
-            .iter()
-            .filter(|m| !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url))
-            .count();
+    let online_miniapp_count = app_store_view::deduplicated_online_miniapp_count(ws);
     let plugins_total_count = ws.installed_fapp_records.len()
         + ws.remote_fapp_catalog
             .iter()
@@ -5447,17 +5436,26 @@ pub fn render_marketplace_hub_view(
         ),
     );
 
-    // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` Plugins + online Mini Apps
-    // Keep online Mini Apps visible even when a paired offline `.fapp` Plugin is installed so users can open both side-by-side.
+    // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` Plugins
+    //    + saved Personal Web Shortcuts + saved Online Mini Apps (strictly deduplicated).
     let installed_fapps_sidebar: Vec<_> = ws.installed_fapp_records.clone();
+    let saved_hosted_sidebar: Vec<_> = ws.installed_hosted_records.clone();
     let installed_online_miniapps_sidebar: Vec<_> = ws
         .installed_miniapps
         .iter()
-        .filter(|m| !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url))
+        .filter(|m| {
+            !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url)
+                && !ws
+                    .installed_hosted_records
+                    .iter()
+                    .any(|rec| app_store_view::miniapp_entry_matches_hosted_record(m, rec))
+        })
         .cloned()
         .collect();
-    let total_your_apps =
-        your_apps.len() + installed_fapps_sidebar.len() + installed_online_miniapps_sidebar.len();
+    let total_your_apps = your_apps.len()
+        + installed_fapps_sidebar.len()
+        + saved_hosted_sidebar.len()
+        + installed_online_miniapps_sidebar.len();
 
     if total_your_apps > 0 {
         left_sidebar = left_sidebar
@@ -5618,6 +5616,84 @@ pub fn render_marketplace_hub_view(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0x22C55E))
                             .child(tr_str(&lang, "插件", "Plugin")),
+                    ),
+            );
+        }
+        for rec in &saved_hosted_sidebar {
+            let key = format!("hosted:{}", rec.app_id);
+            let active = active_tab == MarketplaceNavTab::MiniApps
+                && ws.active_sub_tab == "installed"
+                && ws.selected_your_miniapp_key.as_deref() == Some(key.as_str());
+            let hover_bg = ob.bg_control_hover();
+            let active_bg = ob.bg_control_active();
+            let key_click = key.clone();
+            let icon_emoji = rec
+                .manifest
+                .icon_emoji
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "🌐".to_string());
+            left_sidebar = left_sidebar.child(
+                div()
+                    .id(SharedString::from(format!("mkt-your-hosted-{}", rec.app_id)))
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .when(active, |el| el.bg(active_bg))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.selected_your_miniapp_key = Some(key_click.clone());
+                            this.marketplace.active_tab = MarketplaceNavTab::MiniApps;
+                            this.active_sub_tab = "installed".to_string();
+                            this.selected_creation_id = None;
+                            this.selected_catalog_item = None;
+                            this.selected_detail_creation = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(ob.bg_control_active())
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .child(icon_emoji),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(if active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(rec.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(ob.bg_control())
+                            .text_size(px(9.5))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(&lang, "网页", "Web")),
                     ),
             );
         }

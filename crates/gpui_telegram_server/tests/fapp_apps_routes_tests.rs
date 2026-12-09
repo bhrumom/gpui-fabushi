@@ -598,7 +598,7 @@ async fn publish_verifies_fapp_rejects_unauth_tampered_and_spoofed_official_tier
     .await;
     assert_eq!(st_hijack_flagship, StatusCode::FORBIDDEN);
 
-    // 9. Alice publishes v1.1.0; catalog detail surfaces 1.1.0 as latest with both versions listed.
+    // 9. Alice uploads v1.1.0; both versions enter `pending_admin_review` (hidden from public catalog until admin approves).
     let (st_v2, _, _) = send_raw(
         &app,
         "POST",
@@ -610,6 +610,36 @@ async fn publish_verifies_fapp_rejects_unauth_tampered_and_spoofed_official_tier
     )
     .await;
     assert_eq!(st_v2, StatusCode::CREATED);
+
+    let (st_hidden, _, _) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/catalog/com.example.zen-notes",
+        None,
+        None,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_hidden, StatusCode::NOT_FOUND);
+
+    // Admin approves `com.example.zen-notes` -> catalog detail surfaces 1.1.0 as latest with both versions listed.
+    let (st_approve, _, approve_body) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/admin/com.example.zen-notes/decision",
+        Some(&admin_tok),
+        Some("application/json"),
+        &[],
+        serde_json::to_vec(&serde_json::json!({ "decision": "approve" })).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_approve,
+        StatusCode::OK,
+        "approve failed: {}",
+        String::from_utf8_lossy(&approve_body)
+    );
 
     let (st_det, _, det_body) = send_raw(
         &app,
@@ -1200,6 +1230,7 @@ async fn typed_http_client_end_to_end_roundtrip() {
 async fn security_hardening_reserved_namespace_etag_invalidation_u64max_rev_and_tombstone_cap() {
     let state = new_test_state();
     let (_, alice_tok) = seed_user(&state, 200_401, "alice_sec", false);
+    let (_, admin_tok) = seed_user(&state, 200_402, "admin_sec", true);
     let app = build_router_with_state(state);
 
     // 1. Non-admin cannot publish under reserved `com.fabushi.*` namespace even as `community`.
@@ -1271,6 +1302,18 @@ async fn security_hardening_reserved_namespace_etag_invalidation_u64max_rev_and_
     )
     .await;
     assert_eq!(st_v2, StatusCode::CREATED);
+    let (st_app_v2, _, _) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/admin/com.example.etag-app/decision",
+        Some(&admin_tok),
+        Some("application/json"),
+        &[],
+        serde_json::to_vec(&serde_json::json!({ "decision": "approve", "version": "2.0.0" }))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_app_v2, StatusCode::OK);
 
     let (_, h1, _) = send_raw(
         &app,
@@ -1305,6 +1348,18 @@ async fn security_hardening_reserved_namespace_etag_invalidation_u64max_rev_and_
     )
     .await;
     assert_eq!(st_v19, StatusCode::CREATED);
+    let (st_app_v19, _, _) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/admin/com.example.etag-app/decision",
+        Some(&admin_tok),
+        Some("application/json"),
+        &[],
+        serde_json::to_vec(&serde_json::json!({ "decision": "approve", "version": "1.9.0" }))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_app_v19, StatusCode::OK);
 
     // Stale etag1 must NOT return 304 because versions list changed.
     let (st_after_backport, h2, _) = send_raw(

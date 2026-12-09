@@ -283,6 +283,28 @@ pub struct MyAppSubmissionItemDto {
     pub allow_remix: bool,
     #[serde(default)]
     pub versions: Vec<String>,
+    #[serde(default)]
+    pub domain_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verification_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reason_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_by_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_summary: Option<String>,
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/submissions/mine`.
@@ -330,6 +352,235 @@ pub struct ReportAppResponse {
     pub report_count: u32,
     #[serde(default)]
     pub message: String,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/domain-challenges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDomainChallengeRequest {
+    #[serde(alias = "host", alias = "url", alias = "domain", alias = "host_or_url")]
+    pub host_or_url: String,
+}
+
+/// Placement instructions returned for each supported cryptographic domain proof method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainChallengeProofInstructionsDto {
+    pub well_known_txt_url: String,
+    pub well_known_json_url: String,
+    pub dns_txt_host: String,
+    pub dns_txt_apex_host: String,
+    pub html_meta_tag: String,
+}
+
+/// Active or completed domain-ownership verification challenge returned by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainChallengeDto {
+    pub challenge_id: String,
+    pub normalized_host: String,
+    pub token: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverify_due_at: Option<String>,
+    pub instructions: DomainChallengeProofInstructionsDto,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/domain-challenges/{challenge_id}/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyDomainChallengeRequest {
+    pub method: String,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/domain-challenges/{challenge_id}/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyDomainChallengeResponse {
+    pub verified: bool,
+    pub challenge_id: String,
+    pub normalized_host: String,
+    pub method: String,
+    pub verified_at: String,
+    pub reverify_due_at: String,
+    #[serde(default)]
+    pub resolved_ips: Vec<String>,
+    pub probe_target: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Active verified domain record owned by a publisher account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedDomainDto {
+    pub normalized_host: String,
+    pub owner_user_id: i64,
+    pub challenge_id: String,
+    pub method: String,
+    pub status: String,
+    pub verified_at: String,
+    pub reverify_due_at: String,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/domains/mine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MyVerifiedDomainsResponse {
+    #[serde(default)]
+    pub domains: Vec<VerifiedDomainDto>,
+}
+
+/// Single submission item presented in the moderator review queue (`GET /api/v1/fabushi/apps/admin/review-queue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminReviewQueueItemDto {
+    pub app_id: String,
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default)]
+    pub trust_tier: AppTrustTier,
+    pub status: String,
+    pub publisher_user_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_origin: Option<String>,
+    #[serde(default)]
+    pub domain_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verification_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_snapshot_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_advisory_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reason_codes: Vec<String>,
+    #[serde(default)]
+    pub report_count: u32,
+    pub submitted_at: String,
+    pub updated_at: String,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/admin/review-queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminReviewQueueResponse {
+    #[serde(default)]
+    pub items: Vec<AdminReviewQueueItemDto>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/admin/{app_id}/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminReviewDecisionRequest {
+    pub decision: String,
+    #[serde(default, alias = "reason_codes")]
+    pub reason_codes: Vec<String>,
+    #[serde(default, alias = "note", skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/admin/{app_id}/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminReviewDecisionResponse {
+    pub app_id: String,
+    pub version: String,
+    pub previous_status: String,
+    pub status: String,
+    pub reviewed_by_user_id: i64,
+    pub reviewed_at: String,
+    pub audit_id: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/{app_id}/ownership-dispute` filed by a verified domain owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainOwnershipDisputeRequest {
+    #[serde(alias = "challenge_id")]
+    pub challenge_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/{app_id}/ownership-dispute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainOwnershipDisputeResponse {
+    pub dispute_id: String,
+    pub app_id: String,
+    pub normalized_host: String,
+    pub app_status: String,
+    pub frozen: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Immutable append-only moderation & verification audit log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModerationAuditEntryDto {
+    pub audit_id: String,
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub actor_user_id: i64,
+    pub actor_role: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reason_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_json: Option<String>,
+    pub created_at: String,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/{app_id}/audit-log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAuditLogResponse {
+    pub app_id: String,
+    #[serde(default)]
+    pub entries: Vec<ModerationAuditEntryDto>,
 }
 
 #[cfg(test)]
@@ -541,6 +792,7 @@ mod tests {
                 repository_url: Some("https://github.com/fabushi-labs/sarvakosa".to_string()),
                 allow_remix: true,
                 versions: vec!["1.0.0".to_string(), "1.1.0".to_string()],
+                ..MyAppSubmissionItemDto::default()
             }],
         };
         let mine_json = serde_json::to_string(&mine).unwrap();
@@ -571,6 +823,9 @@ mod tests {
         assert!(legacy_mine.repository_url.is_none());
         assert!(!legacy_mine.allow_remix);
         assert!(legacy_mine.versions.is_empty());
+        assert!(!legacy_mine.domain_verified);
+        assert!(legacy_mine.verified_domain.is_none());
+        assert!(legacy_mine.review_reason_codes.is_empty());
 
         let manage_req = ManageSubmissionStatusRequest {
             reason: Some("Maintainer pause".to_string()),
@@ -619,6 +874,172 @@ mod tests {
             )
             .unwrap(),
             report_resp
+        );
+    }
+
+    #[test]
+    fn domain_verification_and_admin_moderation_dtos_roundtrip() {
+        let create_req: CreateDomainChallengeRequest =
+            serde_json::from_str(r#"{"url":"https://sarvakosa.com/"}"#).expect("alias parse");
+        assert_eq!(create_req.host_or_url, "https://sarvakosa.com/");
+
+        let chg = DomainChallengeDto {
+            challenge_id: "chg_0123456789abcdef0123456789abcdef".to_string(),
+            normalized_host: "sarvakosa.com".to_string(),
+            token: "fabushi-site-verification=v1.chg_0123.mac".to_string(),
+            status: "pending".to_string(),
+            method: None,
+            expires_at: "2026-12-12T07:00:00Z".to_string(),
+            verified_at: None,
+            reverify_due_at: None,
+            instructions: DomainChallengeProofInstructionsDto {
+                well_known_txt_url:
+                    "https://sarvakosa.com/.well-known/fabushi-site-verification.txt".to_string(),
+                well_known_json_url:
+                    "https://sarvakosa.com/.well-known/fabushi-site-verification.json".to_string(),
+                dns_txt_host: "_fabushi-verify.sarvakosa.com".to_string(),
+                dns_txt_apex_host: "sarvakosa.com".to_string(),
+                html_meta_tag:
+                    "<meta name=\"fabushi-site-verification\" content=\"fabushi-site-verification=v1.chg_0123.mac\">"
+                        .to_string(),
+            },
+        };
+        assert_eq!(
+            serde_json::from_str::<DomainChallengeDto>(&serde_json::to_string(&chg).unwrap())
+                .unwrap(),
+            chg
+        );
+
+        let verify_req = VerifyDomainChallengeRequest {
+            method: "well_known_file".to_string(),
+        };
+        let verify_resp = VerifyDomainChallengeResponse {
+            verified: true,
+            challenge_id: chg.challenge_id.clone(),
+            normalized_host: "sarvakosa.com".to_string(),
+            method: verify_req.method.clone(),
+            verified_at: "2026-12-09T07:05:00Z".to_string(),
+            reverify_due_at: "2027-03-09T07:05:00Z".to_string(),
+            resolved_ips: vec!["93.184.216.34".to_string()],
+            probe_target: chg.instructions.well_known_txt_url.clone(),
+            message: "Domain verified".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_str::<VerifyDomainChallengeResponse>(
+                &serde_json::to_string(&verify_resp).unwrap()
+            )
+            .unwrap(),
+            verify_resp
+        );
+
+        let domains = MyVerifiedDomainsResponse {
+            domains: vec![VerifiedDomainDto {
+                normalized_host: "sarvakosa.com".to_string(),
+                owner_user_id: 42,
+                challenge_id: chg.challenge_id.clone(),
+                method: "well_known_file".to_string(),
+                status: "active".to_string(),
+                verified_at: "2026-12-09T07:05:00Z".to_string(),
+                reverify_due_at: "2027-03-09T07:05:00Z".to_string(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<MyVerifiedDomainsResponse>(
+                &serde_json::to_string(&domains).unwrap()
+            )
+            .unwrap(),
+            domains
+        );
+
+        let queue = AdminReviewQueueResponse {
+            items: vec![AdminReviewQueueItemDto {
+                app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                slug: "sarvakosa-com".to_string(),
+                name: "Sarvakosa".to_string(),
+                version: "1.0.0".to_string(),
+                status: "pending_admin_review".to_string(),
+                publisher_user_id: 42,
+                publisher_username: Some("dharma_dev".to_string()),
+                domain_verified: true,
+                verified_domain: Some("sarvakosa.com".to_string()),
+                ai_advisory_score: Some(92),
+                ai_advisory_verdict: Some("approve".to_string()),
+                submitted_at: "2026-12-09T07:10:00Z".to_string(),
+                updated_at: "2026-12-09T07:10:00Z".to_string(),
+                ..AdminReviewQueueItemDto::default()
+            }],
+            total: 1,
+        };
+        assert_eq!(
+            serde_json::from_str::<AdminReviewQueueResponse>(
+                &serde_json::to_string(&queue).unwrap()
+            )
+            .unwrap(),
+            queue
+        );
+
+        let decision_req: AdminReviewDecisionRequest = serde_json::from_str(
+            r#"{"decision":"request_changes","reasonCodes":["metadata_incomplete"],"note":"Add privacy URL"}"#,
+        )
+        .expect("decision req");
+        assert_eq!(decision_req.decision, "request_changes");
+        assert_eq!(decision_req.notes.as_deref(), Some("Add privacy URL"));
+
+        let decision_resp = AdminReviewDecisionResponse {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            version: "1.0.0".to_string(),
+            previous_status: "pending_admin_review".to_string(),
+            status: "changes_requested".to_string(),
+            reviewed_by_user_id: 1,
+            reviewed_at: "2026-12-09T07:20:00Z".to_string(),
+            audit_id: "aud_1".to_string(),
+            message: "Changes requested".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_str::<AdminReviewDecisionResponse>(
+                &serde_json::to_string(&decision_resp).unwrap()
+            )
+            .unwrap(),
+            decision_resp
+        );
+
+        let dispute = DomainOwnershipDisputeResponse {
+            dispute_id: "disp_1".to_string(),
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            normalized_host: "sarvakosa.com".to_string(),
+            app_status: "suspended".to_string(),
+            frozen: true,
+            message: "Frozen pending arbitration".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_str::<DomainOwnershipDisputeResponse>(
+                &serde_json::to_string(&dispute).unwrap()
+            )
+            .unwrap(),
+            dispute
+        );
+
+        let audit = AppAuditLogResponse {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            entries: vec![ModerationAuditEntryDto {
+                audit_id: "aud_1".to_string(),
+                app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                version: Some("1.0.0".to_string()),
+                actor_user_id: 1,
+                actor_role: "admin".to_string(),
+                action: "request_changes".to_string(),
+                from_status: Some("pending_admin_review".to_string()),
+                to_status: Some("changes_requested".to_string()),
+                reason_codes: vec!["metadata_incomplete".to_string()],
+                notes: Some("Add privacy URL".to_string()),
+                details_json: None,
+                created_at: "2026-12-09T07:20:00Z".to_string(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<AppAuditLogResponse>(&serde_json::to_string(&audit).unwrap())
+                .unwrap(),
+            audit
         );
     }
 }

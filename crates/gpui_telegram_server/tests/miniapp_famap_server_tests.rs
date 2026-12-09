@@ -292,6 +292,24 @@ async fn publish_miniapp_and_canonical_fabushi_manifest_routes_sanitize_and_enfo
         )
         .expect("create bot");
 
+    // Verify ownership of `miniapp.example.com` so Bot API publishMiniApp lists publicly.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = state.db.complete_domain_challenge_and_verify_domain(
+        "chg_famap_test",
+        owner_uid as i64,
+        &fabushi_harness::apps::DomainVerificationProof {
+            method: fabushi_harness::apps::DomainVerificationMethod::WellKnownFile,
+            normalized_host: "miniapp.example.com".to_string(),
+            challenge_id: "chg_famap_test".to_string(),
+            verified_at_ms: now_ms,
+            reverify_due_at_ms: now_ms + fabushi_harness::apps::DOMAIN_VERIFY_REVERIFY_INTERVAL_MS,
+            resolved_ips: vec!["93.184.216.34".to_string()],
+            probe_target:
+                "https://miniapp.example.com/.well-known/fabushi-site-verification.txt".to_string(),
+            authorized_publishers: Vec::new(),
+        },
+    );
+
     // 1. Publish Mini App via Bot API with inline manifest (containing injection & bad tool name).
     let pub_uri = format!("/bot{}/publishMiniApp", bot.bot_token);
     let (st, pub_resp) = send_json(

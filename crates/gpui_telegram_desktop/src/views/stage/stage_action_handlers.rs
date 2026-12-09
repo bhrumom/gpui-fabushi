@@ -1819,7 +1819,9 @@ impl ConversationStage {
                     | BotAssistCardAction::MiniAppReviewAskBotFix { .. }
                     | BotAssistCardAction::MiniAppReviewOpenApp { .. }
                     | BotAssistCardAction::MiniAppReviewOpenStore
-                    | BotAssistCardAction::MiniAppReviewOpenSettings => {
+                    | BotAssistCardAction::MiniAppReviewOpenSettings
+                    | BotAssistCardAction::MiniAppReviewVerifyDomain { .. }
+                    | BotAssistCardAction::MiniAppReviewCopyText { .. } => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

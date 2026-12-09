@@ -25,12 +25,17 @@ use gpui_telegram_client::net::{FappCatalogQuery, HttpClient};
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppDistributionKind, AppSourceTrack, AppTrustTier,
-    FabushiAppManifestV1,
+    FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1, PersonalWebShortcutDto,
+    PersonalWebShortcutsResponse, UpsertPersonalWebShortcutRequest,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    LocalAiReviewAttestationDto, ManageSubmissionStatusRequest, ManageSubmissionStatusResponse,
-    MyAppSubmissionsResponse, PreflightReportDto, ReportAppRequest, ReportAppResponse,
-    SubmitStoreAppRequest, SubmitStoreAppResponse,
+    AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueResponse,
+    AppAuditLogResponse, CreateDomainChallengeRequest, DomainChallengeDto,
+    DomainOwnershipDisputeRequest, DomainOwnershipDisputeResponse, LocalAiReviewAttestationDto,
+    ManageSubmissionStatusRequest, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
+    MyVerifiedDomainsResponse, PreflightReportDto, ReportAppRequest, ReportAppResponse,
+    SubmitStoreAppRequest, SubmitStoreAppResponse, VerifyDomainChallengeRequest,
+    VerifyDomainChallengeResponse,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -38,6 +43,7 @@ use tower::ServiceExt;
 use super::{HostedUrlProbeFn, TEST_HOSTED_URL_PROBE};
 use crate::config::ServerConfig;
 use crate::db::schema::UserRecord;
+use crate::routes::fapp_moderation::{DomainVerifyProbeFn, TEST_DOMAIN_VERIFY_PROBE};
 use crate::server::{AppState, build_router_with_state};
 
 fn new_test_state() -> Arc<AppState> {
@@ -372,10 +378,52 @@ fn resign_attestation(att: &mut LocalAiReviewAttestation, sk: &SigningKey) {
     att.attestation_signature_hex = encode_hex_lower(&sig.to_bytes());
 }
 
+fn seed_verified_domain(state: &AppState, owner_user_id: UserId, host: &str) {
+    let now_ms = Utc::now().timestamp_millis();
+    let cid = format!("chg_seed_{}_{}", owner_user_id.0, host.replace('.', "_"));
+    let proof = fabushi_harness::apps::DomainVerificationProof {
+        method: fabushi_harness::apps::DomainVerificationMethod::WellKnownFile,
+        normalized_host: host.to_ascii_lowercase(),
+        challenge_id: cid.clone(),
+        verified_at_ms: now_ms,
+        reverify_due_at_ms: now_ms + fabushi_harness::apps::DOMAIN_VERIFY_REVERIFY_INTERVAL_MS,
+        resolved_ips: vec!["93.184.216.34".to_string()],
+        probe_target: format!("https://{host}/.well-known/fabushi-site-verification.txt"),
+        authorized_publishers: Vec::new(),
+    };
+    state
+        .db
+        .complete_domain_challenge_and_verify_domain(&cid, owner_user_id.0 as i64, &proof)
+        .expect("seed verified domain");
+}
+
+async fn admin_approve_app(app: &axum::Router, admin_tok: &str, app_id: &str) {
+    let (st, _, body) = send_json(
+        app,
+        "POST",
+        &format!("/api/v1/fabushi/apps/admin/{app_id}/decision"),
+        Some(admin_tok),
+        Some(&AdminReviewDecisionRequest {
+            decision: "approve".to_string(),
+            reason_codes: Vec::new(),
+            notes: Some("Approved by moderator".to_string()),
+            version: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "admin approve failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
 #[tokio::test]
 async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists() {
     let state = new_test_state();
     let (alice_id, alice_tok) = seed_user(&state, 310_001, "alice_builder", false);
+    let (_, admin_tok) = seed_user(&state, 310_009, "admin_builder", true);
     let app = build_router_with_state(state);
 
     let (req, fapp_bytes, _) = build_valid_fapp_submission_request(
@@ -405,14 +453,31 @@ async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists()
     assert_eq!(resp.slug, "zen-timer");
     assert_eq!(resp.version, "1.0.0");
     assert_eq!(resp.distribution_kind, AppDistributionKind::FappBundle);
-    assert_eq!(resp.status, "published");
+    // AI review is strictly advisory; community submissions ALWAYS enter `pending_admin_review`.
+    assert_eq!(resp.status, "pending_admin_review");
     assert_eq!(resp.trust_tier, AppTrustTier::Community);
     assert_eq!(resp.deep_link, "fabushi://apps/zen-timer");
     assert_eq!(resp.rubric_version, OFFICIAL_REVIEW_RUBRIC_VERSION);
     assert!(resp.review_score >= 90);
     assert!(!resp.audit_id.is_empty());
 
-    // Appears in public catalog & fappBundle filter, not hostedUrl filter.
+    // Hidden from public catalog BEFORE human moderator approval.
+    let (st_pre, _, pre_body) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/catalog?distributionKind=fappBundle",
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_pre, StatusCode::OK);
+    let pre_cat: AppCatalogResponse = serde_json::from_slice(&pre_body).unwrap();
+    assert!(!pre_cat.items.iter().any(|i| i.id == "com.example.zen-timer"));
+
+    // Admin approves -> now appears in public catalog & fappBundle filter, not hostedUrl filter.
+    admin_approve_app(&app, &admin_tok, "com.example.zen-timer").await;
+
     let (st_cat, _, cat_body) = send_raw(
         &app,
         "GET",
@@ -428,10 +493,11 @@ async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists()
         .items
         .iter()
         .find(|i| i.id == "com.example.zen-timer")
-        .expect("published .fapp must appear in catalog");
+        .expect("approved .fapp must appear in catalog");
     assert_eq!(item.distribution_kind, AppDistributionKind::FappBundle);
     assert_eq!(item.status, "published");
     assert_eq!(item.publisher_user_id, Some(alice_id.0 as i64));
+    assert_eq!(item.publisher_username.as_deref(), Some("alice_builder"));
     let badge = item
         .review_badge
         .as_ref()
@@ -496,6 +562,9 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
     let state = new_test_state();
     let (alice_id, alice_tok) = seed_user(&state, 310_011, "alice_web", false);
     let (_, bob_tok) = seed_user(&state, 310_012, "bob_dup", false);
+    let (_, admin_tok) = seed_user(&state, 310_013, "admin_web", true);
+    // Alice verifies ownership of sarvakosa.com before submitting to the public App Store.
+    seed_verified_domain(&state, alice_id, "sarvakosa.com");
     let app = build_router_with_state(state);
 
     let inspection = mock_sarvakosa_inspection("https://sarvakosa.com/", "https://sarvakosa.com");
@@ -523,10 +592,12 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
             assert_eq!(resp.app_id, "web.thirdparty.com.sarvakosa");
             assert_eq!(resp.slug, "sarvakosa-com");
             assert_eq!(resp.distribution_kind, AppDistributionKind::HostedUrl);
-            assert_eq!(resp.status, "published");
+            assert_eq!(resp.status, "pending_admin_review");
             assert_eq!(resp.deep_link, "fabushi://apps/sarvakosa-com");
 
-            // Visible under hostedUrl filter and search query `sarvakosa`.
+            // Admin approves -> visible under hostedUrl filter and search query `sarvakosa`.
+            admin_approve_app(&app, &admin_tok, "web.thirdparty.com.sarvakosa").await;
+
             let (st_cat, _, cat_body) = send_raw(
                 &app,
                 "GET",
@@ -543,6 +614,9 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
             assert_eq!(item.id, "web.thirdparty.com.sarvakosa");
             assert_eq!(item.distribution_kind, AppDistributionKind::HostedUrl);
             assert_eq!(item.publisher_user_id, Some(alice_id.0 as i64));
+            assert_eq!(item.publisher_username.as_deref(), Some("alice_web"));
+            assert!(item.domain_verified);
+            assert_eq!(item.verified_domain.as_deref(), Some("sarvakosa.com"));
             assert!(item.download_url.is_empty());
             assert_eq!(
                 item.hosted_web.as_ref().map(|h| h.launch_url.as_str()),
@@ -562,7 +636,7 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
             .await;
             assert_eq!(st_dl, StatusCode::NOT_FOUND);
 
-            // Dedup: Bob trying to submit the same origin under same OR different app_id -> 409 Conflict.
+            // Dedup & anti-squatting: Bob trying to submit Alice's verified domain -> 409 Conflict.
             let (st_dup_same_id, _, dup_body) = send_json(
                 &app,
                 "POST",
@@ -592,7 +666,7 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
             .await;
             assert_eq!(st_dup_alt_id, StatusCode::CONFLICT);
 
-            // Same publisher updating their own Track A listing succeeds.
+            // Same publisher updating their own Track A listing succeeds (enters pending_admin_review).
             let mut updated_manifest = inspection.suggested_manifest.clone();
             updated_manifest.description =
                 "Updated scholarly Buddhist dictionary and terminology reference.".to_string();
@@ -618,7 +692,9 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
 #[tokio::test]
 async fn fapp_track_a_blocks_redirect_cloaking_ssrf_and_third_party_policy_bypass() {
     let state = new_test_state();
-    let (_, alice_tok) = seed_user(&state, 310_021, "alice_sec", false);
+    let (alice_id, alice_tok) = seed_user(&state, 310_021, "alice_sec", false);
+    let (_, bob_tok) = seed_user(&state, 310_022, "bob_unverified", false);
+    seed_verified_domain(&state, alice_id, "sarvakosa.com");
     let app = build_router_with_state(state);
 
     // 1. Redirect cloaking: client submits sarvakosa.com, server live probe lands on evil-phish.example.
@@ -708,19 +784,15 @@ async fn fapp_track_a_blocks_redirect_cloaking_ssrf_and_third_party_policy_bypas
     .await;
     assert_eq!(st_bridge, StatusCode::BAD_REQUEST);
 
-    // 4. Non-admin claiming VerifiedDomainOwner to bypass thirdPartyDirectory isolation -> 403.
-    let mut spoofed_owner_manifest = bad_bridge_manifest;
-    if let Some(ref mut hw) = spoofed_owner_manifest.hosted_web {
-        hw.ownership_mode = HarnessOwnershipMode::VerifiedDomainOwner;
-    }
-    let mut spoofed_owner_req = build_hosted_submission_request(&client_insp, None);
-    spoofed_owner_req.manifest = to_proto_manifest(&spoofed_owner_manifest);
+    // 4. Unverified non-admin submitting another domain -> 403 domain_ownership_unverified.
+    let other_insp = mock_sarvakosa_inspection("https://unverified-site.org/", "https://unverified-site.org");
+    let unverified_req = build_hosted_submission_request(&other_insp, None);
     let (st_owner, _, owner_body) = send_json(
         &app,
         "POST",
         "/api/v1/fabushi/apps/submissions",
-        Some(&alice_tok),
-        Some(&spoofed_owner_req),
+        Some(&bob_tok),
+        Some(&unverified_req),
     )
     .await;
     assert_eq!(
@@ -730,7 +802,7 @@ async fn fapp_track_a_blocks_redirect_cloaking_ssrf_and_third_party_policy_bypas
         String::from_utf8_lossy(&owner_body)
     );
     let owner_err: Value = serde_json::from_slice(&owner_body).unwrap();
-    assert_eq!(owner_err["error"], "unverified_domain_ownership");
+    assert_eq!(owner_err["error"], "domain_ownership_unverified");
 }
 
 #[tokio::test]
@@ -1140,6 +1212,7 @@ async fn fapp_lifecycle_mine_unpublish_republish_and_abuse_auto_quarantine() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+    admin_approve_app(&app, &admin_tok, "com.example.life-app").await;
 
     // 1. GET /submissions/mine returns Alice's app with review metadata.
     let (st_mine, _, mine_body) = send_raw(
@@ -1468,6 +1541,7 @@ async fn fapp_submission_client_sdk_live_http_roundtrip() {
     let state = new_test_state();
     let (_, alice_tok) = seed_user(&state, 310_081, "alice_sdk", false);
     let (_, bob_tok) = seed_user(&state, 310_082, "bob_sdk", false);
+    let (_, admin_tok) = seed_user(&state, 310_083, "admin_sdk", true);
     let router = build_router_with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1495,8 +1569,25 @@ async fn fapp_submission_client_sdk_live_http_roundtrip() {
         .submit_fapp_store_submission(&alice_tok, &req)
         .await
         .expect("submit via HttpClient");
-    assert_eq!(sub.status, "published");
+    assert_eq!(sub.status, "pending_admin_review");
     assert_eq!(sub.deep_link, "fabushi://apps/sdk-e2e");
+
+    // Approve via live HTTP admin moderation route before catalog/unpublish/republish roundtrip.
+    let approve_resp = reqwest::Client::new()
+        .post(format!(
+            "http://{addr}/api/v1/fabushi/apps/admin/com.example.sdk-e2e/decision"
+        ))
+        .bearer_auth(&admin_tok)
+        .json(&AdminReviewDecisionRequest {
+            decision: "approve".to_string(),
+            reason_codes: Vec::new(),
+            notes: Some("SDK E2E approval".to_string()),
+            version: None,
+        })
+        .send()
+        .await
+        .expect("admin approve request");
+    assert_eq!(approve_resp.status(), reqwest::StatusCode::OK);
 
     let cat = client
         .list_fapp_catalog_filtered(None, &FappCatalogQuery::default(), Some("fappBundle"))
@@ -1537,4 +1628,676 @@ async fn fapp_submission_client_sdk_live_http_roundtrip() {
     assert!(rep.reported);
     assert_eq!(rep.report_count, 1);
     assert!(!rep.quarantined);
+}
+
+#[tokio::test]
+async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() {
+    let state = new_test_state();
+    let (_, alice_tok) = seed_user(&state, 320_001, "alice_owner", false);
+    let (_, bob_tok) = seed_user(&state, 320_002, "bob_squatter", false);
+    let (admin_id, admin_tok) = seed_user(&state, 320_003, "mod_admin", true);
+    let app = build_router_with_state(Arc::clone(&state));
+
+    let inspection = mock_sarvakosa_inspection("https://sarvakosa.com/", "https://sarvakosa.com");
+    let insp_clone = inspection.clone();
+    let web_probe: HostedUrlProbeFn = Arc::new(move |_| Ok(insp_clone.clone()));
+    let domain_probe: DomainVerifyProbeFn =
+        Arc::new(move |host, cid, _tok, method| {
+            let now_ms = Utc::now().timestamp_millis();
+            Ok(fabushi_harness::apps::DomainVerificationProof {
+                method,
+                normalized_host: host.clone(),
+                challenge_id: cid,
+                verified_at_ms: now_ms,
+                reverify_due_at_ms: now_ms
+                    + fabushi_harness::apps::DOMAIN_VERIFY_REVERIFY_INTERVAL_MS,
+                resolved_ips: vec!["93.184.216.34".to_string()],
+                probe_target: format!("https://{host}/.well-known/fabushi-site-verification.txt"),
+                authorized_publishers: Vec::new(),
+            })
+        });
+
+    TEST_HOSTED_URL_PROBE
+        .scope(web_probe, async {
+            TEST_DOMAIN_VERIFY_PROBE
+                .scope(domain_probe, async {
+                    // 1. Unverified third-party website submission -> 403 domain_ownership_unverified.
+                    let req = build_hosted_submission_request(&inspection, None);
+                    let (st_unv, _, unv_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&alice_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_unv, StatusCode::FORBIDDEN);
+                    let unv_json: Value = serde_json::from_slice(&unv_body).unwrap();
+                    assert_eq!(unv_json["error"], "domain_ownership_unverified");
+
+                    // 2. Alice creates domain challenge & verifies via well_known_file.
+                    let (st_chg, _, chg_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/domain-challenges",
+                        Some(&alice_tok),
+                        Some(&CreateDomainChallengeRequest {
+                            host_or_url: "https://Sarvakosa.com/index".to_string(),
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_chg,
+                        StatusCode::CREATED,
+                        "body: {}",
+                        String::from_utf8_lossy(&chg_body)
+                    );
+                    let chg: DomainChallengeDto = serde_json::from_slice(&chg_body).unwrap();
+                    assert_eq!(chg.normalized_host, "sarvakosa.com");
+                    assert!(chg.token.starts_with(fabushi_harness::apps::DOMAIN_VERIFY_TOKEN_PREFIX));
+
+                    let (st_ver, _, ver_body) = send_json(
+                        &app,
+                        "POST",
+                        &format!("/api/v1/fabushi/apps/domain-challenges/{}/verify", chg.challenge_id),
+                        Some(&alice_tok),
+                        Some(&VerifyDomainChallengeRequest {
+                            method: "well_known_file".to_string(),
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_ver,
+                        StatusCode::OK,
+                        "body: {}",
+                        String::from_utf8_lossy(&ver_body)
+                    );
+                    let ver: VerifyDomainChallengeResponse = serde_json::from_slice(&ver_body).unwrap();
+                    assert!(ver.verified);
+                    assert_eq!(ver.normalized_host, "sarvakosa.com");
+                    assert_eq!(ver.method, "well_known_file");
+
+                    // GET /domains/mine lists Alice's verified domain.
+                    let (st_doms, _, doms_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/domains/mine",
+                        Some(&alice_tok),
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    assert_eq!(st_doms, StatusCode::OK);
+                    let doms: MyVerifiedDomainsResponse = serde_json::from_slice(&doms_body).unwrap();
+                    assert_eq!(doms.domains.len(), 1);
+                    assert_eq!(doms.domains[0].normalized_host, "sarvakosa.com");
+
+                    // 3. Anti-squatting: Bob CANNOT submit Alice's verified domain -> 409 domain_owned_by_another_publisher.
+                    let (st_squat, _, squat_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&bob_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_squat, StatusCode::CONFLICT);
+                    let squat_json: Value = serde_json::from_slice(&squat_body).unwrap();
+                    assert_eq!(squat_json["error"], "domain_owned_by_another_publisher");
+
+                    // 4. Alice submits -> enters `pending_admin_review` (NOT visible in public catalog yet).
+                    let (st_sub, _, sub_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&alice_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_sub, StatusCode::CREATED);
+                    let sub: SubmitStoreAppResponse = serde_json::from_slice(&sub_body).unwrap();
+                    assert_eq!(sub.status, "pending_admin_review");
+
+                    let (_, _, pre_cat_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/catalog?distributionKind=hostedUrl",
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    let pre_cat: AppCatalogResponse = serde_json::from_slice(&pre_cat_body).unwrap();
+                    assert!(pre_cat.items.is_empty());
+
+                    // 5. Non-admin CANNOT access review queue or decide -> 403.
+                    let (st_q_forbid, _, _) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/admin/review-queue",
+                        Some(&alice_tok),
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    assert_eq!(st_q_forbid, StatusCode::FORBIDDEN);
+                    let (st_dec_forbid, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&alice_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "approve".to_string(),
+                            ..AdminReviewDecisionRequest::default()
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_dec_forbid, StatusCode::FORBIDDEN);
+
+                    // 6. Admin inspects queue -> sees verified domain proof, advisory AI score & clean username.
+                    let (st_q, _, q_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/admin/review-queue",
+                        Some(&admin_tok),
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    assert_eq!(st_q, StatusCode::OK);
+                    let queue: AdminReviewQueueResponse = serde_json::from_slice(&q_body).unwrap();
+                    assert_eq!(queue.total, 1);
+                    let q_item = &queue.items[0];
+                    assert_eq!(q_item.app_id, "web.thirdparty.com.sarvakosa");
+                    assert!(q_item.domain_verified);
+                    assert_eq!(q_item.verified_domain.as_deref(), Some("sarvakosa.com"));
+                    assert_eq!(q_item.publisher_username.as_deref(), Some("alice_owner"));
+                    assert!(q_item.proof_snapshot_json.is_some());
+
+                    // 7. Admin request_changes -> changes_requested (visible in Alice's submissions/mine).
+                    let (st_rc, _, rc_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "request_changes".to_string(),
+                            reason_codes: vec!["metadata_incomplete".to_string()],
+                            notes: Some("Please add privacy URL".to_string()),
+                            version: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_rc, StatusCode::OK);
+                    let rc: AdminReviewDecisionResponse = serde_json::from_slice(&rc_body).unwrap();
+                    assert_eq!(rc.status, "changes_requested");
+                    assert_eq!(rc.reviewed_by_user_id, admin_id.0 as i64);
+
+                    // Alice resubmits -> back to pending_admin_review -> Admin rejects -> resubmits -> Admin approves -> published!
+                    let (st_resub1, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&alice_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_resub1, StatusCode::CREATED);
+
+                    let (st_rej, _, rej_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "reject".to_string(),
+                            reason_codes: vec!["policy_violation".to_string()],
+                            notes: Some("Test rejection".to_string()),
+                            version: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_rej, StatusCode::OK);
+                    let rej: AdminReviewDecisionResponse = serde_json::from_slice(&rej_body).unwrap();
+                    assert_eq!(rej.status, "rejected");
+
+                    let (st_resub2, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&alice_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_resub2, StatusCode::CREATED);
+
+                    admin_approve_app(&app, &admin_tok, "web.thirdparty.com.sarvakosa").await;
+
+                    // Public catalog now shows verified domain badge & clean publisher username!
+                    let (_, _, pub_cat_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/catalog?distributionKind=hostedUrl",
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    let pub_cat: AppCatalogResponse = serde_json::from_slice(&pub_cat_body).unwrap();
+                    assert_eq!(pub_cat.items.len(), 1);
+                    assert!(pub_cat.items[0].domain_verified);
+                    assert_eq!(pub_cat.items[0].verified_domain.as_deref(), Some("sarvakosa.com"));
+                    assert_eq!(pub_cat.items[0].publisher_username.as_deref(), Some("alice_owner"));
+
+                    // 8. Admin suspend -> revoke (terminal: subsequent approve returns 409 Conflict!).
+                    let (st_susp, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "suspend".to_string(),
+                            reason_codes: vec!["policy_violation".to_string()],
+                            notes: Some("Temporary freeze".to_string()),
+                            version: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_susp, StatusCode::OK);
+
+                    let (st_rev, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "revoke".to_string(),
+                            reason_codes: vec!["malicious_or_phishing".to_string()],
+                            notes: Some("Permanent takedown".to_string()),
+                            version: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_rev, StatusCode::OK);
+
+                    let (st_after_rev, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "approve".to_string(),
+                            ..AdminReviewDecisionRequest::default()
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_after_rev, StatusCode::CONFLICT);
+
+                    // 9. Audit log is readable by publisher and admin, forbidden to unrelated Bob.
+                    let (st_bob_aud, _, _) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/audit-log",
+                        Some(&bob_tok),
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    assert_eq!(st_bob_aud, StatusCode::FORBIDDEN);
+
+                    let (st_aud, _, aud_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/audit-log",
+                        Some(&alice_tok),
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    assert_eq!(st_aud, StatusCode::OK);
+                    let audit_log: AppAuditLogResponse = serde_json::from_slice(&aud_body).unwrap();
+                    assert!(audit_log.entries.len() >= 6);
+                    assert_eq!(audit_log.entries[0].action, "revoke");
+                })
+                .await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn verified_domain_owner_dispute_immediately_freezes_squatted_listing() {
+    let state = new_test_state();
+    let (squatter_id, squatter_tok) = seed_user(&state, 320_101, "squatter_user", false);
+    let (_, real_owner_tok) = seed_user(&state, 320_102, "real_owner", false);
+    let (_, admin_tok) = seed_user(&state, 320_103, "dispute_admin", true);
+    // Suppose squatter previously had a published listing for sarvakosa.com.
+    seed_verified_domain(&state, squatter_id, "sarvakosa.com");
+    let app = build_router_with_state(Arc::clone(&state));
+
+    let inspection = mock_sarvakosa_inspection("https://sarvakosa.com/", "https://sarvakosa.com");
+    let insp_clone = inspection.clone();
+    let web_probe: HostedUrlProbeFn = Arc::new(move |_| Ok(insp_clone.clone()));
+    let domain_probe: DomainVerifyProbeFn = Arc::new(move |host, cid, _tok, method| {
+        let now_ms = Utc::now().timestamp_millis();
+        Ok(fabushi_harness::apps::DomainVerificationProof {
+            method,
+            normalized_host: host.clone(),
+            challenge_id: cid,
+            verified_at_ms: now_ms,
+            reverify_due_at_ms: now_ms + fabushi_harness::apps::DOMAIN_VERIFY_REVERIFY_INTERVAL_MS,
+            resolved_ips: vec!["93.184.216.34".to_string()],
+            probe_target: format!("https://{host}/.well-known/fabushi-site-verification.txt"),
+            authorized_publishers: Vec::new(),
+        })
+    });
+
+    TEST_HOSTED_URL_PROBE
+        .scope(web_probe, async {
+            TEST_DOMAIN_VERIFY_PROBE
+                .scope(domain_probe, async {
+                    let req = build_hosted_submission_request(&inspection, None);
+                    let (st_sub, _, _) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/submissions",
+                        Some(&squatter_tok),
+                        Some(&req),
+                    )
+                    .await;
+                    assert_eq!(st_sub, StatusCode::CREATED);
+                    admin_approve_app(&app, &admin_tok, "web.thirdparty.com.sarvakosa").await;
+
+                    // Real domain owner completes fresh cryptographic challenge for sarvakosa.com.
+                    let (st_c, _, c_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/domain-challenges",
+                        Some(&real_owner_tok),
+                        Some(&CreateDomainChallengeRequest {
+                            host_or_url: "sarvakosa.com".to_string(),
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_c, StatusCode::CREATED);
+                    let chg: DomainChallengeDto = serde_json::from_slice(&c_body).unwrap();
+                    let (st_v, _, _) = send_json(
+                        &app,
+                        "POST",
+                        &format!("/api/v1/fabushi/apps/domain-challenges/{}/verify", chg.challenge_id),
+                        Some(&real_owner_tok),
+                        Some(&VerifyDomainChallengeRequest {
+                            method: "auto".to_string(),
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st_v, StatusCode::OK);
+
+                    // Real owner submits ownership dispute -> squatted listing immediately frozen (`suspended`).
+                    let (st_disp, _, disp_body) = send_json(
+                        &app,
+                        "POST",
+                        "/api/v1/fabushi/apps/disputes/domain-ownership",
+                        Some(&real_owner_tok),
+                        Some(&DomainOwnershipDisputeRequest {
+                            challenge_id: chg.challenge_id.clone(),
+                            reason: "unauthorized_wrapper".to_string(),
+                            detail: Some("I operate sarvakosa.com".to_string()),
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_disp,
+                        StatusCode::OK,
+                        "body: {}",
+                        String::from_utf8_lossy(&disp_body)
+                    );
+                    let disp: DomainOwnershipDisputeResponse =
+                        serde_json::from_slice(&disp_body).unwrap();
+                    assert!(disp.frozen);
+                    assert_eq!(disp.app_status, "suspended");
+                    assert_eq!(disp.normalized_host, "sarvakosa.com");
+
+                    // Frozen listing disappears immediately from public catalog.
+                    let (_, _, cat_body) = send_raw(
+                        &app,
+                        "GET",
+                        "/api/v1/fabushi/apps/catalog?distributionKind=hostedUrl",
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                    .await;
+                    let cat: AppCatalogResponse = serde_json::from_slice(&cat_body).unwrap();
+                    assert!(cat.items.is_empty());
+                })
+                .await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn personal_web_shortcuts_crud_isolated_per_user_and_rejects_ssrf() {
+    let state = new_test_state();
+    let (_, alice_tok) = seed_user(&state, 320_201, "alice_sc", false);
+    let (_, bob_tok) = seed_user(&state, 320_202, "bob_sc", false);
+    let app = build_router_with_state(state);
+
+    // 1. SSRF / non-HTTPS shortcut URLs rejected -> 400.
+    for bad in [
+        "http://sarvakosa.com/",
+        "https://127.0.0.1/",
+        "https://169.254.169.254/latest/meta-data",
+        "javascript:alert(1)",
+    ] {
+        let (st, _, _) = send_json(
+            &app,
+            "PUT",
+            "/api/v1/fabushi/apps/shortcuts/bad_1",
+            Some(&alice_tok),
+            Some(&UpsertPersonalWebShortcutRequest {
+                shortcut_id: None,
+                title: "Bad".to_string(),
+                url: bad.to_string(),
+                ..UpsertPersonalWebShortcutRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+
+    // 2. Alice saves a private shortcut to https://sarvakosa.com/ -> visible ONLY to Alice, NEVER in public catalog.
+    let (st_put, _, put_body) = send_json(
+        &app,
+        "PUT",
+        "/api/v1/fabushi/apps/shortcuts/sarvakosa",
+        Some(&alice_tok),
+        Some(&UpsertPersonalWebShortcutRequest {
+            shortcut_id: None,
+            title: "梵音宝典".to_string(),
+            url: "https://sarvakosa.com/".to_string(),
+            category: Some("reference".to_string()),
+            pinned: Some(true),
+            ..UpsertPersonalWebShortcutRequest::default()
+        }),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    let sc: PersonalWebShortcutDto = serde_json::from_slice(&put_body).unwrap();
+    assert_eq!(sc.shortcut_id, "sarvakosa");
+    assert_eq!(sc.canonical_origin, "https://sarvakosa.com");
+    assert!(sc.pinned);
+
+    let (_, _, alice_list_body) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/shortcuts",
+        Some(&alice_tok),
+        None,
+        Vec::new(),
+    )
+    .await;
+    let alice_list: PersonalWebShortcutsResponse = serde_json::from_slice(&alice_list_body).unwrap();
+    assert_eq!(alice_list.shortcuts.len(), 1);
+
+    let (_, _, bob_list_body) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/shortcuts",
+        Some(&bob_tok),
+        None,
+        Vec::new(),
+    )
+    .await;
+    let bob_list: PersonalWebShortcutsResponse = serde_json::from_slice(&bob_list_body).unwrap();
+    assert!(bob_list.shortcuts.is_empty());
+
+    let (_, _, pub_cat_body) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/catalog?distributionKind=hostedUrl",
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    let pub_cat: AppCatalogResponse = serde_json::from_slice(&pub_cat_body).unwrap();
+    assert!(pub_cat.items.is_empty());
+
+    // 3. Delete shortcut removes it for Alice.
+    let (st_del, _, _) = send_raw(
+        &app,
+        "DELETE",
+        "/api/v1/fabushi/apps/shortcuts/sarvakosa",
+        Some(&alice_tok),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+    let (_, _, after_del_body) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/shortcuts",
+        Some(&alice_tok),
+        None,
+        Vec::new(),
+    )
+    .await;
+    let after_del: PersonalWebShortcutsResponse = serde_json::from_slice(&after_del_body).unwrap();
+    assert!(after_del.shortcuts.is_empty());
+}
+
+#[tokio::test]
+async fn direct_packages_and_legacy_miniapps_bypasses_are_closed() {
+    let state = new_test_state();
+    let (alice_id, alice_tok) = seed_user(&state, 320_301, "alice_bypass", false);
+    let (_, bob_tok) = seed_user(&state, 320_302, "bob_viewer", false);
+    let bot = state
+        .db
+        .create_registered_bot(
+            alice_id.0 as i64,
+            "alice_helper_bot",
+            "Alice Helper Bot",
+            "Helper",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create bot");
+    let app = build_router_with_state(Arc::clone(&state));
+
+    // 1. Direct POST /api/v1/fabushi/apps/packages by non-admin enters pending_admin_review (NOT public catalog).
+    let (_, pkg_bytes, _) = build_signed_fapp_with_html(
+        "com.example.direct-pkg",
+        "direct-pkg",
+        "Direct Pkg",
+        "1.0.0",
+        HarnessTrustTier::Community,
+        vec!["storage.local"],
+        "<!doctype html><html><body><h1>Safe</h1></body></html>",
+    );
+    let (st_pkg, _, _) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/packages",
+        Some(&alice_tok),
+        Some(FABUSHI_FAPP_MIME_TYPE),
+        pkg_bytes,
+    )
+    .await;
+    assert_eq!(st_pkg, StatusCode::CREATED);
+    let (st_pub_det, _, _) = send_raw(
+        &app,
+        "GET",
+        "/api/v1/fabushi/apps/catalog/com.example.direct-pkg",
+        Some(&bob_tok),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_pub_det, StatusCode::NOT_FOUND);
+
+    // 2. Legacy POST /api/v1/miniapps rejects SSRF/HTTP external URLs -> 400 and rejects malformed `.` bot_username.
+    let (st_bad_bot, _, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/miniapps",
+        Some(&alice_tok),
+        Some(&serde_json::json!({
+            "bot_username": ".",
+            "short_name": "badbot",
+            "title": "Bad Bot App"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_bot, StatusCode::BAD_REQUEST);
+
+    let (st_ssrf, _, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/miniapps",
+        Some(&alice_tok),
+        Some(&serde_json::json!({
+            "bot_username": bot.username,
+            "short_name": "ssrfapp",
+            "title": "SSRF App",
+            "web_url": "http://169.254.169.254/latest/meta-data"
+        })),
+    )
+    .await;
+    assert_eq!(st_ssrf, StatusCode::BAD_REQUEST);
+
+    // 3. Unverified external HTTPS URL on POST /api/v1/miniapps is saved as PRIVATE (`is_published == false`), NOT public!
+    let (st_priv, _, priv_body) = send_json(
+        &app,
+        "POST",
+        "/api/v1/miniapps",
+        Some(&alice_tok),
+        Some(&serde_json::json!({
+            "bot_username": bot.username,
+            "short_name": "unvweb",
+            "title": "Unverified External",
+            "web_url": "https://unverified-thirdparty.org/"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_priv,
+        StatusCode::CREATED,
+        "body: {}",
+        String::from_utf8_lossy(&priv_body)
+    );
+    let stored = state
+        .db
+        .get_mini_app(&bot.username, "unvweb")
+        .expect("query miniapp")
+        .expect("miniapp stored");
+    assert!(
+        !stored.is_published,
+        "unverified external web_url MUST NOT be published to public catalog"
+    );
 }

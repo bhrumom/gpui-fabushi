@@ -108,7 +108,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  daemon status|start|stop|install-service");
     let _ = writeln!(
         out,
-        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync"
+        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|domain-challenge|domain-verify|domains|review-queue|review-decision|shortcuts|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "AUTH & ACCOUNT:");
@@ -406,6 +406,20 @@ DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
       Unpublish one of your App Store MiniApps.\n\
   republish <APP_ID> [--server-url URL] [--token TOKEN] [--json]\n\
       Republish a previously unpublished App Store MiniApp.\n\
+\n\
+DOMAIN OWNERSHIP VERIFICATION, MODERATION & PERSONAL WEB SHORTCUTS:\n\
+  domain-challenge <HOST_OR_URL> [--server-url URL] [--token TOKEN] [--json]\n\
+      Create a cryptographic domain ownership challenge (.well-known, DNS TXT, HTML <meta>).\n\
+  domain-verify <CHALLENGE_ID> [--method well_known_file|well_known_json|dns_txt|html_meta] [--json]\n\
+      Run live SSRF-hardened ownership verification for a domain challenge.\n\
+  domains [--server-url URL] [--token TOKEN] [--json]\n\
+      List your verified domains and re-verification deadlines.\n\
+  review-queue [--status STATUS] [--server-url URL] [--token TOKEN] [--json]\n\
+      (Moderator/Admin) List MiniApp submissions awaiting human moderation.\n\
+  review-decision <APP_ID> --decision approve|request_changes|reject|suspend|revoke [--notes TEXT] [--reason CODE,...] [--json]\n\
+      (Moderator/Admin) Record an audited human review decision for a submission.\n\
+  shortcuts [list | add <URL> [--title TITLE] [--id ID] [--pinned] | remove <SHORTCUT_ID>] [--json]\n\
+      Manage your private Personal Web Shortcuts (never published to the public store).\n\
 \n\
 MINIAPP REPOSITORY, VERSIONING, CHANNELS, GITHUB & REMIX:\n\
   pull <APP_ID> [--dir DIR] [--rev REV_ID]\n\

@@ -4507,6 +4507,11 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "闯关游戏",
         "html5游戏",
         "h5游戏",
+        "域名验证",
+        "验证域名",
+        "域名所有权",
+        "个人网页快捷方式",
+        "人工审核",
     ];
     if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
         return true;
@@ -4528,6 +4533,11 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "official review",
         "web app store",
         "hostedurl",
+        "domain verification",
+        "verify domain",
+        "domain challenge",
+        "domain ownership",
+        "personal web shortcut",
         "fork app",
         "remix app",
         "release channel",
@@ -4776,6 +4786,12 @@ pub fn build_progressive_tool_catalog(
                     "版本",
                     "回滚",
                     "二创",
+                    "domain",
+                    "ownership",
+                    "verification",
+                    "域名",
+                    "所有权",
+                    "验证",
                 ]
                 .into_iter()
                 .map(ToString::to_string),

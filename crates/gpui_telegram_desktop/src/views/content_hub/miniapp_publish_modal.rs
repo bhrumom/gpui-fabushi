@@ -210,10 +210,10 @@ pub fn scan_studio_projects_in_dir(root: &std::path::Path) -> Vec<LocalStudioPro
 /// `+ 发布小程序` from App Store or Marketplace.
 pub fn default_bot_publish_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我发布一个网站或小程序到 Fabushi 应用商店（你直接自动补全信息、完成预检并在聊天中弹出授权卡片审核上架）："
+        "帮我提交一个网站或小程序到 Fabushi（请先区分：如果只是第三方网站个人收藏请保存为个人网页快捷方式；如果要公开发布到 Fabushi 商店，请先引导我完成域名所有权验证，再执行预检与 AI 辅助评估并提交人工审核）："
             .to_string()
     } else {
-        "Help me publish a website or MiniApp to the Fabushi App Store (auto-fill metadata, run preflight, and show the inline authorization card right here in chat): "
+        "Help me submit a website or MiniApp to Fabushi (if it's a third-party site I don't own, save it as a private personal web shortcut; for public Fabushi Store listing, guide me through domain ownership verification, preflight, advisory AI screening, and human review submission): "
             .to_string()
     }
 }
@@ -222,19 +222,19 @@ pub fn default_bot_publish_prompt(is_zh: bool) -> String {
 /// published MiniApps conversationally with Fabushi Bot.
 pub fn default_bot_my_submissions_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我查看我已发布的小程序列表和最新审核状态".to_string()
+        "帮我查看我已验证的域名、已提交的小程序列表和最新人工审核状态".to_string()
     } else {
-        "Show my published MiniApps and latest review statuses".to_string()
+        "Show my verified domains, submitted MiniApps, and latest human review statuses".to_string()
     }
 }
 
 /// Builds the default conversational prompt for co-creating a standalone `.fapp` MiniApp with Bot.
 pub fn default_bot_cocreate_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接预览、在聊天里发起官方 AI 审核并自动上架。我想做的主题是："
+        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接本地预览，完成安全预检与 AI 辅助评估后提交 Fabushi 人工审核上架。我想做的主题是："
             .to_string()
     } else {
-        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it, run Official AI Review inline in chat, and auto-publish it. My app idea is: "
+        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it locally, run preflight & advisory AI screening, and submit it to Fabushi human review. My app idea is: "
             .to_string()
     }
 }
@@ -246,12 +246,12 @@ pub fn build_bot_fix_prompt_for_draft(draft: &SubmissionDraft, is_zh: bool) -> S
     let mut lines = Vec::new();
     if is_zh {
         lines.push(format!(
-            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复完成后直接重新预检并在聊天里发起官方 AI 审核自动上架：",
+            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复完成后重新预检、执行 AI 辅助评估并提交 Fabushi 人工审核队列：",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     } else {
         lines.push(format!(
-            "Please auto-fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-prepare and run Official AI Review + auto-publish right in chat:",
+            "Please auto-fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-prepare, run advisory AI screening, and submit to Fabushi human review:",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     }
@@ -779,7 +779,14 @@ fn draft_status_label(status: SubmissionStatus, lang: &str) -> (&'static str, bo
 fn remote_status_label(status: &str, lang: &str) -> (&'static str, bool, bool) {
     match status.trim().to_ascii_lowercase().as_str() {
         "published" => (tr_str(lang, "已上架", "Published"), true, false),
-        "pending_admin_review" => (tr_str(lang, "待人工复核", "Pending Review"), false, false),
+        "pending_domain_verification" => {
+            (tr_str(lang, "待验证域名", "Verify Domain"), false, false)
+        }
+        "pending_admin_review" => (tr_str(lang, "待人工审核", "Pending Review"), false, false),
+        "changes_requested" => (tr_str(lang, "需修改", "Changes Requested"), false, true),
+        "rejected" => (tr_str(lang, "已拒绝", "Rejected"), false, true),
+        "suspended" => (tr_str(lang, "已暂停", "Suspended"), false, true),
+        "revoked" => (tr_str(lang, "已吊销", "Revoked"), false, true),
         "unpublished" => (tr_str(lang, "已下架", "Unpublished"), false, false),
         "quarantined" => (tr_str(lang, "已隔离", "Quarantined"), false, true),
         _ => (tr_str(lang, "处理中", "Processing"), false, false),
@@ -827,8 +834,8 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "● {} ({rubric_version})",
             tr_str(
                 lang,
-                "官方 AI 审核官已启动独立隔离审查",
-                "Official AI Reviewer started isolated review"
+                "AI 辅助安全评估已启动独立隔离审查",
+                "Advisory AI Reviewer started isolated review"
             )
         ),
         ReviewProgressEvent::RepairRetryStarted { attempt, .. } => format!(
@@ -848,7 +855,7 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             blocking_issues,
         } => format!(
             "● {} — {:?} ({overall_score}/100, {} {})",
-            tr_str(lang, "已生成 6 维评分裁决", "6-dimension verdict enforced"),
+            tr_str(lang, "已生成 6 维辅助评估评分", "6-dimension advisory scorecard ready"),
             decision,
             blocking_issues,
             tr_str(lang, "个阻断项", "blockers")
@@ -857,7 +864,7 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "✓ {} ({reviewed_at})",
             tr_str(
                 lang,
-                "已使用开发者 Ed25519 密钥签发审核证明",
+                "已使用开发者 Ed25519 密钥签发评估证明",
                 "Signed Ed25519 review attestation"
             )
         ),
@@ -865,16 +872,25 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "● {}",
             tr_str(
                 lang,
-                "正在自动提交上架至 Fabushi 官方应用商店",
-                "Publishing to Official Fabushi App Store"
+                "正在提交至 Fabushi 商店审核队列",
+                "Submitting to Fabushi Store Review Queue"
             )
         ),
         ReviewProgressEvent::Published {
             app_id, status, ..
-        } => format!(
-            "✓ {} ({app_id}, {status})",
-            tr_str(lang, "已成功上架", "Published to App Store")
-        ),
+        } => {
+            if status.eq_ignore_ascii_case("published") {
+                format!(
+                    "✓ {} ({app_id}, {status})",
+                    tr_str(lang, "已正式上架", "Published to App Store")
+                )
+            } else {
+                format!(
+                    "● {} ({app_id}, {status})",
+                    tr_str(lang, "已提交人工审核队列", "Submitted to Human Review Queue")
+                )
+            }
+        }
         ReviewProgressEvent::ReviewFailed { reason } => {
             format!("✕ {}: {reason}", tr_str(lang, "审核未完成", "Review failed"))
         }
@@ -949,8 +965,8 @@ pub fn render_miniapp_publish_modal_body(hub: Entity<ContentHubWorkspace>, cx: &
                                         .text_color(ob.text_primary())
                                         .child(tr_str(
                                             &lang,
-                                            "Fabushi 发布工作室 · 官方 AI 审核",
-                                            "Fabushi Publishing Studio · Official AI Review",
+                                            "Fabushi 发布工作室 · 标准商店审核",
+                                            "Fabushi Publishing Studio · Standard Store Review",
                                         )),
                                 )
                                 .child(
@@ -959,8 +975,8 @@ pub fn render_miniapp_publish_modal_body(hub: Entity<ContentHubWorkspace>, cx: &
                                         .text_color(ob.text_muted())
                                         .child(tr_str(
                                             &lang,
-                                            "支持第三方网站与离线 .fapp 小程序包，本地本人 AI 额度审核通过后自动上架",
-                                            "Publish third-party websites or offline .fapp packages via local user-quota Official AI Review",
+                                            "网站应用须先通过域名所有权验证，随后经安全预检、AI 辅助评估与人工审核批准后正式上架",
+                                            "Web Apps require domain ownership verification, preflight, advisory AI screening, and human moderator approval before listing",
                                         )),
                                 ),
                         ),
@@ -2608,8 +2624,8 @@ fn render_official_review_and_consent_panel(
                 .text_color(ob.text_secondary())
                 .child(tr_str(
                     lang,
-                    "官方审核在您的本机独立隔离执行（零工具权限、零历史上下文），消耗您本人配置的 AI 模型额度，并签发 Ed25519 审核证明。评分达标后将自动上架至 Fabushi 官方应用商店。",
-                    "Official review runs locally on your machine in an isolated zero-tool context using your own configured AI quota, signs an Ed25519 attestation, and automatically publishes to the Official Fabushi App Store upon approval.",
+                    "AI 辅助安全评估在您的本机独立隔离执行（零工具权限、零历史上下文），消耗您本人配置的 AI 模型额度并签发评估证明。评估结果仅作为辅助参考，提交后将进入 Fabushi 人工审核队列，审核批准后正式上架公开商店。",
+                    "Advisory AI safety screening runs locally in an isolated zero-tool context using your own configured AI quota and signs an attestation. Submissions enter the Fabushi human review queue for moderator approval before public listing.",
                 )),
         )
         // Active Provider + Estimated Token Usage Strip
@@ -2731,14 +2747,14 @@ fn render_official_review_and_consent_panel(
                     openbot_primary_cta_btn(
                         "miniapp-studio-confirm-review-btn",
                         if modal.is_submitting_store {
-                            tr_str(lang, "审核通过，正在自动上架…", "Publishing to Official Store…")
+                            tr_str(lang, "评估完成，正在提交人工审核队列…", "Submitting to Human Review Queue…")
                         } else if modal.is_reviewing {
-                            tr_str(lang, "官方 AI 审核进行中…", "Official AI Review Running…")
+                            tr_str(lang, "AI 辅助评估进行中…", "Advisory AI Screening Running…")
                         } else {
                             tr_str(
                                 lang,
-                                "确认使用本人 AI 额度启动官方审核并上架",
-                                "Confirm My AI Quota & Run Official Review + Publish",
+                                "确认使用本人 AI 额度完成评估并提交人工审核",
+                                "Confirm My AI Quota & Submit for Human Review",
                             )
                         },
                         pal,
@@ -3352,14 +3368,14 @@ fn render_published_success_card(
                         .child(if is_live {
                             tr_str(
                                 lang,
-                                "🎉 已自动上架 Fabushi 官方应用商店！",
+                                "🎉 已正式上架 Fabushi 应用商店！",
                                 "🎉 Published to the Official Fabushi App Store!",
                             )
                         } else {
                             tr_str(
                                 lang,
-                                "✓ 已通过本地 AI 审核，进入人工复核队列",
-                                "✓ Official Local AI Review Passed — Pending Admin Review",
+                                "● 已提交 Fabushi 人工审核队列（等待审核员批准）",
+                                "● Submitted to Fabushi Human Review Queue (Awaiting Moderator Approval)",
                             )
                         }),
                 )

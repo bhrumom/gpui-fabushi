@@ -682,6 +682,7 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
                             repository_url: None,
                             allow_remix: false,
                             versions: vec!["1.0.0".to_string()],
+                            ..MyAppSubmissionItemDto::default()
                         },
                     ],
                 })
@@ -1791,6 +1792,330 @@ async fn cli_cloud_repo_pull_push_diff_revert_channel_fork_and_e2ee_key_sync_e2e
     assert_eq!(key_pull["direction"], "pull");
     assert_eq!(key_pull["keyId"], pushed_key_id);
     assert_eq!(key_pull["publicKeyHex"], pushed_pub_hex);
+
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_domain_verification_moderation_and_personal_shortcuts_roundtrip() {
+    use axum::extract::{Path as AxumPath, Query};
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post, put};
+    use axum::{Json, Router};
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        PersonalWebShortcutDto, PersonalWebShortcutsResponse, UpsertPersonalWebShortcutRequest,
+    };
+    use gpui_telegram_proto::miniapp_submission_contracts::{
+        AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueItemDto,
+        AdminReviewQueueResponse, CreateDomainChallengeRequest, DomainChallengeDto,
+        DomainChallengeProofInstructionsDto, MyVerifiedDomainsResponse, VerifiedDomainDto,
+        VerifyDomainChallengeRequest, VerifyDomainChallengeResponse,
+    };
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    let router = Router::new()
+        .route(
+            "/api/v1/fabushi/apps/domain-challenges",
+            post(
+                |headers: HeaderMap, Json(req): Json<CreateDomainChallengeRequest>| async move {
+                    assert_eq!(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                        "Bearer cli-gov-token"
+                    );
+                    assert_eq!(req.host_or_url, "sarvakosa.com");
+                    Json(DomainChallengeDto {
+                        challenge_id: "chg_cli_001".to_string(),
+                        normalized_host: "sarvakosa.com".to_string(),
+                        token: "fabushi-site-verification=v1.chg_cli_001.mac".to_string(),
+                        status: "pending".to_string(),
+                        method: None,
+                        expires_at: "2026-12-12T07:00:00Z".to_string(),
+                        verified_at: None,
+                        reverify_due_at: None,
+                        instructions: DomainChallengeProofInstructionsDto {
+                            well_known_txt_url:
+                                "https://sarvakosa.com/.well-known/fabushi-site-verification.txt"
+                                    .to_string(),
+                            well_known_json_url:
+                                "https://sarvakosa.com/.well-known/fabushi-site-verification.json"
+                                    .to_string(),
+                            dns_txt_host: "_fabushi-verify.sarvakosa.com".to_string(),
+                            dns_txt_apex_host: "sarvakosa.com".to_string(),
+                            html_meta_tag:
+                                "<meta name=\"fabushi-site-verification\" content=\"fabushi-site-verification=v1.chg_cli_001.mac\">"
+                                    .to_string(),
+                        },
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/domain-challenges/{challenge_id}/verify",
+            post(
+                |AxumPath(challenge_id): AxumPath<String>,
+                 Json(req): Json<VerifyDomainChallengeRequest>| async move {
+                    assert_eq!(challenge_id, "chg_cli_001");
+                    assert_eq!(req.method, "well_known_file");
+                    Json(VerifyDomainChallengeResponse {
+                        verified: true,
+                        challenge_id,
+                        normalized_host: "sarvakosa.com".to_string(),
+                        method: req.method,
+                        verified_at: "2026-12-09T07:10:00Z".to_string(),
+                        reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                        resolved_ips: vec!["93.184.216.34".to_string()],
+                        probe_target:
+                            "https://sarvakosa.com/.well-known/fabushi-site-verification.txt"
+                                .to_string(),
+                        message: "Verified".to_string(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/domains/mine",
+            get(|| async {
+                Json(MyVerifiedDomainsResponse {
+                    domains: vec![VerifiedDomainDto {
+                        normalized_host: "sarvakosa.com".to_string(),
+                        owner_user_id: 42,
+                        challenge_id: "chg_cli_001".to_string(),
+                        method: "well_known_file".to_string(),
+                        status: "active".to_string(),
+                        verified_at: "2026-12-09T07:10:00Z".to_string(),
+                        reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                    }],
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/apps/admin/review-queue",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                assert_eq!(
+                    params.get("status").map(String::as_str),
+                    Some("pending_admin_review")
+                );
+                Json(AdminReviewQueueResponse {
+                    items: vec![AdminReviewQueueItemDto {
+                        app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                        slug: "sarvakosa-com".to_string(),
+                        name: "Sarvakosa".to_string(),
+                        version: "1.0.0".to_string(),
+                        status: "pending_admin_review".to_string(),
+                        publisher_user_id: 42,
+                        publisher_username: Some("dharma_dev".to_string()),
+                        domain_verified: true,
+                        verified_domain: Some("sarvakosa.com".to_string()),
+                        ai_advisory_score: Some(94),
+                        ai_advisory_verdict: Some("approve".to_string()),
+                        submitted_at: "2026-12-09T07:12:00Z".to_string(),
+                        updated_at: "2026-12-09T07:12:00Z".to_string(),
+                        ..AdminReviewQueueItemDto::default()
+                    }],
+                    total: 1,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/apps/admin/{app_id}/decision",
+            post(
+                |AxumPath(app_id): AxumPath<String>,
+                 Json(req): Json<AdminReviewDecisionRequest>| async move {
+                    assert_eq!(app_id, "web.thirdparty.com.sarvakosa");
+                    assert_eq!(req.decision, "approve");
+                    assert_eq!(req.notes.as_deref(), Some("Verified owner"));
+                    Json(AdminReviewDecisionResponse {
+                        app_id,
+                        version: "1.0.0".to_string(),
+                        previous_status: "pending_admin_review".to_string(),
+                        status: "published".to_string(),
+                        reviewed_by_user_id: 1,
+                        reviewed_at: "2026-12-09T07:20:00Z".to_string(),
+                        audit_id: "aud_cli_1".to_string(),
+                        message: "Approved".to_string(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/shortcuts",
+            get(|| async {
+                Json(PersonalWebShortcutsResponse {
+                    shortcuts: vec![PersonalWebShortcutDto {
+                        shortcut_id: "sc-sarvakosa".to_string(),
+                        title: "Sarvakosa".to_string(),
+                        url: "https://sarvakosa.com/".to_string(),
+                        canonical_origin: "https://sarvakosa.com".to_string(),
+                        icon_url: None,
+                        icon_emoji: None,
+                        category: "reference".to_string(),
+                        description: String::new(),
+                        pinned: true,
+                        created_at_ms: 1_700_000_000_000,
+                        updated_at_ms: 1_700_000_000_000,
+                    }],
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/apps/shortcuts/{shortcut_id}",
+            put(
+                |AxumPath(shortcut_id): AxumPath<String>,
+                 Json(req): Json<UpsertPersonalWebShortcutRequest>| async move {
+                    assert_eq!(shortcut_id, "sc-sarvakosa");
+                    assert_eq!(req.title, "Sarvakosa");
+                    Json(PersonalWebShortcutDto {
+                        shortcut_id,
+                        title: req.title,
+                        url: req.url,
+                        canonical_origin: "https://sarvakosa.com".to_string(),
+                        icon_url: req.icon_url,
+                        icon_emoji: req.icon_emoji,
+                        category: req.category.unwrap_or_else(|| "web".to_string()),
+                        description: req.description.unwrap_or_default(),
+                        pinned: req.pinned.unwrap_or(false),
+                        created_at_ms: 1_700_000_000_000,
+                        updated_at_ms: 1_700_000_000_001,
+                    })
+                },
+            )
+            .delete(|AxumPath(shortcut_id): AxumPath<String>| async move {
+                Json(serde_json::json!({ "ok": true, "shortcut_id": shortcut_id }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let server_url = format!("http://{addr}");
+
+    // 1. domain-challenge
+    let chg = parse_ok_data(&run_cli(&[
+        "app",
+        "domain-challenge",
+        "https://sarvakosa.com/",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(chg["challengeId"], "chg_cli_001");
+    assert_eq!(chg["normalizedHost"], "sarvakosa.com");
+
+    // 2. domain-verify
+    let ver = parse_ok_data(&run_cli(&[
+        "app",
+        "domain-verify",
+        "chg_cli_001",
+        "--method",
+        "well_known_file",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(ver["verified"], true);
+    assert_eq!(ver["method"], "well_known_file");
+
+    // 3. domains
+    let doms = parse_ok_data(&run_cli(&[
+        "app",
+        "domains",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(doms["count"], 1);
+    assert_eq!(doms["domains"][0]["normalizedHost"], "sarvakosa.com");
+
+    // 4. review-queue
+    let queue = parse_ok_data(&run_cli(&[
+        "app",
+        "review-queue",
+        "--status",
+        "pending_admin_review",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(queue["total"], 1);
+    assert_eq!(queue["items"][0]["appId"], "web.thirdparty.com.sarvakosa");
+
+    // 5. review-decision
+    let dec = parse_ok_data(&run_cli(&[
+        "app",
+        "review-decision",
+        "web.thirdparty.com.sarvakosa",
+        "--decision",
+        "approve",
+        "--notes",
+        "Verified owner",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(dec["status"], "published");
+    assert_eq!(dec["auditId"], "aud_cli_1");
+
+    // 6. shortcuts add -> list -> remove
+    let sc_add = parse_ok_data(&run_cli(&[
+        "app",
+        "shortcuts",
+        "add",
+        "https://sarvakosa.com/",
+        "--id",
+        "sc-sarvakosa",
+        "--title",
+        "Sarvakosa",
+        "--pinned",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(sc_add["shortcutId"], "sc-sarvakosa");
+    assert_eq!(sc_add["pinned"], true);
+
+    let sc_list = parse_ok_data(&run_cli(&[
+        "app",
+        "shortcuts",
+        "list",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(sc_list["count"], 1);
+
+    let sc_rm = parse_ok_data(&run_cli(&[
+        "app",
+        "shortcuts",
+        "remove",
+        "sc-sarvakosa",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-gov-token",
+        "--json",
+    ]));
+    assert_eq!(sc_rm["deleted"], true);
+    assert_eq!(sc_rm["shortcutId"], "sc-sarvakosa");
 
     server_handle.abort();
 }

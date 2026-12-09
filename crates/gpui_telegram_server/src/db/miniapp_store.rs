@@ -2064,6 +2064,11 @@ impl ServerDatabase {
             ));
         }
         let clean_bot_un = normalize_bot_slug(bot_username);
+        if fabushi_harness::apps::sanitize_publisher_username(Some(&clean_bot_un)).is_none() {
+            return Err(TelegramError::Validation(
+                "Companion bot_username cannot be empty or malformed".into(),
+            ));
+        }
         let resolved_url = match web_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => {
                 if u.chars().any(char::is_control) {
@@ -2081,7 +2086,9 @@ impl ServerDatabase {
                         "Unsafe Mini App web_url scheme".into(),
                     ));
                 }
-                if u.starts_with('/') && !u.starts_with("//") {
+                if (u.starts_with('/') && !u.starts_with("//"))
+                    || lower.starts_with("fabushi-app://")
+                {
                     u.to_string()
                 } else {
                     let parsed = url::Url::parse(u).map_err(|_| {

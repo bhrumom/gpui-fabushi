@@ -1364,6 +1364,20 @@ pub struct AppCatalogItemDto {
     pub review_badge: Option<AppReviewBadgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_display_name: Option<String>,
+    #[serde(default)]
+    pub domain_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verification_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverify_due_at: Option<String>,
     #[serde(default = "default_catalog_status_published")]
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1402,6 +1416,13 @@ impl Default for AppCatalogItemDto {
             listing: None,
             review_badge: None,
             publisher_user_id: None,
+            publisher_username: None,
+            publisher_display_name: None,
+            domain_verified: false,
+            verified_domain: None,
+            domain_verified_at: None,
+            domain_verification_method: None,
+            reverify_due_at: None,
             status: default_catalog_status_published(),
             active_channel: None,
             beta_version: None,
@@ -1411,6 +1432,59 @@ impl Default for AppCatalogItemDto {
             release_notes: None,
         }
     }
+}
+
+/// Private per-user web shortcut (bookmark) synced across the user's own devices without
+/// entering the public Fabushi App Store catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalWebShortcutDto {
+    pub shortcut_id: String,
+    pub title: String,
+    pub url: String,
+    pub canonical_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Request body for `PUT /api/v1/fabushi/apps/shortcuts` (create or update a personal private web shortcut).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertPersonalWebShortcutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_id: Option<String>,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/shortcuts` and mutation endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalWebShortcutsResponse {
+    #[serde(default)]
+    pub shortcuts: Vec<PersonalWebShortcutDto>,
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/catalog`.
@@ -1760,6 +1834,80 @@ mod tests {
         assert!(miniapp_category_matches_filter("game", "全部"));
         assert!(!miniapp_category_matches_filter("game", "tool"));
         assert_eq!(CANONICAL_MINIAPP_CATEGORIES.len(), 12);
+    }
+
+    #[test]
+    fn catalog_domain_verification_and_personal_shortcuts_roundtrip() {
+        let legacy_json = r#"{
+            "id": "web.thirdparty.com.sarvakosa",
+            "slug": "sarvakosa-com",
+            "name": "Sarvakosa",
+            "version": "1.0.0",
+            "sha256": "deadbeef",
+            "downloadUrl": ""
+        }"#;
+        let legacy: AppCatalogItemDto = serde_json::from_str(legacy_json).expect("legacy");
+        assert!(!legacy.domain_verified);
+        assert!(legacy.publisher_username.is_none());
+        assert!(legacy.verified_domain.is_none());
+
+        let verified = AppCatalogItemDto {
+            id: "web.thirdparty.com.sarvakosa".to_string(),
+            slug: "sarvakosa-com".to_string(),
+            name: "Sarvakosa".to_string(),
+            version: "1.0.0".to_string(),
+            sha256: "deadbeef".to_string(),
+            publisher_user_id: Some(42),
+            publisher_username: Some("dharma_dev".to_string()),
+            publisher_display_name: Some("Dharma Labs".to_string()),
+            domain_verified: true,
+            verified_domain: Some("sarvakosa.com".to_string()),
+            domain_verified_at: Some("2026-12-09T07:00:00Z".to_string()),
+            domain_verification_method: Some("well_known_file".to_string()),
+            reverify_due_at: Some("2027-03-09T07:00:00Z".to_string()),
+            ..AppCatalogItemDto::default()
+        };
+        let wire = serde_json::to_value(&verified).expect("serialize");
+        assert_eq!(wire["publisherUsername"], "dharma_dev");
+        assert_eq!(wire["domainVerified"], true);
+        assert_eq!(wire["verifiedDomain"], "sarvakosa.com");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(wire).expect("roundtrip"),
+            verified
+        );
+
+        let shortcut_req = UpsertPersonalWebShortcutRequest {
+            shortcut_id: None,
+            title: "Sarvakosa".to_string(),
+            url: "https://sarvakosa.com/".to_string(),
+            icon_url: Some("https://sarvakosa.com/favicon.ico".to_string()),
+            icon_emoji: Some("🌐".to_string()),
+            category: Some("reference".to_string()),
+            description: Some("Personal bookmark".to_string()),
+            pinned: Some(true),
+        };
+        let shortcuts = PersonalWebShortcutsResponse {
+            shortcuts: vec![PersonalWebShortcutDto {
+                shortcut_id: "sc_01".to_string(),
+                title: shortcut_req.title.clone(),
+                url: shortcut_req.url.clone(),
+                canonical_origin: "https://sarvakosa.com".to_string(),
+                icon_url: shortcut_req.icon_url.clone(),
+                icon_emoji: shortcut_req.icon_emoji.clone(),
+                category: "reference".to_string(),
+                description: "Personal bookmark".to_string(),
+                pinned: true,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<PersonalWebShortcutsResponse>(
+                &serde_json::to_string(&shortcuts).unwrap()
+            )
+            .unwrap(),
+            shortcuts
+        );
     }
 }
 

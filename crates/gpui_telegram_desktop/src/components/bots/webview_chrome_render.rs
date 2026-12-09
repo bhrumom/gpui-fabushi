@@ -298,14 +298,21 @@ impl Render for BotAttachWebView {
                 .map(|b| b.name.clone())
                 .unwrap_or_else(|| "Mini App".to_string())
         };
-        let bot_sub = if self.bot_username.trim().is_empty() {
-            "@bot".to_string()
-        } else {
-            format!("@{}", self.bot_username.trim().trim_start_matches('@'))
-        };
         let short_name = self.current_short_name();
         let chat_id_opt = self.target_chat_i64();
         let resolved_url = self.resolved_webview_url();
+        let bot_sub = if let Some(clean_un) =
+            crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                &self.bot_username,
+            ) {
+            format!("@{clean_un}")
+        } else if let Some(host) =
+            crate::views::content_hub::app_store_view::extract_web_url_host(&resolved_url)
+        {
+            host
+        } else {
+            tr_str(lang, "网站应用", "Web App").to_string()
+        };
         let browser_target = if resolved_url.starts_with("http://")
             || resolved_url.starts_with("https://")
         {
@@ -1582,14 +1589,21 @@ impl Render for BotAttachWebView {
                             cx,
                         ))
                         .when(!self.hosted_url_mode, |menu| {
+                            let (rm_label, rm_color) = if self.fapp_offline_mode {
+                                (
+                                    tr_str(lang, "卸载离线应用", "Uninstall Offline App"),
+                                    pal.danger,
+                                )
+                            } else {
+                                (
+                                    tr_str(lang, "移出常用", "Remove from My Apps"),
+                                    pal.text_secondary,
+                                )
+                            };
                             menu.child(overflow_menu_btn(
                                 "miniapp-menu-remove",
-                                if self.fapp_offline_mode {
-                                    tr_str(lang, "卸载离线应用", "Uninstall Offline App")
-                                } else {
-                                    tr_str(lang, "移除小程序", "Remove App")
-                                },
-                                pal.danger,
+                                rm_label,
+                                rm_color,
                                 pal,
                                 move |this, _| {
                                     this.menu_open = false;

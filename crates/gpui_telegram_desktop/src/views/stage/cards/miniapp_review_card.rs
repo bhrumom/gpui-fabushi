@@ -27,13 +27,17 @@ use crate::views::stage::cards_interactive::InteractiveCardAction;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MiniAppReviewCardPhase {
+    /// Third-party Web App requires cryptographic domain ownership proof before store submission.
+    PendingDomainVerification,
     /// Stage-1 preflight passed; awaiting explicit 1-click user consent for local AI quota spend.
     AwaitingConsent,
-    /// User authorized; isolated Official AI Reviewer and/or Store auto-publish is running live.
+    /// User authorized; isolated advisory AI screening and/or submission upload is running live.
     Reviewing,
-    /// Official AI Review approved and published (or queued for admin review) in Fabushi App Store.
+    /// Passed preflight + advisory AI screening; queued for Fabushi human moderator approval.
+    PendingHumanReview,
+    /// Approved by moderator (or official admin) and live in Fabushi App Store.
     Published,
-    /// Preflight blocked or Official AI Review requested changes / rejected with actionable items.
+    /// Preflight blocked or advisory AI screening / moderator requested changes with actionable items.
     NeedsFixes,
     /// Missing provider, network error, or upload failure (retryable; 0 extra tokens if approved).
     Failed,
@@ -57,8 +61,8 @@ pub struct MiniAppReviewCardIssue {
     pub fix_hint: Option<String>,
 }
 
-/// Strictly-local chat timeline card driving the complete MiniApp / Website Official AI Review
-/// and auto-publish workflow inline inside the conversation stream.
+/// Strictly-local chat timeline card driving the complete MiniApp / Website domain verification,
+/// advisory AI screening, and Fabushi Store human review workflow inline inside the chat stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiniAppReviewAuthCard {
     pub card_id: String,
@@ -99,6 +103,26 @@ pub struct MiniAppReviewAuthCard {
     pub store_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_challenge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_normalized_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verification_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_well_known_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_dns_txt_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_html_meta_tag: Option<String>,
+    #[serde(default)]
+    pub domain_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verify_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verify_error: Option<String>,
+    #[serde(default)]
+    pub is_verifying_domain: bool,
     pub created_at_ms: i64,
 }
 
@@ -176,18 +200,51 @@ impl MiniAppReviewAuthCard {
             approved_awaiting_upload: false,
             store_status: None,
             deep_link: None,
+            domain_challenge_id: None,
+            domain_normalized_host: draft.manifest.hosted_web.as_ref().and_then(|hw| {
+                crate::views::content_hub::app_store_view::extract_web_url_host(
+                    &hw.canonical_origin,
+                )
+            }),
+            domain_verification_token: None,
+            domain_well_known_url: None,
+            domain_dns_txt_host: None,
+            domain_html_meta_tag: None,
+            domain_verified: dist_kind == MiniAppCardDistKind::FappBundle,
+            domain_verify_method: None,
+            domain_verify_error: None,
+            is_verifying_domain: false,
             created_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         card.sync_issues_from_draft(draft);
         card
     }
 
+    /// Attaches a server-issued domain-ownership verification challenge and transitions the card
+    /// into [`MiniAppReviewCardPhase::PendingDomainVerification`].
+    pub fn apply_domain_challenge(
+        &mut self,
+        chg: &gpui_telegram_proto::miniapp_submission_contracts::DomainChallengeDto,
+    ) {
+        self.phase = MiniAppReviewCardPhase::PendingDomainVerification;
+        self.domain_challenge_id = Some(chg.challenge_id.clone());
+        self.domain_normalized_host = Some(chg.normalized_host.clone());
+        self.domain_verification_token = Some(chg.token.clone());
+        self.domain_well_known_url = Some(chg.instructions.well_known_txt_url.clone());
+        self.domain_dns_txt_host = Some(chg.instructions.dns_txt_host.clone());
+        self.domain_html_meta_tag = Some(chg.instructions.html_meta_tag.clone());
+        self.domain_verified = false;
+        self.domain_verify_error = None;
+        self.is_verifying_domain = false;
+    }
+
     /// Maps card phase onto canonical [`AssistCardStatus`] for stage metadata & lifecycle helpers.
     pub fn status(&self) -> AssistCardStatus {
         match self.phase {
-            MiniAppReviewCardPhase::AwaitingConsent | MiniAppReviewCardPhase::Reviewing => {
-                AssistCardStatus::AwaitingUser
-            }
+            MiniAppReviewCardPhase::PendingDomainVerification
+            | MiniAppReviewCardPhase::AwaitingConsent
+            | MiniAppReviewCardPhase::Reviewing
+            | MiniAppReviewCardPhase::PendingHumanReview => AssistCardStatus::AwaitingUser,
             MiniAppReviewCardPhase::Published => AssistCardStatus::Completed,
             MiniAppReviewCardPhase::Cancelled => AssistCardStatus::Cancelled,
             MiniAppReviewCardPhase::NeedsFixes | MiniAppReviewCardPhase::Failed => {
@@ -212,9 +269,9 @@ impl MiniAppReviewAuthCard {
         self.error_message = None;
         self.issues.clear();
         self.live_step_label = if is_zh {
-            "已授权，官方 AI 审核官正在启动独立审查…".to_string()
+            "已授权，AI 辅助安全评估正在独立隔离执行…".to_string()
         } else {
-            "Authorized — starting isolated Official AI Review…".to_string()
+            "Authorized — starting isolated advisory AI screening…".to_string()
         };
     }
 
@@ -224,9 +281,9 @@ impl MiniAppReviewAuthCard {
         self.is_publishing_step = false;
         self.error_message = None;
         self.live_step_label = if is_zh {
-            "已取消本次审核，未消耗任何 AI 额度".to_string()
+            "已取消本次评估，未消耗任何 AI 额度".to_string()
         } else {
-            "Review cancelled — zero AI tokens spent".to_string()
+            "Screening cancelled — zero AI tokens spent".to_string()
         };
     }
 
@@ -330,16 +387,10 @@ impl MiniAppReviewAuthCard {
             ReviewProgressEvent::AttestationSigned { .. } => {
                 if self.phase == MiniAppReviewCardPhase::Reviewing {
                     self.approved_awaiting_upload = true;
-                    self.live_step_label = if self.auto_publish {
-                        if is_zh {
-                            "审核证明已签发，正在自动上架应用商店…".to_string()
-                        } else {
-                            "Attestation signed — publishing to App Store…".to_string()
-                        }
-                    } else if is_zh {
-                        "审核通过并已签发证明，等待完成上架…".to_string()
+                    self.live_step_label = if is_zh {
+                        "评估证明已签发，正在提交至 Fabushi 人工审核队列…".to_string()
                     } else {
-                        "Review approved & signed — finalizing publish…".to_string()
+                        "Attestation signed — submitting to Fabushi Human Review Queue…".to_string()
                     };
                 }
             }
@@ -349,9 +400,9 @@ impl MiniAppReviewAuthCard {
                 self.approved_awaiting_upload = true;
                 self.error_message = None;
                 self.live_step_label = if is_zh {
-                    "已通过官方 AI 审核，正在上架至 Fabushi 应用商店…".to_string()
+                    "AI 辅助评估完成，正在提交至 Fabushi 人工审核队列…".to_string()
                 } else {
-                    "Official AI Review passed — publishing to Fabushi App Store…".to_string()
+                    "Advisory AI screening complete — submitting to Fabushi Review Queue…".to_string()
                 };
             }
             ReviewProgressEvent::Published {
@@ -361,7 +412,12 @@ impl MiniAppReviewAuthCard {
                 deep_link,
                 review_score,
             } => {
-                self.phase = MiniAppReviewCardPhase::Published;
+                let is_live = status.eq_ignore_ascii_case("published");
+                self.phase = if is_live {
+                    MiniAppReviewCardPhase::Published
+                } else {
+                    MiniAppReviewCardPhase::PendingHumanReview
+                };
                 self.is_publishing_step = false;
                 self.approved_awaiting_upload = false;
                 self.error_message = None;
@@ -423,7 +479,11 @@ impl MiniAppReviewAuthCard {
                     );
                 }
                 ReviewDecision::ChangesRequested | ReviewDecision::Reject => {
-                    if self.phase != MiniAppReviewCardPhase::Published {
+                    if !matches!(
+                        self.phase,
+                        MiniAppReviewCardPhase::Published
+                            | MiniAppReviewCardPhase::PendingHumanReview
+                    ) {
                         self.phase = MiniAppReviewCardPhase::NeedsFixes;
                         self.is_publishing_step = false;
                         self.approved_awaiting_upload = false;
@@ -442,7 +502,7 @@ impl MiniAppReviewAuthCard {
                 }
             }
             SubmissionStatus::PendingAdminReview => {
-                self.phase = MiniAppReviewCardPhase::Published;
+                self.phase = MiniAppReviewCardPhase::PendingHumanReview;
                 self.approved_awaiting_upload = false;
                 self.store_status = Some("pending_admin_review".to_string());
                 if self.deep_link.is_none() && !self.slug.is_empty() {
@@ -465,9 +525,14 @@ impl MiniAppReviewAuthCard {
         }
     }
 
-    /// Applies a confirmed Official Fabushi App Store publish response.
+    /// Applies a confirmed Official Fabushi App Store submission response (`published` vs `pending_admin_review`).
     pub fn apply_store_published(&mut self, resp: &SubmitStoreAppResponse) {
-        self.phase = MiniAppReviewCardPhase::Published;
+        let is_live = resp.status.eq_ignore_ascii_case("published");
+        self.phase = if is_live {
+            MiniAppReviewCardPhase::Published
+        } else {
+            MiniAppReviewCardPhase::PendingHumanReview
+        };
         self.is_publishing_step = false;
         self.approved_awaiting_upload = false;
         self.error_message = None;
@@ -546,14 +611,16 @@ impl MiniAppReviewAuthCard {
     /// Estimated pixel height for `ConversationStage::estimate_message_height`.
     pub fn estimated_height(&self) -> f32 {
         match self.phase {
-            MiniAppReviewCardPhase::AwaitingConsent => 236.0,
-            MiniAppReviewCardPhase::Reviewing => 206.0,
-            MiniAppReviewCardPhase::Published => 210.0,
+            MiniAppReviewCardPhase::PendingDomainVerification => 340.0,
+            MiniAppReviewCardPhase::AwaitingConsent => 266.0,
+            MiniAppReviewCardPhase::Reviewing => 236.0,
+            MiniAppReviewCardPhase::PendingHumanReview => 246.0,
+            MiniAppReviewCardPhase::Published => 236.0,
             MiniAppReviewCardPhase::NeedsFixes => {
-                (190.0 + (self.issues.len() as f32 * 44.0)).min(400.0)
+                (216.0 + (self.issues.len() as f32 * 44.0)).min(430.0)
             }
-            MiniAppReviewCardPhase::Failed => 200.0,
-            MiniAppReviewCardPhase::Cancelled => 136.0,
+            MiniAppReviewCardPhase::Failed => 226.0,
+            MiniAppReviewCardPhase::Cancelled => 160.0,
         }
     }
 
@@ -639,6 +706,96 @@ fn render_step_row(
         )
 }
 
+/// Renders the compact 5-step publication lifecycle stepper:
+/// `1. 域名验证 -> 2. 自动预检 -> 3. AI 辅助评估 -> 4. 人工审核 -> 5. 正式上架`.
+fn render_five_step_progress_bar(
+    card: &MiniAppReviewAuthCard,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+) -> Div {
+    let ob = palette.openbot_palette();
+    let succ = ob.success();
+    let accent = ob.accent();
+    let warn = ob.warning();
+
+    // Active step index (0..=5 where 5 means all 5 steps complete).
+    let active_idx: usize = match card.phase {
+        MiniAppReviewCardPhase::PendingDomainVerification => 0,
+        MiniAppReviewCardPhase::NeedsFixes if !card.preflight_passed => 1,
+        MiniAppReviewCardPhase::AwaitingConsent => 2,
+        MiniAppReviewCardPhase::Reviewing if card.is_publishing_step => 3,
+        MiniAppReviewCardPhase::Reviewing => 2,
+        MiniAppReviewCardPhase::PendingHumanReview => 3,
+        MiniAppReviewCardPhase::Published => 5,
+        MiniAppReviewCardPhase::NeedsFixes => 2,
+        MiniAppReviewCardPhase::Failed | MiniAppReviewCardPhase::Cancelled => {
+            if card.approved_awaiting_upload {
+                3
+            } else if card.preflight_passed {
+                2
+            } else {
+                1
+            }
+        }
+    };
+
+    let steps: &[(&str, &str)] = &[
+        ("1. 域名验证", "1. Domain"),
+        ("2. 自动预检", "2. Preflight"),
+        ("3. AI 评估", "3. AI Screen"),
+        ("4. 人工审核", "4. Review"),
+        ("5. 正式上架", "5. Live"),
+    ];
+
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0))
+        .children(steps.iter().enumerate().map(|(idx, &(zh, en))| {
+            let completed = idx < active_idx
+                || (idx == 0 && card.domain_verified && card.phase != MiniAppReviewCardPhase::PendingDomainVerification);
+            let current = idx == active_idx && active_idx < 5;
+            let (fg, bg, bd) = if completed {
+                (succ, Rgba { a: 0.12, ..succ }, Rgba { a: 0.28, ..succ })
+            } else if current {
+                let c = if card.phase == MiniAppReviewCardPhase::PendingHumanReview
+                    || card.phase == MiniAppReviewCardPhase::PendingDomainVerification
+                {
+                    warn
+                } else {
+                    accent
+                };
+                (c, Rgba { a: 0.14, ..c }, Rgba { a: 0.34, ..c })
+            } else {
+                (ob.text_muted(), ob.bg_control(), ob.border_hairline())
+            };
+            let prefix = if completed {
+                "✓ "
+            } else if current {
+                "● "
+            } else {
+                ""
+            };
+            div()
+                .px(px(6.5))
+                .py(px(2.0))
+                .rounded(px(999.0))
+                .bg(bg)
+                .border_1()
+                .border_color(bd)
+                .text_size(px(10.0))
+                .font_weight(if current || completed {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(fg)
+                .child(format!("{prefix}{}", tr_str(lang_id, zh, en)))
+        }))
+}
+
 /// Renders [`MiniAppReviewAuthCard`] inline inside the chat timeline.
 pub fn render_miniapp_review_auth_card<V: 'static>(
     card: &MiniAppReviewAuthCard,
@@ -655,6 +812,13 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
     let accent = ob.accent();
 
     let (border_tint, icon_name, icon_fg, status_label, status_fg) = match card.phase {
+        MiniAppReviewCardPhase::PendingDomainVerification => (
+            Rgba { a: 0.48, ..warn },
+            IconName::ShieldMod,
+            warn,
+            tr_str(lang_id, "待验证域名所有权", "Verify Domain"),
+            warn,
+        ),
         MiniAppReviewCardPhase::AwaitingConsent => (
             Rgba { a: 0.45, ..accent },
             IconName::ShieldMod,
@@ -671,25 +835,24 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
             IconName::ShieldMod,
             accent,
             if card.is_publishing_step {
-                tr_str(lang_id, "自动上架中…", "Publishing…")
+                tr_str(lang_id, "提交审核队列中…", "Submitting to Queue…")
             } else {
-                tr_str(lang_id, "官方 AI 审核中…", "AI Reviewing…")
+                tr_str(lang_id, "AI 辅助评估中…", "AI Screening…")
             },
             accent,
+        ),
+        MiniAppReviewCardPhase::PendingHumanReview => (
+            Rgba { a: 0.48, ..warn },
+            IconName::ShieldMod,
+            warn,
+            tr_str(lang_id, "待人工审核", "Pending Human Review"),
+            warn,
         ),
         MiniAppReviewCardPhase::Published => (
             Rgba { a: 0.48, ..succ },
             IconName::SelectCheck,
             succ,
-            if card
-                .store_status
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("pending_admin_review"))
-            {
-                tr_str(lang_id, "审核通过 · 待复核", "Approved · Pending Review")
-            } else {
-                tr_str(lang_id, "已审核并上架", "Published")
-            },
+            tr_str(lang_id, "已审核并上架", "Published"),
             succ,
         ),
         MiniAppReviewCardPhase::NeedsFixes => (
@@ -728,6 +891,29 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
             Rgba { a: 0.30, ..col },
         )
     });
+
+    let header_title = match card.phase {
+        MiniAppReviewCardPhase::PendingDomainVerification => tr_str(
+            lang_id,
+            "请验证域名所有权后提交商店审核",
+            "Verify Domain Ownership Before Store Submission",
+        ),
+        MiniAppReviewCardPhase::PendingHumanReview => tr_str(
+            lang_id,
+            "已提交人工审核队列（等待审核员批准）",
+            "Submitted to Human Review Queue (Awaiting Moderator Approval)",
+        ),
+        MiniAppReviewCardPhase::Published => tr_str(
+            lang_id,
+            "已通过审核并正式上架 Fabushi 商店",
+            "Approved & Live in Fabushi Store",
+        ),
+        _ => tr_str(
+            lang_id,
+            "Fabushi 标准商店提交与审核",
+            "Fabushi Standard Store Submission & Review",
+        ),
+    };
 
     let mut root = div()
         .id(SharedString::from(format!(
@@ -774,29 +960,7 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ob.text_primary())
-                                .child(if card.phase == MiniAppReviewCardPhase::Published {
-                                    if card.store_status.as_deref().is_some_and(|s| {
-                                        s.eq_ignore_ascii_case("pending_admin_review")
-                                    }) {
-                                        tr_str(
-                                            lang_id,
-                                            "已通过官方 AI 审核，等待人工复核",
-                                            "Official AI Review Passed · Pending Admin Review",
-                                        )
-                                    } else {
-                                        tr_str(
-                                            lang_id,
-                                            "已通过官方审核并自动上架",
-                                            "Official Review Passed & Published",
-                                        )
-                                    }
-                                } else {
-                                    tr_str(
-                                        lang_id,
-                                        "Fabushi 官方 AI 审核与上架",
-                                        "Fabushi Official AI Review & Publish",
-                                    )
-                                }),
+                                .child(header_title),
                         ),
                 )
                 .child(
@@ -825,6 +989,8 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                         )),
                 ),
         )
+        // 5-Step Standard Publication Stepper
+        .child(render_five_step_progress_bar(card, palette, lang_id))
         // Compact App Identity Strip
         .child(
             div()
@@ -874,7 +1040,8 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                     !card.description.is_empty()
                         && matches!(
                             card.phase,
-                            MiniAppReviewCardPhase::AwaitingConsent
+                            MiniAppReviewCardPhase::PendingDomainVerification
+                                | MiniAppReviewCardPhase::AwaitingConsent
                                 | MiniAppReviewCardPhase::NeedsFixes
                         ),
                     |col| {
@@ -890,6 +1057,205 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
         );
 
     match card.phase {
+        MiniAppReviewCardPhase::PendingDomainVerification => {
+            let host_str = card
+                .domain_normalized_host
+                .as_deref()
+                .unwrap_or("example.com");
+            let token_str = card
+                .domain_verification_token
+                .clone()
+                .unwrap_or_default();
+            let wk_url = card
+                .domain_well_known_url
+                .clone()
+                .unwrap_or_else(|| format!("https://{host_str}/.well-known/fabushi-site-verification.txt"));
+            let dns_host = card
+                .domain_dns_txt_host
+                .clone()
+                .unwrap_or_else(|| format!("_fabushi-verify.{host_str}"));
+            let meta_tag = card.domain_html_meta_tag.clone().unwrap_or_else(|| {
+                format!(r#"<meta name="fabushi-site-verification" content="{token_str}">"#)
+            });
+
+            let guide = div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(tr_str(
+                            lang_id,
+                            "任选以下 1 种方式证明域名所有权（若仅为个人收藏他人网站，请在小程序页使用「+ 添加个人网页」）：",
+                            "Prove ownership via any 1 method below (for personal bookmarks of third-party sites, use '+ Add Web Shortcut'):",
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_secondary())
+                        .child(format!("1. HTTPS: {wk_url}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_secondary())
+                        .child(format!("2. DNS TXT: {dns_host}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_secondary())
+                        .child(format!("3. HTML <head>: {meta_tag}")),
+                )
+                .when(!token_str.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .mt(px(2.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .text_size(px(10.5))
+                            .text_color(ob.text_primary())
+                            .child(token_str.clone()),
+                    )
+                });
+
+            root = root.child(guide);
+            if let Some(ref err) = card.domain_verify_error {
+                root = root.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(Rgba { a: 0.12, ..danger })
+                        .border_1()
+                        .border_color(Rgba { a: 0.30, ..danger })
+                        .text_size(px(11.5))
+                        .text_color(danger)
+                        .child(err.clone()),
+                );
+            }
+
+            let tok_copy = token_str.clone();
+            let act_copy = on_action.clone();
+            let cid_v = card.card_id.clone();
+            let did_v = card.draft_id.clone();
+            let chg_v = card.domain_challenge_id.clone().unwrap_or_default();
+            let act_verify = on_action;
+            let can_verify = !chg_v.is_empty() && !card.is_verifying_domain;
+
+            root = root.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .when(!tok_copy.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "miniapp-review-copy-token-{}",
+                                    card.draft_id
+                                )))
+                                .cursor_pointer()
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        act_copy(
+                                            this,
+                                            InteractiveCardAction::BotAssist(
+                                                BotAssistCardAction::MiniAppReviewCopyText {
+                                                    text: tok_copy.clone(),
+                                                    label: "verification token".to_string(),
+                                                },
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang_id, "复制验证令牌", "Copy Token")),
+                        )
+                    })
+                    .child({
+                        let mut verify_btn = div()
+                            .id(SharedString::from(format!(
+                                "miniapp-review-verify-domain-{}",
+                                card.draft_id
+                            )))
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(if card.is_verifying_domain {
+                                tr_str(lang_id, "验证中…", "Verifying…")
+                            } else {
+                                tr_str(lang_id, "立即验证域名", "Verify Domain Now")
+                            });
+                        if can_verify {
+                            verify_btn = verify_btn
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        act_verify(
+                                            this,
+                                            InteractiveCardAction::BotAssist(
+                                                BotAssistCardAction::MiniAppReviewVerifyDomain {
+                                                    card_id: cid_v.clone(),
+                                                    draft_id: did_v.clone(),
+                                                    challenge_id: chg_v.clone(),
+                                                    method: None,
+                                                },
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                );
+                        } else {
+                            verify_btn = verify_btn.opacity(0.45);
+                        }
+                        verify_btn
+                    }),
+            );
+        }
         MiniAppReviewCardPhase::AwaitingConsent => {
             let can_authorize = card.preflight_passed && card.provider_ready;
             let quota_strip = div()
@@ -950,19 +1316,11 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                 .text_size(px(11.5))
                 .line_height(px(17.0))
                 .text_color(ob.text_secondary())
-                .child(if card.auto_publish {
-                    tr_str(
-                        lang_id,
-                        "授权后将在本机独立隔离执行官方 AI 审核，通过后自动上架 Fabushi 应用商店，无需其他操作。",
-                        "Runs an isolated Official AI Review using your local AI quota and automatically publishes to the Fabushi App Store once approved.",
-                    )
-                } else {
-                    tr_str(
-                        lang_id,
-                        "授权后将在本机独立隔离执行官方 AI 审核并签发审核证明。",
-                        "Runs an isolated Official AI Review using your local AI quota and signs a review attestation.",
-                    )
-                });
+                .child(tr_str(
+                    lang_id,
+                    "授权后将在本机独立隔离执行 AI 辅助安全评估，随后提交至 Fabushi 人工审核队列，由审核员批准后正式上架公开商店。",
+                    "Runs isolated advisory AI screening on your local AI quota, then submits your app to the Fabushi human review queue for moderator approval before public listing.",
+                ));
 
             let cid_cancel = card.card_id.clone();
             let did_cancel = card.draft_id.clone();
@@ -1054,15 +1412,11 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                 let cid_ok = card.card_id.clone();
                 let did_ok = card.draft_id.clone();
                 let act_ok = on_action;
-                let primary_label = if card.auto_publish {
-                    tr_str(
-                        lang_id,
-                        "授权本机 AI 额度并自动审核上架",
-                        "Authorize Local AI & Auto-Publish",
-                    )
-                } else {
-                    tr_str(lang_id, "授权本机 AI 额度并开始审核", "Authorize Local AI Review")
-                };
+                let primary_label = tr_str(
+                    lang_id,
+                    "授权本机 AI 额度并提交人工审核",
+                    "Authorize Local AI & Submit for Review",
+                );
                 let mut auth_btn = div()
                     .id(SharedString::from(format!(
                         "miniapp-review-authorize-{}",
@@ -1113,33 +1467,33 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
             let step2_label = if step2_done {
                 if let Some(score) = card.overall_score {
                     if is_zh {
-                        format!("官方 AI 独立审核已通过（{score}/100）")
+                        format!("AI 辅助安全评估完成（{score}/100）")
                     } else {
-                        format!("Official AI Review passed ({score}/100)")
+                        format!("Advisory AI screening completed ({score}/100)")
                     }
                 } else {
-                    tr_str(lang_id, "官方 AI 独立审核已完成", "Official AI Review completed")
+                    tr_str(lang_id, "AI 辅助安全评估已完成", "Advisory AI screening completed")
                         .to_string()
                 }
             } else if card.dimensions_completed > 0 {
                 if is_zh {
-                    format!("官方 AI 独立审核中（{}/6 项）…", card.dimensions_completed)
+                    format!("AI 辅助评估进行中（{}/6 项）…", card.dimensions_completed)
                 } else {
                     format!(
-                        "Official AI Review in progress ({}/6)…",
+                        "Advisory AI screening in progress ({}/6)…",
                         card.dimensions_completed
                     )
                 }
             } else {
                 tr_str(
                     lang_id,
-                    "官方 AI 独立审核官正在审查…",
-                    "Official AI Reviewer auditing…",
+                    "AI 辅助安全评估正在独立审查…",
+                    "Advisory AI Reviewer auditing…",
                 )
                 .to_string()
             };
 
-            let mut steps = div()
+            let steps = div()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1157,23 +1511,21 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                     !step2_done,
                     step2_done,
                     palette,
-                ));
-
-            if card.auto_publish || card.is_publishing_step {
-                steps = steps.child(render_step_row(
+                ))
+                .child(render_step_row(
                     if card.is_publishing_step { "●" } else { "○" },
                     if card.is_publishing_step {
                         tr_str(
                             lang_id,
-                            "正在自动上架至 Fabushi 应用商店…",
-                            "Publishing to Fabushi App Store…",
+                            "正在提交至 Fabushi 人工审核队列…",
+                            "Submitting to Fabushi Human Review Queue…",
                         )
                         .to_string()
                     } else {
                         tr_str(
                             lang_id,
-                            "审核通过后自动上架应用商店",
-                            "Auto-publish to App Store upon approval",
+                            "评估完成后提交 Fabushi 人工审核队列",
+                            "Submit to Fabushi Human Review Queue upon completion",
                         )
                         .to_string()
                     },
@@ -1181,7 +1533,6 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                     false,
                     palette,
                 ));
-            }
 
             root = root.child(steps).when(!card.live_step_label.is_empty(), |el| {
                 el.child(
@@ -1191,6 +1542,81 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                         .child(card.live_step_label.clone()),
                 )
             });
+        }
+        MiniAppReviewCardPhase::PendingHumanReview => {
+            root = root.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(Rgba { a: 0.10, ..warn })
+                    .border_1()
+                    .border_color(Rgba { a: 0.28, ..warn })
+                    .text_size(px(11.5))
+                    .line_height(px(17.0))
+                    .text_color(ob.text_primary())
+                    .child(tr_str(
+                        lang_id,
+                        "已通过自动安全预检与 AI 辅助评估，当前已进入 Fabushi 人工审核队列。审核员批准后将正式上架公开商店，您可在「小程序 -> 我的发布」中实时查看进度与审核反馈。",
+                        "Automated preflight and advisory AI screening completed. Your submission is now in the Fabushi human review queue and will appear publicly once approved by a moderator. Track progress in Mini Apps -> My Submissions.",
+                    )),
+            );
+            if let Some(ref summary) = card.review_summary {
+                root = root.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(ob.text_secondary())
+                        .child(summary.clone()),
+                );
+            }
+            let act_store = on_action;
+            root = root.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "miniapp-review-pending-store-{}",
+                                card.draft_id
+                            )))
+                            .cursor_pointer()
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(ob.bg_control())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .border_1()
+                            .border_color(ob.border_strong_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_store(
+                                        this,
+                                        InteractiveCardAction::BotAssist(
+                                            BotAssistCardAction::MiniAppReviewOpenStore,
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(lang_id, "前往我的发布查看", "View in App Store")),
+                    ),
+            );
         }
         MiniAppReviewCardPhase::Published => {
             if let Some(ref summary) = card.review_summary {
@@ -1669,7 +2095,7 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                                     );
                                 }),
                             )
-                            .child(tr_str(lang_id, "重新审核上架", "Start Review")),
+                            .child(tr_str(lang_id, "重新提交审核", "Start Review")),
                     ),
             );
         }
@@ -1677,3 +2103,151 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
 
     root.into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabushi_harness::apps::{
+        AppDistributionKind, AppSourceTrack, FabushiAppManifestV1, HostedWebAppSpec,
+        PreflightReport, SubmissionDraft, SubmissionStatus,
+    };
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppDistributionKind as ProtoAppDistributionKind, AppTrustTier as ProtoAppTrustTier,
+    };
+    use gpui_telegram_proto::miniapp_submission_contracts::{
+        DomainChallengeDto, DomainChallengeProofInstructionsDto, SubmitStoreAppResponse,
+    };
+
+    fn sample_web_draft() -> SubmissionDraft {
+        SubmissionDraft {
+            draft_id: "draft_test_01".to_string(),
+            app_id: "web.thirdparty.com.example".to_string(),
+            slug: "example-com".to_string(),
+            distribution_kind: AppDistributionKind::HostedUrl,
+            source_track: AppSourceTrack::ThirdPartyUrl,
+            manifest: FabushiAppManifestV1 {
+                id: "web.thirdparty.com.example".to_string(),
+                slug: "example-com".to_string(),
+                name: "Example Web".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Example description".to_string(),
+                distribution_kind: AppDistributionKind::HostedUrl,
+                hosted_web: Some(HostedWebAppSpec {
+                    launch_url: "https://example.com/".to_string(),
+                    canonical_origin: "https://example.com".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            website_inspection: None,
+            project_dir: None,
+            fapp_path: None,
+            content_sha256: "a".repeat(64),
+            preflight_report: PreflightReport {
+                passed: true,
+                distribution_kind: AppDistributionKind::HostedUrl,
+                content_sha256: "a".repeat(64),
+                report_hash: "b".repeat(64),
+                blockers: Vec::new(),
+                warnings: Vec::new(),
+                inspected_files: vec!["https://example.com/".to_string()],
+                estimated_input_tokens: 1200,
+                estimated_output_tokens: 300,
+                summary: "Passed".to_string(),
+            },
+            attestation: None,
+            status: SubmissionStatus::ReadyForReview,
+            server_submission_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn pending_admin_review_transitions_to_pending_human_review_not_published() {
+        let draft = sample_web_draft();
+        let provider = ReviewQuotaProviderInfo {
+            ready: true,
+            provider_name: "anthropic".to_string(),
+            model_id: "claude-sonnet".to_string(),
+            message: None,
+        };
+        let mut card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
+        assert_eq!(card.phase, MiniAppReviewCardPhase::AwaitingConsent);
+
+        let pending_resp = SubmitStoreAppResponse {
+            app_id: draft.app_id.clone(),
+            slug: draft.slug.clone(),
+            version: "1.0.0".to_string(),
+            distribution_kind: ProtoAppDistributionKind::HostedUrl,
+            status: "pending_admin_review".to_string(),
+            trust_tier: ProtoAppTrustTier::Community,
+            content_sha256: "a".repeat(64),
+            review_score: 92,
+            rubric_version: "fabushi.review.v1".to_string(),
+            deep_link: "fabushi://apps/example-com".to_string(),
+            audit_id: "aud_1".to_string(),
+            published_at: "2026-12-09T08:00:00Z".to_string(),
+            message: "Queued for moderator approval".to_string(),
+        };
+        card.apply_store_published(&pending_resp);
+        assert_eq!(
+            card.phase,
+            MiniAppReviewCardPhase::PendingHumanReview,
+            "pending_admin_review must NOT collapse into Published"
+        );
+        assert_eq!(card.status(), AssistCardStatus::AwaitingUser);
+
+        let live_resp = SubmitStoreAppResponse {
+            status: "published".to_string(),
+            ..pending_resp
+        };
+        card.apply_store_published(&live_resp);
+        assert_eq!(card.phase, MiniAppReviewCardPhase::Published);
+        assert_eq!(card.status(), AssistCardStatus::Completed);
+    }
+
+    #[std::prelude::v1::test]
+    fn apply_domain_challenge_sets_pending_domain_verification_phase() {
+        let draft = sample_web_draft();
+        let provider = ReviewQuotaProviderInfo {
+            ready: true,
+            provider_name: "anthropic".to_string(),
+            model_id: "claude-sonnet".to_string(),
+            message: None,
+        };
+        let mut card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
+        let chg = DomainChallengeDto {
+            challenge_id: "chg_0123456789abcdef".to_string(),
+            normalized_host: "example.com".to_string(),
+            token: "fabushi-site-verification=v1.chg_0123456789abcdef.mac".to_string(),
+            status: "pending".to_string(),
+            method: None,
+            expires_at: "2026-12-12T00:00:00Z".to_string(),
+            verified_at: None,
+            reverify_due_at: None,
+            instructions: DomainChallengeProofInstructionsDto {
+                well_known_txt_url:
+                    "https://example.com/.well-known/fabushi-site-verification.txt".to_string(),
+                well_known_json_url:
+                    "https://example.com/.well-known/fabushi-site-verification.json".to_string(),
+                dns_txt_host: "_fabushi-verify.example.com".to_string(),
+                dns_txt_apex_host: "example.com".to_string(),
+                html_meta_tag: r#"<meta name="fabushi-site-verification" content="tok">"#
+                    .to_string(),
+            },
+        };
+        card.apply_domain_challenge(&chg);
+        assert_eq!(
+            card.phase,
+            MiniAppReviewCardPhase::PendingDomainVerification
+        );
+        assert_eq!(
+            card.domain_challenge_id.as_deref(),
+            Some("chg_0123456789abcdef")
+        );
+        assert!(!card.domain_verified);
+    }
+}
+

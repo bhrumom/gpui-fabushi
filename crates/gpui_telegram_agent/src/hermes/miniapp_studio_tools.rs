@@ -29,18 +29,19 @@ use chrono::Utc;
 use fabushi_harness::apps::{
     AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppReviewBadgeSpec,
     AppSourceTrack, AppStoreListingSpec, ApprovedSubmissionPayload, DeveloperSigningKey,
-    DeveloperSigningKeyStore, FabushiAppManifestV1, FappVerificationPolicy, MANIFEST_PATH,
-    MAX_FAPP_COMPRESSED_BYTES, MiniAppFileChangeKind as HarnessMiniAppFileChangeKind,
+    DeveloperSigningKeyStore, DomainVerificationMethod, FabushiAppManifestV1,
+    FappVerificationPolicy, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES,
+    MiniAppFileChangeKind as HarnessMiniAppFileChangeKind,
     MiniAppFileDiff as HarnessMiniAppFileDiff, MiniAppRevisionTree, MiniAppScaffoldRequest,
     MiniAppTemplateKind, MiniAppUpgradeDiffReport, OFFICIAL_REVIEW_RUBRIC_VERSION,
     PermissionDiffReport, PreflightAnalysis, REVIEW_CONSENT_TOOL_NAME, ReviewDecision,
     ReviewProgressEvent, ReviewTokenUsage, ReviewerError, SubmissionDraft, SubmissionError,
     SubmissionService, SubmissionStatus, WebInspectError, WebsiteDraftOverrides,
-    WebsiteInspectionReport, compute_tree_diff, default_miniapp_studio_root,
-    format_review_error_message_friendly, format_reviewer_error_friendly, inspect_website_url,
-    normalize_public_https_url, pack_miniapp_project_for_store, run_official_ai_review_with_diff,
-    run_preflight_fapp, run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex,
-    validate_manifest,
+    WebsiteInspectionReport, canonicalize_verifiable_domain, compute_tree_diff,
+    default_miniapp_studio_root, format_review_error_message_friendly,
+    format_reviewer_error_friendly, inspect_website_url, normalize_public_https_url,
+    pack_miniapp_project_for_store, run_official_ai_review_with_diff, run_preflight_fapp,
+    run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex, validate_manifest,
 };
 use fabushi_harness::apps::category::normalize_miniapp_category;
 use fabushi_harness::brand::BrandConfigPaths;
@@ -59,8 +60,9 @@ use gpui_telegram_proto::miniapp_repo_contracts::{
     MiniAppRevisionsResponse, MiniAppTreeResponse,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    LocalAiReviewAttestationDto, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
-    PreflightReportDto, SubmitStoreAppRequest, SubmitStoreAppResponse, UpgradeDiffSummaryDto,
+    DomainChallengeDto, LocalAiReviewAttestationDto, ManageSubmissionStatusResponse,
+    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, SubmitStoreAppRequest,
+    SubmitStoreAppResponse, UpgradeDiffSummaryDto, VerifyDomainChallengeResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,9 +77,13 @@ use super::providers::{
 };
 use super::toolsets::{HermesToolContext, HermesToolResult, HermesToolSpec, ToolsetId};
 
-/// All 15 progressive Bot MiniApp Studio, Official Store Publishing & Repo/Lifecycle tool names.
+/// All 18 progressive Bot MiniApp Studio, Domain Ownership Verification, Official Store Publishing
+/// & Repo/Lifecycle tool names.
 pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_inspect_website",
+    "miniapp_create_domain_challenge",
+    "miniapp_verify_domain_challenge",
+    "miniapp_list_verified_domains",
     "miniapp_scaffold_project",
     "miniapp_preview_install",
     "miniapp_prepare_submission",
@@ -94,7 +100,7 @@ pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_github_sync",
 ];
 
-/// Returns `true` if `name` is one of the 15 built-in MiniApp Studio, Store & Repo tools.
+/// Returns `true` if `name` is one of the 18 built-in MiniApp Studio, Store & Repo tools.
 pub fn is_miniapp_studio_tool(name: &str) -> bool {
     MINIAPP_STUDIO_TOOL_NAMES.contains(&name)
 }
@@ -293,6 +299,27 @@ pub trait MiniAppStudioHostBridge: Send + Sync {
         let _ = (app_id, req);
         Err("MiniApp repo operation not supported on this host".to_string())
     }
+
+    // --- Cryptographic Domain Ownership Verification (Track A Public Store) ---
+
+    /// Creates (or retrieves an active) domain ownership verification challenge for `host_or_url`.
+    async fn create_domain_challenge(&self, host_or_url: &str) -> Result<DomainChallengeDto, String> {
+        let _ = host_or_url;
+        Err("Domain ownership verification not supported on this host".to_string())
+    }
+    /// Triggers live SSRF-hardened domain ownership verification for `challenge_id`.
+    async fn verify_domain_challenge(
+        &self,
+        challenge_id: &str,
+        method: Option<&str>,
+    ) -> Result<VerifyDomainChallengeResponse, String> {
+        let _ = (challenge_id, method);
+        Err("Domain ownership verification not supported on this host".to_string())
+    }
+    /// Lists the authenticated user's active verified domains and re-verification deadlines.
+    async fn list_my_verified_domains(&self) -> Result<MyVerifiedDomainsResponse, String> {
+        Err("Domain ownership verification not supported on this host".to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -468,11 +495,11 @@ impl AppReviewAiDriver for HermesAppReviewAiDriver {
 }
 
 // ---------------------------------------------------------------------------
-// Tool Specs (8 Progressive MiniApp Studio Tools — ZERO Trust/Verdict Fields)
+// Tool Specs (18 Progressive MiniApp Studio Tools — ZERO Trust/Verdict Fields)
 // ---------------------------------------------------------------------------
 
-/// Returns all 15 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio, Official Store
-/// Publishing, and Cloud/Local Repo Lifecycle management.
+/// Returns all 18 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio, Domain
+/// Ownership Verification, Official Store Publishing, and Cloud/Local Repo Lifecycle management.
 ///
 /// Registered under `ToolsetId::Core` (so Desktop Bots are never blocked by server-only `PlatformIm`
 /// restrictions) and exposed progressively via the `"miniapp_studio"` scene.
@@ -481,7 +508,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_inspect_website",
             ToolsetId::Core,
-            "Safely inspect a public HTTPS website URL (e.g. sarvakosa.com) for Track A Official Fabushi App Store publishing: normalizes URL, validates public HTTPS/SSRF rules, extracts title, description, canonical origin, icon, cover, embeddability, attribution, and suggested app_id/slug.",
+            "Safely inspect a public HTTPS website URL (e.g. sarvakosa.com): normalizes URL, validates public HTTPS/SSRF rules, extracts title, description, canonical origin, icon, cover, embeddability, attribution, and suggested app_id/slug, and returns 2-path workflow guidance (Personal Web Shortcut for third-party sites vs Domain Ownership Verification + Human Review for Fabushi Public Store).",
             json!({
                 "type": "object",
                 "properties": {
@@ -491,6 +518,59 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     }
                 },
                 "required": ["url"],
+                "additionalProperties": false
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            "miniapp_create_domain_challenge",
+            ToolsetId::Core,
+            "Create (or retrieve an active) cryptographic domain ownership verification challenge for a public HTTPS domain before submitting a hostedUrl website to the Fabushi Public App Store. Returns challenge_id, verification token, expiry, and placement instructions for .well-known/fabushi-site-verification.txt, DNS TXT _fabushi-verify.<host>, and HTML <head> <meta name=\"fabushi-site-verification\">.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host_or_url": {
+                        "type": "string",
+                        "description": "Public HTTPS domain or URL owned by the publisher (e.g. 'sarvakosa.com' or 'https://sarvakosa.com/')."
+                    }
+                },
+                "required": ["host_or_url"],
+                "additionalProperties": false
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "miniapp_verify_domain_challenge",
+            ToolsetId::Core,
+            "Run live SSRF-hardened cryptographic verification for an active domain ownership challenge after placing the token via .well-known file/JSON, DNS TXT (_fabushi-verify.<host>), or HTML <head> <meta>. Passing unlocks Track A public store submission for that domain.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "challenge_id": {
+                        "type": "string",
+                        "description": "Challenge ID returned by miniapp_create_domain_challenge (e.g. 'chg_...')."
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["well_known_file", "well_known_json", "dns_txt", "html_meta"],
+                        "description": "Optional verification method ('well_known_file', 'well_known_json', 'dns_txt', or 'html_meta'). Omit to let the server probe all supported proof methods automatically."
+                    }
+                },
+                "required": ["challenge_id"],
+                "additionalProperties": false
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "miniapp_list_verified_domains",
+            ToolsetId::Core,
+            "List the authenticated user's verified domains (with proof method, status, verified_at, and 90-day reverify_due_at) eligible for Track A Fabushi Public App Store publishing.",
+            json!({
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }),
             ToolRiskLevel::ReadOnly,
@@ -566,7 +646,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_prepare_submission",
             ToolsetId::Core,
-            "Prepare a dual-track Official Fabushi App Store submission draft (auto-detecting Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive from target), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
+            "Prepare a dual-track Official Fabushi App Store submission draft (auto-detecting Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive from target), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), check domain ownership verification status for hostedUrl targets, optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
             json!({
                 "type": "object",
                 "properties": {
@@ -615,7 +695,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_request_official_review",
             ToolsetId::Core,
-            "Display an inline chat authorization card (zero modal popups) asking the user to confirm spending their own local AI quota, then execute the isolated zero-tool Official Fabushi AI Reviewer Bot against a prepared draft_id (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and—when approved and auto_publish is enabled (default in chat)—immediately publish to the Official Fabushi App Store, returning the 6-dimension verdict, scores, blockingIssues, warnings, fixHints, tokenUsage, and publishResult.",
+            "Display an inline chat authorization card (zero modal popups) asking the user to confirm spending their own local AI quota, then execute the isolated zero-tool advisory Official Fabushi AI Reviewer Bot against a prepared draft_id (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and—when advisory AI review passes and auto_publish is enabled (default in chat)—submit to the Official Fabushi App Store (community submissions enter Human Moderator Review `pending_admin_review`; honestly reports `published: false` when queued for human approval).",
             json!({
                 "type": "object",
                 "properties": {
@@ -625,7 +705,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "auto_publish": {
                         "type": "boolean",
-                        "description": "When true, automatically publishes to the Official Fabushi App Store immediately upon an approved signed Official AI Review verdict (still requires explicit user click on the inline chat authorization card and a passing attestation). Defaults to true inside an active chat conversation and false in headless contexts."
+                        "description": "When true, automatically submits to the Official Fabushi App Store immediately upon a passing signed advisory Official AI Review verdict (still requires explicit user click on the inline chat authorization card; community apps enter Human Moderator Review `pending_admin_review`). Defaults to true inside an active chat conversation and false in headless contexts."
                     },
                     "source_rev_id": {
                         "type": "string",
@@ -646,7 +726,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_publish_submission",
             ToolsetId::Core,
-            "Publish an Official-AI-Review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite (idempotent if already published via auto_publish), optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and return app_id, status, deep_link, review_score, and message.",
+            "Submit an advisory-AI-review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite (idempotent if already submitted/published via auto_publish), optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and honestly return app_id, status (`pending_admin_review` for community human moderation vs `published`), published flag, deep_link, review_score, and next-step message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -656,7 +736,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "source_rev_id": {
                         "type": "string",
-                        "description": "Optional cloud repository revision ID to associate with this published version."
+                        "description": "Optional cloud repository revision ID to associate with this submission."
                     },
                     "channel": {
                         "type": "string",
@@ -1256,7 +1336,7 @@ fn load_developer_signing_key(user_id: &str) -> Result<DeveloperSigningKey, Stri
 }
 
 // ---------------------------------------------------------------------------
-// Central Dispatcher for All 15 MiniApp Studio & Repo Tools
+// Central Dispatcher for All 18 MiniApp Studio & Repo Tools
 // ---------------------------------------------------------------------------
 
 pub async fn execute_miniapp_studio_tool(
@@ -1270,6 +1350,9 @@ pub async fn execute_miniapp_studio_tool(
 
     match name {
         "miniapp_inspect_website" => tool_inspect_website(clean_args).await,
+        "miniapp_create_domain_challenge" => tool_create_domain_challenge(clean_args, ctx).await,
+        "miniapp_verify_domain_challenge" => tool_verify_domain_challenge(clean_args, ctx).await,
+        "miniapp_list_verified_domains" => tool_list_verified_domains(ctx).await,
         "miniapp_scaffold_project" => tool_scaffold_project(clean_args, ctx),
         "miniapp_preview_install" => tool_preview_install(clean_args, ctx).await,
         "miniapp_prepare_submission" => tool_prepare_submission(clean_args, ctx).await,
@@ -1296,11 +1379,34 @@ async fn tool_inspect_website(args: Value) -> HermesToolResult {
 
     match inspect_website_for_tool(url).await {
         Ok(report) => {
+            let verifiable_host = canonicalize_verifiable_domain(&report.final_origin).ok();
+            let workflow_paths = json!({
+                "personalWebShortcut": {
+                    "whenToUse": "Use when you do NOT own this third-party website and simply want quick personal access.",
+                    "visibility": "private_only",
+                    "requiresDomainVerification": false,
+                    "requiresHumanReview": false,
+                    "guidance": "Save as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时保存、不进入 Fabushi 公共商店)."
+                },
+                "publicStoreSubmission": {
+                    "whenToUse": "Use ONLY when you own the domain and want to publish to the Fabushi Public App Store.",
+                    "visibility": "public_store_after_human_review",
+                    "requiresDomainVerification": true,
+                    "requiresHumanReview": true,
+                    "steps": [
+                        "1. Verify domain ownership: miniapp_create_domain_challenge(host_or_url) -> place .well-known/fabushi-site-verification.txt, DNS TXT _fabushi-verify.<host>, or HTML <head> <meta name=\"fabushi-site-verification\"> -> miniapp_verify_domain_challenge(challenge_id).",
+                        "2. Prepare draft & run Stage-1 preflight: miniapp_prepare_submission(kind=\"hostedUrl\", target=url).",
+                        "3. Run advisory Official AI Review & submit: miniapp_request_official_review(draft_id, auto_publish=true).",
+                        "4. Wait for Fabushi Human Moderator Review (pending_admin_review -> published)."
+                    ]
+                }
+            });
             let payload = json!({
                 "requestedUrl": report.requested_url,
                 "normalizedUrl": report.normalized_url,
                 "finalUrl": report.final_url,
                 "canonicalOrigin": report.final_origin,
+                "verifiableDomain": verifiable_host,
                 "allowedNavOrigins": report.allowed_nav_origins,
                 "httpStatus": report.http_status,
                 "contentType": report.content_type,
@@ -1315,9 +1421,10 @@ async fn tool_inspect_website(args: Value) -> HermesToolResult {
                 "suggestedAppId": report.suggested_app_id,
                 "suggestedSlug": report.suggested_slug,
                 "suggestedManifest": report.suggested_manifest,
+                "publishWorkflowPaths": workflow_paths,
             });
             let summary = format!(
-                "Inspected website '{}' ({}): origin={}, suggested app_id='{}', slug='{}', title='{}'. Ready for miniapp_prepare_submission(kind=\"hostedUrl\").",
+                "Inspected website '{}' ({}): origin={}, suggested app_id='{}', slug='{}', title='{}'. Standard 2-path workflow: (1) If the user does NOT own this website, advise saving it as a Personal Web Shortcut (个人网页快捷方式，仅自己可见、即时生效、不进入公共商店); (2) If the user OWNS this domain and wants to publish to the Fabushi Public Store, first verify domain ownership via miniapp_create_domain_challenge -> .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge, then call miniapp_prepare_submission(kind=\"hostedUrl\") -> advisory Official AI Review -> Human Moderator Review (pending_admin_review).",
                 report.final_url,
                 report.http_status,
                 report.final_origin,
@@ -1328,6 +1435,164 @@ async fn tool_inspect_website(args: Value) -> HermesToolResult {
             HermesToolResult::ok("miniapp_inspect_website", summary, Some(payload))
         }
         Err(err) => HermesToolResult::err("miniapp_inspect_website", err.to_string()),
+    }
+}
+
+async fn tool_create_domain_challenge(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(host_or_url) = get_non_empty_str(&args, "host_or_url") else {
+        return HermesToolResult::err(
+            "miniapp_create_domain_challenge",
+            "Missing required parameter 'host_or_url'",
+        );
+    };
+    let normalized_host = match canonicalize_verifiable_domain(host_or_url) {
+        Ok(h) => h,
+        Err(err) => {
+            return HermesToolResult::err(
+                "miniapp_create_domain_challenge",
+                format!("Invalid domain or URL '{host_or_url}': {err}"),
+            );
+        }
+    };
+    let bridge = match require_bridge("miniapp_create_domain_challenge", ctx) {
+        Ok(b) => b,
+        Err(err_res) => return err_res,
+    };
+
+    match bridge.create_domain_challenge(&normalized_host).await {
+        Ok(chg) => {
+            let next_step = format!(
+                "Place the token `{}` using ONE of the 3 proof methods — (1) HTTPS file at `{}` (text/plain, no redirects), (2) DNS TXT record at `{}` (or apex `{}`), or (3) HTML `<head>` tag `{}` — then call miniapp_verify_domain_challenge(challenge_id=\"{}\"). If you do NOT own `{}`, save it as a Personal Web Shortcut (个人网页快捷方式，仅自己可见) instead of publishing to the public store.",
+                chg.token,
+                chg.instructions.well_known_txt_url,
+                chg.instructions.dns_txt_host,
+                chg.instructions.dns_txt_apex_host,
+                chg.instructions.html_meta_tag,
+                chg.challenge_id,
+                chg.normalized_host
+            );
+            let payload = json!({
+                "challengeId": chg.challenge_id,
+                "normalizedHost": chg.normalized_host,
+                "token": chg.token,
+                "status": chg.status,
+                "method": chg.method,
+                "expiresAt": chg.expires_at,
+                "verifiedAt": chg.verified_at,
+                "reverifyDueAt": chg.reverify_due_at,
+                "instructions": chg.instructions,
+                "nextStep": next_step,
+            });
+            let summary = format!(
+                "Created domain ownership verification challenge '{}' for '{}' (status={}, expires_at={}). {}",
+                chg.challenge_id, chg.normalized_host, chg.status, chg.expires_at, next_step
+            );
+            HermesToolResult::ok("miniapp_create_domain_challenge", summary, Some(payload))
+        }
+        Err(err) => HermesToolResult::err("miniapp_create_domain_challenge", err),
+    }
+}
+
+async fn tool_verify_domain_challenge(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(challenge_id) = get_non_empty_str(&args, "challenge_id") else {
+        return HermesToolResult::err(
+            "miniapp_verify_domain_challenge",
+            "Missing required parameter 'challenge_id'",
+        );
+    };
+    let canonical_method = match get_non_empty_str(&args, "method") {
+        Some(raw) => match DomainVerificationMethod::parse(raw) {
+            Some(m) => Some(m.as_str()),
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_verify_domain_challenge",
+                    format!(
+                        "Unsupported verification method '{raw}'. Expected one of: well_known_file, well_known_json, dns_txt, html_meta (or omit for automatic probing)."
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let bridge = match require_bridge("miniapp_verify_domain_challenge", ctx) {
+        Ok(b) => b,
+        Err(err_res) => return err_res,
+    };
+
+    match bridge
+        .verify_domain_challenge(challenge_id, canonical_method)
+        .await
+    {
+        Ok(resp) => {
+            let next_step = if resp.verified {
+                format!(
+                    "Domain ownership for '{}' is verified via '{}' (reverify_due_at={}). Next: call miniapp_prepare_submission(kind=\"hostedUrl\", target=\"https://{}/\") -> advisory Official AI Review -> Fabushi Human Moderator Review (pending_admin_review).",
+                    resp.normalized_host, resp.method, resp.reverify_due_at, resp.normalized_host
+                )
+            } else {
+                format!(
+                    "Verification probe for '{}' did not find the token yet ({}). Confirm the proof is publicly reachable over HTTPS port 443 (with no redirects for .well-known, or allow DNS TXT propagation), then retry miniapp_verify_domain_challenge(challenge_id=\"{}\").",
+                    resp.normalized_host, resp.message, resp.challenge_id
+                )
+            };
+            let payload = json!({
+                "verified": resp.verified,
+                "challengeId": resp.challenge_id,
+                "normalizedHost": resp.normalized_host,
+                "method": resp.method,
+                "verifiedAt": resp.verified_at,
+                "reverifyDueAt": resp.reverify_due_at,
+                "resolvedIps": resp.resolved_ips,
+                "probeTarget": resp.probe_target,
+                "message": resp.message,
+                "nextStep": next_step,
+            });
+            let summary = if resp.verified {
+                format!(
+                    "Verified domain ownership for '{}' (challenge_id={}, method={}, probe_target={}). {}",
+                    resp.normalized_host, resp.challenge_id, resp.method, resp.probe_target, next_step
+                )
+            } else {
+                format!(
+                    "Domain verification not yet satisfied for '{}' (challenge_id={}, method={}): {}. {}",
+                    resp.normalized_host, resp.challenge_id, resp.method, resp.message, next_step
+                )
+            };
+            HermesToolResult::ok("miniapp_verify_domain_challenge", summary, Some(payload))
+        }
+        Err(err) => HermesToolResult::err("miniapp_verify_domain_challenge", err),
+    }
+}
+
+async fn tool_list_verified_domains(ctx: &HermesToolContext) -> HermesToolResult {
+    let bridge = match require_bridge("miniapp_list_verified_domains", ctx) {
+        Ok(b) => b,
+        Err(err_res) => return err_res,
+    };
+
+    match bridge.list_my_verified_domains().await {
+        Ok(resp) => {
+            let count = resp.domains.len();
+            let host_list = resp
+                .domains
+                .iter()
+                .map(|d| format!("{} ({}, status={})", d.normalized_host, d.method, d.status))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let payload = json!({
+                "count": count,
+                "domains": resp.domains,
+            });
+            let summary = if count == 0 {
+                "No verified domains found on this account yet. Call miniapp_create_domain_challenge(host_or_url) to verify domain ownership before submitting a public hostedUrl website, or save third-party websites you do not own as Personal Web Shortcuts (个人网页快捷方式，仅自己可见)."
+                    .to_string()
+            } else {
+                format!("Found {count} verified domain(s): {host_list}.")
+            };
+            HermesToolResult::ok("miniapp_list_verified_domains", summary, Some(payload))
+        }
+        Err(err) => HermesToolResult::err("miniapp_list_verified_domains", err),
     }
 }
 
@@ -1758,12 +2023,23 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         },
     );
 
-    let next_step = if draft.preflight_report.passed {
-        format!(
-            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run Official Review, and auto-publish upon approval.",
-            draft.draft_id
-        )
-    } else {
+    let hosted_domain_host = draft
+        .manifest
+        .hosted_web
+        .as_ref()
+        .and_then(|hw| canonicalize_verifiable_domain(&hw.canonical_origin).ok());
+    let domain_ownership_verified: Option<bool> = match hosted_domain_host.as_deref() {
+        Some(host) => match bridge.list_my_verified_domains().await {
+            Ok(resp) => Some(resp.domains.iter().any(|d| {
+                d.normalized_host.eq_ignore_ascii_case(host)
+                    && (d.status.is_empty() || d.status.eq_ignore_ascii_case("active"))
+            })),
+            Err(_) => None,
+        },
+        None => None,
+    };
+
+    let next_step = if !draft.preflight_report.passed {
         let blocker_hints = draft
             .preflight_report
             .blockers
@@ -1776,6 +2052,24 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             "Stage-1 preflight found {} blocking issue(s): {}. Fix these automatically and call miniapp_prepare_submission again. Zero AI tokens were spent.",
             draft.preflight_report.blockers.len(),
             blocker_hints
+        )
+    } else if draft.distribution_kind == AppDistributionKind::HostedUrl
+        && domain_ownership_verified == Some(false)
+    {
+        let host_label = hosted_domain_host.as_deref().unwrap_or("this domain");
+        format!(
+            "Stage-1 preflight passed, but domain ownership for '{host_label}' is NOT yet verified on your account. Standard 2-path workflow: (1) If you do NOT own '{host_label}', save it as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时生效、不进入公共商店); (2) If you OWN '{host_label}' and want to publish to the Fabushi Public Store, call miniapp_create_domain_challenge(host_or_url=\"{host_label}\") -> place .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge(challenge_id), and then call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to run advisory Official AI Review and submit to Fabushi Human Moderator Review (pending_admin_review).",
+            draft.draft_id
+        )
+    } else if draft.distribution_kind == AppDistributionKind::HostedUrl {
+        format!(
+            "Stage-1 preflight passed. Ensure domain ownership is verified before public store listing (or advise Personal Web Shortcut if the user does not own the third-party website). Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run advisory Official AI Review, and submit to the Fabushi Official App Store (community submissions enter Human Moderator Review `pending_admin_review`).",
+            draft.draft_id
+        )
+    } else {
+        format!(
+            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run advisory Official AI Review, and submit to the Fabushi Official App Store (community submissions enter Human Moderator Review `pending_admin_review`).",
+            draft.draft_id
         )
     };
 
@@ -1791,6 +2085,8 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         "upgradeDiffSummary": upgrade_diff_summary,
         "status": draft.status,
         "contentSha256": draft.content_sha256,
+        "hostedDomain": hosted_domain_host,
+        "domainOwnershipVerified": domain_ownership_verified,
         "preflightReport": draft.preflight_report,
         "estimatedInputTokens": draft.preflight_report.estimated_input_tokens,
         "estimatedOutputTokens": draft.preflight_report.estimated_output_tokens,
@@ -2192,8 +2488,10 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
 
     let can_publish = attestation.verdict.decision == ReviewDecision::Approve;
     let mut final_status = updated.status;
+    let mut submitted = false;
     let mut published = false;
     let mut auto_published = false;
+    let mut pending_admin_review = false;
     let mut publish_result_json: Option<Value> = None;
     let mut publish_error: Option<String> = None;
     let mut publish_retryable = can_publish;
@@ -2210,8 +2508,12 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         {
             Ok((resp, effective_source_rev_id, effective_channel)) => {
                 final_status = map_server_status_to_local(&resp.status);
-                published = true;
-                auto_published = true;
+                let is_live_published = is_live_published_status(&resp.status);
+                let is_pending_review = is_pending_admin_review_status(&resp.status);
+                submitted = true;
+                published = is_live_published;
+                auto_published = is_live_published;
+                pending_admin_review = is_pending_review;
                 publish_result_json = Some(build_publish_response_json(
                     &updated.draft_id,
                     &resp,
@@ -2242,9 +2544,11 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "providerName": attestation.provider_name,
         "modelId": attestation.model_id,
         "reviewedAt": attestation.reviewed_at,
-        "canPublish": can_publish && !published && publish_retryable,
+        "canPublish": can_publish && !submitted && publish_retryable,
+        "submitted": submitted,
         "autoPublished": auto_published,
         "published": published,
+        "pendingAdminReview": pending_admin_review,
         "decision": attestation.verdict.decision,
         "overallScore": attestation.verdict.overall_score,
         "dimensions": attestation.verdict.dimensions,
@@ -2266,7 +2570,24 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         }
     }
 
-    let summary = if auto_published {
+    let summary = if pending_admin_review {
+        let pub_val = publish_result_json.as_ref();
+        let audit_id = pub_val
+            .and_then(|v| v.get("auditId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        format!(
+            "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：draft='{}', app_id='{}', slug='{}', ai_score={}/100 (mode={review_mode}, model={}/{}, tokens={}, audit_id={})。当前尚未公开发布（published=false），需等待 Fabushi 审核员人工审核批准后才会出现在公共商店。请向用户如实说明已进入人工审核队列（切勿宣称已上架），且不要重复调用 miniapp_publish_submission；可通过 miniapp_list_my_submissions 查询审核进度。",
+            updated.draft_id,
+            updated.app_id,
+            updated.slug,
+            attestation.verdict.overall_score,
+            attestation.provider_name,
+            attestation.model_id,
+            attestation.token_usage.total_tokens,
+            audit_id
+        )
+    } else if auto_published {
         let pub_val = publish_result_json.as_ref();
         let store_status = pub_val
             .and_then(|v| v.get("status"))
@@ -2288,10 +2609,27 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             store_status,
             deep_link
         )
+    } else if submitted {
+        let store_status = publish_result_json
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        format!(
+            "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}) and submitted '{}' (app_id={}) to Fabushi App Store with status='{}' (published=false). Report this exact status truthfully and check progress via miniapp_list_my_submissions.",
+            updated.draft_id,
+            attestation.verdict.overall_score,
+            attestation.provider_name,
+            attestation.model_id,
+            attestation.token_usage.total_tokens,
+            updated.slug,
+            updated.app_id,
+            store_status
+        )
     } else if let Some(ref pub_err) = publish_error {
         if publish_retryable {
             format!(
-                "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}), but store upload failed transiently: {}. The signed attestation is preserved — retry with miniapp_publish_submission(draft_id=\"{}\") without spending extra AI review tokens.",
+                "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}), but store upload failed transiently: {}. The signed attestation is preserved — retry with miniapp_publish_submission(draft_id=\"{}\") without spending extra AI review tokens.",
                 updated.draft_id,
                 attestation.verdict.overall_score,
                 attestation.provider_name,
@@ -2302,7 +2640,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             )
         } else {
             format!(
-                "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}), but the Official Fabushi App Store rejected the upload: {}. Fix the reported store issue and re-prepare before submitting again.",
+                "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}), but the Official Fabushi App Store rejected the upload: {}. Fix the reported store issue (for third-party websites, verify domain ownership first or advise saving as a Personal Web Shortcut) before submitting again.",
                 updated.draft_id,
                 attestation.verdict.overall_score,
                 attestation.provider_name,
@@ -2313,7 +2651,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         }
     } else if can_publish {
         format!(
-            "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to publish to the Official Fabushi App Store.",
+            "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to submit to the Official Fabushi App Store (community submissions enter Fabushi Human Moderator Review `pending_admin_review` before going live).",
             updated.draft_id,
             attestation.verdict.overall_score,
             attestation.provider_name,
@@ -2356,8 +2694,8 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
     };
     let svc = bridge.submission_service();
 
-    // Idempotency guard: if this approved draft was already published (e.g. via auto_publish),
-    // return the persisted published metadata cleanly without issuing a duplicate server upload.
+    // Idempotency guard: if this approved draft was already submitted/published (e.g. via auto_publish),
+    // return its truthful persisted status cleanly without issuing a duplicate server upload.
     if let Ok(Some(existing)) = svc.store().get(draft_id) {
         if matches!(
             existing.status,
@@ -2373,9 +2711,11 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             let effective_channel = channel_arg
                 .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
                 .map(|ch| ch.as_str().to_string());
-            let status_str = match existing.status {
-                SubmissionStatus::PendingAdminReview => "pending_admin_review",
-                _ => "published",
+            let is_pending = existing.status == SubmissionStatus::PendingAdminReview;
+            let status_str = if is_pending {
+                "pending_admin_review"
+            } else {
+                "published"
             };
             let deep_link = format!("fabushi://apps/{}", existing.slug);
             let review_score = existing
@@ -2388,6 +2728,16 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 .as_ref()
                 .map(|a| a.rubric_version.clone())
                 .unwrap_or_else(|| OFFICIAL_REVIEW_RUBRIC_VERSION.to_string());
+            let message = if is_pending {
+                "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review），等待人工审核员批准后正式上架。"
+            } else {
+                "Already published to Official Fabushi App Store"
+            };
+            let next_step = if is_pending {
+                "等待 Fabushi 审核员人工审核批准；可通过 miniapp_list_my_submissions 查看审核进度。"
+            } else {
+                "App is live in the Official Fabushi App Store."
+            };
             let payload = json!({
                 "draftId": existing.draft_id,
                 "appId": existing.app_id,
@@ -2403,20 +2753,37 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 "rubricVersion": rubric_version,
                 "deepLink": deep_link,
                 "auditId": existing.server_submission_id,
-                "alreadyPublished": true,
-                "message": "Already published to Official Fabushi App Store",
+                "submitted": true,
+                "published": !is_pending,
+                "pendingAdminReview": is_pending,
+                "alreadySubmitted": true,
+                "alreadyPublished": !is_pending,
+                "message": message,
+                "nextStep": next_step,
             });
-            let summary = format!(
-                "Draft '{}' ('{}', app_id={}, version={}, channel={}) is already published to the Official Fabushi App Store (status={}, review_score={}/100, deep_link={}).",
-                existing.draft_id,
-                existing.slug,
-                existing.app_id,
-                existing.manifest.version,
-                effective_channel.as_deref().unwrap_or("stable"),
-                status_str,
-                review_score,
-                deep_link
-            );
+            let summary = if is_pending {
+                format!(
+                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：draft='{}' ('{}', app_id={}, version={}, channel={}, ai_score={}/100)。该应用尚未公开发布（published=false），正在等待审核员批准；可通过 miniapp_list_my_submissions 查询审核状态。",
+                    existing.draft_id,
+                    existing.slug,
+                    existing.app_id,
+                    existing.manifest.version,
+                    effective_channel.as_deref().unwrap_or("stable"),
+                    review_score
+                )
+            } else {
+                format!(
+                    "Draft '{}' ('{}', app_id={}, version={}, channel={}) is already published to the Official Fabushi App Store (status={}, review_score={}/100, deep_link={}).",
+                    existing.draft_id,
+                    existing.slug,
+                    existing.app_id,
+                    existing.manifest.version,
+                    effective_channel.as_deref().unwrap_or("stable"),
+                    status_str,
+                    review_score,
+                    deep_link
+                )
+            };
             return HermesToolResult::ok("miniapp_publish_submission", summary, Some(payload));
         }
     }
@@ -2437,17 +2804,42 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 effective_source_rev_id.as_deref(),
                 effective_channel.as_deref(),
             );
-            let summary = format!(
-                "Published '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
-                resp.slug,
-                resp.app_id,
-                resp.version,
-                effective_channel.as_deref().unwrap_or("stable"),
-                resp.status,
-                resp.review_score,
-                resp.deep_link,
-                resp.message
-            );
+            let summary = if is_pending_admin_review_status(&resp.status) {
+                format!(
+                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：'{}' (app_id={}, version={}, channel={}, ai_score={}/100, audit_id={})。当前尚未公开发布（published=false），需等待 Fabushi 审核员批准后才会出现在公共商店；可通过 miniapp_list_my_submissions 查看审核进度。 {}",
+                    resp.slug,
+                    resp.app_id,
+                    resp.version,
+                    effective_channel.as_deref().unwrap_or("stable"),
+                    resp.review_score,
+                    resp.audit_id,
+                    resp.message
+                )
+            } else if is_live_published_status(&resp.status) {
+                format!(
+                    "Published '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
+                    resp.slug,
+                    resp.app_id,
+                    resp.version,
+                    effective_channel.as_deref().unwrap_or("stable"),
+                    resp.status,
+                    resp.review_score,
+                    resp.deep_link,
+                    resp.message
+                )
+            } else {
+                format!(
+                    "Submitted '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store with status={} (published=false, ai_score={}/100, audit_id={}). {}",
+                    resp.slug,
+                    resp.app_id,
+                    resp.version,
+                    effective_channel.as_deref().unwrap_or("stable"),
+                    resp.status,
+                    resp.review_score,
+                    resp.audit_id,
+                    resp.message
+                )
+            };
             HermesToolResult::ok("miniapp_publish_submission", summary, Some(payload))
         }
         Err(pub_err) => HermesToolResult::err("miniapp_publish_submission", pub_err.message),
@@ -2465,6 +2857,15 @@ fn build_publish_response_json(
     source_rev_id: Option<&str>,
     channel: Option<&str>,
 ) -> Value {
+    let is_live_published = is_live_published_status(&resp.status);
+    let is_pending_review = is_pending_admin_review_status(&resp.status);
+    let next_step = if is_pending_review {
+        "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）。等待审核员批准后正式上架，可通过 miniapp_list_my_submissions 查看进度。"
+    } else if is_live_published {
+        "已正式上架 Fabushi 商店，可通过 deepLink 打开。"
+    } else {
+        "请根据返回状态检查提交记录（miniapp_list_my_submissions）。"
+    };
     json!({
         "draftId": draft_id,
         "appId": resp.app_id,
@@ -2481,8 +2882,13 @@ fn build_publish_response_json(
         "deepLink": resp.deep_link,
         "auditId": resp.audit_id,
         "publishedAt": resp.published_at,
+        "submitted": true,
+        "published": is_live_published,
+        "pendingAdminReview": is_pending_review,
+        "alreadySubmitted": false,
         "alreadyPublished": false,
         "message": resp.message,
+        "nextStep": next_step,
     })
 }
 
@@ -2503,6 +2909,9 @@ fn is_retryable_store_publish_error(raw: &str) -> bool {
         "invalid_review_attestation",
         "redirect_cloaking_blocked",
         "unverified_domain_ownership",
+        "domain_ownership_unverified",
+        "domain_verification_expired",
+        "domain_owned_by_another_publisher",
         "third_party_policy_violation",
         "forbidden_trust_tier",
         "invalid_trust_tier",
@@ -2541,7 +2950,8 @@ fn is_retryable_store_publish_error(raw: &str) -> bool {
 ///
 /// Anti-spoofing invariant: reads ONLY the kernel-persisted & Ed25519-reverified approved payload
 /// from `SubmissionService::get_approved_submission_payload`, emits `PublishingStarted` and
-/// `Published` / `ReviewFailed` progress events routed to `chat_id`, preserves release context
+/// `Published` (carrying the truthful server `status`, e.g. `pending_admin_review` vs `published`)
+/// or `ReviewFailed` progress events routed to `chat_id`, preserves release context
 /// (`source_rev_id`, `channel`, `upgrade_diff_summary`), and preserves `ReviewApproved`
 /// state on transient transport errors so upload retry spends zero extra AI tokens.
 async fn publish_approved_draft_internal(
@@ -2616,9 +3026,20 @@ async fn publish_approved_draft_internal(
         }
         Err(err) => {
             let retryable = is_retryable_store_publish_error(&err);
-            let friendly = format_review_error_message_friendly(&format!(
-                "Official Fabushi App Store rejected submission: {err}"
-            ));
+            let lower = err.to_ascii_lowercase();
+            let friendly = if lower.contains("domain_ownership_unverified")
+                || lower.contains("unverified_domain_ownership")
+                || lower.contains("domain_verification_expired")
+                || lower.contains("domain_owned_by_another_publisher")
+            {
+                format!(
+                    "Official Fabushi App Store rejected submission ({err}). Standard 2-path guidance: (1) If you do NOT own this third-party website, save it as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时生效、不进入公共商店); (2) If you OWN this domain, verify ownership first with miniapp_create_domain_challenge -> .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge, then resubmit."
+                )
+            } else {
+                format_review_error_message_friendly(&format!(
+                    "Official Fabushi App Store rejected submission: {err}"
+                ))
+            };
             let next_status = if retryable {
                 SubmissionStatus::ReviewApproved
             } else {
@@ -2909,13 +3330,28 @@ fn parse_submission_status_flexible(raw: &str) -> Option<SubmissionStatus> {
     }
 }
 
+fn is_pending_admin_review_status(status: &str) -> bool {
+    matches!(
+        normalize_status_key(status).as_str(),
+        "pendingadminreview" | "pendinghumanreview" | "inreview"
+    )
+}
+
+fn is_live_published_status(status: &str) -> bool {
+    normalize_status_key(status) == "published"
+}
+
 fn map_server_status_to_local(status: &str) -> SubmissionStatus {
     match normalize_status_key(status).as_str() {
         "published" => SubmissionStatus::Published,
-        "pendingadminreview" => SubmissionStatus::PendingAdminReview,
-        "unpublished" | "quarantined" => SubmissionStatus::Unpublished,
-        "rejected" | "serverrejected" => SubmissionStatus::ServerRejected,
-        _ => SubmissionStatus::Published,
+        "pendingadminreview" | "pendinghumanreview" | "inreview" => {
+            SubmissionStatus::PendingAdminReview
+        }
+        "changesrequested" | "reviewchangesrequested" => SubmissionStatus::ReviewChangesRequested,
+        "unpublished" | "quarantined" | "suspended" => SubmissionStatus::Unpublished,
+        "rejected" | "serverrejected" | "revoked" => SubmissionStatus::ServerRejected,
+        "pendingdomainverification" | "draft" => SubmissionStatus::Draft,
+        _ => SubmissionStatus::PendingAdminReview,
     }
 }
 
@@ -3166,8 +3602,12 @@ mod tests {
         progress_events: Arc<Mutex<Vec<(String, ReviewProgressEvent)>>>,
         chat_progress_events: Arc<Mutex<Vec<(Option<i64>, String, ReviewProgressEvent)>>>,
         submitted_requests: Arc<Mutex<Vec<SubmitStoreAppRequest>>>,
+        submit_status_override: Arc<Mutex<Option<String>>>,
         fail_submit_once: Arc<Mutex<Option<String>>>,
         managed_actions: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+        domain_verification_enabled: AtomicBool,
+        domain_challenges: Arc<Mutex<HashMap<String, DomainChallengeDto>>>,
+        verified_domains: Arc<Mutex<Vec<gpui_telegram_proto::miniapp_submission_contracts::VerifiedDomainDto>>>,
     }
 
     impl MockMiniAppStudioBridge {
@@ -3183,8 +3623,12 @@ mod tests {
                 progress_events: Arc::new(Mutex::new(Vec::new())),
                 chat_progress_events: Arc::new(Mutex::new(Vec::new())),
                 submitted_requests: Arc::new(Mutex::new(Vec::new())),
+                submit_status_override: Arc::new(Mutex::new(None)),
                 fail_submit_once: Arc::new(Mutex::new(None)),
                 managed_actions: Arc::new(Mutex::new(Vec::new())),
+                domain_verification_enabled: AtomicBool::new(false),
+                domain_challenges: Arc::new(Mutex::new(HashMap::new())),
+                verified_domains: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -3299,12 +3743,23 @@ mod tests {
             if let Ok(mut guard) = self.submitted_requests.lock() {
                 guard.push(req.clone());
             }
+            let status = self
+                .submit_status_override
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "published".to_string());
+            let message = if is_pending_admin_review_status(&status) {
+                "Submitted to Fabushi Human Moderator Review Queue".to_string()
+            } else {
+                "Published to Fabushi Official App Store".to_string()
+            };
             Ok(SubmitStoreAppResponse {
                 app_id: req.manifest.id.clone(),
                 slug: req.manifest.slug.clone(),
                 version: req.manifest.version.clone(),
                 distribution_kind: req.distribution_kind,
-                status: "published".to_string(),
+                status,
                 trust_tier: ProtoAppTrustTier::Community,
                 content_sha256: req.preflight_report.content_sha256.clone(),
                 review_score: req.review_attestation.verdict.overall_score,
@@ -3312,7 +3767,7 @@ mod tests {
                 deep_link: format!("fabushi://apps/{}", req.manifest.slug),
                 audit_id: "audit-mock-001".to_string(),
                 published_at: "2026-12-07T03:00:00Z".to_string(),
-                message: "Published to Fabushi Official App Store".to_string(),
+                message,
             })
         }
 
@@ -3322,6 +3777,12 @@ mod tests {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let status = self
+                .submit_status_override
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "published".to_string());
             let items = submitted
                 .into_iter()
                 .map(|req| {
@@ -3346,7 +3807,7 @@ mod tests {
                         category: req.manifest.category,
                         distribution_kind: req.distribution_kind,
                         trust_tier: ProtoAppTrustTier::Community,
-                        status: "published".to_string(),
+                        status: status.clone(),
                         launch_url: req.manifest.hosted_web.map(|h| h.launch_url),
                         icon_url: None,
                         review_score: Some(req.review_attestation.verdict.overall_score),
@@ -3361,6 +3822,7 @@ mod tests {
                         repository_url,
                         allow_remix,
                         versions: vec![version],
+                        ..MyAppSubmissionItemDto::default()
                     }
                 })
                 .collect();
@@ -3390,6 +3852,99 @@ mod tests {
                 status: status.to_string(),
                 message: format!("App {app_id} is now {status}"),
             })
+        }
+
+        async fn create_domain_challenge(
+            &self,
+            host_or_url: &str,
+        ) -> Result<DomainChallengeDto, String> {
+            if !self.domain_verification_enabled.load(Ordering::SeqCst) {
+                return Err("Domain ownership verification not supported on this host".to_string());
+            }
+            let host = canonicalize_verifiable_domain(host_or_url).map_err(|e| e.to_string())?;
+            let challenge_id = format!("chg_mock_{}", host.replace('.', "_"));
+            let token = format!("fabushi-site-verification=v1.{challenge_id}.mockmac");
+            let dto = DomainChallengeDto {
+                challenge_id: challenge_id.clone(),
+                normalized_host: host.clone(),
+                token: token.clone(),
+                status: "pending".to_string(),
+                method: None,
+                expires_at: "2026-12-12T07:00:00Z".to_string(),
+                verified_at: None,
+                reverify_due_at: None,
+                instructions: gpui_telegram_proto::miniapp_submission_contracts::DomainChallengeProofInstructionsDto {
+                    well_known_txt_url: format!(
+                        "https://{host}/.well-known/fabushi-site-verification.txt"
+                    ),
+                    well_known_json_url: format!(
+                        "https://{host}/.well-known/fabushi-site-verification.json"
+                    ),
+                    dns_txt_host: format!("_fabushi-verify.{host}"),
+                    dns_txt_apex_host: host,
+                    html_meta_tag: format!(
+                        "<meta name=\"fabushi-site-verification\" content=\"{token}\">"
+                    ),
+                },
+            };
+            if let Ok(mut guard) = self.domain_challenges.lock() {
+                guard.insert(challenge_id, dto.clone());
+            }
+            Ok(dto)
+        }
+
+        async fn verify_domain_challenge(
+            &self,
+            challenge_id: &str,
+            method: Option<&str>,
+        ) -> Result<VerifyDomainChallengeResponse, String> {
+            if !self.domain_verification_enabled.load(Ordering::SeqCst) {
+                return Err("Domain ownership verification not supported on this host".to_string());
+            }
+            let chg = self
+                .domain_challenges
+                .lock()
+                .ok()
+                .and_then(|g| g.get(challenge_id).cloned())
+                .ok_or_else(|| format!("Challenge '{challenge_id}' not found"))?;
+            let effective_method = method.unwrap_or("well_known_file").to_string();
+            let verified_entry =
+                gpui_telegram_proto::miniapp_submission_contracts::VerifiedDomainDto {
+                    normalized_host: chg.normalized_host.clone(),
+                    owner_user_id: 42,
+                    challenge_id: chg.challenge_id.clone(),
+                    method: effective_method.clone(),
+                    status: "active".to_string(),
+                    verified_at: "2026-12-09T07:10:00Z".to_string(),
+                    reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                };
+            if let Ok(mut guard) = self.verified_domains.lock() {
+                guard.retain(|d| d.normalized_host != verified_entry.normalized_host);
+                guard.push(verified_entry);
+            }
+            Ok(VerifyDomainChallengeResponse {
+                verified: true,
+                challenge_id: chg.challenge_id,
+                normalized_host: chg.normalized_host,
+                method: effective_method,
+                verified_at: "2026-12-09T07:10:00Z".to_string(),
+                reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                resolved_ips: vec!["93.184.216.34".to_string()],
+                probe_target: chg.instructions.well_known_txt_url,
+                message: "Domain ownership verified".to_string(),
+            })
+        }
+
+        async fn list_my_verified_domains(&self) -> Result<MyVerifiedDomainsResponse, String> {
+            if !self.domain_verification_enabled.load(Ordering::SeqCst) {
+                return Err("Domain ownership verification not supported on this host".to_string());
+            }
+            let domains = self
+                .verified_domains
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            Ok(MyVerifiedDomainsResponse { domains })
         }
     }
 
@@ -4619,6 +5174,361 @@ mod tests {
                     html.contains("<canvas"),
                     "game category scaffold must use HTML5 Canvas game starter template"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_domain_challenge_verify_and_list_tools_roundtrip() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_, _| "{}".to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-domain-verify", 1)
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        // 0. When host does not implement domain verification, tools fail closed honestly.
+        let unsupported = HermesToolExecutor::execute(
+            "miniapp_list_verified_domains",
+            json!({}),
+            &ctx,
+        )
+        .await;
+        assert!(!unsupported.success);
+        assert!(unsupported.output.contains("not supported"));
+
+        // Enable domain verification on mock bridge.
+        bridge
+            .domain_verification_enabled
+            .store(true, Ordering::SeqCst);
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+        let inspector: TestWebsiteInspectorFn = Arc::new(build_mock_sarvakosa_inspection);
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        TEST_WEBSITE_INSPECTOR_OVERRIDE
+                            .scope(inspector, async {
+                                // 1. Inspect website surfaces 2-path standard workflow guidance.
+                                let inspect = HermesToolExecutor::execute(
+                                    "miniapp_inspect_website",
+                                    json!({ "url": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(inspect.success, "inspect failed: {}", inspect.output);
+                                assert!(inspect.output.contains("Personal Web Shortcut"));
+                                assert!(inspect.output.contains("miniapp_create_domain_challenge"));
+                                let inspect_data = inspect.structured.expect("inspect data");
+                                assert_eq!(inspect_data["verifiableDomain"], "sarvakosa.com");
+                                assert_eq!(
+                                    inspect_data["publishWorkflowPaths"]["personalWebShortcut"]
+                                        ["requiresDomainVerification"],
+                                    false
+                                );
+                                assert_eq!(
+                                    inspect_data["publishWorkflowPaths"]["publicStoreSubmission"]
+                                        ["requiresDomainVerification"],
+                                    true
+                                );
+
+                                // 2. Prepare submission before domain verification reports domainOwnershipVerified=false.
+                                let prep_before = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep_before.success, "prep failed: {}", prep_before.output);
+                                let prep_before_data = prep_before.structured.expect("prep data");
+                                assert_eq!(prep_before_data["domainOwnershipVerified"], false);
+                                assert!(
+                                    prep_before.output.contains("miniapp_create_domain_challenge")
+                                );
+                                assert!(prep_before.output.contains("Personal Web Shortcut"));
+
+                                // 3. Create domain challenge rejects bare IP literals and succeeds for public domain.
+                                let bad_ip = HermesToolExecutor::execute(
+                                    "miniapp_create_domain_challenge",
+                                    json!({ "host_or_url": "https://1.1.1.1/" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(!bad_ip.success);
+
+                                let chg = HermesToolExecutor::execute(
+                                    "miniapp_create_domain_challenge",
+                                    json!({ "host_or_url": "https://sarvakosa.com/" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(chg.success, "challenge failed: {}", chg.output);
+                                let chg_data = chg.structured.expect("challenge data");
+                                let challenge_id = chg_data["challengeId"]
+                                    .as_str()
+                                    .expect("challengeId")
+                                    .to_string();
+                                assert_eq!(chg_data["normalizedHost"], "sarvakosa.com");
+                                assert!(chg_data["instructions"]["wellKnownTxtUrl"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("/.well-known/fabushi-site-verification.txt"));
+                                assert!(chg_data["instructions"]["dnsTxtHost"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("_fabushi-verify."));
+
+                                // 4. Verify rejects unsupported method upfront, succeeds with valid/omitted method.
+                                let bad_method = HermesToolExecutor::execute(
+                                    "miniapp_verify_domain_challenge",
+                                    json!({
+                                        "challenge_id": &challenge_id,
+                                        "method": "bogus_method"
+                                    }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(!bad_method.success);
+
+                                let verify = HermesToolExecutor::execute(
+                                    "miniapp_verify_domain_challenge",
+                                    json!({
+                                        "challenge_id": &challenge_id,
+                                        "method": "well_known_file"
+                                    }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(verify.success, "verify failed: {}", verify.output);
+                                let verify_data = verify.structured.expect("verify data");
+                                assert_eq!(verify_data["verified"], true);
+                                assert_eq!(verify_data["normalizedHost"], "sarvakosa.com");
+                                assert_eq!(verify_data["method"], "well_known_file");
+
+                                // 5. List verified domains now includes sarvakosa.com, and prepare reports verified=true.
+                                let domains = HermesToolExecutor::execute(
+                                    "miniapp_list_verified_domains",
+                                    json!({}),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(domains.success, "list domains failed: {}", domains.output);
+                                let domains_data = domains.structured.expect("domains data");
+                                assert_eq!(domains_data["count"], 1);
+                                assert_eq!(
+                                    domains_data["domains"][0]["normalizedHost"],
+                                    "sarvakosa.com"
+                                );
+
+                                let prep_after = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep_after.success);
+                                assert_eq!(
+                                    prep_after.structured.unwrap()["domainOwnershipVerified"],
+                                    true
+                                );
+                            })
+                            .await;
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_pending_admin_review_is_reported_honestly_never_falsely_published() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_sys, user| {
+                let sha = extract_content_sha_from_prompt(user);
+                json!({
+                    "decision": "approve",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 96,
+                        "privacyPermissions": 98,
+                        "contentLegalSafety": 95,
+                        "functionalityRenderability": 92,
+                        "metadataStoreQuality": 90,
+                        "urlWebSafety": 96
+                    },
+                    "overallScore": 95,
+                    "blockingIssues": [],
+                    "warnings": [],
+                    "summary": "Safe verified website ready for human moderator review.",
+                    "fixHints": []
+                })
+                .to_string()
+            }),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        *bridge.submit_status_override.lock().unwrap() = Some("pending_admin_review".to_string());
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-pending-human", 1)
+            .with_chat_and_bot(Some(910), Some(777_000))
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+        let inspector: TestWebsiteInspectorFn = Arc::new(build_mock_sarvakosa_inspection);
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        TEST_WEBSITE_INSPECTOR_OVERRIDE
+                            .scope(inspector, async {
+                                // A. Chat auto_publish=true when server returns pending_admin_review -> MUST report published=false!
+                                let prep = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep.success, "prep failed: {}", prep.output);
+                                let draft_id = prep.structured.unwrap()["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+
+                                let rev = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id, "auto_publish": true }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev.success, "review failed: {}", rev.output);
+                                assert!(
+                                    rev.output.contains(
+                                        "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）"
+                                    ),
+                                    "summary must honestly report pending_admin_review: {}",
+                                    rev.output
+                                );
+                                assert!(
+                                    !rev.output.contains("AUTOMATICALLY PUBLISHED"),
+                                    "must NEVER falsely claim AUTOMATICALLY PUBLISHED for pending_admin_review"
+                                );
+                                let rev_data = rev.structured.expect("rev data");
+                                assert_eq!(rev_data["submitted"], true);
+                                assert_eq!(rev_data["published"], false);
+                                assert_eq!(rev_data["autoPublished"], false);
+                                assert_eq!(rev_data["pendingAdminReview"], true);
+                                assert_eq!(rev_data["canPublish"], false);
+                                assert_eq!(
+                                    rev_data["publishResult"]["status"],
+                                    "pending_admin_review"
+                                );
+                                assert_eq!(rev_data["publishResult"]["published"], false);
+                                assert_eq!(rev_data["publishResult"]["pendingAdminReview"], true);
+
+                                // B. Idempotent call to miniapp_publish_submission also reports pending_admin_review honestly.
+                                let dup = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({ "draft_id": &draft_id }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(dup.success);
+                                assert!(dup.output.contains("pending_admin_review"));
+                                assert!(!dup.output.contains("is already published"));
+                                let dup_data = dup.structured.expect("dup data");
+                                assert_eq!(dup_data["published"], false);
+                                assert_eq!(dup_data["alreadyPublished"], false);
+                                assert_eq!(dup_data["alreadySubmitted"], true);
+                                assert_eq!(dup_data["pendingAdminReview"], true);
+                                assert_eq!(dup_data["status"], "pending_admin_review");
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 1);
+
+                                // C. Explicit two-step (auto_publish=false -> miniapp_publish_submission) also reports honestly.
+                                let prep2 = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                let draft_id_2 = prep2.structured.unwrap()["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+                                let rev2 = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id_2, "auto_publish": false }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev2.success);
+                                assert_eq!(rev2.structured.unwrap()["canPublish"], true);
+
+                                let pub2 = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({ "draft_id": &draft_id_2 }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(pub2.success);
+                                assert!(pub2.output.contains(
+                                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）"
+                                ));
+                                assert!(!pub2.output.starts_with("Published "));
+                                let pub2_data = pub2.structured.expect("pub2 data");
+                                assert_eq!(pub2_data["status"], "pending_admin_review");
+                                assert_eq!(pub2_data["published"], false);
+                                assert_eq!(pub2_data["pendingAdminReview"], true);
+
+                                // D. Server 403 domain_ownership_unverified is non-retryable and guides 2-path workflow.
+                                *bridge.fail_submit_once.lock().unwrap() = Some(
+                                    "HTTP 403 domain_ownership_unverified: verify domain ownership first"
+                                        .to_string(),
+                                );
+                                let prep3 = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                let draft_id_3 = prep3.structured.unwrap()["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+                                let rev3 = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id_3, "auto_publish": true }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev3.success);
+                                let rev3_data = rev3.structured.expect("rev3 data");
+                                assert_eq!(rev3_data["published"], false);
+                                assert_eq!(rev3_data["canPublish"], false);
+                                let err_text = rev3_data["publishError"].as_str().unwrap_or("");
+                                assert!(err_text.contains("Personal Web Shortcut"));
+                                assert!(err_text.contains("miniapp_create_domain_challenge"));
+                            })
+                            .await;
+                    })
+                    .await;
             })
             .await;
     }

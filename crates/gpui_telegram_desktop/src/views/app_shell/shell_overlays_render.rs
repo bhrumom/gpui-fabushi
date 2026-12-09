@@ -1787,11 +1787,11 @@ impl AppShell {
         if let Some(ref confirm) = self.miniapps.pending_miniapp_confirm {
             let bot_name = confirm.bot_display_name.clone();
             let bot_un = confirm.bot_username.clone();
-            let bot_sub = if bot_un.is_empty() {
-                String::new()
-            } else {
-                format!("@{}", bot_un.trim_start_matches('@'))
-            };
+            let bot_sub = crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                &bot_un,
+            )
+            .map(|h| format!("@{h}"))
+            .unwrap_or_default();
             let bot_un_for_profile = bot_un.clone();
             let app_title = confirm.app_title.clone();
             let avatar_col = peer_avatar_color(confirm.bot_id.max(1));

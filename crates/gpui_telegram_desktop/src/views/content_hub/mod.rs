@@ -13,6 +13,7 @@ pub mod games_view;
 pub mod marketplace_state;
 pub mod marketplace_view;
 pub mod marketplace_wizard_modal;
+pub mod miniapp_governance_panels;
 pub mod miniapp_publish_modal;
 pub mod miniapp_repo_panel;
 pub mod music_player_bar;
@@ -54,6 +55,7 @@ pub use marketplace_state::{
     MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode, MarketplaceSourceChoice,
     McpOAuthPhase,
 };
+pub use miniapp_governance_panels::MiniAppGovernanceState;
 pub use miniapp_publish_modal::{
     LocalStudioProjectEntry, MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
     build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt, default_bot_my_submissions_prompt,
@@ -151,6 +153,10 @@ pub enum ContentHubInputTarget {
     MarketplaceWizardSecondary,
     MarketplaceWizardCallback,
     MarketplaceGitHubRepoFilter,
+    MiniAppShortcutUrl,
+    MiniAppShortcutTitle,
+    MiniAppDomainHost,
+    MiniAppAdminNotes,
 }
 
 /// Typed events emitted by `ContentHubWorkspace` to `AppShell` (`shell_content_hub.rs`).
@@ -239,7 +245,7 @@ pub enum ContentHubEvent {
         short_name: String,
         web_url: Option<String>,
     },
-    UninstallOnlineMiniApp {
+    RemoveSavedOnlineMiniApp {
         bot_username: String,
         short_name: String,
     },
@@ -299,6 +305,28 @@ pub enum ContentHubEvent {
     MiniAppStudioCopyText {
         text: String,
         label: String,
+    },
+    SavePersonalWebShortcut {
+        url: String,
+        title: Option<String>,
+    },
+    MiniAppRefreshMySubmissionsAndDomains,
+    MiniAppCreateDomainChallenge {
+        host_or_url: String,
+    },
+    MiniAppVerifyDomainChallenge {
+        challenge_id: String,
+        method: Option<String>,
+    },
+    MiniAppRefreshAdminQueue {
+        status: Option<String>,
+    },
+    MiniAppSubmitAdminDecision {
+        app_id: String,
+        version: Option<String>,
+        decision: String,
+        reason_codes: Vec<String>,
+        notes: Option<String>,
     },
     MiniAppStudioContinueWithBot {
         app_id: String,
@@ -541,6 +569,7 @@ pub struct ContentHubWorkspace {
     pub error_message: Option<String>,
     pub publish_modal: PublishReviewModalState,
     pub miniapp_publish_modal: MiniAppPublishModalState,
+    pub miniapp_gov: MiniAppGovernanceState,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
 }
@@ -617,6 +646,7 @@ impl ContentHubWorkspace {
             error_message: None,
             publish_modal,
             miniapp_publish_modal,
+            miniapp_gov: MiniAppGovernanceState::default(),
             palette,
             language_id,
         }
@@ -739,7 +769,11 @@ impl ContentHubWorkspace {
             | ContentHubInputTarget::MarketplaceWizardPrimary
             | ContentHubInputTarget::MarketplaceWizardSecondary
             | ContentHubInputTarget::MarketplaceWizardCallback
-            | ContentHubInputTarget::MarketplaceGitHubRepoFilter => in_content_hub,
+            | ContentHubInputTarget::MarketplaceGitHubRepoFilter
+            | ContentHubInputTarget::MiniAppShortcutUrl
+            | ContentHubInputTarget::MiniAppShortcutTitle
+            | ContentHubInputTarget::MiniAppDomainHost
+            | ContentHubInputTarget::MiniAppAdminNotes => in_content_hub,
         }
     }
 
@@ -758,6 +792,7 @@ impl ContentHubWorkspace {
         self.review_draft_title.set_ime_preedit(None);
         self.review_draft_body.set_ime_preedit(None);
         self.marketplace.clear_all_preedits();
+        self.miniapp_gov.clear_all_preedits();
     }
 
     fn active_field(&self) -> Option<&EditableFieldState> {
@@ -809,6 +844,10 @@ impl ContentHubWorkspace {
             ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
                 Some(&self.marketplace.github_repo_filter)
             }
+            ContentHubInputTarget::MiniAppShortcutUrl => Some(&self.miniapp_gov.shortcut_url),
+            ContentHubInputTarget::MiniAppShortcutTitle => Some(&self.miniapp_gov.shortcut_title),
+            ContentHubInputTarget::MiniAppDomainHost => Some(&self.miniapp_gov.domain_host_input),
+            ContentHubInputTarget::MiniAppAdminNotes => Some(&self.miniapp_gov.admin_review_notes),
         }
     }
 
@@ -867,6 +906,16 @@ impl ContentHubWorkspace {
             ContentHubInputTarget::MarketplaceGitHubRepoFilter => {
                 Some(&mut self.marketplace.github_repo_filter)
             }
+            ContentHubInputTarget::MiniAppShortcutUrl => Some(&mut self.miniapp_gov.shortcut_url),
+            ContentHubInputTarget::MiniAppShortcutTitle => {
+                Some(&mut self.miniapp_gov.shortcut_title)
+            }
+            ContentHubInputTarget::MiniAppDomainHost => {
+                Some(&mut self.miniapp_gov.domain_host_input)
+            }
+            ContentHubInputTarget::MiniAppAdminNotes => {
+                Some(&mut self.miniapp_gov.admin_review_notes)
+            }
         }
     }
 
@@ -914,6 +963,7 @@ impl ContentHubWorkspace {
             self.review_draft_title.set_ime_preedit(None);
             self.review_draft_body.set_ime_preedit(None);
             self.marketplace.clear_all_preedits();
+            self.miniapp_gov.clear_all_preedits();
         } else if let Some(field) = self.active_field_mut() {
             field.set_ime_preedit(preedit);
         }
@@ -926,6 +976,7 @@ impl ContentHubWorkspace {
             || self.review_draft_title.ime_preedit.is_some()
             || self.review_draft_body.ime_preedit.is_some()
             || self.marketplace.has_any_preedit()
+            || self.miniapp_gov.has_any_preedit()
             || self.publish_modal.has_any_preedit()
             || self.miniapp_publish_modal.has_any_preedit();
         if had {
@@ -1524,6 +1575,7 @@ impl ContentHubWorkspace {
         self.error_message = None;
         self.publish_modal.reset_for_logout_or_account_switch();
         self.miniapp_publish_modal.reset_for_logout_or_account_switch();
+        self.miniapp_gov.reset_for_logout_or_account_switch();
     }
 }
 

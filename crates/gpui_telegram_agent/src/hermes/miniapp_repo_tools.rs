@@ -2220,9 +2220,9 @@ mod tests {
         ];
 
         assert_eq!(MINIAPP_REPO_TOOL_NAMES.len(), 7);
-        assert_eq!(MINIAPP_STUDIO_TOOL_NAMES.len(), 15);
+        assert_eq!(MINIAPP_STUDIO_TOOL_NAMES.len(), 18);
         assert_eq!(miniapp_repo_tool_specs().len(), 7);
-        assert_eq!(miniapp_studio_tool_specs().len(), 15);
+        assert_eq!(miniapp_studio_tool_specs().len(), 18);
 
         for &name in MINIAPP_REPO_TOOL_NAMES {
             assert!(is_miniapp_repo_tool(name));

@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.37.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.37.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级 Fabushi 小程序与网页应用标准上架审核及域名所有权验证体系：新增基于密码学挑战令牌（HMAC-SHA256 + 72 小时有效期 + 90 天复验周期）的域名所有权验证引擎，支持 `/.well-known/fabushi-site-verification.txt`、`/.well-known/fabushi-site-verification.json`、DNS TXT（`_fabushi-verify.<host>` 及根域回退）与 `<head>` 内 `<meta name=\"fabushi-site-verification\">` 三类验证方式；公共商店上架任何第三方网站必须先通过域名所有权验证，并支持真实域名持有者一键发起域名权属争议即时冻结抢注条目。",
+            "确立清晰的「双路径」产品分流与人工审核门禁：新增跨设备隔离同步的「个人网页快捷方式」（`+ 添加个人网页`，任意公开 HTTPS 网站即时保存、仅自己可见、绝不进入公共商店），与公共商店上架彻底分离；所有社区提交（网站小程序与 `.fapp` 插件）的 AI 审核现严格作为辅助安全初筛（Advisory Screening），统一进入 `pending_admin_review` 人工审核队列由管理员批准后方可公开上架，并记录不可篡改审核审计日志。",
+            "桌面端、Agent Studio 与 CLI 同步上线完整治理体验：应用商店新增「我的发布与域名所有权验证」面板与管理员专属「审核队列」面板（支持批准、要求修改、拒绝、暂停与吊销状态机及结构化原因码），卡片与详情页新增「✓ 官方已验证域名」与发布者 `@username` 信任徽章；Bot 聊天审核卡片升级为五步进度条（域名验证 → 自动预检 → AI 评估 → 人工审核 → 正式上架）；`fabushi apps` CLI 新增 `domain-challenge`、`domain-verify`、`domains`、`review-queue`、`review-decision` 与 `shortcuts` 子命令。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "全面移除在线网页小程序（Web App）上的「卸载」按钮与「已安装」误导文案：在线网页应用现统一使用「常用 / 移出常用 / 移除」与「个人网页快捷方式」，彻底与需要本地安装/卸载的离线 `.fapp` 插件区分；同时修复重复条目计数问题（同一网页应用不再在多个列表重复出现或虚高计数）以及空/无效 Bot 用户名显示为 `@.` 的异常。",
+            "封闭多条绕过审核的历史入口：社区直传 `/api/v1/fabushi/apps/packages` 现强制执行服务端静态安全预检并进入 `pending_admin_review`；旧版 `POST /api/v1/miniapps`、BotFather `/newapp` 与 Bot API `publishMiniApp` 现强制校验公开 HTTPS（阻断 SSRF/私网地址与畸形用户名）并将未验证域名的外部网站默认为私有状态，不再直接泄露至公共商店。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched cryptographic Domain Ownership Verification and the standardized Fabushi MiniApp Store review pipeline: added a fail-closed HMAC-SHA256 challenge engine (72h challenge TTL, 90d re-verification cadence) supporting `/.well-known/fabushi-site-verification.txt`, `/.well-known/fabushi-site-verification.json`, DNS TXT (`_fabushi-verify.<host>` with apex fallback), and `<head>`-only `<meta name=\"fabushi-site-verification\">` proofs, plus anti-squatting protection and verified-owner ownership disputes that immediately freeze squatted listings.",
+            "Established clear two-path separation between private Personal Web Shortcuts (`+ Add Web Shortcut`, per-user isolated, instant, never listed publicly) and Public App Store publishing: AI review is now strictly advisory screening, and all community submissions (`hostedUrl` and `.fapp`) enter `pending_admin_review` for mandatory human moderator approval with immutable moderation audit logs.",
+            "Shipped end-to-end Desktop, Agent Studio, and CLI governance surfaces: Desktop adds the interactive My Submissions & Domain Verification panel, a role-gated Admin Review Queue (`approve` / `request_changes` / `reject` / `suspend` / `revoke` with structured reason codes), verified-domain trust badges, and a 5-step in-chat review card; `fabushi apps` CLI adds `domain-challenge`, `domain-verify`, `domains`, `review-queue`, `review-decision`, and `shortcuts` subcommands."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Removed misleading red Uninstall (`卸载`) buttons and Installed (`已安装`) labels from all online Web App MiniApps in favor of My Apps (`常用`), Remove (`移出常用` / `移除`), and Personal Web Shortcuts (`个人网页快捷方式`), while keeping Install/Upgrade/Uninstall strictly for offline `.fapp` Plugins; fixed duplicate Web App listing/counting bugs and sanitized empty/dot handles so `@.` never renders.",
+            "Closed parallel publishing bypasses across `/api/v1/fabushi/apps/packages` (now runs server-side SAST preflight and queues community uploads to `pending_admin_review`) and legacy `/api/v1/miniapps`, BotFather `/newapp`, and Bot API `publishMiniApp` (enforcing public HTTPS SSRF validation, clean handles, and private-by-default visibility for unverified external domains)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.36.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.36.0",

@@ -20,6 +20,8 @@
 //! - [`mobile_ffi`]: Thread-safe UniFFI-ready [`FabushiMobileAppCore`] for iOS & Android hosts.
 
 pub mod category;
+pub mod domain_verify;
+mod domain_verify_parse;
 pub mod game_template;
 pub mod hosted_installer;
 pub mod installer;
@@ -35,6 +37,7 @@ pub mod repo;
 mod repo_diff;
 pub mod repo_git;
 pub mod repo_vault;
+pub mod review_policy;
 pub mod reviewer;
 mod reviewer_diff;
 mod reviewer_keys;
@@ -75,6 +78,21 @@ mod tests_wasm_headless;
 pub use category::{
     CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,
     miniapp_category_display_label, miniapp_category_matches_filter, normalize_miniapp_category,
+};
+pub use domain_verify::{
+    DOMAIN_VERIFY_CHALLENGE_TTL_MS, DOMAIN_VERIFY_DNS_SUBDOMAIN_PREFIX, DOMAIN_VERIFY_HMAC_DOMAIN,
+    DOMAIN_VERIFY_HMAC_KEY_ENV, DOMAIN_VERIFY_HTML_META_NAME, DOMAIN_VERIFY_KEY_REL_PATH,
+    DOMAIN_VERIFY_MAX_DOH_JSON_BYTES, DOMAIN_VERIFY_MAX_HTML_META_BYTES,
+    DOMAIN_VERIFY_MAX_HTML_SAME_HOST_REDIRECTS, DOMAIN_VERIFY_MAX_WELL_KNOWN_JSON_BYTES,
+    DOMAIN_VERIFY_MAX_WELL_KNOWN_TXT_BYTES, DOMAIN_VERIFY_PROBE_TIMEOUT_SECS,
+    DOMAIN_VERIFY_REVERIFY_INTERVAL_MS, DOMAIN_VERIFY_TOKEN_PREFIX,
+    DOMAIN_VERIFY_WELL_KNOWN_JSON_PATH, DOMAIN_VERIFY_WELL_KNOWN_TXT_PATH,
+    DomainChallengeMaterial, DomainProofInstructions, DomainVerificationHmacKey,
+    DomainVerificationMethod, DomainVerificationProof, DomainVerifyError, WellKnownJsonMatch,
+    build_proof_instructions, canonicalize_verifiable_domain, issue_domain_challenge,
+    match_dns_txt_records, match_html_meta_head, match_well_known_json, match_well_known_txt,
+    normalize_dns_txt_value, parse_doh_txt_answer_json, verify_challenge_token_binding,
+    verify_domain_ownership_live, verify_domain_ownership_with_dns_lookup,
 };
 pub use game_template::{render_game_starter_html, render_game_starter_ui_schema};
 pub use hosted_installer::{
@@ -133,6 +151,14 @@ pub use repo_vault::{
     USER_VAULT_DEVELOPER_KEY_CATEGORY, USER_VAULT_DEVELOPER_KEY_NAME,
     export_developer_key_for_vault, import_developer_key_from_vault,
     validate_developer_key_vault_record,
+};
+pub use review_policy::{
+    APP_STATUS_CHANGES_REQUESTED, APP_STATUS_DRAFT, APP_STATUS_PENDING_ADMIN_REVIEW,
+    APP_STATUS_PENDING_DOMAIN_VERIFICATION, APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
+    APP_STATUS_REJECTED, APP_STATUS_REVOKED, APP_STATUS_SUSPENDED, APP_STATUS_UNPUBLISHED,
+    ModeratorDecisionAction, ReviewReasonCode, SubmissionGateError, SubmissionGateInput,
+    SubmissionGateOutcome, can_transition_app_status, evaluate_submission_gate,
+    format_publisher_label, is_valid_canonical_app_status, sanitize_publisher_username,
 };
 pub use reviewer::{
     AppReviewAiCompletion, AppReviewAiDriver, DeveloperSigningKey, DeveloperSigningKeyStore,

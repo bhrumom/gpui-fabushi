@@ -61,11 +61,11 @@ impl AppShell {
             let badge = fw.content.kind_badge(is_zh).to_string();
             let subtitle = match &fw.content {
                 FloatingTabContent::MiniApp(tab) => {
-                    if tab.bot_username.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("@{}", tab.bot_username.trim().trim_start_matches('@'))
-                    }
+                    crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                        &tab.bot_username,
+                    )
+                    .map(|h| format!("@{h}"))
+                    .unwrap_or_default()
                 }
                 FloatingTabContent::BrowserTab { url, .. } => browser_compact_host_label(url),
                 FloatingTabContent::CustomTab(tab) => tab.terminal_cwd.clone(),

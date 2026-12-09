@@ -113,9 +113,18 @@ pub use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppForkSourceSpec,
     AppPlatform, AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, CANONICAL_MINIAPP_CATEGORIES,
     DEFAULT_MINIAPP_CATEGORY, FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1,
-    InstalledAppDesiredState, InstalledAppsStateResponse, PublishAppPackageResponse,
-    UpsertInstalledAppsRequest, is_game_miniapp_category, miniapp_category_display_label,
+    InstalledAppDesiredState, InstalledAppsStateResponse, PersonalWebShortcutDto,
+    PersonalWebShortcutsResponse, PublishAppPackageResponse, UpsertInstalledAppsRequest,
+    UpsertPersonalWebShortcutRequest, is_game_miniapp_category, miniapp_category_display_label,
     miniapp_category_matches_filter, normalize_miniapp_category,
+};
+pub use gpui_telegram_proto::miniapp_submission_contracts::{
+    AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueItemDto,
+    AdminReviewQueueResponse, AppAuditLogResponse, CreateDomainChallengeRequest,
+    DomainChallengeDto, DomainChallengeProofInstructionsDto, DomainOwnershipDisputeRequest,
+    DomainOwnershipDisputeResponse, ModerationAuditEntryDto, MyAppSubmissionItemDto,
+    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, VerifiedDomainDto,
+    VerifyDomainChallengeRequest, VerifyDomainChallengeResponse,
 };
 pub use gpui_telegram_proto::miniapp_repo_contracts::{
     DEVELOPER_KEY_VAULT_SCHEMA_V1, DeveloperKeyVaultPayloadDto, MiniAppBumpVersionRequest,

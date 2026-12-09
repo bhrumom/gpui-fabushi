@@ -14,7 +14,7 @@
 //! - `GET  /api/v1/fabushi/apps/{app_id}/sync?sinceRev=<u64>` (AuthBearer)
 //! - `POST /api/v1/fabushi/apps/{app_id}/sync` (AuthBearer)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axum::{
@@ -33,11 +33,12 @@ use fabushi_harness::apps::{
     FabushiAppManifestV1 as HarnessManifest, FappVerificationPolicy,
     HostedWebBridgeMode as HarnessBridgeMode, HostedWebOwnershipMode as HarnessOwnershipMode,
     LocalAiReviewAttestation, MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS,
-    PackageError, PreflightError, ReviewDecision, SemVer, WebInspectError, WebsiteInspectionReport,
-    compute_hosted_url_content_sha256, inspect_and_verify_fapp, is_apex_www_counterpart,
-    is_valid_app_id, normalize_public_https_url, run_preflight_fapp, run_preflight_hosted_url,
-    sha256_hex, validate_manifest, verify_bytes_sha256_ct, verify_review_attestation,
-    verifying_key_from_hex,
+    PackageError, PreflightError, ReviewDecision, SemVer, SubmissionGateError, SubmissionGateInput,
+    WebInspectError, WebsiteInspectionReport, canonicalize_verifiable_domain,
+    compute_hosted_url_content_sha256, evaluate_submission_gate, inspect_and_verify_fapp,
+    is_apex_www_counterpart, is_valid_app_id, normalize_public_https_url, run_preflight_fapp,
+    run_preflight_hosted_url, sha256_hex, validate_manifest, verify_bytes_sha256_ct,
+    verify_review_attestation, verifying_key_from_hex,
 };
 use fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
 use gpui_telegram_proto::miniapp_package_contracts::{
@@ -56,12 +57,13 @@ use gpui_telegram_proto::miniapp_submission_contracts::{
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use crate::db::fapp_domain_verify_store::NewModerationAuditEntry;
 use crate::db::fapp_repo_store::AppRepoCatalogMetadata;
 use crate::db::fapp_store::{
     APP_STATUS_PENDING_ADMIN_REVIEW, APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
-    APP_STATUS_UNPUBLISHED, FappPackageMeta, FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS,
-    MAX_DAILY_UPDATE_SUBMISSIONS, NewFappPackage, NewReviewAudit, NewStoreSubmission,
-    ms_to_rfc3339, parse_trust_tier,
+    APP_STATUS_REVOKED, APP_STATUS_SUSPENDED, APP_STATUS_UNPUBLISHED, FappPackageMeta,
+    FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS, MAX_DAILY_UPDATE_SUBMISSIONS, NewFappPackage,
+    NewReviewAudit, NewStoreSubmission, ms_to_rfc3339, parse_trust_tier,
 };
 use crate::routes::actions::OptionalAuth;
 use crate::routes::err_resp;
@@ -299,6 +301,7 @@ fn build_catalog_item(
     include_details: bool,
     repo_meta: Option<&AppRepoCatalogMetadata>,
     requested_channel: MiniAppReleaseChannel,
+    publisher_profiles: &HashMap<i64, (Option<String>, Option<String>)>,
 ) -> Option<AppCatalogItemDto> {
     if versions.is_empty() {
         return None;
@@ -395,6 +398,10 @@ fn build_catalog_item(
         .listing
         .as_ref()
         .and_then(|l| l.release_notes.clone());
+    let (publisher_username, publisher_display_name) = publisher_profiles
+        .get(&latest.publisher_user_id)
+        .cloned()
+        .unwrap_or((None, None));
 
     Some(AppCatalogItemDto {
         id: latest.app_id.clone(),
@@ -413,6 +420,13 @@ fn build_catalog_item(
         listing: manifest.listing.clone(),
         review_badge,
         publisher_user_id: (latest.publisher_user_id > 0).then_some(latest.publisher_user_id),
+        publisher_username,
+        publisher_display_name,
+        domain_verified: latest.domain_verified,
+        verified_domain: latest.verified_domain_host.clone(),
+        domain_verified_at: latest.domain_verified_at.clone(),
+        domain_verification_method: latest.domain_verification_method.clone(),
+        reverify_due_at: latest.reverify_due_at.clone(),
         status: latest.status.clone(),
         distribution_kind: latest.distribution_kind,
         manifest: include_details.then_some(manifest),
@@ -640,6 +654,11 @@ pub async fn apps_catalog_list(
         .db
         .get_app_repo_catalog_metadata_map()
         .unwrap_or_default();
+    let publisher_ids: Vec<i64> = grouped
+        .values()
+        .flat_map(|vs| vs.iter().map(|v| v.publisher_user_id))
+        .collect();
+    let publisher_profiles = state.db.lookup_publisher_profiles(&publisher_ids);
 
     let mut items: Vec<AppCatalogItemDto> = grouped
         .into_iter()
@@ -649,6 +668,7 @@ pub async fn apps_catalog_list(
                 false,
                 repo_meta_map.get(&app_id),
                 requested_channel,
+                &publisher_profiles,
             )
         })
         .filter(|item| {
@@ -731,6 +751,12 @@ pub async fn apps_catalog_list(
         fp.push_str(item.repository_url.as_deref().unwrap_or(""));
         fp.push(':');
         fp.push_str(if item.allow_remix { "1" } else { "0" });
+        fp.push(':');
+        fp.push_str(if item.domain_verified { "1" } else { "0" });
+        fp.push(':');
+        fp.push_str(item.verified_domain.as_deref().unwrap_or(""));
+        fp.push(':');
+        fp.push_str(item.publisher_username.as_deref().unwrap_or(""));
         if let Some(ref badge) = item.review_badge {
             fp.push(':');
             fp.push_str(&badge.overall_score.to_string());
@@ -806,7 +832,15 @@ pub async fn apps_catalog_get(
         .db
         .get_app_repo_catalog_metadata(&app_id)
         .unwrap_or_default();
-    let Some(item) = build_catalog_item(versions, true, Some(&repo_meta), requested_channel) else {
+    let publisher_ids: Vec<i64> = versions.iter().map(|v| v.publisher_user_id).collect();
+    let publisher_profiles = state.db.lookup_publisher_profiles(&publisher_ids);
+    let Some(item) = build_catalog_item(
+        versions,
+        true,
+        Some(&repo_meta),
+        requested_channel,
+        &publisher_profiles,
+    ) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "app_not_found",
@@ -821,7 +855,7 @@ pub async fn apps_catalog_get(
     };
 
     let mut fp = format!(
-        "{}@{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
+        "{}@{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
         item.id,
         item.version,
         item.sha256,
@@ -833,6 +867,9 @@ pub async fn apps_catalog_get(
         item.beta_version.as_deref().unwrap_or(""),
         item.repository_url.as_deref().unwrap_or(""),
         if item.allow_remix { "1" } else { "0" },
+        if item.domain_verified { "1" } else { "0" },
+        item.verified_domain.as_deref().unwrap_or(""),
+        item.publisher_username.as_deref().unwrap_or(""),
     );
     for v in &item.versions {
         fp.push_str(&v.version);
@@ -911,11 +948,23 @@ pub async fn apps_packages_download(
             &format!("App `{app_id}` is a hostedUrl web app without a downloadable `.fapp` archive"),
         );
     }
-    if blob.meta.status == APP_STATUS_QUARANTINED {
+    if matches!(
+        blob.meta.status.as_str(),
+        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
+    ) {
         return err_resp(
             StatusCode::FORBIDDEN,
-            "app_quarantined",
-            &format!("Package `{app_id}@{version}` is quarantined and unavailable for download"),
+            if blob.meta.status == APP_STATUS_REVOKED {
+                "app_revoked"
+            } else if blob.meta.status == APP_STATUS_SUSPENDED {
+                "app_suspended"
+            } else {
+                "app_quarantined"
+            },
+            &format!(
+                "Package `{app_id}@{version}` is {} and unavailable for download",
+                blob.meta.status
+            ),
         );
     }
     if blob.meta.status != APP_STATUS_PUBLISHED {
@@ -1047,6 +1096,25 @@ pub async fn apps_packages_publish(
         );
     }
 
+    // Close direct-publish bypass: non-admin community `.fapp` uploads MUST pass server-side
+    // SAST preflight and enter `pending_admin_review` rather than auto-publishing live.
+    if !is_admin {
+        let analysis = match run_preflight_fapp(&body, &policy) {
+            Ok(a) => a,
+            Err(err) => return map_preflight_err(err),
+        };
+        if !analysis.report.passed || !analysis.report.blockers.is_empty() {
+            return err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "preflight_blocked",
+                &format!(
+                    "Server-side preflight rejected `.fapp` archive: {}",
+                    format_blocker_summary(&analysis.report.blockers)
+                ),
+            );
+        }
+    }
+
     let mut normalized_manifest = verified.manifest;
     normalized_manifest.category = normalize_catalog_category(&normalized_manifest.category);
     let manifest_json = match serde_json::to_string(&normalized_manifest) {
@@ -1061,6 +1129,7 @@ pub async fn apps_packages_publish(
     };
 
     let now_ms = Utc::now().timestamp_millis();
+    let now_rfc3339 = ms_to_rfc3339(now_ms);
     let new_pkg = NewFappPackage {
         app_id: &normalized_manifest.id,
         version: &normalized_manifest.version,
@@ -1080,10 +1149,36 @@ pub async fn apps_packages_publish(
         let _ = state.db.seed_flagship_fapp_if_absent();
     }
 
-    let meta = match state.db.insert_fapp_package(&new_pkg, is_admin) {
+    let initial_status = if is_admin {
+        APP_STATUS_PUBLISHED
+    } else {
+        APP_STATUS_PENDING_ADMIN_REVIEW
+    };
+    let meta = match state
+        .db
+        .insert_fapp_package_with_status(&new_pkg, is_admin, initial_status)
+    {
         Ok(m) => m,
         Err(err) => return map_store_err(err),
     };
+    let _ = state.db.insert_moderation_audit(&NewModerationAuditEntry {
+        app_id: &meta.app_id,
+        version: Some(&meta.version),
+        normalized_host: None,
+        actor_user_id: auth.user_id.0 as i64,
+        actor_role: if is_admin { "admin" } else { "publisher" },
+        action: if is_admin {
+            "admin_package_publish"
+        } else {
+            "package_upload_queued"
+        },
+        from_status: None,
+        to_status: Some(initial_status),
+        reason_codes: &[],
+        notes: None,
+        details_json: None,
+        created_at: &now_rfc3339,
+    });
     if let Err(err) = state.db.record_submission_in_repo_and_channel(
         &meta.app_id,
         &meta.version,
@@ -1471,7 +1566,11 @@ pub(crate) async fn execute_store_submission(
         }
     }
 
-    // 5. Independent track-specific deterministic verification & attestation verification.
+    // 5. Independent track-specific deterministic verification, domain ownership gate & attestation check.
+    let gate_now_ms = Utc::now().timestamp_millis();
+    let mut canonical_host_opt: Option<String> = None;
+    let mut verified_domain_opt: Option<crate::db::fapp_domain_verify_store::VerifiedDomainRow> =
+        None;
     let (
         mut stored_manifest,
         package_bytes,
@@ -1614,13 +1713,6 @@ pub(crate) async fn execute_store_submission(
                     "hostedUrl submissions require `manifest.hostedWeb`",
                 ));
             };
-            if !is_admin && hosted_web.ownership_mode != HarnessOwnershipMode::ThirdPartyDirectory {
-                return Err(err_resp(
-                    StatusCode::FORBIDDEN,
-                    "unverified_domain_ownership",
-                    "Only verified administrators may submit `verifiedDomainOwner` hostedUrl apps; community website submissions must use `thirdPartyDirectory` with `bridgeInjection: none` and zero capabilities",
-                ));
-            }
             if hosted_web.ownership_mode == HarnessOwnershipMode::ThirdPartyDirectory
                 && (hosted_web.bridge_injection != HarnessBridgeMode::None
                     || !harness_manifest.capabilities.required.is_empty()
@@ -1644,6 +1736,72 @@ pub(crate) async fn execute_store_submission(
                     "manifest.hostedWeb.canonicalOrigin must match normalized launchUrl origin",
                 ));
             }
+            let canonical_host = canonicalize_verifiable_domain(&hosted_web.launch_url).map_err(
+                |err| err_resp(StatusCode::BAD_REQUEST, "invalid_domain", &err.to_string()),
+            )?;
+
+            // Enforce cryptographic domain ownership verification & anti-squatting BEFORE
+            // issuing any outbound network inspection calls.
+            let actor_uid = actor_user_id.0 as i64;
+            if let Some(existing_claim) = db
+                .get_verified_domain_by_host(&canonical_host)
+                .map_err(map_store_err)?
+            {
+                if existing_claim.is_active_at(gate_now_ms)
+                    && existing_claim.owner_user_id != actor_uid
+                    && !is_admin
+                {
+                    return Err(err_resp(
+                        StatusCode::CONFLICT,
+                        "domain_owned_by_another_publisher",
+                        &format!(
+                            "Domain `{canonical_host}` is already cryptographically verified by another publisher. If you control `{canonical_host}`, complete a fresh domain challenge and submit an ownership dispute."
+                        ),
+                    ));
+                }
+            }
+            let user_verified = db
+                .get_verified_domain_for_user(actor_uid, &canonical_host)
+                .map_err(map_store_err)?;
+            let pre_gate = evaluate_submission_gate(&SubmissionGateInput {
+                distribution_kind: HarnessDistributionKind::HostedUrl,
+                is_admin,
+                canonical_host: Some(canonical_host.clone()),
+                verified_domain_host: user_verified.as_ref().map(|v| v.normalized_host.clone()),
+                domain_verified_at_ms: user_verified.as_ref().and_then(|v| v.verified_at_ms()),
+                reverify_due_at_ms: user_verified.as_ref().and_then(|v| v.reverify_due_at_ms()),
+                now_ms: gate_now_ms,
+                ai_review_passed: harness_attestation.verdict.decision == ReviewDecision::Approve,
+                has_high_risk_capabilities: false,
+            });
+            match pre_gate {
+                Ok(_) => {}
+                Err(SubmissionGateError::DomainOwnershipUnverified { host }) => {
+                    return Err(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "domain_ownership_unverified",
+                        &format!(
+                            "Public Fabushi App Store listing requires cryptographic domain ownership verification for `{host}`. Verify ownership via `/.well-known/fabushi-site-verification.txt`, DNS TXT `_fabushi-verify.{host}`, or HTML `<meta>`, or save the site as a private Personal Web Shortcut instead."
+                        ),
+                    ));
+                }
+                Err(SubmissionGateError::DomainVerificationExpired { host }) => {
+                    return Err(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "domain_verification_expired",
+                        &format!(
+                            "Domain ownership verification for `{host}` has expired; please re-verify ownership before submitting."
+                        ),
+                    ));
+                }
+                Err(other) => {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_domain",
+                        &other.to_string(),
+                    ));
+                }
+            }
 
             let expected_sha = compute_hosted_url_content_sha256(&harness_manifest);
             if let Err(err) = verify_review_attestation(
@@ -1664,7 +1822,7 @@ pub(crate) async fn execute_store_submission(
                 .map_err(map_store_err)?;
             if let Some(existing) = existing_by_origin {
                 if existing.app_id != harness_manifest.id
-                    || (existing.publisher_user_id != actor_user_id.0 as i64 && !is_admin)
+                    || (existing.publisher_user_id != actor_uid && !is_admin)
                 {
                     return Err(err_resp(
                         StatusCode::CONFLICT,
@@ -1714,7 +1872,7 @@ pub(crate) async fn execute_store_submission(
                     .map_err(map_store_err)?;
                 if let Some(existing) = existing_final {
                     if existing.app_id != harness_manifest.id
-                        || (existing.publisher_user_id != actor_user_id.0 as i64 && !is_admin)
+                        || (existing.publisher_user_id != actor_uid && !is_admin)
                     {
                         return Err(err_resp(
                             StatusCode::CONFLICT,
@@ -1743,8 +1901,19 @@ pub(crate) async fn execute_store_submission(
 
             let launch_url = hosted_web.launch_url.trim().to_string();
             let canonical_origin = hosted_web.canonical_origin.trim().to_ascii_lowercase();
+            let mut persisted_manifest = harness_manifest;
+            if user_verified
+                .as_ref()
+                .is_some_and(|v| v.is_active_at(gate_now_ms))
+            {
+                if let Some(ref mut hw) = persisted_manifest.hosted_web {
+                    hw.ownership_mode = HarnessOwnershipMode::VerifiedDomainOwner;
+                }
+            }
+            canonical_host_opt = Some(canonical_host);
+            verified_domain_opt = user_verified;
             (
-                harness_manifest,
+                persisted_manifest,
                 Vec::new(),
                 expected_sha,
                 Some(launch_url),
@@ -1753,21 +1922,49 @@ pub(crate) async fn execute_store_submission(
         }
     };
 
-    // 6. Tiered auto-publish decision: high-risk capabilities on community .fapp go to admin queue.
+    // 6. Fail-closed submission gate: AI review is strictly advisory; ALL non-admin submissions
+    // enter `pending_admin_review` for human moderator approval. Only admins may publish directly.
     let has_high_risk_cap = stored_manifest
         .capabilities
         .required
         .iter()
         .chain(stored_manifest.capabilities.optional.iter())
         .any(|cap| HIGH_RISK_COMMUNITY_CAPABILITIES.contains(&cap.as_str()));
-    let outcome_status = if req.distribution_kind == AppDistributionKind::FappBundle
-        && effective_trust_tier == AppTrustTier::Community
-        && has_high_risk_cap
-    {
-        APP_STATUS_PENDING_ADMIN_REVIEW
-    } else {
-        APP_STATUS_PUBLISHED
+    let harness_dist_kind = match req.distribution_kind {
+        AppDistributionKind::FappBundle => HarnessDistributionKind::FappBundle,
+        AppDistributionKind::HostedUrl => HarnessDistributionKind::HostedUrl,
     };
+    let gate_outcome = evaluate_submission_gate(&SubmissionGateInput {
+        distribution_kind: harness_dist_kind,
+        is_admin,
+        canonical_host: canonical_host_opt.clone(),
+        verified_domain_host: verified_domain_opt
+            .as_ref()
+            .map(|v| v.normalized_host.clone()),
+        domain_verified_at_ms: verified_domain_opt
+            .as_ref()
+            .and_then(|v| v.verified_at_ms()),
+        reverify_due_at_ms: verified_domain_opt
+            .as_ref()
+            .and_then(|v| v.reverify_due_at_ms()),
+        now_ms: gate_now_ms,
+        ai_review_passed: harness_attestation.verdict.decision == ReviewDecision::Approve,
+        has_high_risk_capabilities: has_high_risk_cap,
+    })
+    .map_err(|err| match err {
+        SubmissionGateError::DomainOwnershipUnverified { .. } => err_resp(
+            StatusCode::FORBIDDEN,
+            "domain_ownership_unverified",
+            &err.to_string(),
+        ),
+        SubmissionGateError::DomainVerificationExpired { .. } => err_resp(
+            StatusCode::FORBIDDEN,
+            "domain_verification_expired",
+            &err.to_string(),
+        ),
+        other => err_resp(StatusCode::BAD_REQUEST, "invalid_domain", &other.to_string()),
+    })?;
+    let outcome_status = gate_outcome.status;
 
     // 7. Normalize canonical category (preserving ADHOC_WEBAPP_CATEGORY sentinel), stamp verified
     // review badge onto listing metadata, and serialize persisted records.
@@ -1813,6 +2010,31 @@ pub(crate) async fn execute_store_submission(
     let now_ms = now.timestamp_millis();
     let now_rfc3339 = now.to_rfc3339();
 
+    let verified_domain_host = gate_outcome
+        .domain_verified
+        .then(|| {
+            verified_domain_opt
+                .as_ref()
+                .map(|v| v.normalized_host.as_str())
+        })
+        .flatten();
+    let domain_verified_at = gate_outcome
+        .domain_verified
+        .then(|| verified_domain_opt.as_ref().map(|v| v.verified_at.as_str()))
+        .flatten();
+    let domain_verification_method = gate_outcome
+        .domain_verified
+        .then(|| verified_domain_opt.as_ref().map(|v| v.method.as_str()))
+        .flatten();
+    let reverify_due_at = gate_outcome
+        .domain_verified
+        .then(|| {
+            verified_domain_opt
+                .as_ref()
+                .map(|v| v.reverify_due_at.as_str())
+        })
+        .flatten();
+
     let new_sub = NewStoreSubmission {
         app_id: &stored_manifest.id,
         version: &stored_manifest.version,
@@ -1835,6 +2057,11 @@ pub(crate) async fn execute_store_submission(
         review_score: harness_attestation.verdict.overall_score,
         rubric_version: &harness_attestation.rubric_version,
         updated_at: &now_rfc3339,
+        domain_verified: gate_outcome.domain_verified,
+        verified_domain_host,
+        domain_verified_at,
+        domain_verification_method,
+        reverify_due_at,
     };
 
     let meta = db
@@ -1860,6 +2087,34 @@ pub(crate) async fn execute_store_submission(
     };
     let audit_id = db.insert_review_audit(&audit).map_err(map_store_err)?;
 
+    let mod_details = serde_json::json!({
+        "reviewAuditId": audit_id,
+        "aiAdvisoryScore": harness_attestation.verdict.overall_score,
+        "aiAdvisoryOnly": gate_outcome.ai_advisory_only,
+        "domainVerified": gate_outcome.domain_verified,
+        "distributionKind": meta.distribution_kind.as_str(),
+        "targetChannel": target_channel.as_str(),
+    })
+    .to_string();
+    let _ = db.insert_moderation_audit(&NewModerationAuditEntry {
+        app_id: &meta.app_id,
+        version: Some(&meta.version),
+        normalized_host: verified_domain_host.or(canonical_host_opt.as_deref()),
+        actor_user_id: actor_user_id.0 as i64,
+        actor_role: if is_admin { "admin" } else { "publisher" },
+        action: if outcome_status == APP_STATUS_PUBLISHED {
+            "admin_submit_publish"
+        } else {
+            "submit"
+        },
+        from_status: None,
+        to_status: Some(outcome_status),
+        reason_codes: &[],
+        notes: Some(&gate_outcome.reason),
+        details_json: Some(&mod_details),
+        created_at: &now_rfc3339,
+    });
+
     db.record_submission_in_repo_and_channel(
         &meta.app_id,
         &meta.version,
@@ -1874,8 +2129,7 @@ pub(crate) async fn execute_store_submission(
     .map_err(map_store_err)?;
 
     let message = if outcome_status == APP_STATUS_PENDING_ADMIN_REVIEW {
-        "Submission verified and queued for administrator review due to high-risk capabilities"
-            .to_string()
+        gate_outcome.reason
     } else if target_channel == MiniAppReleaseChannel::Beta {
         "Submission verified and published to the Fabushi App Store (beta channel)".to_string()
     } else {

@@ -52,7 +52,7 @@ pub const APPSTORE_SUB_TABS: &[(&str, &str, &str)] = &[
     ("play", "娱乐", "Play"),
     ("develop", "开发", "Develop"),
     ("categories", "类别", "Categories"),
-    ("installed", "已安装", "Installed"),
+    ("installed", "常用", "My Apps"),
 ];
 
 pub fn normalize_appstore_sub_tab(raw: &str) -> &'static str {
@@ -63,9 +63,170 @@ pub fn normalize_appstore_sub_tab(raw: &str) -> &'static str {
         "play" | "entertainment" => "play",
         "develop" | "developer" => "develop",
         "categories" | "browse" => "categories",
-        "installed" | "updates" | "library" => "installed",
+        "installed" | "saved" | "my_apps" | "favorites" | "updates" | "library" => "installed",
         _ => "today",
     }
+}
+
+/// Sanitizes a bot username handle, stripping leading `@` and whitespace and rejecting empty,
+/// dot-only (e.g. `.`, `..`), or otherwise malformed slugs so UI never displays `@.` or `@`.
+pub fn sanitize_miniapp_bot_username(raw: &str) -> Option<&str> {
+    let clean = raw.trim().trim_start_matches('@').trim();
+    if clean.is_empty()
+        || clean.starts_with('.')
+        || clean.ends_with('.')
+        || !clean.chars().any(|c| c.is_ascii_alphanumeric())
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Extracts a clean display host (e.g. `sarvakosa.com`) from a public HTTP(S) web URL.
+pub fn extract_web_url_host(web_url: &str) -> Option<String> {
+    let origin = browser_policy::destination_origin(web_url.trim())?;
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(&origin);
+    let host = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+    .trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Formats an online Mini App card subtitle cleanly:
+/// - With a valid bot handle: `@handle · description` (or `@handle` if description is empty)
+/// - Without a bot handle (standalone Web App): `host · description` (or `host` / `description`)
+/// Never renders broken `@.` or `@ · ...` strings.
+pub fn format_miniapp_subtitle(bot_username: &str, web_url: &str, description: &str) -> String {
+    let desc = description.trim();
+    if let Some(handle) = sanitize_miniapp_bot_username(bot_username) {
+        if desc.is_empty() {
+            format!("@{handle}")
+        } else {
+            format!("@{handle} · {desc}")
+        }
+    } else if let Some(host) = extract_web_url_host(web_url) {
+        if desc.is_empty() {
+            host
+        } else {
+            format!("{host} · {desc}")
+        }
+    } else {
+        desc.to_string()
+    }
+}
+
+/// Returns `true` when an online `AppStoreMiniAppEntry` duplicates a local `HostedInstalledAppRecord`
+/// (e.g., locally-projected botless `hostedUrl` entries that already appear under Personal Web Shortcuts).
+pub fn miniapp_entry_matches_hosted_record(
+    entry: &AppStoreMiniAppEntry,
+    rec: &HostedInstalledAppRecord,
+) -> bool {
+    let entry_origin = browser_policy::destination_origin(entry.web_url.trim());
+    let rec_origin = browser_policy::destination_origin(rec.canonical_origin.trim())
+        .or_else(|| browser_policy::destination_origin(rec.launch_url.trim()));
+    let origin_matches = matches!(
+        (entry_origin.as_deref(), rec_origin.as_deref()),
+        (Some(eo), Some(ro)) if eo.eq_ignore_ascii_case(ro)
+    );
+    if sanitize_miniapp_bot_username(&entry.bot_username).is_none() {
+        return origin_matches
+            || (!entry.short_name.trim().is_empty()
+                && (entry.short_name.trim().eq_ignore_ascii_case(rec.slug.trim())
+                    || entry.short_name.trim().eq_ignore_ascii_case(rec.app_id.trim())))
+            || (!entry.title.trim().is_empty()
+                && entry.title.trim().eq_ignore_ascii_case(rec.name.trim()));
+    }
+    false
+}
+
+/// Returns `true` when a botless `AppStoreMiniAppEntry` duplicates a `HostedUrl` item already
+/// surfaced in the official store catalog (`remote_fapp_catalog`).
+fn miniapp_entry_matches_hosted_catalog_item(
+    entry: &AppStoreMiniAppEntry,
+    item: &AppCatalogItemDto,
+) -> bool {
+    if item.distribution_kind != AppDistributionKind::HostedUrl
+        || sanitize_miniapp_bot_username(&entry.bot_username).is_some()
+    {
+        return false;
+    }
+    let entry_origin = browser_policy::destination_origin(entry.web_url.trim());
+    let item_origin = item.hosted_web.as_ref().and_then(|hw| {
+        browser_policy::destination_origin(hw.canonical_origin.trim())
+            .or_else(|| browser_policy::destination_origin(hw.launch_url.trim()))
+    });
+    if matches!(
+        (entry_origin.as_deref(), item_origin.as_deref()),
+        (Some(eo), Some(io)) if eo.eq_ignore_ascii_case(io)
+    ) {
+        return true;
+    }
+    !entry.short_name.trim().is_empty()
+        && (entry.short_name.trim().eq_ignore_ascii_case(item.slug.trim())
+            || entry.short_name.trim().eq_ignore_ascii_case(item.id.trim()))
+}
+
+/// Computes the deduplicated total count of online Mini Apps / Web Shortcuts surfaced under
+/// Marketplace `小程序` (`Mini Apps`) without double-counting hosted web apps across
+/// `installed_hosted_records`, `remote_fapp_catalog`, and `installed_miniapps`.
+pub fn deduplicated_online_miniapp_count(ws: &ContentHubWorkspace) -> usize {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for rec in &ws.installed_hosted_records {
+        let key = browser_policy::destination_origin(rec.canonical_origin.trim())
+            .or_else(|| browser_policy::destination_origin(rec.launch_url.trim()))
+            .map(|o| format!("origin:{}", o.to_ascii_lowercase()))
+            .unwrap_or_else(|| format!("id:{}", rec.app_id.trim().to_ascii_lowercase()));
+        seen.insert(key);
+    }
+    for item in &ws.remote_fapp_catalog {
+        if item.distribution_kind != AppDistributionKind::HostedUrl {
+            continue;
+        }
+        let key = item
+            .hosted_web
+            .as_ref()
+            .and_then(|hw| {
+                browser_policy::destination_origin(hw.canonical_origin.trim())
+                    .or_else(|| browser_policy::destination_origin(hw.launch_url.trim()))
+            })
+            .map(|o| format!("origin:{}", o.to_ascii_lowercase()))
+            .unwrap_or_else(|| format!("id:{}", item.id.trim().to_ascii_lowercase()));
+        seen.insert(key);
+    }
+    for m in &ws.installed_miniapps {
+        if crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url) {
+            continue;
+        }
+        if ws
+            .installed_hosted_records
+            .iter()
+            .any(|rec| miniapp_entry_matches_hosted_record(m, rec))
+        {
+            continue;
+        }
+        let key = if let Some(un) = sanitize_miniapp_bot_username(&m.bot_username) {
+            format!(
+                "bot:{}:{}",
+                un.to_ascii_lowercase(),
+                m.short_name.trim().to_ascii_lowercase()
+            )
+        } else if let Some(orig) = browser_policy::destination_origin(m.web_url.trim()) {
+            format!("origin:{}", orig.to_ascii_lowercase())
+        } else {
+            format!("short:{}", m.short_name.trim().to_ascii_lowercase())
+        };
+        seen.insert(key);
+    }
+    seen.len()
 }
 
 /// Returns a localized display label for a MiniApp category slug or alias
@@ -1111,21 +1272,64 @@ fn render_store_dual_track_card(
             None => tr_str(lang, "安装", "Install"),
         }
     };
+    let publisher_label = fabushi_harness::apps::format_publisher_label(
+        item.publisher_username.as_deref(),
+        item.verified_domain.as_deref(),
+        item.hosted_web
+            .as_ref()
+            .and_then(|hw| extract_web_url_host(&hw.canonical_origin))
+            .as_deref(),
+    );
     let attribution_caption = if is_hosted {
-        item.hosted_web.as_ref().and_then(|hw| {
-            let attr = hw.attribution_text.trim();
-            if !attr.is_empty() {
-                Some(attr.to_string())
-            } else if !hw.canonical_origin.trim().is_empty() {
-                Some(format!(
-                    "{} · {}",
-                    tr_str(lang, "第三方网站", "Third-Party Web"),
-                    hw.canonical_origin
-                ))
+        if item.domain_verified {
+            let dom = item
+                .verified_domain
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    item.hosted_web
+                        .as_ref()
+                        .and_then(|hw| extract_web_url_host(&hw.canonical_origin))
+                })
+                .unwrap_or_default();
+            let pub_part = if !dom.is_empty() && !publisher_label.eq_ignore_ascii_case(&dom) {
+                format!("{publisher_label} · {dom}")
+            } else if !dom.is_empty() {
+                dom
             } else {
-                None
-            }
-        })
+                publisher_label.clone()
+            };
+            Some(pub_part)
+        } else {
+            item.hosted_web.as_ref().and_then(|hw| {
+                let attr = hw.attribution_text.trim();
+                if !attr.is_empty() {
+                    Some(attr.to_string())
+                } else if !hw.canonical_origin.trim().is_empty() {
+                    Some(format!(
+                        "{} · {}",
+                        tr_str(lang, "第三方网站", "Third-Party Web"),
+                        hw.canonical_origin
+                    ))
+                } else {
+                    None
+                }
+            })
+        }
+    } else if item.publisher_username.is_some() || item.publisher_display_name.is_some() {
+        let author = item
+            .publisher_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| publisher_label.clone());
+        Some(format!(
+            "{author} · {category_label} · {} {}",
+            item.install_count,
+            tr_str(lang, "次安装", "installs")
+        ))
     } else {
         None
     };
@@ -1216,6 +1420,61 @@ fn render_store_dual_track_card(
                                                 .text_color(ob.text_secondary())
                                                 .child(dist_label),
                                         )
+                                        .when(item.domain_verified, |row| {
+                                            let badge_text = match item
+                                                .verified_domain
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                Some(dom) => format!(
+                                                    "{} · {dom}",
+                                                    tr_str(
+                                                        lang,
+                                                        "✓ 官方已验证域名",
+                                                        "✓ Verified Domain"
+                                                    )
+                                                ),
+                                                None => tr_str(
+                                                    lang,
+                                                    "✓ 官方已验证域名",
+                                                    "✓ Verified Domain",
+                                                )
+                                                .to_string(),
+                                            };
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.14, ..succ })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.30, ..succ })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(succ)
+                                                    .child(badge_text),
+                                            )
+                                        })
+                                        .when(is_hosted && !item.domain_verified, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.14, ..warn })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.30, ..warn })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(warn)
+                                                    .child(tr_str(
+                                                        lang,
+                                                        "未验证第三方网站",
+                                                        "Unverified Third-Party Site",
+                                                    )),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .px(px(6.5))
@@ -1463,7 +1722,11 @@ fn render_store_dual_track_card(
                                 "{} · {} {}",
                                 category_label,
                                 item.install_count,
-                                tr_str(lang, "次使用", "installs")
+                                if is_hosted {
+                                    tr_str(lang, "次访问", "opens")
+                                } else {
+                                    tr_str(lang, "次安装", "installs")
+                                }
                             )
                         })),
                 )
@@ -1574,6 +1837,7 @@ fn render_installed_hosted_app_row(
 ) -> Div {
     let ob = pal.openbot_palette();
     let app_id_open = rec.app_id.clone();
+    let app_id_new_tab = rec.app_id.clone();
     let app_id_remove = rec.app_id.clone();
 
     apple_grouped_card(pal)
@@ -1634,7 +1898,7 @@ fn render_installed_hosted_app_row(
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(ob.text_primary())
-                                        .child(format!("{} v{}", rec.name, rec.version)),
+                                        .child(rec.name.clone()),
                                 )
                                 .child(
                                     div()
@@ -1647,7 +1911,11 @@ fn render_installed_hosted_app_row(
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_secondary())
-                                        .child(tr_str(lang, "网站应用", "Web App")),
+                                        .child(tr_str(
+                                            lang,
+                                            "个人快捷方式 · 仅自己可见",
+                                            "Personal Shortcut · Private",
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -1699,6 +1967,26 @@ fn render_installed_hosted_app_row(
                             cx.emit(ContentHubEvent::FappManage(FappManageAction::LaunchOffline {
                                 app_id: app_id_open.clone(),
                             }));
+                        }),
+                    ),
+                )
+                .child(
+                    openbot_secondary_btn(
+                        SharedString::from(format!("hosted-new-tab-{}", rec.slug)),
+                        tr_str(lang, "新标签", "New Tab"),
+                        pal,
+                    )
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::FappManage(
+                                FappManageAction::LaunchOfflineNewTab {
+                                    app_id: app_id_new_tab.clone(),
+                                },
+                            ));
                         }),
                     ),
                 )
@@ -2131,6 +2419,13 @@ fn render_app_store_inner(
         .into_iter()
         .filter(|m| {
             let online_ok = !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url);
+            let not_dup_hosted = !ws
+                .installed_hosted_records
+                .iter()
+                .any(|rec| miniapp_entry_matches_hosted_record(m, rec))
+                && !available_fapps
+                    .iter()
+                    .any(|item| miniapp_entry_matches_hosted_catalog_item(m, item));
             let q_ok = q_lower.is_empty()
                 || m.title.to_lowercase().contains(&q_lower)
                 || m.description.to_lowercase().contains(&q_lower)
@@ -2143,7 +2438,7 @@ fn render_app_store_inner(
                     &ws.installed_fapp_records,
                 )
             });
-            online_ok && q_ok && cat_ok
+            online_ok && not_dup_hosted && q_ok && cat_ok
         })
         .collect();
 
@@ -2265,6 +2560,35 @@ fn render_app_store_inner(
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
+                                        openbot_secondary_btn(
+                                            "appstore-embedded-add-shortcut-btn",
+                                            tr_str(&lang, "+ 添加个人网页", "+ Add Web Shortcut"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                let next = !this.miniapp_gov.shortcut_bar_open;
+                                                this.miniapp_gov.shortcut_bar_open = next;
+                                                this.miniapp_gov.shortcut_error = None;
+                                                this.miniapp_gov.shortcut_notice = None;
+                                                if next {
+                                                    this.focus_input(
+                                                        ContentHubInputTarget::MiniAppShortcutUrl,
+                                                        cx,
+                                                    );
+                                                } else if matches!(
+                                                    this.active_input,
+                                                    ContentHubInputTarget::MiniAppShortcutUrl
+                                                        | ContentHubInputTarget::MiniAppShortcutTitle
+                                                ) {
+                                                    this.blur_input();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
                                         openbot_primary_cta_btn(
                                             "appstore-embedded-submit-miniapp-btn",
                                             tr_str(&lang, "+ 发布小程序", "+ Submit MiniApp"),
@@ -2289,15 +2613,61 @@ fn render_app_store_inner(
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|_this, _, _, cx| {
-                                                cx.emit(
-                                                    ContentHubEvent::OpenMiniAppPublishStudio {
-                                                        initial_tab:
-                                                            MiniAppStudioTab::MySubmissions,
-                                                    },
-                                                );
+                                            cx.listener(|this, _, _, cx| {
+                                                let next = !this.miniapp_gov.my_submissions_open;
+                                                this.miniapp_gov.my_submissions_open = next;
+                                                if next {
+                                                    this.miniapp_gov.admin_queue_open = false;
+                                                    cx.emit(
+                                                        ContentHubEvent::MiniAppRefreshMySubmissionsAndDomains,
+                                                    );
+                                                }
+                                                cx.notify();
                                             }),
                                         ),
+                                    )
+                                    .when(
+                                        ws.miniapp_gov.admin_access
+                                            == crate::views::content_hub::ReviewerAccessState::Allowed
+                                            || ws.publish_modal.reviewer_access
+                                                == crate::views::content_hub::ReviewerAccessState::Allowed,
+                                        |row| {
+                                            let pending_n = ws.miniapp_gov.admin_queue_items.len();
+                                            let lbl = if pending_n > 0 {
+                                                format!(
+                                                    "{} ({pending_n})",
+                                                    tr_str(&lang, "审核队列", "Review Queue")
+                                                )
+                                            } else {
+                                                tr_str(&lang, "审核队列", "Review Queue")
+                                                    .to_string()
+                                            };
+                                            row.child(
+                                                openbot_secondary_btn(
+                                                    "appstore-embedded-admin-queue-btn",
+                                                    lbl,
+                                                    pal,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let next = !this.miniapp_gov.admin_queue_open;
+                                                        this.miniapp_gov.admin_queue_open = next;
+                                                        if next {
+                                                            this.miniapp_gov.my_submissions_open = false;
+                                                            let st = (this.miniapp_gov.admin_status_filter != "all")
+                                                                .then(|| this.miniapp_gov.admin_status_filter.clone());
+                                                            cx.emit(
+                                                                ContentHubEvent::MiniAppRefreshAdminQueue {
+                                                                    status: st,
+                                                                },
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            )
+                                        },
                                     )
                                     .child(
                                         openbot_secondary_btn(
@@ -2379,7 +2749,10 @@ fn render_app_store_inner(
                                     .filter(|m| {
                                         !crate::components::bots::fapp_host::is_fabushi_app_uri(
                                             &m.web_url,
-                                        )
+                                        ) && !ws
+                                            .installed_hosted_records
+                                            .iter()
+                                            .any(|rec| miniapp_entry_matches_hosted_record(m, rec))
                                     })
                                     .count();
                                 let total_installed =
@@ -2417,17 +2790,46 @@ fn render_app_store_inner(
                     )),
             )
         })
+        .when(selected_detail.is_none() && ws.miniapp_gov.shortcut_bar_open, |el| {
+            el.child(
+                crate::views::content_hub::miniapp_governance_panels::render_personal_shortcut_bar(
+                    ws, cx,
+                ),
+            )
+        })
+        .when(
+            selected_detail.is_none() && ws.miniapp_gov.my_submissions_open,
+            |el| {
+                el.child(
+                    crate::views::content_hub::miniapp_governance_panels::render_my_submissions_and_domains_panel(
+                        ws, cx,
+                    ),
+                )
+            },
+        )
+        .when(selected_detail.is_none() && ws.miniapp_gov.admin_queue_open, |el| {
+            el.child(
+                crate::views::content_hub::miniapp_governance_panels::render_admin_review_queue_panel(
+                    ws, cx,
+                ),
+            )
+        })
         .when_some(selected_detail.clone(), |el, detail| {
             el.child(render_app_detail_card(ws, detail, cx))
         })
         .when(selected_detail.is_none(), |el| {
             let tile_hover = ob.bg_control_hover();
-            // Online Mini Apps ALWAYS stay visible here even when a paired `.fapp` Plugin is installed.
+            // Online Mini Apps stay visible here even when a paired `.fapp` Plugin is installed,
+            // while deduplicating against `installed_hosted_records` (Personal Web Shortcuts).
             let installed_online_only: Vec<AppStoreMiniAppEntry> = ws
                 .installed_miniapps
                 .iter()
                 .filter(|m| {
                     !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url)
+                        && !ws
+                            .installed_hosted_records
+                            .iter()
+                            .any(|rec| miniapp_entry_matches_hosted_record(m, rec))
                         && (q_lower.is_empty()
                             || m.title.to_lowercase().contains(&q_lower)
                             || m.description.to_lowercase().contains(&q_lower)
@@ -2681,7 +3083,7 @@ fn render_app_store_inner(
                                 )),
                         )
                 })
-                // Installed Website Web App Shelf (`hostedUrl` online apps)
+                // Saved Personal Web Shortcuts Shelf (`hostedUrl` private shortcuts)
                 .when(
                     !hosted_recs.is_empty()
                         && (active_tab == "installed"
@@ -2692,13 +3094,13 @@ fn render_app_store_inner(
                             .child(apple_shelf_header(
                                 tr_str(
                                     &lang,
-                                    "已保存网站小程序",
-                                    "Saved Web Mini Apps",
+                                    "个人网页快捷方式",
+                                    "Personal Web Shortcuts",
                                 ),
                                 Some(format!(
                                     "{} {}",
                                     hosted_recs.len(),
-                                    tr_str(&lang, "个小程序", "apps")
+                                    tr_str(&lang, "个快捷方式", "shortcuts")
                                 )),
                                 pal,
                             ))
@@ -2713,13 +3115,13 @@ fn render_app_store_inner(
                             )
                     },
                 )
-                // Installed online Mini Apps shelf on Installed tab
+                // Saved / Frequently Used Online Mini Apps shelf on My Apps tab (zero Uninstall button)
                 .when(
                     active_tab == "installed" && !installed_online_only.is_empty(),
                     |inner| {
                         inner
                             .child(apple_shelf_header(
-                                tr_str(&lang, "已安装在线小程序", "Installed Online Mini Apps"),
+                                tr_str(&lang, "常用在线小程序", "My Online Mini Apps"),
                                 Some(format!(
                                     "{} {}",
                                     installed_online_only.len(),
@@ -2738,6 +3140,11 @@ fn render_app_store_inner(
                                     let web_url = (!app.web_url.trim().is_empty())
                                         .then(|| app.web_url.clone());
                                     let web_url_new = web_url.clone();
+                                    let subtitle = format_miniapp_subtitle(
+                                        &app.bot_username,
+                                        &app.web_url,
+                                        &app.description,
+                                    );
                                     apple_grouped_card(pal)
                                         .w(px(330.0))
                                         .max_w_full()
@@ -2763,10 +3170,7 @@ fn render_app_store_inner(
                                                         .text_size(px(11.0))
                                                         .text_color(ob.text_muted())
                                                         .truncate()
-                                                        .child(format!(
-                                                            "@{} · {}",
-                                                            app.bot_username, app.description
-                                                        )),
+                                                        .child(subtitle),
                                                 ),
                                         )
                                         .child(
@@ -2828,21 +3232,20 @@ fn render_app_store_inner(
                                                 .child(
                                                     openbot_secondary_btn(
                                                         SharedString::from(format!(
-                                                            "appstore-uninstall-online-{}-{}",
+                                                            "appstore-remove-saved-online-{}-{}",
                                                             app.bot_username, app.short_name
                                                         )),
-                                                        tr_str(&lang, "卸载", "Uninstall"),
+                                                        tr_str(&lang, "移出常用", "Remove"),
                                                         pal,
                                                     )
                                                     .px(px(10.0))
                                                     .py(px(4.5))
                                                     .text_size(px(11.5))
-                                                    .text_color(rgb(pal.danger))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |_this, _, _, cx| {
                                                             cx.emit(
-                                                                ContentHubEvent::UninstallOnlineMiniApp {
+                                                                ContentHubEvent::RemoveSavedOnlineMiniApp {
                                                                     bot_username: bot_un_rm.clone(),
                                                                     short_name: short_rm.clone(),
                                                                 },
@@ -2897,7 +3300,7 @@ fn render_app_store_inner(
                             }),
                         ))
                 })
-                // Published Online Mini Apps shelf (strictly online Web Apps, never overwrites Plugins)
+                // Published Online Mini Apps shelf (strictly online Web Apps — Open / New Tab only, never Uninstall)
                 .when(
                     !filtered_miniapps.is_empty() && active_tab != "installed",
                     |inner| {
@@ -2921,20 +3324,17 @@ fn render_app_store_inner(
                                     let short_online = app.short_name.clone();
                                     let bot_un_new = app.bot_username.clone();
                                     let short_new = app.short_name.clone();
-                                    let bot_un_rm = app.bot_username.clone();
-                                    let short_rm = app.short_name.clone();
-                                    let is_online_installed = ws.installed_miniapps.iter().any(|m| {
-                                        !crate::components::bots::fapp_host::is_fabushi_app_uri(
-                                            &m.web_url,
-                                        ) && m.bot_username.eq_ignore_ascii_case(&app.bot_username)
-                                            && m.short_name.eq_ignore_ascii_case(&app.short_name)
-                                    });
                                     let online_web_url = (!app.web_url.trim().is_empty()
                                         && !crate::components::bots::fapp_host::is_fabushi_app_uri(
                                             &app.web_url,
                                         ))
                                     .then(|| app.web_url.clone());
                                     let online_web_url_new = online_web_url.clone();
+                                    let subtitle = format_miniapp_subtitle(
+                                        &app.bot_username,
+                                        &app.web_url,
+                                        &app.description,
+                                    );
                                     apple_grouped_card(pal)
                                         .w(px(340.0))
                                         .max_w_full()
@@ -2968,11 +3368,7 @@ fn render_app_store_inner(
                                                                 .text_size(px(11.0))
                                                                 .text_color(ob.text_muted())
                                                                 .truncate()
-                                                                .child(format!(
-                                                                    "@{} · {}",
-                                                                    app.bot_username,
-                                                                    app.description
-                                                                )),
+                                                                .child(subtitle),
                                                         ),
                                                 )
                                                 .child(
@@ -3043,34 +3439,7 @@ fn render_app_store_inner(
                                                             );
                                                         }),
                                                     ),
-                                                )
-                                                .when(is_online_installed, |row| {
-                                                    row.child(
-                                                        openbot_secondary_btn(
-                                                            SharedString::from(format!(
-                                                                "appstore-miniapp-uninstall-online-{}-{}",
-                                                                app.bot_username, app.short_name
-                                                            )),
-                                                            tr_str(&lang, "卸载", "Uninstall"),
-                                                            pal,
-                                                        )
-                                                        .px(px(10.0))
-                                                        .py(px(4.5))
-                                                        .text_size(px(11.5))
-                                                        .text_color(rgb(pal.danger))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_this, _, _, cx| {
-                                                                cx.emit(
-                                                                    ContentHubEvent::UninstallOnlineMiniApp {
-                                                                        bot_username: bot_un_rm.clone(),
-                                                                        short_name: short_rm.clone(),
-                                                                    },
-                                                                );
-                                                            }),
-                                                        ),
-                                                    )
-                                                }),
+                                                ),
                                         )
                                 }),
                             ))
@@ -3081,7 +3450,7 @@ fn render_app_store_inner(
                     inner
                         .child(apple_shelf_header(
                             if active_tab == "installed" {
-                                tr_str(&lang, "已获取 / 已安装", "Installed & Saved")
+                                tr_str(&lang, "已收藏 / 常用", "Saved / My Apps")
                             } else {
                                 tr_str(&lang, "小程序与精选公开作品", "Mini Apps & Featured Creations")
                             },
@@ -3133,14 +3502,14 @@ fn render_app_store_inner(
                         inner.child(empty_state_card_shell(
                             IconName::HubAppStore,
                             if active_tab == "installed" {
-                                tr_str(&lang, "暂未获取任何小程序或作品", "No Installed Items Yet")
+                                tr_str(&lang, "暂无常用小程序或快捷方式", "No Saved Mini Apps Yet")
                             } else {
                                 tr_str(&lang, "暂无匹配的小程序应用", "No Matching Mini App Listings")
                             },
                             tr_str(
                                 &lang,
-                                "点击「+ 发布小程序」直接进入 Fabushi 助手对话，发个网址或想法即可由 AI 全程自动完成打包、官方审核与上架。",
-                                "Click '+ Submit MiniApp' to chat with your Fabushi Bot — send a URL or app idea and AI handles preflight, Official Review, and publishing.",
+                                "点击「+ 发布小程序」通过 Fabushi 助手提交：支持添加仅自己可见的个人网页快捷方式，或完成域名所有权验证与人工审核后上架公开商店。",
+                                "Click '+ Submit MiniApp' via Fabushi Assistant to save a private personal web shortcut or submit a verified public Mini App through domain ownership verification and human review.",
                             ),
                             cta,
                             pal,
@@ -3283,13 +3652,10 @@ fn render_app_store_inner(
                         .iter()
                         .filter(|m| {
                             !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url)
-                                && !ws.installed_fapp_records.iter().any(|rec| {
-                                    crate::components::bots::fapp_host::fapp_record_matches_miniapp(
-                                        rec,
-                                        &m.bot_username,
-                                        &m.short_name,
-                                    )
-                                })
+                                && !ws
+                                    .installed_hosted_records
+                                    .iter()
+                                    .any(|rec| miniapp_entry_matches_hosted_record(m, rec))
                         })
                         .count();
                     let count = match slug {
@@ -3416,3 +3782,138 @@ fn render_app_store_inner(
         .child(openbot_marketplace_shell(left_nav, body_scroll, pal))
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabushi_harness::apps::{
+        FabushiAppManifestV1, HostedWebBridgeMode, HostedWebOwnershipMode, InstalledAppStatus,
+    };
+
+    #[std::prelude::v1::test]
+    fn sanitize_bot_username_rejects_empty_and_dot_handles() {
+        assert_eq!(sanitize_miniapp_bot_username(""), None);
+        assert_eq!(sanitize_miniapp_bot_username("   "), None);
+        assert_eq!(sanitize_miniapp_bot_username("."), None);
+        assert_eq!(sanitize_miniapp_bot_username(".."), None);
+        assert_eq!(sanitize_miniapp_bot_username("@."), None);
+        assert_eq!(sanitize_miniapp_bot_username(" @.. "), None);
+        assert_eq!(sanitize_miniapp_bot_username("bad/handle"), None);
+        assert_eq!(
+            sanitize_miniapp_bot_username("@fabushi_bot"),
+            Some("fabushi_bot")
+        );
+        assert_eq!(
+            sanitize_miniapp_bot_username("  fabushi_bot  "),
+            Some("fabushi_bot")
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn format_miniapp_subtitle_never_renders_broken_at_dot() {
+        assert_eq!(
+            format_miniapp_subtitle(
+                "",
+                "https://sarvakosa.com/",
+                "梵文陀罗尼资料库"
+            ),
+            "sarvakosa.com · 梵文陀罗尼资料库"
+        );
+        assert_eq!(
+            format_miniapp_subtitle(
+                ".",
+                "https://sarvakosa.com/dict",
+                "梵文陀罗尼资料库"
+            ),
+            "sarvakosa.com · 梵文陀罗尼资料库"
+        );
+        assert_eq!(
+            format_miniapp_subtitle("@fabushi_bot", "https://connect.ombhrum.com", "全球法布施"),
+            "@fabushi_bot · 全球法布施"
+        );
+        assert_eq!(
+            format_miniapp_subtitle("", "", "纯描述"),
+            "纯描述"
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn appstore_sub_tabs_use_my_apps_instead_of_installed() {
+        let saved_tab = APPSTORE_SUB_TABS
+            .iter()
+            .find(|&&(slug, _, _)| slug == "installed")
+            .expect("saved tab present");
+        assert_eq!(saved_tab.1, "常用");
+        assert_eq!(saved_tab.2, "My Apps");
+        assert_eq!(normalize_appstore_sub_tab("saved"), "installed");
+        assert_eq!(normalize_appstore_sub_tab("my_apps"), "installed");
+        assert_eq!(normalize_appstore_sub_tab("installed"), "installed");
+    }
+
+    #[std::prelude::v1::test]
+    fn deduplicated_online_miniapp_count_eliminates_hosted_duplicates() {
+        let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
+        let hosted = HostedInstalledAppRecord {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            slug: "sarvakosa".to_string(),
+            name: "梵音宝典".to_string(),
+            version: "1.0.0".to_string(),
+            launch_url: "https://sarvakosa.com/".to_string(),
+            canonical_origin: "https://sarvakosa.com".to_string(),
+            allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+            ownership_mode: HostedWebOwnershipMode::ThirdPartyDirectory,
+            bridge_injection: HostedWebBridgeMode::None,
+            attribution_text: "第三方网站 · sarvakosa.com".to_string(),
+            manifest: FabushiAppManifestV1::default(),
+            status: InstalledAppStatus::Active,
+            installed_at_ms: 1,
+            updated_at_ms: 1,
+            pinned_nav_rail: false,
+        };
+        let projected_dup = AppStoreMiniAppEntry {
+            bot_user_id: 1,
+            bot_username: String::new(),
+            short_name: "sarvakosa".to_string(),
+            title: "梵音宝典".to_string(),
+            description: "梵文陀罗尼资料库".to_string(),
+            web_url: "https://sarvakosa.com/".to_string(),
+            icon_url: None,
+            deep_link: "fabushi://apps/sarvakosa".to_string(),
+        };
+        let bot_online = AppStoreMiniAppEntry {
+            bot_user_id: 2,
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            title: "全球法布施 / 禅房".to_string(),
+            description: "全球法布施共修".to_string(),
+            web_url: "https://connect.ombhrum.com/miniapps/fabushi".to_string(),
+            icon_url: None,
+            deep_link: "tg://miniapp/fabushi_bot/fabushi".to_string(),
+        };
+        let remote_hosted: AppCatalogItemDto = serde_json::from_value(serde_json::json!({
+            "id": "web.thirdparty.com.sarvakosa",
+            "slug": "sarvakosa",
+            "name": "梵音宝典",
+            "version": "1.0.0",
+            "sha256": "",
+            "downloadUrl": "",
+            "distributionKind": "hostedUrl",
+            "hostedWeb": {
+                "launchUrl": "https://sarvakosa.com/",
+                "canonicalOrigin": "https://sarvakosa.com"
+            }
+        }))
+        .expect("deserialize AppCatalogItemDto");
+
+        assert!(miniapp_entry_matches_hosted_record(&projected_dup, &hosted));
+        assert!(!miniapp_entry_matches_hosted_record(&bot_online, &hosted));
+
+        ws.installed_hosted_records.push(hosted);
+        ws.remote_fapp_catalog.push(remote_hosted);
+        ws.installed_miniapps.push(projected_dup);
+        ws.installed_miniapps.push(bot_online);
+
+        assert_eq!(deduplicated_online_miniapp_count(&ws), 2);
+    }
+}
+

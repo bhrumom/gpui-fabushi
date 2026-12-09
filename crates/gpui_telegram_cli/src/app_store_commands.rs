@@ -20,13 +20,14 @@ use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
     AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppSourceTrack,
     AppStoreListingSpec, AppTrustTier, DeveloperSigningKey, DeveloperSigningKeyStore,
-    FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH,
-    OFFICIAL_REVIEW_RUBRIC_VERSION, PreflightAnalysis, PreflightFinding, PreflightReport,
-    ReviewDecision, ReviewTokenUsage, ReviewVerdict, ReviewerError, SIGNATURE_PATH,
-    SubmissionDraft, SubmissionError, SubmissionService, SubmissionStatus, WebInspectError,
-    WebsiteDraftOverrides, WebsiteInspectionReport, format_reviewer_error_friendly,
-    generate_ed25519_keypair, inspect_and_verify_fapp, inspect_website_url,
-    pack_miniapp_project_for_store, run_preflight_fapp, run_preflight_hosted_url,
+    DomainVerificationMethod, FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH,
+    MANIFEST_PATH, ModeratorDecisionAction, OFFICIAL_REVIEW_RUBRIC_VERSION, PreflightAnalysis,
+    PreflightFinding, PreflightReport, ReviewDecision, ReviewTokenUsage, ReviewVerdict,
+    ReviewerError, SIGNATURE_PATH, SubmissionDraft, SubmissionError, SubmissionService,
+    SubmissionStatus, WebInspectError, WebsiteDraftOverrides, WebsiteInspectionReport,
+    canonicalize_verifiable_domain, format_reviewer_error_friendly, generate_ed25519_keypair,
+    inspect_and_verify_fapp, inspect_website_url, normalize_public_https_url,
+    pack_miniapp_project_for_store, run_preflight_fapp, run_preflight_hosted_url, sha256_hex,
     signing_key_from_hex, validate_manifest,
 };
 use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver};
@@ -41,18 +42,22 @@ use fabushi_harness::gateway::{
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::storage::FabushiStateDb;
 use gpui_telegram_client::net::http_client::{HttpClient, HttpClientError};
+use gpui_telegram_client::{ClientConfig, TelegramClient};
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppDistributionKind as ProtoAppDistributionKind, AppSourceTrack as ProtoAppSourceTrack,
-    FabushiAppManifestV1 as ProtoFabushiAppManifestV1,
+    FabushiAppManifestV1 as ProtoFabushiAppManifestV1, PersonalWebShortcutDto,
+    PersonalWebShortcutsResponse, UpsertPersonalWebShortcutRequest,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    LocalAiReviewAttestationDto, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
-    PreflightReportDto, SubmitStoreAppRequest, SubmitStoreAppResponse,
+    AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueResponse,
+    DomainChallengeDto, LocalAiReviewAttestationDto, ManageSubmissionStatusResponse,
+    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, SubmitStoreAppRequest,
+    SubmitStoreAppResponse, VerifyDomainChallengeResponse,
 };
 use serde_json::{Value, json};
 
 use crate::app_commands::{build_verification_policy, read_and_check_archive_for_signing};
-use crate::app_parser::FappCliOp;
+use crate::app_parser::{FappCliOp, ShortcutsCliAction};
 use crate::approval::is_interactive_tty;
 use crate::cli_parser::{GlobalOptions, OutputFormat};
 use crate::envelope::{CliOutcome, format_json, now_timestamp, ok_envelope};
@@ -706,6 +711,36 @@ pub async fn execute_app_store_op(
             execute_unpublish(opts, backend, &app_id, reason.as_deref()).await
         }
         FappCliOp::Republish { app_id } => execute_republish(opts, backend, &app_id).await,
+        FappCliOp::DomainChallenge { host_or_url } => {
+            execute_domain_challenge(opts, backend, &host_or_url).await
+        }
+        FappCliOp::DomainVerify {
+            challenge_id,
+            method,
+        } => execute_domain_verify(opts, backend, &challenge_id, method.as_deref()).await,
+        FappCliOp::Domains => execute_domains(opts, backend).await,
+        FappCliOp::ReviewQueue { status } => {
+            execute_review_queue(opts, backend, status.as_deref()).await
+        }
+        FappCliOp::ReviewDecision {
+            app_id,
+            decision,
+            notes,
+            reason_codes,
+            version,
+        } => {
+            execute_review_decision(
+                opts,
+                backend,
+                &app_id,
+                &decision,
+                notes.as_deref(),
+                reason_codes,
+                version.as_deref(),
+            )
+            .await
+        }
+        FappCliOp::Shortcuts { action } => execute_shortcuts(opts, backend, action).await,
         _ => Err(CliError::Execution(
             "Internal dispatch error: non-store FappCliOp routed to execute_app_store_op".into(),
         )),
@@ -1014,12 +1049,16 @@ async fn execute_publish(
     );
     match http.submit_fapp_store_submission(&token, &submit_req).await {
         Ok(resp) => {
-            let final_status = if resp.status.eq_ignore_ascii_case("pending_admin_review")
+            let is_pending_review = resp.status.eq_ignore_ascii_case("pending_admin_review")
                 || resp.status.eq_ignore_ascii_case("pendingAdminReview")
-            {
+                || resp.status.eq_ignore_ascii_case("pending_human_review");
+            let is_live_published = resp.status.eq_ignore_ascii_case("published");
+            let final_status = if is_pending_review {
                 SubmissionStatus::PendingAdminReview
-            } else {
+            } else if is_live_published {
                 SubmissionStatus::Published
+            } else {
+                SubmissionStatus::PendingAdminReview
             };
             let _ = service.mark_submission_outcome(
                 &reviewed.draft_id,
@@ -1028,7 +1067,9 @@ async fn execute_publish(
                 None,
             );
             let data = json!({
-                "published": true,
+                "submitted": true,
+                "published": is_live_published,
+                "pendingAdminReview": is_pending_review,
                 "draftId": reviewed.draft_id,
                 "appId": resp.app_id,
                 "slug": resp.slug,
@@ -1133,6 +1174,252 @@ async fn execute_republish(
     render_store_outcome(opts, data, 0, None, |_| {
         format_manage_status_text("Republished", &resp)
     })
+}
+
+fn build_authenticated_store_client(
+    backend: &FabushiBackendClient,
+) -> Result<TelegramClient, CliError> {
+    let token = backend.require_token()?.to_string();
+    let server_url = backend.server_url().to_string();
+    validate_server_http_url(&server_url)?;
+    let cfg = ClientConfig {
+        server_url,
+        http_timeout_secs: STORE_HTTP_TIMEOUT_SECS,
+        ..ClientConfig::default()
+    };
+    let client = TelegramClient::new(cfg);
+    client.set_token(Some(token));
+    Ok(client)
+}
+
+async fn execute_domain_challenge(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    host_or_url: &str,
+) -> Result<CliOutcome, CliError> {
+    let normalized_host = canonicalize_verifiable_domain(host_or_url)
+        .map_err(|e| CliError::Validation(format!("Invalid verifiable domain '{host_or_url}': {e}")))?;
+    let client = build_authenticated_store_client(backend)?;
+    let resp = client
+        .create_fapp_domain_challenge(&normalized_host)
+        .await
+        .map_err(map_store_http_err)?;
+    let data = serde_json::to_value(&resp).map_err(|e| CliError::Execution(e.to_string()))?;
+    render_store_outcome(opts, data, 0, None, |_| format_domain_challenge_text(&resp))
+}
+
+async fn execute_domain_verify(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    challenge_id: &str,
+    method: Option<&str>,
+) -> Result<CliOutcome, CliError> {
+    let canonical_method = match method.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match DomainVerificationMethod::parse(raw) {
+            Some(m) => Some(m.as_str()),
+            None => {
+                return Err(CliError::Validation(format!(
+                    "Invalid --method '{raw}' (expected: well_known_file, well_known_json, dns_txt, or html_meta)"
+                )));
+            }
+        },
+        None => None,
+    };
+    let client = build_authenticated_store_client(backend)?;
+    let resp = client
+        .verify_fapp_domain_challenge(challenge_id, canonical_method)
+        .await
+        .map_err(map_store_http_err)?;
+    let data = serde_json::to_value(&resp).map_err(|e| CliError::Execution(e.to_string()))?;
+    let exit_code = if resp.verified { 0 } else { 1 };
+    let err_meta = (!resp.verified).then(|| {
+        (
+            "domain_verification_failed",
+            if resp.message.trim().is_empty() {
+                "Domain ownership proof was not found.".to_string()
+            } else {
+                resp.message.clone()
+            },
+        )
+    });
+    render_store_outcome(opts, data, exit_code, err_meta, |_| {
+        format_domain_verify_text(&resp)
+    })
+}
+
+async fn execute_domains(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+) -> Result<CliOutcome, CliError> {
+    let client = build_authenticated_store_client(backend)?;
+    let resp = client
+        .list_my_fapp_verified_domains()
+        .await
+        .map_err(map_store_http_err)?;
+    let data = json!({
+        "count": resp.domains.len(),
+        "domains": resp.domains,
+    });
+    render_store_outcome(opts, data, 0, None, |_| format_verified_domains_table(&resp))
+}
+
+async fn execute_review_queue(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    status: Option<&str>,
+) -> Result<CliOutcome, CliError> {
+    let client = build_authenticated_store_client(backend)?;
+    let resp = client
+        .list_fapp_admin_review_queue(status)
+        .await
+        .map_err(map_store_http_err)?;
+    let data = serde_json::to_value(&resp).map_err(|e| CliError::Execution(e.to_string()))?;
+    render_store_outcome(opts, data, 0, None, |_| format_review_queue_table(&resp))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_review_decision(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    app_id: &str,
+    decision: &str,
+    notes: Option<&str>,
+    reason_codes: Vec<String>,
+    version: Option<&str>,
+) -> Result<CliOutcome, CliError> {
+    let parsed_action = ModeratorDecisionAction::parse(decision).ok_or_else(|| {
+        CliError::Validation(format!(
+            "Invalid --decision '{decision}' (expected: approve|request_changes|reject|suspend|revoke)"
+        ))
+    })?;
+    let client = build_authenticated_store_client(backend)?;
+    let req = AdminReviewDecisionRequest {
+        decision: parsed_action.as_str().to_string(),
+        reason_codes,
+        notes: notes
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        version: version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+    let resp = client
+        .submit_fapp_admin_review_decision(app_id, &req)
+        .await
+        .map_err(map_store_http_err)?;
+    let data = serde_json::to_value(&resp).map_err(|e| CliError::Execution(e.to_string()))?;
+    render_store_outcome(opts, data, 0, None, |_| format_review_decision_text(&resp))
+}
+
+fn derive_default_shortcut_id(normalized_url: &str, host: &str) -> String {
+    let host_slug: String = host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(32)
+        .collect();
+    let digest = sha256_hex(normalized_url.as_bytes());
+    let short_hash = &digest[..8];
+    if host_slug.is_empty() {
+        format!("sc-{short_hash}")
+    } else {
+        format!("sc-{host_slug}-{short_hash}")
+    }
+}
+
+async fn execute_shortcuts(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    action: ShortcutsCliAction,
+) -> Result<CliOutcome, CliError> {
+    let client = build_authenticated_store_client(backend)?;
+    match action {
+        ShortcutsCliAction::List => {
+            let resp = client
+                .list_personal_web_shortcuts()
+                .await
+                .map_err(map_store_http_err)?;
+            let data = json!({
+                "count": resp.shortcuts.len(),
+                "shortcuts": resp.shortcuts,
+            });
+            render_store_outcome(opts, data, 0, None, |_| format_shortcuts_table(&resp))
+        }
+        ShortcutsCliAction::Add {
+            shortcut_id,
+            url,
+            title,
+            icon_url,
+            icon_emoji,
+            category,
+            description,
+            pinned,
+        } => {
+            let norm = normalize_public_https_url(&url).map_err(map_web_inspect_err)?;
+            let resolved_id = shortcut_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_default_shortcut_id(&norm.normalized_url, &norm.host));
+            let resolved_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| norm.host.clone());
+            let req = UpsertPersonalWebShortcutRequest {
+                shortcut_id: Some(resolved_id.clone()),
+                title: resolved_title,
+                url: norm.normalized_url,
+                icon_url: icon_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                icon_emoji: icon_emoji
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                category: category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                description: description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                pinned: Some(pinned),
+            };
+            let dto = client
+                .upsert_personal_web_shortcut(&resolved_id, &req)
+                .await
+                .map_err(map_store_http_err)?;
+            let data = serde_json::to_value(&dto).map_err(|e| CliError::Execution(e.to_string()))?;
+            render_store_outcome(opts, data, 0, None, |_| format_shortcut_saved_text(&dto))
+        }
+        ShortcutsCliAction::Remove { shortcut_id } => {
+            let trimmed_id = shortcut_id.trim();
+            client
+                .delete_personal_web_shortcut(trimmed_id)
+                .await
+                .map_err(map_store_http_err)?;
+            let data = json!({
+                "deleted": true,
+                "shortcutId": trimmed_id,
+            });
+            render_store_outcome(opts, data, 0, None, |_| {
+                format!("Removed personal web shortcut '{trimmed_id}'.\n")
+            })
+        }
+    }
 }
 
 fn confirm_local_review_quota(
@@ -1733,7 +2020,16 @@ fn format_publish_success_text(
     usage: &ReviewTokenUsage,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Fabushi App Store Submission Complete");
+    let heading = if resp.status.eq_ignore_ascii_case("pending_admin_review")
+        || resp.status.eq_ignore_ascii_case("pendingAdminReview")
+    {
+        "Fabushi App Store Submission Queued for Human Review (pending_admin_review)"
+    } else if resp.status.eq_ignore_ascii_case("published") {
+        "Fabushi App Store Submission Published"
+    } else {
+        "Fabushi App Store Submission Complete"
+    };
+    let _ = writeln!(out, "{heading}");
     let _ = writeln!(out, "  App ID          : {}", resp.app_id);
     let _ = writeln!(out, "  Slug            : {}", resp.slug);
     let _ = writeln!(out, "  Version         : {}", resp.version);
@@ -1791,6 +2087,175 @@ fn format_manage_status_text(action: &str, resp: &ManageSubmissionStatusResponse
     if !resp.message.trim().is_empty() {
         let _ = writeln!(out, "  Message: {}", resp.message.trim());
     }
+    out
+}
+
+fn format_domain_challenge_text(chg: &DomainChallengeDto) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Domain Ownership Verification Challenge");
+    let _ = writeln!(out, "  Challenge ID    : {}", chg.challenge_id);
+    let _ = writeln!(out, "  Domain          : {}", chg.normalized_host);
+    let _ = writeln!(out, "  Status          : {}", chg.status);
+    let _ = writeln!(out, "  Token           : {}", chg.token);
+    let _ = writeln!(out, "  Expires At      : {}", chg.expires_at);
+    let _ = writeln!(out, "\nChoose ONE proof method:");
+    let _ = writeln!(
+        out,
+        "  1. .well-known file : {}",
+        chg.instructions.well_known_txt_url
+    );
+    let _ = writeln!(
+        out,
+        "     (or JSON)        : {}",
+        chg.instructions.well_known_json_url
+    );
+    let _ = writeln!(
+        out,
+        "  2. DNS TXT record   : {} (or apex {})",
+        chg.instructions.dns_txt_host, chg.instructions.dns_txt_apex_host
+    );
+    let _ = writeln!(
+        out,
+        "  3. HTML <head> meta : {}",
+        chg.instructions.html_meta_tag
+    );
+    let _ = writeln!(
+        out,
+        "\nThen run: fabushi app domain-verify {}",
+        chg.challenge_id
+    );
+    out
+}
+
+fn format_domain_verify_text(resp: &VerifyDomainChallengeResponse) -> String {
+    let mut out = String::new();
+    let badge = if resp.verified { "VERIFIED" } else { "NOT VERIFIED" };
+    let _ = writeln!(out, "Domain Ownership Verification: {badge}");
+    let _ = writeln!(out, "  Challenge ID    : {}", resp.challenge_id);
+    let _ = writeln!(out, "  Domain          : {}", resp.normalized_host);
+    let _ = writeln!(out, "  Method          : {}", resp.method);
+    let _ = writeln!(out, "  Probe Target    : {}", resp.probe_target);
+    if !resp.verified_at.trim().is_empty() {
+        let _ = writeln!(out, "  Verified At     : {}", resp.verified_at);
+    }
+    if !resp.reverify_due_at.trim().is_empty() {
+        let _ = writeln!(out, "  Reverify Due At : {}", resp.reverify_due_at);
+    }
+    if !resp.resolved_ips.is_empty() {
+        let _ = writeln!(out, "  Resolved IPs    : {}", resp.resolved_ips.join(", "));
+    }
+    if !resp.message.trim().is_empty() {
+        let _ = writeln!(out, "  Message         : {}", resp.message.trim());
+    }
+    out
+}
+
+fn format_verified_domains_table(resp: &MyVerifiedDomainsResponse) -> String {
+    if resp.domains.is_empty() {
+        return "No verified domains found.\n".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<32} {:<16} {:<10} {:<24} REVERIFY_DUE",
+        "DOMAIN", "METHOD", "STATUS", "VERIFIED_AT"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(108));
+    for d in &resp.domains {
+        let _ = writeln!(
+            out,
+            "{:<32} {:<16} {:<10} {:<24} {}",
+            d.normalized_host, d.method, d.status, d.verified_at, d.reverify_due_at
+        );
+    }
+    out
+}
+
+fn format_review_queue_table(resp: &AdminReviewQueueResponse) -> String {
+    if resp.items.is_empty() {
+        return "Review queue is empty.\n".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<32} {:<8} {:<22} {:<10} {:<8} {:<16} NAME",
+        "APP_ID", "VERSION", "STATUS", "DOMAIN", "AI_SCORE", "PUBLISHER"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(118));
+    for item in &resp.items {
+        let domain_flag = if item.domain_verified {
+            "verified"
+        } else {
+            "unverified"
+        };
+        let ai_score = item
+            .ai_advisory_score
+            .map(|s| format!("{s}/100"))
+            .unwrap_or_else(|| "-".to_string());
+        let publisher = item
+            .publisher_username
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|u| format!("@{u}"))
+            .unwrap_or_else(|| format!("u{}", item.publisher_user_id));
+        let _ = writeln!(
+            out,
+            "{:<32} {:<8} {:<22} {:<10} {:<8} {:<16} {}",
+            item.app_id, item.version, item.status, domain_flag, ai_score, publisher, item.name
+        );
+    }
+    out
+}
+
+fn format_review_decision_text(resp: &AdminReviewDecisionResponse) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Moderator Review Decision Recorded");
+    let _ = writeln!(out, "  App ID          : {}", resp.app_id);
+    let _ = writeln!(out, "  Version         : {}", resp.version);
+    let _ = writeln!(
+        out,
+        "  Transition      : {} -> {}",
+        resp.previous_status, resp.status
+    );
+    let _ = writeln!(out, "  Reviewed By     : user #{}", resp.reviewed_by_user_id);
+    let _ = writeln!(out, "  Reviewed At     : {}", resp.reviewed_at);
+    let _ = writeln!(out, "  Audit ID        : {}", resp.audit_id);
+    if !resp.message.trim().is_empty() {
+        let _ = writeln!(out, "  Message         : {}", resp.message.trim());
+    }
+    out
+}
+
+fn format_shortcuts_table(resp: &PersonalWebShortcutsResponse) -> String {
+    if resp.shortcuts.is_empty() {
+        return "No personal web shortcuts saved.\n".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<28} {:<6} {:<24} URL",
+        "SHORTCUT_ID", "PIN", "TITLE"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(96));
+    for sc in &resp.shortcuts {
+        let pin = if sc.pinned { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "{:<28} {:<6} {:<24} {}",
+            sc.shortcut_id, pin, sc.title, sc.url
+        );
+    }
+    out
+}
+
+fn format_shortcut_saved_text(sc: &PersonalWebShortcutDto) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Saved Personal Web Shortcut (private — never enters public store)");
+    let _ = writeln!(out, "  Shortcut ID     : {}", sc.shortcut_id);
+    let _ = writeln!(out, "  Title           : {}", sc.title);
+    let _ = writeln!(out, "  URL             : {}", sc.url);
+    let _ = writeln!(out, "  Origin          : {}", sc.canonical_origin);
+    let _ = writeln!(out, "  Pinned          : {}", sc.pinned);
     out
 }
 
@@ -2115,5 +2580,170 @@ mod tests {
         assert_eq!(req.manifest.id, "web.thirdparty.com.sarvakosa");
         verify_review_attestation(&approved.attestation, &approved.content_sha256, Some(1800))
             .expect("attestation verifies");
+    }
+
+    #[test]
+    fn parse_domain_moderation_and_shortcuts_subcommands() {
+        let registry = build_default_registry();
+        let schema = default_cli_schema(&registry);
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let c1 = parse_args(
+            &to_args(&["app", "domain-challenge", "sarvakosa.com", "--json"]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            c1.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::DomainChallenge { ref host_or_url })
+            }) if host_or_url == "sarvakosa.com"
+        ));
+
+        let c2 = parse_args(
+            &to_args(&[
+                "app",
+                "domain-verify",
+                "chg_1234",
+                "--method",
+                "dns_txt",
+                "--json",
+            ]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            c2.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::DomainVerify {
+                    ref challenge_id,
+                    method: Some(ref m),
+                })
+            }) if challenge_id == "chg_1234" && m == "dns_txt"
+        ));
+
+        let c3 = parse_args(&to_args(&["app", "domains"]), &registry, &schema, None).unwrap();
+        assert!(matches!(
+            c3.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Domains)
+            })
+        ));
+
+        let c4 = parse_args(
+            &to_args(&["app", "review-queue", "--status", "pending_admin_review"]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            c4.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::ReviewQueue { status: Some(ref st) })
+            }) if st == "pending_admin_review"
+        ));
+
+        let c5 = parse_args(
+            &to_args(&[
+                "app",
+                "review-decision",
+                "web.thirdparty.com.sarvakosa",
+                "--decision",
+                "request_changes",
+                "--notes",
+                "Add privacy policy link",
+                "--reason",
+                "privacy_policy_missing,metadata_incomplete",
+                "--reason",
+                "privacy_policy_missing",
+            ]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            c5.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::ReviewDecision {
+                    ref app_id,
+                    ref decision,
+                    notes: Some(ref n),
+                    ref reason_codes,
+                    version: None,
+                })
+            }) if app_id == "web.thirdparty.com.sarvakosa"
+                && decision == "request_changes"
+                && n == "Add privacy policy link"
+                && reason_codes == &vec![
+                    "privacy_policy_missing".to_string(),
+                    "metadata_incomplete".to_string()
+                ]
+        ));
+
+        // Shortcuts default (list), add, remove.
+        let s_list =
+            parse_args(&to_args(&["app", "shortcuts"]), &registry, &schema, None).unwrap();
+        assert!(matches!(
+            s_list.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::List
+                })
+            })
+        ));
+
+        let s_add = parse_args(
+            &to_args(&[
+                "app",
+                "shortcuts",
+                "add",
+                "https://sarvakosa.com/",
+                "--id",
+                "sc-sarvakosa",
+                "--title",
+                "Sarvakosa",
+                "--pinned",
+            ]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            s_add.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::Add {
+                        shortcut_id: Some(ref id),
+                        ref url,
+                        title: Some(ref t),
+                        pinned: true,
+                        ..
+                    }
+                })
+            }) if id == "sc-sarvakosa" && url == "https://sarvakosa.com/" && t == "Sarvakosa"
+        ));
+
+        let s_rm = parse_args(
+            &to_args(&["app", "shortcuts", "remove", "sc-sarvakosa"]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            s_rm.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Shortcuts {
+                    action: ShortcutsCliAction::Remove { ref shortcut_id }
+                })
+            }) if shortcut_id == "sc-sarvakosa"
+        ));
     }
 }

@@ -11529,11 +11529,11 @@ impl AppShell {
                     instance_id: mid.clone(),
                 },
                 title: mtitle.clone(),
-                subtitle: if mbot.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("@{}", mbot.trim().trim_start_matches('@'))
-                },
+                subtitle: crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                    mbot,
+                )
+                .map(|h| format!("@{h}"))
+                .unwrap_or_default(),
                 badge: tab_badge.to_string(),
             };
             let tab_icon = if is_plugin {
@@ -16791,19 +16791,23 @@ impl AppShell {
                     if crate::components::bots::fapp_host::is_fabushi_app_uri(&entry.web_url) {
                         return;
                     }
+                    let Some(clean_bot_un) =
+                        crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                            &entry.bot_username,
+                        )
+                    else {
+                        return;
+                    };
                     let key = format!(
                         "{}:{}",
-                        entry.bot_username.trim().trim_start_matches('@').to_ascii_lowercase(),
+                        clean_bot_un.to_ascii_lowercase(),
                         entry.short_name.trim().to_ascii_lowercase()
                     );
-                    if entry.bot_username.trim().is_empty()
-                        || entry.short_name.trim().is_empty()
-                        || !seen_keys.insert(key)
-                    {
+                    if entry.short_name.trim().is_empty() || !seen_keys.insert(key) {
                         return;
                     }
                     rows.push((
-                        entry.bot_username.trim().trim_start_matches('@').to_string(),
+                        clean_bot_un.to_string(),
                         entry.short_name.trim().to_string(),
                         if entry.title.trim().is_empty() {
                             entry.short_name.clone()
@@ -16976,12 +16980,11 @@ impl AppShell {
                         let u_open = (!web_url.trim().is_empty()).then_some(web_url.clone());
                         let b_new = bot_un.clone();
                         let s_new = short_name.clone();
+                        let sub =
+                            crate::views::content_hub::app_store_view::format_miniapp_subtitle(
+                                &bot_un, &web_url, &desc,
+                            );
                         let u_new = (!web_url.trim().is_empty()).then_some(web_url);
-                        let sub = if !desc.trim().is_empty() {
-                            desc
-                        } else {
-                            format!("@{bot_un}")
-                        };
                         list = list.child(
                             div()
                                 .id(("openbot-sp-miniapp-item", idx))

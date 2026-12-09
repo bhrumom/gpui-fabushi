@@ -4,14 +4,20 @@
 //! - `fapp_user_sync_kv` / `fapp_user_sync_meta`: per-user per-app `storage.sync` LWW KV
 //!   with 1:1 CloudStorage quotas (1024 active keys, 128B key, 4096B value, 5 MiB total)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use fabushi_harness::apps::{
-    FappVerificationPolicy, SYNC_STORAGE_MAX_KEY_BYTES, SYNC_STORAGE_MAX_KEYS,
-    SYNC_STORAGE_MAX_TOTAL_BYTES, SYNC_STORAGE_MAX_VALUE_BYTES, SemVer, inspect_and_verify_fapp,
-    is_valid_app_id, verifying_key_from_hex,
+    FappVerificationPolicy, ModeratorDecisionAction, SYNC_STORAGE_MAX_KEY_BYTES,
+    SYNC_STORAGE_MAX_KEYS, SYNC_STORAGE_MAX_TOTAL_BYTES, SYNC_STORAGE_MAX_VALUE_BYTES, SemVer,
+    can_transition_app_status, inspect_and_verify_fapp, is_valid_app_id,
+    is_valid_canonical_app_status, verifying_key_from_hex,
+};
+pub use fabushi_harness::apps::{
+    APP_STATUS_CHANGES_REQUESTED, APP_STATUS_DRAFT, APP_STATUS_PENDING_ADMIN_REVIEW,
+    APP_STATUS_PENDING_DOMAIN_VERIFICATION, APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
+    APP_STATUS_REJECTED, APP_STATUS_REVOKED, APP_STATUS_SUSPENDED, APP_STATUS_UNPUBLISHED,
 };
 use fabushi_miniapp::flagship_fapp::{
     FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION, FLAGSHIP_BUILTIN_KEY_ID,
@@ -23,13 +29,17 @@ use gpui_telegram_proto::miniapp_package_contracts::{
     UpsertInstalledAppsRequest,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    LocalAiReviewAttestationDto, MyAppSubmissionItemDto,
+    AdminReviewDecisionResponse, AdminReviewQueueItemDto, LocalAiReviewAttestationDto,
+    MyAppSubmissionItemDto,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::db::ServerDatabase;
+use crate::db::fapp_domain_verify_store::{
+    NewModerationAuditEntry, insert_moderation_audit_on_conn,
+};
 
 /// Maximum desired-state entries accepted in a single `PUT /api/v1/fabushi/apps/installed` call.
 pub const MAX_DESIRED_STATE_APPS_PER_REQUEST: usize = 256;
@@ -39,12 +49,6 @@ pub const MAX_SYNC_ENTRIES_PER_BATCH: usize = 2048;
 pub const SYNC_STORAGE_MAX_TOTAL_ROWS: usize = SYNC_STORAGE_MAX_KEYS * 4;
 /// Deterministic RFC3339 seed timestamp (`2026-12-06T00:00:00Z`) for the built-in flagship `.fapp`.
 pub const FLAGSHIP_SEED_PUBLISHED_AT_MS: i64 = 1_796_515_200_000;
-
-/// Canonical app store listing status values stored in `fapp_packages.status`.
-pub const APP_STATUS_PUBLISHED: &str = "published";
-pub const APP_STATUS_PENDING_ADMIN_REVIEW: &str = "pending_admin_review";
-pub const APP_STATUS_UNPUBLISHED: &str = "unpublished";
-pub const APP_STATUS_QUARANTINED: &str = "quarantined";
 
 /// Daily per-user submission quotas (non-admins; admins are exempt).
 pub const MAX_DAILY_NEW_APP_SUBMISSIONS: u32 = 5;
@@ -186,7 +190,9 @@ CREATE INDEX IF NOT EXISTS idx_fapp_abuse_reports_app
 const FAPP_PACKAGE_META_COLS: &str = "app_id, version, slug, title, description, category, trust_tier, \
     sha256, size_bytes, manifest_json, publisher_user_id, published_at_ms, install_count, \
     distribution_kind, launch_url, canonical_origin, status, source_track, \
-    review_attestation_json, review_score, rubric_version, updated_at";
+    review_attestation_json, review_score, rubric_version, updated_at, \
+    domain_verified, verified_domain_host, domain_verified_at, domain_verification_method, \
+    reverify_due_at, review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at";
 
 /// Structured storage error returned by `.fapp` persistence operations.
 #[derive(Debug, Error)]
@@ -238,6 +244,15 @@ pub struct FappPackageMeta {
     pub review_score: Option<u8>,
     pub rubric_version: Option<String>,
     pub updated_at: String,
+    pub domain_verified: bool,
+    pub verified_domain_host: Option<String>,
+    pub domain_verified_at: Option<String>,
+    pub domain_verification_method: Option<String>,
+    pub reverify_due_at: Option<String>,
+    pub review_notes: Option<String>,
+    pub review_reason_codes: Vec<String>,
+    pub reviewed_by_user_id: Option<i64>,
+    pub reviewed_at: Option<String>,
 }
 
 /// Package catalog metadata paired with the raw `.fapp` archive bytes.
@@ -286,6 +301,11 @@ pub struct NewStoreSubmission<'a> {
     pub review_score: u8,
     pub rubric_version: &'a str,
     pub updated_at: &'a str,
+    pub domain_verified: bool,
+    pub verified_domain_host: Option<&'a str>,
+    pub domain_verified_at: Option<&'a str>,
+    pub domain_verification_method: Option<&'a str>,
+    pub reverify_due_at: Option<&'a str>,
 }
 
 /// Immutable server-verified AI review audit row stored in `fapp_review_audits`.
@@ -388,13 +408,7 @@ pub(crate) fn ms_to_rfc3339(ts_ms: i64) -> String {
 }
 
 fn is_valid_app_status(status: &str) -> bool {
-    matches!(
-        status,
-        APP_STATUS_PUBLISHED
-            | APP_STATUS_PENDING_ADMIN_REVIEW
-            | APP_STATUS_UNPUBLISHED
-            | APP_STATUS_QUARANTINED
-    )
+    is_valid_canonical_app_status(status)
 }
 
 fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageMeta> {
@@ -409,6 +423,10 @@ fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageM
     } else {
         updated_raw
     };
+    let domain_verified_i: i64 = row.get(22)?;
+    let reason_codes_raw: String = row.get(28)?;
+    let review_reason_codes: Vec<String> =
+        serde_json::from_str(&reason_codes_raw).unwrap_or_default();
     Ok(FappPackageMeta {
         app_id: row.get(0)?,
         version: row.get(1)?,
@@ -432,6 +450,15 @@ fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageM
         review_score: score_opt.map(|s| s.clamp(0, 100) as u8),
         rubric_version: row.get(20)?,
         updated_at,
+        domain_verified: domain_verified_i != 0,
+        verified_domain_host: row.get(23)?,
+        domain_verified_at: row.get(24)?,
+        domain_verification_method: row.get(25)?,
+        reverify_due_at: row.get(26)?,
+        review_notes: row.get(27)?,
+        review_reason_codes,
+        reviewed_by_user_id: row.get(29)?,
+        reviewed_at: row.get(30)?,
     })
 }
 
@@ -673,13 +700,30 @@ impl ServerDatabase {
         Ok(inserted)
     }
 
-    /// Persists a verified `.fapp` archive blob and metadata into `fapp_packages`.
-    /// Enforces publisher ownership for existing `app_id`s and rejects duplicate `(app_id, version)`.
+    /// Persists a verified `.fapp` archive blob and metadata into `fapp_packages` with `published`
+    /// status (kept for legacy DB seeding/test helpers; HTTP `/packages` route calls
+    /// [`Self::insert_fapp_package_with_status`] to enforce human review for non-admins).
     pub fn insert_fapp_package(
         &self,
         input: &NewFappPackage<'_>,
         caller_is_admin: bool,
     ) -> Result<FappPackageMeta, FappStoreError> {
+        self.insert_fapp_package_with_status(input, caller_is_admin, APP_STATUS_PUBLISHED)
+    }
+
+    /// Persists a verified `.fapp` archive blob and metadata into `fapp_packages` with an explicit
+    /// initial lifecycle status (`published` for admins, `pending_admin_review` for non-admins).
+    pub fn insert_fapp_package_with_status(
+        &self,
+        input: &NewFappPackage<'_>,
+        caller_is_admin: bool,
+        initial_status: &str,
+    ) -> Result<FappPackageMeta, FappStoreError> {
+        if !is_valid_app_status(initial_status) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid initial app status `{initial_status}`"
+            )));
+        }
         let mut outcome: Result<FappPackageMeta, FappStoreError> =
             Err(FappStoreError::Database("transaction did not run".into()));
         let updated_at = ms_to_rfc3339(input.published_at_ms);
@@ -716,6 +760,42 @@ impl ServerDatabase {
                     )));
                     return Ok(());
                 }
+                let is_revoked: bool = match tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND status = 'revoked')",
+                    params![input.app_id],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(v) => v != 0,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                if is_revoked {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}` has been permanently revoked and cannot accept new packages",
+                        input.app_id
+                    )));
+                    return Ok(());
+                }
+                let is_blocked: bool = match tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND status IN ('quarantined', 'suspended'))",
+                    params![input.app_id],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(v) => v != 0,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                if is_blocked && !caller_is_admin {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}` is quarantined or suspended and requires administrator review",
+                        input.app_id
+                    )));
+                    return Ok(());
+                }
             }
 
             let dup: bool = match tx.query_row(
@@ -744,7 +824,7 @@ impl ServerDatabase {
                     sha256, size_bytes, manifest_json, package_bytes,
                     publisher_user_id, published_at_ms, install_count,
                     distribution_kind, status, source_track, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 'fappBundle', 'published', 'sdkUploaded', ?14)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 'fappBundle', ?14, 'sdkUploaded', ?15)",
                 params![
                     input.app_id,
                     input.version,
@@ -759,6 +839,7 @@ impl ServerDatabase {
                     input.package_bytes,
                     input.publisher_user_id,
                     input.published_at_ms,
+                    initial_status,
                     &updated_at,
                 ],
             ) {
@@ -787,12 +868,21 @@ impl ServerDatabase {
                 distribution_kind: AppDistributionKind::FappBundle,
                 launch_url: None,
                 canonical_origin: None,
-                status: APP_STATUS_PUBLISHED.to_string(),
+                status: initial_status.to_string(),
                 source_track: AppSourceTrack::SdkUploaded,
                 review_attestation_json: None,
                 review_score: None,
                 rubric_version: None,
                 updated_at: updated_at.clone(),
+                domain_verified: false,
+                verified_domain_host: None,
+                domain_verified_at: None,
+                domain_verification_method: None,
+                reverify_due_at: None,
+                review_notes: None,
+                review_reason_codes: Vec::new(),
+                reviewed_by_user_id: None,
+                reviewed_at: None,
             });
             Ok(())
         });
@@ -803,8 +893,8 @@ impl ServerDatabase {
     }
 
     /// Atomically upserts a server-verified dual-track (`fappBundle` or `hostedUrl`) store
-    /// submission into `fapp_packages`, enforcing ownership, quarantine protection, immutable
-    /// published `.fapp` version safety, and Track A canonical-origin deduplication.
+    /// submission into `fapp_packages`, enforcing ownership, quarantine/revocation protection,
+    /// immutable published `.fapp` version safety, and Track A canonical-origin deduplication.
     pub fn upsert_submission_package(
         &self,
         input: &NewStoreSubmission<'_>,
@@ -885,7 +975,7 @@ impl ServerDatabase {
                 }
             }
 
-            // 2. Ownership & quarantine check for existing app_id rows.
+            // 2. Ownership, quarantine & permanent revocation check for existing app_id rows.
             let existing_owner: Option<i64> = match tx
                 .query_row(
                     "SELECT publisher_user_id FROM fapp_packages
@@ -907,6 +997,24 @@ impl ServerDatabase {
                 if owner_uid != input.publisher_user_id && !caller_is_admin {
                     outcome = Err(FappStoreError::Forbidden(format!(
                         "app `{}` is already owned by another publisher",
+                        input.app_id
+                    )));
+                    return Ok(());
+                }
+                let is_revoked: bool = match tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND status = 'revoked')",
+                    params![input.app_id],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(v) => v != 0,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                if is_revoked {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}` has been permanently revoked and cannot be resubmitted",
                         input.app_id
                     )));
                     return Ok(());
@@ -971,8 +1079,11 @@ impl ServerDatabase {
                     sha256, size_bytes, manifest_json, package_bytes,
                     publisher_user_id, published_at_ms, install_count,
                     distribution_kind, launch_url, canonical_origin, status, source_track,
-                    review_attestation_json, review_score, rubric_version, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    review_attestation_json, review_score, rubric_version, updated_at,
+                    domain_verified, verified_domain_host, domain_verified_at,
+                    domain_verification_method, reverify_due_at,
+                    review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, NULL, '[]', NULL, NULL)
                  ON CONFLICT(app_id, version) DO UPDATE SET
                     slug = excluded.slug,
                     title = excluded.title,
@@ -991,7 +1102,16 @@ impl ServerDatabase {
                     review_attestation_json = excluded.review_attestation_json,
                     review_score = excluded.review_score,
                     rubric_version = excluded.rubric_version,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    domain_verified = excluded.domain_verified,
+                    verified_domain_host = excluded.verified_domain_host,
+                    domain_verified_at = excluded.domain_verified_at,
+                    domain_verification_method = excluded.domain_verification_method,
+                    reverify_due_at = excluded.reverify_due_at,
+                    review_notes = NULL,
+                    review_reason_codes_json = '[]',
+                    reviewed_by_user_id = NULL,
+                    reviewed_at = NULL",
                 params![
                     input.app_id,
                     input.version,
@@ -1015,6 +1135,11 @@ impl ServerDatabase {
                     i64::from(input.review_score),
                     input.rubric_version,
                     input.updated_at,
+                    i64::from(input.domain_verified),
+                    input.verified_domain_host,
+                    input.domain_verified_at,
+                    input.domain_verification_method,
+                    input.reverify_due_at,
                 ],
             ) {
                 outcome = Err(FappStoreError::from(e));
@@ -1048,6 +1173,15 @@ impl ServerDatabase {
                 review_score: Some(input.review_score),
                 rubric_version: Some(input.rubric_version.to_string()),
                 updated_at: input.updated_at.to_string(),
+                domain_verified: input.domain_verified,
+                verified_domain_host: input.verified_domain_host.map(str::to_string),
+                domain_verified_at: input.domain_verified_at.map(str::to_string),
+                domain_verification_method: input.domain_verification_method.map(str::to_string),
+                reverify_due_at: input.reverify_due_at.map(str::to_string),
+                review_notes: None,
+                review_reason_codes: Vec::new(),
+                reviewed_by_user_id: None,
+                reviewed_at: None,
             });
             Ok(())
         });
@@ -1321,12 +1455,20 @@ impl ServerDatabase {
                 .as_ref()
                 .and_then(|m| m.hosted_web.as_ref())
                 .and_then(|hw| hw.icon_url.clone());
-            let review_summary = latest
+            let parsed_att = latest
                 .review_attestation_json
                 .as_deref()
-                .and_then(|raw| serde_json::from_str::<LocalAiReviewAttestationDto>(raw).ok())
-                .map(|att| att.verdict.summary)
+                .and_then(|raw| serde_json::from_str::<LocalAiReviewAttestationDto>(raw).ok());
+            let review_summary = parsed_att
+                .as_ref()
+                .map(|att| att.verdict.summary.clone())
                 .filter(|s| !s.trim().is_empty());
+            let ai_advisory_verdict = parsed_att.as_ref().map(|att| {
+                serde_json::to_value(att.verdict.decision)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "unknown".to_string())
+            });
 
             let published_versions: Vec<&str> = versions
                 .iter()
@@ -1373,7 +1515,7 @@ impl ServerDatabase {
                 icon_url,
                 review_score: latest.review_score,
                 rubric_version: latest.rubric_version.clone(),
-                review_summary,
+                review_summary: review_summary.clone(),
                 install_count: total_installs,
                 created_at: ms_to_rfc3339(earliest_ms),
                 updated_at: latest.updated_at.clone(),
@@ -1383,6 +1525,17 @@ impl ServerDatabase {
                 repository_url,
                 allow_remix,
                 versions: version_list,
+                domain_verified: latest.domain_verified,
+                verified_domain: latest.verified_domain_host.clone(),
+                domain_verification_method: latest.domain_verification_method.clone(),
+                domain_verified_at: latest.domain_verified_at.clone(),
+                review_notes: latest.review_notes.clone(),
+                review_reason_codes: latest.review_reason_codes.clone(),
+                reviewed_by_user_id: latest.reviewed_by_user_id,
+                reviewed_at: latest.reviewed_at.clone(),
+                ai_advisory_score: latest.review_score,
+                ai_advisory_verdict,
+                ai_advisory_summary: review_summary,
             });
         }
 
@@ -1406,7 +1559,7 @@ impl ServerDatabase {
                     .unwrap_or_else(|| "productivity".to_string()),
                 distribution_kind: AppDistributionKind::FappBundle,
                 trust_tier: AppTrustTier::LocalDev,
-                status: "draft".to_string(),
+                status: APP_STATUS_DRAFT.to_string(),
                 launch_url: None,
                 icon_url: None,
                 review_score: None,
@@ -1421,6 +1574,7 @@ impl ServerDatabase {
                 repository_url: draft.repository_url,
                 allow_remix: draft.allow_remix,
                 versions: Vec::new(),
+                ..MyAppSubmissionItemDto::default()
             });
         }
 
@@ -1432,9 +1586,407 @@ impl ServerDatabase {
         Ok(items)
     }
 
-    /// Updates the status of all versions of `app_id` (`unpublished`, `published`, `quarantined`,
-    /// or `pending_admin_review`), enforcing publisher ownership / admin authorization and
-    /// republish audit + non-quarantine + hosted-origin invariants.
+    /// Lists store submissions for the moderator review queue, joining publisher profiles,
+    /// verified domain proof snapshots, advisory AI screening metadata, and abuse report counts.
+    pub fn list_admin_review_queue(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<AdminReviewQueueItemDto>, FappStoreError> {
+        let all_rows = self.list_fapp_packages_meta()?;
+        let normalized_filter = status_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(APP_STATUS_PENDING_ADMIN_REVIEW);
+        let include_all = normalized_filter.eq_ignore_ascii_case("all");
+
+        let mut grouped: BTreeMap<String, Vec<FappPackageMeta>> = BTreeMap::new();
+        for row in all_rows {
+            grouped.entry(row.app_id.clone()).or_default().push(row);
+        }
+
+        let publisher_ids: Vec<i64> = grouped
+            .values()
+            .filter_map(|v| v.first().map(|m| m.publisher_user_id))
+            .collect();
+        let profiles = self.lookup_publisher_profiles(&publisher_ids);
+
+        let report_counts: HashMap<String, u32> = self
+            .pool
+            .with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT app_id, COUNT(*) FROM fapp_abuse_reports GROUP BY app_id")
+                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                let pairs = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32)))
+                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                Ok(pairs.into_iter().collect())
+            })
+            .unwrap_or_default();
+
+        let mut items = Vec::new();
+        for (_, mut versions) in grouped {
+            versions.sort_by(|a, b| {
+                let va = SemVer::parse(&a.version);
+                let vb = SemVer::parse(&b.version);
+                vb.cmp(&va)
+                    .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+            let latest = &versions[0];
+            if !include_all && !latest.status.eq_ignore_ascii_case(normalized_filter) {
+                continue;
+            }
+            let (publisher_username, publisher_display_name) = profiles
+                .get(&latest.publisher_user_id)
+                .cloned()
+                .unwrap_or((None, None));
+            let proof_snapshot_json = latest
+                .verified_domain_host
+                .as_deref()
+                .and_then(|host| self.get_verified_domain_by_host(host).ok().flatten())
+                .map(|vd| vd.proof_snapshot_json);
+            let parsed_att = latest
+                .review_attestation_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<LocalAiReviewAttestationDto>(raw).ok());
+            let ai_advisory_summary = parsed_att
+                .as_ref()
+                .map(|att| att.verdict.summary.clone())
+                .filter(|s| !s.trim().is_empty());
+            let ai_advisory_verdict = parsed_att.as_ref().map(|att| {
+                serde_json::to_value(att.verdict.decision)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "unknown".to_string())
+            });
+
+            items.push(AdminReviewQueueItemDto {
+                app_id: latest.app_id.clone(),
+                slug: latest.slug.clone(),
+                name: latest.title.clone(),
+                version: latest.version.clone(),
+                description: latest.description.clone(),
+                category: latest.category.clone(),
+                distribution_kind: latest.distribution_kind,
+                trust_tier: latest.trust_tier,
+                status: latest.status.clone(),
+                publisher_user_id: latest.publisher_user_id,
+                publisher_username,
+                publisher_display_name,
+                launch_url: latest.launch_url.clone(),
+                canonical_origin: latest.canonical_origin.clone(),
+                domain_verified: latest.domain_verified,
+                verified_domain: latest.verified_domain_host.clone(),
+                domain_verification_method: latest.domain_verification_method.clone(),
+                domain_verified_at: latest.domain_verified_at.clone(),
+                proof_snapshot_json,
+                ai_advisory_score: latest.review_score,
+                ai_advisory_verdict,
+                ai_advisory_summary,
+                review_notes: latest.review_notes.clone(),
+                review_reason_codes: latest.review_reason_codes.clone(),
+                report_count: report_counts.get(&latest.app_id).copied().unwrap_or(0),
+                submitted_at: ms_to_rfc3339(latest.published_at_ms),
+                updated_at: latest.updated_at.clone(),
+            });
+        }
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+        Ok(items)
+    }
+
+    /// Atomically applies a moderator decision (`approve`, `request_changes`, `reject`, `suspend`,
+    /// `revoke`) enforcing the canonical FSM and recording an immutable audit entry.
+    pub fn apply_admin_review_decision(
+        &self,
+        app_id: &str,
+        version_opt: Option<&str>,
+        reviewer_user_id: i64,
+        action: ModeratorDecisionAction,
+        reason_codes: &[String],
+        notes: Option<&str>,
+    ) -> Result<AdminReviewDecisionResponse, FappStoreError> {
+        if !is_valid_app_id(app_id) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid appId `{app_id}`"
+            )));
+        }
+        let target_status = action.target_status();
+        let clean_notes = notes
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(2000).collect::<String>());
+        let clean_codes: Vec<String> = reason_codes
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .take(16)
+            .collect();
+        let reason_codes_json =
+            serde_json::to_string(&clean_codes).unwrap_or_else(|_| "[]".to_string());
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let select_sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE app_id = ?1 ORDER BY published_at_ms DESC, id DESC"
+        );
+
+        let mut outcome: Result<AdminReviewDecisionResponse, FappStoreError> =
+            Err(FappStoreError::Database("transaction did not run".into()));
+        let db_res = self.pool.with_conn(|conn| {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+            let mut versions: Vec<FappPackageMeta> = {
+                let mut stmt = match tx.prepare(&select_sql) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                match stmt
+                    .query_map(params![app_id], row_to_package_meta)
+                    .and_then(|iter| iter.collect::<rusqlite::Result<Vec<_>>>())
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                }
+            };
+            if versions.is_empty() {
+                outcome = Err(FappStoreError::NotFound(format!(
+                    "app `{app_id}` was not found"
+                )));
+                return Ok(());
+            }
+            versions.sort_by(|a, b| {
+                let va = SemVer::parse(&a.version);
+                let vb = SemVer::parse(&b.version);
+                vb.cmp(&va)
+                    .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+            let target = if let Some(want_ver) = version_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                match versions.iter().find(|v| v.version == want_ver) {
+                    Some(v) => v.clone(),
+                    None => {
+                        outcome = Err(FappStoreError::NotFound(format!(
+                            "app `{app_id}@{want_ver}` was not found"
+                        )));
+                        return Ok(());
+                    }
+                }
+            } else {
+                versions[0].clone()
+            };
+
+            let prev_status = target.status.clone();
+            if prev_status == APP_STATUS_REVOKED {
+                outcome = Err(FappStoreError::Conflict(format!(
+                    "app `{app_id}` is permanently revoked and cannot transition to `{target_status}`"
+                )));
+                return Ok(());
+            }
+            if prev_status != target_status && !can_transition_app_status(&prev_status, target_status) {
+                outcome = Err(FappStoreError::Conflict(format!(
+                    "invalid moderation transition `{prev_status}` -> `{target_status}` for `{app_id}`"
+                )));
+                return Ok(());
+            }
+
+            if target_status == APP_STATUS_PUBLISHED
+                && target.distribution_kind == AppDistributionKind::HostedUrl
+            {
+                if let Some(ref origin) = target.canonical_origin {
+                    let clash: Option<String> = match tx
+                        .query_row(
+                            "SELECT app_id FROM fapp_packages
+                             WHERE distribution_kind = 'hostedUrl'
+                               AND LOWER(canonical_origin) = LOWER(?1)
+                               AND status = 'published'
+                               AND app_id != ?2
+                             LIMIT 1",
+                            params![origin, app_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            outcome = Err(FappStoreError::from(e));
+                            return Ok(());
+                        }
+                    };
+                    if let Some(other_app) = clash {
+                        outcome = Err(FappStoreError::Conflict(format!(
+                            "origin `{origin}` is already published under `{other_app}`"
+                        )));
+                        return Ok(());
+                    }
+                }
+            }
+
+            let update_res = if version_opt.is_some()
+                && !matches!(
+                    action,
+                    ModeratorDecisionAction::Suspend | ModeratorDecisionAction::Revoke
+                ) {
+                tx.execute(
+                    "UPDATE fapp_packages
+                     SET status = ?1,
+                         review_notes = ?2,
+                         review_reason_codes_json = ?3,
+                         reviewed_by_user_id = ?4,
+                         reviewed_at = ?5,
+                         updated_at = ?5
+                     WHERE app_id = ?6 AND version = ?7",
+                    params![
+                        target_status,
+                        clean_notes.as_deref(),
+                        &reason_codes_json,
+                        reviewer_user_id,
+                        &now_rfc3339,
+                        app_id,
+                        &target.version,
+                    ],
+                )
+            } else {
+                tx.execute(
+                    "UPDATE fapp_packages
+                     SET status = ?1,
+                         review_notes = ?2,
+                         review_reason_codes_json = ?3,
+                         reviewed_by_user_id = ?4,
+                         reviewed_at = ?5,
+                         updated_at = ?5
+                     WHERE app_id = ?6",
+                    params![
+                        target_status,
+                        clean_notes.as_deref(),
+                        &reason_codes_json,
+                        reviewer_user_id,
+                        &now_rfc3339,
+                        app_id,
+                    ],
+                )
+            };
+            if let Err(e) = update_res {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            if action == ModeratorDecisionAction::Approve {
+                let target_channel: String = tx
+                    .query_row(
+                        "SELECT details_json FROM fapp_moderation_audit_log
+                         WHERE app_id = ?1 AND version = ?2 AND action = 'submit'
+                         ORDER BY id DESC LIMIT 1",
+                        params![app_id, &target.version],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("targetChannel")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.to_ascii_lowercase())
+                    })
+                    .filter(|c| c == "beta" || c == "stable")
+                    .unwrap_or_else(|| "stable".to_string());
+                let now_ms = Utc::now().timestamp_millis();
+                let ch_reason = format!(
+                    "Approved v{} for {} channel by moderator {}",
+                    target.version, target_channel, reviewer_user_id
+                );
+                let _ = tx.execute(
+                    "INSERT INTO miniapp_channel_pointers (
+                        app_id, channel, version, updated_by_user_id, reason, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(app_id, channel) DO UPDATE SET
+                        version = excluded.version,
+                        updated_by_user_id = excluded.updated_by_user_id,
+                        reason = excluded.reason,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        app_id,
+                        &target_channel,
+                        &target.version,
+                        reviewer_user_id,
+                        &ch_reason,
+                        now_ms,
+                    ],
+                );
+            }
+
+            let self_reviewed = reviewer_user_id == target.publisher_user_id;
+            let details = serde_json::json!({
+                "decision": action.as_str(),
+                "selfReviewed": self_reviewed,
+                "publisherUserId": target.publisher_user_id,
+                "version": target.version,
+            })
+            .to_string();
+            let audit_id = match insert_moderation_audit_on_conn(
+                &tx,
+                &NewModerationAuditEntry {
+                    app_id,
+                    version: Some(&target.version),
+                    normalized_host: target.verified_domain_host.as_deref(),
+                    actor_user_id: reviewer_user_id,
+                    actor_role: "admin",
+                    action: action.as_str(),
+                    from_status: Some(&prev_status),
+                    to_status: Some(target_status),
+                    reason_codes: &clean_codes,
+                    notes: clean_notes.as_deref(),
+                    details_json: Some(&details),
+                    created_at: &now_rfc3339,
+                },
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    outcome = Err(e);
+                    return Ok(());
+                }
+            };
+            if let Err(e) = tx.commit() {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+            outcome = Ok(AdminReviewDecisionResponse {
+                app_id: app_id.to_string(),
+                version: target.version.clone(),
+                previous_status: prev_status,
+                status: target_status.to_string(),
+                reviewed_by_user_id: reviewer_user_id,
+                reviewed_at: now_rfc3339.clone(),
+                audit_id,
+                message: format!("App `{app_id}@{}` transitioned to `{target_status}`", target.version),
+            });
+            Ok(())
+        });
+        if let Err(e) = db_res {
+            return Err(FappStoreError::Database(e.to_string()));
+        }
+        outcome
+    }
+
+    /// Updates the status of all versions of `app_id`, enforcing publisher ownership / admin
+    /// authorization, canonical FSM transitions, and republish prior-approval invariants.
     pub fn set_app_status(
         &self,
         app_id: &str,
@@ -1514,18 +2066,43 @@ impl ServerDatabase {
                 return Ok(());
             }
 
-            let any_quarantined = versions.iter().any(|v| v.status == APP_STATUS_QUARANTINED);
-            if any_quarantined && !is_admin {
+            let any_revoked = versions.iter().any(|v| v.status == APP_STATUS_REVOKED);
+            if any_revoked {
                 outcome = Err(FappStoreError::Forbidden(format!(
-                    "app `{app_id}` is quarantined and requires administrator review"
+                    "app `{app_id}` is permanently revoked and cannot change status"
+                )));
+                return Ok(());
+            }
+
+            let any_quarantined_or_suspended = versions
+                .iter()
+                .any(|v| matches!(v.status.as_str(), APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED));
+            if any_quarantined_or_suspended && !is_admin {
+                outcome = Err(FappStoreError::Forbidden(format!(
+                    "app `{app_id}` is quarantined or suspended and requires administrator review"
                 )));
                 return Ok(());
             }
             let latest = &versions[0];
+            if latest.status != target_status && !can_transition_app_status(&latest.status, target_status) {
+                outcome = Err(FappStoreError::Conflict(format!(
+                    "invalid status transition `{}` -> `{target_status}` for `{app_id}`",
+                    latest.status
+                )));
+                return Ok(());
+            }
             if target_status == APP_STATUS_PUBLISHED && !is_admin {
-                if latest.status == APP_STATUS_PENDING_ADMIN_REVIEW {
+                if matches!(
+                    latest.status.as_str(),
+                    APP_STATUS_PENDING_ADMIN_REVIEW
+                        | APP_STATUS_CHANGES_REQUESTED
+                        | APP_STATUS_REJECTED
+                        | APP_STATUS_DRAFT
+                        | APP_STATUS_PENDING_DOMAIN_VERIFICATION
+                ) {
                     outcome = Err(FappStoreError::Forbidden(format!(
-                        "app `{app_id}` is pending administrator review and cannot be self-published"
+                        "app `{app_id}` is `{}` and requires administrator approval before publishing",
+                        latest.status
                     )));
                     return Ok(());
                 }
@@ -1536,6 +2113,12 @@ impl ServerDatabase {
                            AND version = ?2
                            AND decision = 'approve'
                            AND server_outcome = 'published'
+                     ) OR EXISTS(
+                         SELECT 1 FROM fapp_moderation_audit_log
+                         WHERE app_id = ?1
+                           AND version = ?2
+                           AND action = 'approve'
+                           AND to_status = 'published'
                      )",
                     params![app_id, &latest.version],
                     |row| row.get::<_, i64>(0),
@@ -1548,7 +2131,7 @@ impl ServerDatabase {
                 };
                 if !has_approved_audit {
                     outcome = Err(FappStoreError::Forbidden(format!(
-                        "app `{}@{}` has no prior approved publish audit and must be resubmitted for official review",
+                        "app `{}@{}` has no prior moderator approval and cannot be self-published",
                         app_id, latest.version
                     )));
                     return Ok(());
@@ -1592,12 +2175,20 @@ impl ServerDatabase {
                     "UPDATE fapp_packages
                      SET status = ?1, updated_at = ?2
                      WHERE app_id = ?3
-                       AND EXISTS (
-                           SELECT 1 FROM fapp_review_audits a
-                           WHERE a.app_id = fapp_packages.app_id
-                             AND a.version = fapp_packages.version
-                             AND a.decision = 'approve'
-                             AND a.server_outcome = 'published'
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM fapp_review_audits a
+                               WHERE a.app_id = fapp_packages.app_id
+                                 AND a.version = fapp_packages.version
+                                 AND a.decision = 'approve'
+                                 AND a.server_outcome = 'published'
+                           ) OR EXISTS (
+                               SELECT 1 FROM fapp_moderation_audit_log m
+                               WHERE m.app_id = fapp_packages.app_id
+                                 AND m.version = fapp_packages.version
+                                 AND m.action = 'approve'
+                                 AND m.to_status = 'published'
+                           )
                        )",
                     params![target_status, &now_rfc3339, app_id],
                 ) {
@@ -1611,6 +2202,31 @@ impl ServerDatabase {
                 outcome = Err(FappStoreError::from(e));
                 return Ok(());
             }
+
+            let action_name = if target_status == APP_STATUS_UNPUBLISHED {
+                "unpublish"
+            } else if target_status == APP_STATUS_PUBLISHED {
+                if is_admin { "approve" } else { "republish" }
+            } else {
+                "status_change"
+            };
+            let _ = insert_moderation_audit_on_conn(
+                &tx,
+                &NewModerationAuditEntry {
+                    app_id,
+                    version: Some(&latest.version),
+                    normalized_host: latest.verified_domain_host.as_deref(),
+                    actor_user_id,
+                    actor_role: if is_admin { "admin" } else { "publisher" },
+                    action: action_name,
+                    from_status: Some(&latest.status),
+                    to_status: Some(target_status),
+                    reason_codes: &[],
+                    notes: None,
+                    details_json: None,
+                    created_at: &now_rfc3339,
+                },
+            );
 
             if let Err(e) = tx.commit() {
                 outcome = Err(FappStoreError::from(e));
@@ -1830,7 +2446,7 @@ impl ServerDatabase {
                 let row = conn
                     .query_row(&sql, params![app_id, version], |r| {
                         let meta = row_to_package_meta(r)?;
-                        let package_bytes: Vec<u8> = r.get(22)?;
+                        let package_bytes: Vec<u8> = r.get(31)?;
                         Ok(FappPackageBlob { meta, package_bytes })
                     })
                     .optional()

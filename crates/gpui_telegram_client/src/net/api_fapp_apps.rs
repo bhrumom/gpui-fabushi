@@ -6,12 +6,17 @@ use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::http_helpers::{decode_json_response, extract_api_error, percent_encode_rfc3986};
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppPlatform, AppSyncDeltaBatch, AppTrustTier,
-    FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PublishAppPackageResponse,
-    UpsertInstalledAppsRequest, normalize_miniapp_category,
+    FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PersonalWebShortcutDto,
+    PersonalWebShortcutsResponse, PublishAppPackageResponse, UpsertInstalledAppsRequest,
+    UpsertPersonalWebShortcutRequest, normalize_miniapp_category,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    ManageSubmissionStatusRequest, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
+    AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueResponse,
+    AppAuditLogResponse, CreateDomainChallengeRequest, DomainChallengeDto,
+    DomainOwnershipDisputeRequest, DomainOwnershipDisputeResponse, ManageSubmissionStatusRequest,
+    ManageSubmissionStatusResponse, MyAppSubmissionsResponse, MyVerifiedDomainsResponse,
     ReportAppRequest, ReportAppResponse, SubmitStoreAppRequest, SubmitStoreAppResponse,
+    VerifyDomainChallengeRequest, VerifyDomainChallengeResponse,
 };
 use reqwest::{Method, header};
 use sha2::{Digest, Sha256};
@@ -179,6 +184,38 @@ pub(crate) fn build_fapp_catalog_path(
         "/api/v1/fabushi/apps/catalog".to_string()
     } else {
         format!("/api/v1/fabushi/apps/catalog?{}", params.join("&"))
+    }
+}
+
+pub(crate) fn validate_fapp_path_token<'a>(
+    raw: &'a str,
+    label: &str,
+) -> Result<&'a str, HttpClientError> {
+    let token = raw.trim();
+    let valid = !token.is_empty()
+        && token.len() <= 128
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(HttpClientError::Api {
+            status: 400,
+            message: format!(
+                "Invalid {label} '{token}': expected 1..=128 ASCII [a-zA-Z0-9._-] characters without '..'"
+            ),
+        });
+    }
+    Ok(token)
+}
+
+pub(crate) fn build_fapp_admin_review_queue_path(status: Option<&str>) -> String {
+    match status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(st) => format!(
+            "/api/v1/fabushi/apps/admin/review-queue?status={}",
+            percent_encode_rfc3986(st)
+        ),
+        None => "/api/v1/fabushi/apps/admin/review-queue".to_string(),
     }
 }
 
@@ -561,6 +598,208 @@ impl HttpClient {
         self.request_json(Method::POST, &path, Some(token), Some(req))
             .await
     }
+
+    /// Creates (or retrieves an active) domain ownership verification challenge via
+    /// `POST /api/v1/fabushi/apps/domain-challenges`.
+    pub async fn create_fapp_domain_challenge(
+        &self,
+        token: &str,
+        host_or_url: &str,
+    ) -> Result<DomainChallengeDto, HttpClientError> {
+        let host_or_url = host_or_url.trim();
+        if host_or_url.is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Domain host or URL cannot be empty".to_string(),
+            });
+        }
+        let body = CreateDomainChallengeRequest {
+            host_or_url: host_or_url.to_string(),
+        };
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/apps/domain-challenges",
+            Some(token),
+            Some(&body),
+        )
+        .await
+    }
+
+    /// Triggers live SSRF-hardened domain ownership verification via
+    /// `POST /api/v1/fabushi/apps/domain-challenges/{challenge_id}/verify`.
+    ///
+    /// When `method` is `None` or blank, sends `"auto"` so the server probes `.well-known` text,
+    /// `.well-known` JSON, DNS TXT, and HTML `<meta>` sequentially.
+    pub async fn verify_fapp_domain_challenge(
+        &self,
+        token: &str,
+        challenge_id: &str,
+        method: Option<&str>,
+    ) -> Result<VerifyDomainChallengeResponse, HttpClientError> {
+        let challenge_id = validate_fapp_path_token(challenge_id, "challenge_id")?;
+        let resolved_method = method
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let path = format!(
+            "/api/v1/fabushi/apps/domain-challenges/{}/verify",
+            percent_encode_rfc3986(challenge_id)
+        );
+        let body = VerifyDomainChallengeRequest {
+            method: resolved_method,
+        };
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
+    }
+
+    /// Lists the authenticated user's verified domains via `GET /api/v1/fabushi/apps/domains/mine`.
+    pub async fn list_my_fapp_verified_domains(
+        &self,
+        token: &str,
+    ) -> Result<MyVerifiedDomainsResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/fabushi/apps/domains/mine",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Files a verified domain-owner ownership dispute against a squatted/unauthorized listing via
+    /// `POST /api/v1/fabushi/apps/disputes/domain-ownership`.
+    pub async fn submit_fapp_domain_ownership_dispute(
+        &self,
+        token: &str,
+        req: &DomainOwnershipDisputeRequest,
+    ) -> Result<DomainOwnershipDisputeResponse, HttpClientError> {
+        let _ = validate_fapp_path_token(&req.challenge_id, "challenge_id")?;
+        if req.reason.trim().is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Domain ownership dispute reason cannot be empty".to_string(),
+            });
+        }
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/apps/disputes/domain-ownership",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Lists submissions in the moderator human review queue via
+    /// `GET /api/v1/fabushi/apps/admin/review-queue` (with optional `?status=...`).
+    pub async fn list_fapp_admin_review_queue(
+        &self,
+        token: &str,
+        status: Option<&str>,
+    ) -> Result<AdminReviewQueueResponse, HttpClientError> {
+        let path = build_fapp_admin_review_queue_path(status);
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Submits a human moderator decision (`approve`, `request_changes`, `reject`, `suspend`, `revoke`)
+    /// via `POST /api/v1/fabushi/apps/admin/{app_id}/decision`.
+    pub async fn submit_fapp_admin_review_decision(
+        &self,
+        token: &str,
+        app_id: &str,
+        req: &AdminReviewDecisionRequest,
+    ) -> Result<AdminReviewDecisionResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        if req.decision.trim().is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Moderator review decision cannot be empty".to_string(),
+            });
+        }
+        let path = format!(
+            "/api/v1/fabushi/apps/admin/{}/decision",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    /// Fetches the immutable moderation & verification audit log for an app via
+    /// `GET /api/v1/fabushi/apps/admin/{app_id}/audit-log`.
+    pub async fn get_fapp_app_audit_log(
+        &self,
+        token: &str,
+        app_id: &str,
+    ) -> Result<AppAuditLogResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/admin/{}/audit-log",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Lists the authenticated user's private personal web shortcuts via
+    /// `GET /api/v1/fabushi/apps/shortcuts`.
+    pub async fn list_personal_web_shortcuts(
+        &self,
+        token: &str,
+    ) -> Result<PersonalWebShortcutsResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/fabushi/apps/shortcuts",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Creates or updates a private personal web shortcut via
+    /// `PUT /api/v1/fabushi/apps/shortcuts/{shortcut_id}`.
+    pub async fn upsert_personal_web_shortcut(
+        &self,
+        token: &str,
+        shortcut_id: &str,
+        req: &UpsertPersonalWebShortcutRequest,
+    ) -> Result<PersonalWebShortcutDto, HttpClientError> {
+        let shortcut_id = validate_fapp_path_token(shortcut_id, "shortcut_id")?;
+        if req.title.trim().is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Personal web shortcut title cannot be empty".to_string(),
+            });
+        }
+        if req.url.trim().is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Personal web shortcut URL cannot be empty".to_string(),
+            });
+        }
+        let path = format!(
+            "/api/v1/fabushi/apps/shortcuts/{}",
+            percent_encode_rfc3986(shortcut_id)
+        );
+        self.request_json(Method::PUT, &path, Some(token), Some(req))
+            .await
+    }
+
+    /// Deletes a private personal web shortcut via
+    /// `DELETE /api/v1/fabushi/apps/shortcuts/{shortcut_id}`.
+    pub async fn delete_personal_web_shortcut(
+        &self,
+        token: &str,
+        shortcut_id: &str,
+    ) -> Result<(), HttpClientError> {
+        let shortcut_id = validate_fapp_path_token(shortcut_id, "shortcut_id")?;
+        let path = format!(
+            "/api/v1/fabushi/apps/shortcuts/{}",
+            percent_encode_rfc3986(shortcut_id)
+        );
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
+    }
 }
 
 impl TelegramClient {
@@ -708,6 +947,105 @@ impl TelegramClient {
     ) -> Result<ReportAppResponse, HttpClientError> {
         let token = self.require_token()?;
         self.http_client.report_fapp_app(&token, app_id, req).await
+    }
+
+    pub async fn create_fapp_domain_challenge(
+        &self,
+        host_or_url: &str,
+    ) -> Result<DomainChallengeDto, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .create_fapp_domain_challenge(&token, host_or_url)
+            .await
+    }
+
+    pub async fn verify_fapp_domain_challenge(
+        &self,
+        challenge_id: &str,
+        method: Option<&str>,
+    ) -> Result<VerifyDomainChallengeResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .verify_fapp_domain_challenge(&token, challenge_id, method)
+            .await
+    }
+
+    pub async fn list_my_fapp_verified_domains(
+        &self,
+    ) -> Result<MyVerifiedDomainsResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .list_my_fapp_verified_domains(&token)
+            .await
+    }
+
+    pub async fn submit_fapp_domain_ownership_dispute(
+        &self,
+        req: &DomainOwnershipDisputeRequest,
+    ) -> Result<DomainOwnershipDisputeResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .submit_fapp_domain_ownership_dispute(&token, req)
+            .await
+    }
+
+    pub async fn list_fapp_admin_review_queue(
+        &self,
+        status: Option<&str>,
+    ) -> Result<AdminReviewQueueResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .list_fapp_admin_review_queue(&token, status)
+            .await
+    }
+
+    pub async fn submit_fapp_admin_review_decision(
+        &self,
+        app_id: &str,
+        req: &AdminReviewDecisionRequest,
+    ) -> Result<AdminReviewDecisionResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .submit_fapp_admin_review_decision(&token, app_id, req)
+            .await
+    }
+
+    pub async fn get_fapp_app_audit_log(
+        &self,
+        app_id: &str,
+    ) -> Result<AppAuditLogResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .get_fapp_app_audit_log(&token, app_id)
+            .await
+    }
+
+    pub async fn list_personal_web_shortcuts(
+        &self,
+    ) -> Result<PersonalWebShortcutsResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client.list_personal_web_shortcuts(&token).await
+    }
+
+    pub async fn upsert_personal_web_shortcut(
+        &self,
+        shortcut_id: &str,
+        req: &UpsertPersonalWebShortcutRequest,
+    ) -> Result<PersonalWebShortcutDto, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .upsert_personal_web_shortcut(&token, shortcut_id, req)
+            .await
+    }
+
+    pub async fn delete_personal_web_shortcut(
+        &self,
+        shortcut_id: &str,
+    ) -> Result<(), HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .delete_personal_web_shortcut(&token, shortcut_id)
+            .await
     }
 }
 
@@ -1144,6 +1482,7 @@ mod tests {
                             repository_url: None,
                             allow_remix: false,
                             versions: vec!["1.0.0".to_string()],
+                            ..MyAppSubmissionItemDto::default()
                         }],
                     })
                 }),
@@ -1420,5 +1759,475 @@ mod tests {
             combined,
             "/api/v1/fabushi/apps/catalog?q=snake%20game&category=game&trustTier=community&distributionKind=fappBundle"
         );
+    }
+
+    #[test]
+    fn admin_review_queue_path_and_path_token_validation() {
+        assert_eq!(
+            build_fapp_admin_review_queue_path(None),
+            "/api/v1/fabushi/apps/admin/review-queue"
+        );
+        assert_eq!(
+            build_fapp_admin_review_queue_path(Some("   ")),
+            "/api/v1/fabushi/apps/admin/review-queue"
+        );
+        assert_eq!(
+            build_fapp_admin_review_queue_path(Some("pending_admin_review")),
+            "/api/v1/fabushi/apps/admin/review-queue?status=pending_admin_review"
+        );
+        assert_eq!(
+            validate_fapp_path_token("chg_0123abcd", "challenge_id").unwrap(),
+            "chg_0123abcd"
+        );
+        assert_eq!(
+            validate_fapp_path_token("sc-sarvakosa.1", "shortcut_id").unwrap(),
+            "sc-sarvakosa.1"
+        );
+        for bad in ["", "   ", "../evil", "a/b", "a?b=1", "a#frag", "a b", &"x".repeat(129)] {
+            assert!(
+                validate_fapp_path_token(bad, "token").is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_verification_moderation_and_shortcuts_routes_roundtrip() {
+        use axum::Json;
+        use axum::extract::{Path as AxumPath, Query};
+        use axum::http::HeaderMap;
+        use axum::routing::{post, put};
+        use gpui_telegram_proto::miniapp_submission_contracts::{
+            AdminReviewQueueItemDto, DomainChallengeProofInstructionsDto, ModerationAuditEntryDto,
+            VerifiedDomainDto,
+        };
+        use std::collections::HashMap;
+
+        let router = Router::new()
+            .route(
+                "/api/v1/fabushi/apps/domain-challenges",
+                post(
+                    |headers: HeaderMap, Json(body): Json<CreateDomainChallengeRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-gov")
+                        );
+                        assert_eq!(body.host_or_url, "https://sarvakosa.com/");
+                        Json(DomainChallengeDto {
+                            challenge_id: "chg_0123456789abcdef0123456789abcdef".to_string(),
+                            normalized_host: "sarvakosa.com".to_string(),
+                            token: "fabushi-site-verification=v1.chg_0123.mac".to_string(),
+                            status: "pending".to_string(),
+                            method: None,
+                            expires_at: "2026-12-12T07:00:00Z".to_string(),
+                            verified_at: None,
+                            reverify_due_at: None,
+                            instructions: DomainChallengeProofInstructionsDto {
+                                well_known_txt_url:
+                                    "https://sarvakosa.com/.well-known/fabushi-site-verification.txt"
+                                        .to_string(),
+                                well_known_json_url:
+                                    "https://sarvakosa.com/.well-known/fabushi-site-verification.json"
+                                        .to_string(),
+                                dns_txt_host: "_fabushi-verify.sarvakosa.com".to_string(),
+                                dns_txt_apex_host: "sarvakosa.com".to_string(),
+                                html_meta_tag:
+                                    "<meta name=\"fabushi-site-verification\" content=\"fabushi-site-verification=v1.chg_0123.mac\">"
+                                        .to_string(),
+                            },
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/domain-challenges/{challenge_id}/verify",
+                post(
+                    |AxumPath(challenge_id): AxumPath<String>,
+                     headers: HeaderMap,
+                     Json(body): Json<VerifyDomainChallengeRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-gov")
+                        );
+                        assert_eq!(challenge_id, "chg_0123456789abcdef0123456789abcdef");
+                        assert!(matches!(body.method.as_str(), "auto" | "well_known_file"));
+                        Json(VerifyDomainChallengeResponse {
+                            verified: true,
+                            challenge_id,
+                            normalized_host: "sarvakosa.com".to_string(),
+                            method: body.method,
+                            verified_at: "2026-12-09T07:10:00Z".to_string(),
+                            reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                            resolved_ips: vec!["93.184.216.34".to_string()],
+                            probe_target:
+                                "https://sarvakosa.com/.well-known/fabushi-site-verification.txt"
+                                    .to_string(),
+                            message: "Domain ownership verified".to_string(),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/domains/mine",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer tok-gov")
+                    );
+                    Json(MyVerifiedDomainsResponse {
+                        domains: vec![VerifiedDomainDto {
+                            normalized_host: "sarvakosa.com".to_string(),
+                            owner_user_id: 42,
+                            challenge_id: "chg_0123456789abcdef0123456789abcdef".to_string(),
+                            method: "well_known_file".to_string(),
+                            status: "active".to_string(),
+                            verified_at: "2026-12-09T07:10:00Z".to_string(),
+                            reverify_due_at: "2027-03-09T07:10:00Z".to_string(),
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/disputes/domain-ownership",
+                post(
+                    |headers: HeaderMap, Json(body): Json<DomainOwnershipDisputeRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-gov")
+                        );
+                        assert_eq!(body.challenge_id, "chg_0123456789abcdef0123456789abcdef");
+                        assert_eq!(body.reason, "owner_dispute");
+                        Json(DomainOwnershipDisputeResponse {
+                            dispute_id: "disp_01".to_string(),
+                            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                            normalized_host: "sarvakosa.com".to_string(),
+                            app_status: "suspended".to_string(),
+                            frozen: true,
+                            message: "Listing suspended pending arbitration".to_string(),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/admin/review-queue",
+                get(
+                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-admin")
+                        );
+                        let status = params
+                            .get("status")
+                            .cloned()
+                            .unwrap_or_else(|| "pending_admin_review".to_string());
+                        Json(AdminReviewQueueResponse {
+                            items: vec![AdminReviewQueueItemDto {
+                                app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                                slug: "sarvakosa-com".to_string(),
+                                name: "Sarvakosa".to_string(),
+                                version: "1.0.0".to_string(),
+                                status,
+                                publisher_user_id: 42,
+                                publisher_username: Some("dharma_dev".to_string()),
+                                domain_verified: true,
+                                verified_domain: Some("sarvakosa.com".to_string()),
+                                ai_advisory_score: Some(94),
+                                ai_advisory_verdict: Some("approve".to_string()),
+                                submitted_at: "2026-12-09T07:15:00Z".to_string(),
+                                updated_at: "2026-12-09T07:15:00Z".to_string(),
+                                ..AdminReviewQueueItemDto::default()
+                            }],
+                            total: 1,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/admin/{app_id}/decision",
+                post(
+                    |AxumPath(app_id): AxumPath<String>,
+                     headers: HeaderMap,
+                     Json(body): Json<AdminReviewDecisionRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-admin")
+                        );
+                        assert_eq!(app_id, "web.thirdparty.com.sarvakosa");
+                        assert_eq!(body.decision, "approve");
+                        Json(AdminReviewDecisionResponse {
+                            app_id,
+                            version: "1.0.0".to_string(),
+                            previous_status: "pending_admin_review".to_string(),
+                            status: "published".to_string(),
+                            reviewed_by_user_id: 1,
+                            reviewed_at: "2026-12-09T07:20:00Z".to_string(),
+                            audit_id: "aud_99".to_string(),
+                            message: "Approved and published".to_string(),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/admin/{app_id}/audit-log",
+                get(|AxumPath(app_id): AxumPath<String>, headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer tok-admin")
+                    );
+                    Json(AppAuditLogResponse {
+                        app_id: app_id.clone(),
+                        entries: vec![ModerationAuditEntryDto {
+                            audit_id: "aud_99".to_string(),
+                            app_id,
+                            version: Some("1.0.0".to_string()),
+                            actor_user_id: 1,
+                            actor_role: "admin".to_string(),
+                            action: "approve".to_string(),
+                            from_status: Some("pending_admin_review".to_string()),
+                            to_status: Some("published".to_string()),
+                            reason_codes: Vec::new(),
+                            notes: Some("Domain proof verified".to_string()),
+                            details_json: None,
+                            created_at: "2026-12-09T07:20:00Z".to_string(),
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/shortcuts",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer tok-gov")
+                    );
+                    Json(PersonalWebShortcutsResponse {
+                        shortcuts: vec![PersonalWebShortcutDto {
+                            shortcut_id: "sc-sarvakosa".to_string(),
+                            title: "Sarvakosa".to_string(),
+                            url: "https://sarvakosa.com/".to_string(),
+                            canonical_origin: "https://sarvakosa.com".to_string(),
+                            icon_url: None,
+                            icon_emoji: Some("🌐".to_string()),
+                            category: "reference".to_string(),
+                            description: "Personal bookmark".to_string(),
+                            pinned: true,
+                            created_at_ms: 1_700_000_000_000,
+                            updated_at_ms: 1_700_000_000_000,
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/shortcuts/{shortcut_id}",
+                put(
+                    |AxumPath(shortcut_id): AxumPath<String>,
+                     headers: HeaderMap,
+                     Json(body): Json<UpsertPersonalWebShortcutRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-gov")
+                        );
+                        assert_eq!(shortcut_id, "sc-sarvakosa");
+                        Json(PersonalWebShortcutDto {
+                            shortcut_id,
+                            title: body.title,
+                            url: body.url,
+                            canonical_origin: "https://sarvakosa.com".to_string(),
+                            icon_url: body.icon_url,
+                            icon_emoji: body.icon_emoji,
+                            category: body.category.unwrap_or_else(|| "web".to_string()),
+                            description: body.description.unwrap_or_default(),
+                            pinned: body.pinned.unwrap_or(false),
+                            created_at_ms: 1_700_000_000_000,
+                            updated_at_ms: 1_700_000_000_001,
+                        })
+                    },
+                )
+                .delete(
+                    |AxumPath(shortcut_id): AxumPath<String>, headers: HeaderMap| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-gov")
+                        );
+                        Json(serde_json::json!({ "ok": true, "shortcut_id": shortcut_id }))
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+
+        // 1. Domain challenge creation + verification (explicit + auto) + list mine.
+        let chg = client
+            .create_fapp_domain_challenge("tok-gov", "https://sarvakosa.com/")
+            .await
+            .expect("create domain challenge");
+        assert_eq!(chg.normalized_host, "sarvakosa.com");
+        assert_eq!(chg.status, "pending");
+
+        let verified_auto = client
+            .verify_fapp_domain_challenge("tok-gov", &chg.challenge_id, None)
+            .await
+            .expect("verify auto");
+        assert!(verified_auto.verified);
+        assert_eq!(verified_auto.method, "auto");
+
+        let verified_wk = client
+            .verify_fapp_domain_challenge("tok-gov", &chg.challenge_id, Some("well_known_file"))
+            .await
+            .expect("verify well_known_file");
+        assert!(verified_wk.verified);
+        assert_eq!(verified_wk.method, "well_known_file");
+
+        let domains = client
+            .list_my_fapp_verified_domains("tok-gov")
+            .await
+            .expect("list domains");
+        assert_eq!(domains.domains.len(), 1);
+        assert_eq!(domains.domains[0].normalized_host, "sarvakosa.com");
+
+        // 2. Domain ownership dispute.
+        let dispute = client
+            .submit_fapp_domain_ownership_dispute(
+                "tok-gov",
+                &DomainOwnershipDisputeRequest {
+                    challenge_id: chg.challenge_id.clone(),
+                    reason: "owner_dispute".to_string(),
+                    detail: Some("I control sarvakosa.com".to_string()),
+                },
+            )
+            .await
+            .expect("submit dispute");
+        assert!(dispute.frozen);
+        assert_eq!(dispute.app_status, "suspended");
+
+        // 3. Admin review queue + decision + audit log.
+        let queue = client
+            .list_fapp_admin_review_queue("tok-admin", Some("pending_admin_review"))
+            .await
+            .expect("review queue");
+        assert_eq!(queue.total, 1);
+        assert_eq!(queue.items[0].verified_domain.as_deref(), Some("sarvakosa.com"));
+
+        let dec = client
+            .submit_fapp_admin_review_decision(
+                "tok-admin",
+                "web.thirdparty.com.sarvakosa",
+                &AdminReviewDecisionRequest {
+                    decision: "approve".to_string(),
+                    reason_codes: Vec::new(),
+                    notes: Some("Domain proof verified".to_string()),
+                    version: None,
+                },
+            )
+            .await
+            .expect("review decision");
+        assert_eq!(dec.status, "published");
+        assert_eq!(dec.previous_status, "pending_admin_review");
+
+        let audit = client
+            .get_fapp_app_audit_log("tok-admin", "web.thirdparty.com.sarvakosa")
+            .await
+            .expect("audit log");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(audit.entries[0].action, "approve");
+
+        // 4. Personal private web shortcuts CRUD.
+        let upserted = client
+            .upsert_personal_web_shortcut(
+                "tok-gov",
+                "sc-sarvakosa",
+                &UpsertPersonalWebShortcutRequest {
+                    shortcut_id: Some("sc-sarvakosa".to_string()),
+                    title: "Sarvakosa".to_string(),
+                    url: "https://sarvakosa.com/".to_string(),
+                    icon_url: None,
+                    icon_emoji: Some("🌐".to_string()),
+                    category: Some("reference".to_string()),
+                    description: Some("Personal bookmark".to_string()),
+                    pinned: Some(true),
+                },
+            )
+            .await
+            .expect("upsert shortcut");
+        assert_eq!(upserted.shortcut_id, "sc-sarvakosa");
+        assert!(upserted.pinned);
+
+        let shortcuts = client
+            .list_personal_web_shortcuts("tok-gov")
+            .await
+            .expect("list shortcuts");
+        assert_eq!(shortcuts.shortcuts.len(), 1);
+
+        client
+            .delete_personal_web_shortcut("tok-gov", "sc-sarvakosa")
+            .await
+            .expect("delete shortcut");
+
+        // 5. Upfront validation rejects empty/malformed inputs with 400.
+        assert!(matches!(
+            client.create_fapp_domain_challenge("tok-gov", "   ").await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
+        assert!(matches!(
+            client.verify_fapp_domain_challenge("tok-gov", "../bad", None).await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
+        assert!(matches!(
+            client
+                .submit_fapp_admin_review_decision(
+                    "tok-admin",
+                    "Bad/Id",
+                    &AdminReviewDecisionRequest {
+                        decision: "approve".to_string(),
+                        ..AdminReviewDecisionRequest::default()
+                    },
+                )
+                .await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
+        assert!(matches!(
+            client
+                .upsert_personal_web_shortcut(
+                    "tok-gov",
+                    "sc-bad",
+                    &UpsertPersonalWebShortcutRequest {
+                        title: "   ".to_string(),
+                        url: "https://example.com".to_string(),
+                        ..UpsertPersonalWebShortcutRequest::default()
+                    },
+                )
+                .await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
+        assert!(matches!(
+            client.delete_personal_web_shortcut("tok-gov", "bad/id").await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
     }
 }

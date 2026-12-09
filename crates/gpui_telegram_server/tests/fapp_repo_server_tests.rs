@@ -601,12 +601,13 @@ async fn channels_beta_promote_instant_rollback_catalog_github_and_remix_fork_e2
     let state = new_test_state();
     let (_, alice_tok) = seed_user(&state, 410_011, "alice_pub", false);
     let (bob_id, bob_tok) = seed_user(&state, 410_012, "bob_remixer", false);
+    let (_, admin_tok) = seed_user(&state, 410_013, "repo_admin", true);
     let app = build_router_with_state(Arc::clone(&state));
 
     let app_id = "com.example.dharma-bell";
     let (sk, _) = generate_ed25519_keypair().unwrap();
 
-    // 1. Submit v1.0.0 to default `stable` channel.
+    // 1. Submit v1.0.0 to default `stable` channel -> queued for mandatory human review.
     let (sub_v1, _, _) = build_signed_submission(
         app_id,
         "dharma-bell",
@@ -627,9 +628,20 @@ async fn channels_beta_promote_instant_rollback_catalog_github_and_remix_fork_e2
     .await;
     assert_eq!(st1, StatusCode::CREATED, "body: {}", String::from_utf8_lossy(&b1));
     let sub_r1: SubmitStoreAppResponse = serde_json::from_slice(&b1).unwrap();
-    assert_eq!(sub_r1.status, "published");
+    assert_eq!(sub_r1.status, "pending_admin_review");
 
-    // 2. Submit v1.1.0 to `beta` channel — MUST NOT move `stable`!
+    // Admin approves v1.0.0 -> published to `stable` channel.
+    let (st_app1, _, b_app1) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/fabushi/apps/admin/{app_id}/decision"),
+        Some(&admin_tok),
+        Some(&serde_json::json!({ "decision": "approve", "version": "1.0.0" })),
+    )
+    .await;
+    assert_eq!(st_app1, StatusCode::OK, "approve v1: {}", String::from_utf8_lossy(&b_app1));
+
+    // 2. Submit v1.1.0 to `beta` channel -> pending review; admin approves v1.1.0 -> MUST NOT move `stable`!
     let (sub_v2, _, _) = build_signed_submission(
         app_id,
         "dharma-bell",
@@ -649,6 +661,15 @@ async fn channels_beta_promote_instant_rollback_catalog_github_and_remix_fork_e2
     )
     .await;
     assert_eq!(st2, StatusCode::CREATED, "body: {}", String::from_utf8_lossy(&b2));
+    let (st_app2, _, b_app2) = send_json(
+        &app,
+        "POST",
+        &format!("/api/v1/fabushi/apps/admin/{app_id}/decision"),
+        Some(&admin_tok),
+        Some(&serde_json::json!({ "decision": "approve", "version": "1.1.0" })),
+    )
+    .await;
+    assert_eq!(st_app2, StatusCode::OK, "approve v2: {}", String::from_utf8_lossy(&b_app2));
 
     // Default catalog stays on `1.0.0` (stable) while exposing `betaVersion: "1.1.0"`.
     let (st_cat, hdrs_v1, cat_body) = send_raw(
@@ -1087,6 +1108,7 @@ async fn lazy_auto_hydration_cloud_bridge_fail_closed_consent_and_vault_dev_key_
         attestation: None,
         project_dir: None,
         fapp_path: None,
+        website_inspection: None,
         server_submission_id: None,
         last_error: None,
         created_at_ms: 0,

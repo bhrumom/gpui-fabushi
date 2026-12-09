@@ -34,14 +34,19 @@ use gpui_telegram_proto::miniapp_repo_contracts::{
     MiniAppRevisionsResponse, MiniAppTreeResponse,
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
-    ManageSubmissionStatusResponse, MyAppSubmissionsResponse, SubmitStoreAppRequest,
-    SubmitStoreAppResponse,
+    DomainChallengeDto, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
+    MyVerifiedDomainsResponse, SubmitStoreAppRequest, SubmitStoreAppResponse,
+    VerifyDomainChallengeResponse,
 };
 
 use crate::db::ServerDatabase;
 use crate::db::fapp_repo_store::preview_fapp_url;
 use crate::db::fapp_store::{APP_STATUS_PUBLISHED, APP_STATUS_UNPUBLISHED};
 use crate::routes::fapp_apps::execute_store_submission;
+use crate::routes::fapp_moderation::{
+    execute_create_domain_challenge, execute_verify_domain_challenge, load_domain_verify_hmac_key,
+    resolve_server_domain_verify_key_path,
+};
 use crate::server::AppState;
 
 /// Server-side Cloud MiniApp Studio host bridge scoped to a single authenticated user.
@@ -53,6 +58,7 @@ pub struct CloudMiniAppStudioBridge {
     providers: ProviderRouter,
     public_base_url: String,
     allowed_workspace_root: Option<PathBuf>,
+    domain_verify_key_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CloudMiniAppStudioBridge {
@@ -85,12 +91,19 @@ impl CloudMiniAppStudioBridge {
             providers,
             public_base_url: public_base_url.into().trim().trim_end_matches('/').to_string(),
             allowed_workspace_root: None,
+            domain_verify_key_path: None,
         }
     }
 
     /// Confines any local directory preview reads strictly inside `root` (fail-closed).
     pub fn with_allowed_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.allowed_workspace_root = Some(root.into());
+        self
+    }
+
+    /// Configures an explicit `0600` keyfile path for domain verification HMAC tokens.
+    pub fn with_domain_verify_key_path(mut self, key_path: Option<PathBuf>) -> Self {
+        self.domain_verify_key_path = key_path;
         self
     }
 
@@ -115,6 +128,7 @@ impl CloudMiniAppStudioBridge {
             state.config.normalized_public_base_url(),
         )
         .with_allowed_workspace_root(state.harness.user_workspace_root(user_id))
+        .with_domain_verify_key_path(resolve_server_domain_verify_key_path(&state.config))
     }
 
     fn actor_uid(&self) -> i64 {
@@ -558,5 +572,63 @@ impl MiniAppStudioHostBridge for CloudMiniAppStudioBridge {
         self.db
             .fork_miniapp_repo(app_id, self.actor_uid(), self.is_admin, req)
             .map_err(|e| e.to_string())
+    }
+
+    async fn create_domain_challenge(
+        &self,
+        host_or_url: &str,
+    ) -> Result<DomainChallengeDto, String> {
+        let key = load_domain_verify_hmac_key(self.domain_verify_key_path.as_deref())
+            .map_err(|e| e.to_string())?;
+        match execute_create_domain_challenge(&self.db, &key, self.user_id, self.is_admin, host_or_url)
+        {
+            Ok(dto) => Ok(dto),
+            Err(resp) => {
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToOwned::to_owned))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_string());
+                Err(format!("Failed creating domain verification challenge ({status}): {detail}"))
+            }
+        }
+    }
+
+    async fn verify_domain_challenge(
+        &self,
+        challenge_id: &str,
+        method: Option<&str>,
+    ) -> Result<VerifyDomainChallengeResponse, String> {
+        let key = load_domain_verify_hmac_key(self.domain_verify_key_path.as_deref())
+            .map_err(|e| e.to_string())?;
+        match execute_verify_domain_challenge(&self.db, &key, self.user_id, challenge_id, method)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(resp) => {
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToOwned::to_owned))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_string());
+                Err(format!("Domain ownership verification failed ({status}): {detail}"))
+            }
+        }
+    }
+
+    async fn list_my_verified_domains(&self) -> Result<MyVerifiedDomainsResponse, String> {
+        let domains = self
+            .db
+            .list_verified_domains_by_owner(self.actor_uid())
+            .map_err(|e| format!("failed listing verified domains: {e}"))?;
+        Ok(MyVerifiedDomainsResponse { domains })
     }
 }

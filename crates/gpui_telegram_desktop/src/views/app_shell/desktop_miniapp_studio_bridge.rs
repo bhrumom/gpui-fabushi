@@ -905,4 +905,47 @@ impl MiniAppStudioHostBridge for DesktopMiniAppStudioBridge {
             .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
         Ok(resp)
     }
+
+    async fn create_domain_challenge(
+        &self,
+        host_or_url: &str,
+    ) -> Result<gpui_telegram_proto::miniapp_submission_contracts::DomainChallengeDto, String> {
+        let clean = host_or_url.trim();
+        self.client
+            .create_fapp_domain_challenge(clean)
+            .await
+            .map_err(|e| format!("Failed creating domain ownership challenge for `{clean}`: {e}"))
+    }
+
+    async fn verify_domain_challenge(
+        &self,
+        challenge_id: &str,
+        method: Option<&str>,
+    ) -> Result<
+        gpui_telegram_proto::miniapp_submission_contracts::VerifyDomainChallengeResponse,
+        String,
+    > {
+        let clean = challenge_id.trim();
+        let resp = self
+            .client
+            .verify_fapp_domain_challenge(clean, method)
+            .await
+            .map_err(|e| format!("Failed verifying domain challenge `{clean}`: {e}"))?;
+        if resp.verified {
+            let _ = self
+                .event_tx
+                .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        }
+        Ok(resp)
+    }
+
+    async fn list_my_verified_domains(
+        &self,
+    ) -> Result<gpui_telegram_proto::miniapp_submission_contracts::MyVerifiedDomainsResponse, String>
+    {
+        self.client
+            .list_my_fapp_verified_domains()
+            .await
+            .map_err(|e| format!("Failed listing verified domains: {e}"))
+    }
 }

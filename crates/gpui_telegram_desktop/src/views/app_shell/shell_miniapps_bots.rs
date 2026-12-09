@@ -1443,20 +1443,23 @@ impl AppShell {
                                 return;
                             }
                             match res {
-                                Ok(r) => {
-                                    let msg = r.toast.unwrap_or_else(|| {
-                                        tr_str(&lang_c, "已移除小程序", "Removed Mini App")
-                                            .to_string()
-                                    });
+                                Ok(_) => {
+                                    let msg = tr_str(
+                                        &lang_c,
+                                        "已移出常用",
+                                        "Removed from My Apps",
+                                    )
+                                    .to_string();
                                     shell.show_non_chat_toast(msg, 2200, cx);
                                     shell.refresh_miniapps_catalog(None, cx);
                                 }
                                 Err(e) => {
-                                    shell.show_non_chat_toast(
-                                        format!("Remove error: {}", e),
-                                        2400,
-                                        cx,
-                                    );
+                                    let msg = if lang_c.starts_with("zh") {
+                                        format!("移出常用失败: {e}")
+                                    } else {
+                                        format!("Failed to remove from My Apps: {e}")
+                                    };
+                                    shell.show_non_chat_toast(msg, 2400, cx);
                                 }
                             }
                             cx.notify();

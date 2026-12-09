@@ -1770,10 +1770,22 @@ pub enum BotAssistCardAction {
         app_id: String,
         slug: String,
     },
-    /// User clicked "View App Store" on a Published in-chat MiniApp review card.
+    /// User clicked "View App Store" on a Published / PendingHumanReview in-chat MiniApp review card.
     MiniAppReviewOpenStore,
     /// User clicked "Configure AI Provider" when no usable local LLM is configured.
     MiniAppReviewOpenSettings,
+    /// User clicked "Verify Domain Now" on an in-chat PendingDomainVerification card.
+    MiniAppReviewVerifyDomain {
+        card_id: String,
+        draft_id: String,
+        challenge_id: String,
+        method: Option<String>,
+    },
+    /// User clicked "Copy Token" on an in-chat PendingDomainVerification card.
+    MiniAppReviewCopyText {
+        text: String,
+        label: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]

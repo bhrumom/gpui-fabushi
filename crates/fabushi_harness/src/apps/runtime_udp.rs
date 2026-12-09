@@ -1,7 +1,7 @@
 //! Controlled native OS UDP transmission bridge for offline/packaged `.fapp` MiniApps
 //! (`net.udp.send`, `net.udp.sendBatch`, `net.udp.loopback`, `net.udp.fieldBroadcast`).
 //!
-//! Security & honesty guarantees:
+//! Security, efficiency & honesty guarantees:
 //! - Enforces `net.udp` capability via attenuated `CapabilityToken` (caller in `runtime.rs`).
 //! - `net.udp.send` / `sendBatch` accept ONLY globally routable IP literals validated by
 //!   `browser_policy::is_public_ip` (rejects loopback, RFC1918, CGNAT, IMDS, multicast, DNS).
@@ -10,6 +10,11 @@
 //! - `net.udp.fieldBroadcast` (Local Field Energy) emits only to fixed non-privileged port `9999`
 //!   on `255.255.255.255` or link-local multicast `239.255.108.108` (`TTL=1`), zero arbitrary IP/port.
 //! - Rejects privileged ports (`< 1024`) and well-known UDP amplification ports (`1900`, `5353`, `11211`).
+//! - Reuses a pooled OS `UdpSocket` pinned to the active physical egress interface
+//!   (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows, best-effort `SO_BINDTODEVICE` on Linux)
+//!   so direct broadcasts bypass system TUN VPNs (e.g. v2rayN / sing-box / Clash `utun*`)
+//!   without burning proxy bandwidth or userspace TUN CPU/battery, while automatically falling
+//!   back to unbound OS routing if the physical interface is unreachable.
 //! - Reports strictly real byte counts returned by OS `UdpSocket` calls (zero byte fabrication).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -25,6 +30,7 @@ use super::runtime_types::{
     HostBridgeRequest, HostBridgeResponse, RPC_ERR_INTERNAL_ERROR, RPC_ERR_INVALID_PARAMS,
     RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
+use crate::security::udp_egress::UdpEgressSocketPool;
 
 pub(super) const DEFAULT_UDP_PORT: u16 = 9999;
 pub(super) const MAX_UDP_DATAGRAM_BYTES: usize = 1400;
@@ -165,14 +171,74 @@ async fn send_datagrams_with_socket(
     })
 }
 
-async fn bind_socket_for_ip(ip: IpAddr) -> Result<UdpSocket, String> {
-    let bind_addr = match ip {
-        IpAddr::V4(_) => "0.0.0.0:0",
-        IpAddr::V6(_) => "[::]:0",
-    };
-    UdpSocket::bind(bind_addr)
+struct PooledSendOutcome {
+    stats: UdpDeliveryStats,
+    egress_interface: Option<String>,
+}
+
+async fn send_public_udp_with_pool(
+    pool: &UdpEgressSocketPool,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<PooledSendOutcome, (i32, &'static str, String)> {
+    let pooled = pool
+        .acquire_for_public_ip(target.ip())
         .await
-        .map_err(|e| format!("failed to bind local UDP socket ({bind_addr}): {e}"))
+        .map_err(|msg| (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", msg))?;
+
+    let initial = send_datagrams_with_socket(pooled.socket(), target, payload).await;
+    match initial {
+        Ok(stats) if stats.bytes_sent > 0 => {
+            return Ok(PooledSendOutcome {
+                stats,
+                egress_interface: pooled.egress_interface().map(|i| i.name.clone()),
+            });
+        }
+        Ok(stats) if !pooled.bypassed_tunnel() => {
+            return Ok(PooledSendOutcome {
+                stats,
+                egress_interface: None,
+            });
+        }
+        Err(msg) if !pooled.bypassed_tunnel() => {
+            return Err((RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg));
+        }
+        _ => {}
+    }
+
+    // Physical-interface-bound socket failed to deliver even a single byte (for example,
+    // Wi-Fi <-> Ethernet transition or VPN-only corporate network where direct physical
+    // routing is blocked). Invalidate, re-probe once, and fall back to unbound OS routing
+    // so broadcast delivery never regresses.
+    let failed_iface = pooled.egress_interface().cloned();
+    pool.invalidate(target.ip());
+
+    if let Ok(refreshed) = pool.acquire_for_public_ip(target.ip()).await
+        && refreshed.egress_interface().cloned() != failed_iface
+        && let Ok(stats) = send_datagrams_with_socket(refreshed.socket(), target, payload).await
+        && stats.bytes_sent > 0
+    {
+        return Ok(PooledSendOutcome {
+            stats,
+            egress_interface: refreshed.egress_interface().map(|i| i.name.clone()),
+        });
+    }
+
+    let fallback = UdpEgressSocketPool::bind_unbound_fallback(target.ip())
+        .await
+        .map_err(|msg| (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", msg))?;
+    match send_datagrams_with_socket(fallback.socket(), target, payload).await {
+        Ok(stats) => {
+            if stats.bytes_sent > 0 {
+                pool.install_unbound_fallback(target.ip(), fallback);
+            }
+            Ok(PooledSendOutcome {
+                stats,
+                egress_interface: None,
+            })
+        }
+        Err(msg) => Err((RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg)),
+    }
 }
 
 impl HostBridgeDispatcher {
@@ -235,37 +301,24 @@ impl HostBridgeDispatcher {
                 );
             }
         };
-        let socket = match bind_socket_for_ip(target.ip()).await {
-            Ok(s) => s,
-            Err(msg) => {
-                return HostBridgeResponse::err(
+        match send_public_udp_with_pool(&self.udp_egress_pool, target, &payload).await {
+            Ok(outcome) => {
+                let bypassed_tunnel = outcome.egress_interface.is_some();
+                HostBridgeResponse::ok(
                     &req.id,
-                    RPC_ERR_INTERNAL_ERROR,
-                    "INTERNAL_ERROR",
-                    msg,
-                    None,
-                );
+                    json!({
+                        "ok": outcome.stats.bytes_sent > 0,
+                        "ip": target.ip().to_string(),
+                        "port": target.port(),
+                        "packetsSent": outcome.stats.packets_sent,
+                        "bytesSent": outcome.stats.bytes_sent,
+                        "failedPackets": outcome.stats.failed_packets,
+                        "egressInterface": outcome.egress_interface,
+                        "bypassedTunnel": bypassed_tunnel,
+                    }),
+                )
             }
-        };
-        match send_datagrams_with_socket(&socket, target, &payload).await {
-            Ok(stats) => HostBridgeResponse::ok(
-                &req.id,
-                json!({
-                    "ok": stats.bytes_sent > 0,
-                    "ip": target.ip().to_string(),
-                    "port": target.port(),
-                    "packetsSent": stats.packets_sent,
-                    "bytesSent": stats.bytes_sent,
-                    "failedPackets": stats.failed_packets,
-                }),
-            ),
-            Err(msg) => HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_NETWORK_BLOCKED,
-                "NETWORK_BLOCKED",
-                msg,
-                None,
-            ),
+            Err((code, kind, msg)) => HostBridgeResponse::err(&req.id, code, kind, msg, None),
         }
     }
 
@@ -359,60 +412,39 @@ impl HostBridgeDispatcher {
             validated_targets.push((addr, cc));
         }
 
-        let mut sock_v4: Option<UdpSocket> = None;
-        let mut sock_v6: Option<UdpSocket> = None;
         let mut results = Vec::with_capacity(validated_targets.len());
         let mut delivered_count = 0usize;
         let mut total_bytes_sent = 0usize;
         let mut total_packets_sent = 0usize;
+        let mut egress_interface: Option<String> = None;
 
         for (idx, (addr, cc)) in validated_targets.iter().enumerate() {
-            let socket_res = match addr.ip() {
-                IpAddr::V4(_) => {
-                    if sock_v4.is_none() {
-                        sock_v4 = bind_socket_for_ip(addr.ip()).await.ok();
+            match send_public_udp_with_pool(&self.udp_egress_pool, *addr, &payload).await {
+                Ok(outcome) => {
+                    let delivered = outcome.stats.bytes_sent > 0;
+                    if delivered {
+                        delivered_count += 1;
                     }
-                    sock_v4.as_ref().ok_or_else(|| "failed to bind IPv4 UDP socket".to_string())
+                    if egress_interface.is_none() && outcome.egress_interface.is_some() {
+                        egress_interface = outcome.egress_interface.clone();
+                    }
+                    total_bytes_sent = total_bytes_sent.saturating_add(outcome.stats.bytes_sent);
+                    total_packets_sent =
+                        total_packets_sent.saturating_add(outcome.stats.packets_sent);
+                    let bypassed_tunnel = outcome.egress_interface.is_some();
+                    results.push(json!({
+                        "ip": addr.ip().to_string(),
+                        "port": addr.port(),
+                        "countryCode": cc,
+                        "delivered": delivered,
+                        "packetsSent": outcome.stats.packets_sent,
+                        "bytesSent": outcome.stats.bytes_sent,
+                        "failedPackets": outcome.stats.failed_packets,
+                        "egressInterface": outcome.egress_interface,
+                        "bypassedTunnel": bypassed_tunnel,
+                    }));
                 }
-                IpAddr::V6(_) => {
-                    if sock_v6.is_none() {
-                        sock_v6 = bind_socket_for_ip(addr.ip()).await.ok();
-                    }
-                    sock_v6.as_ref().ok_or_else(|| "failed to bind IPv6 UDP socket".to_string())
-                }
-            };
-            match socket_res {
-                Ok(sock) => match send_datagrams_with_socket(sock, *addr, &payload).await {
-                    Ok(stats) => {
-                        let delivered = stats.bytes_sent > 0;
-                        if delivered {
-                            delivered_count += 1;
-                        }
-                        total_bytes_sent = total_bytes_sent.saturating_add(stats.bytes_sent);
-                        total_packets_sent = total_packets_sent.saturating_add(stats.packets_sent);
-                        results.push(json!({
-                            "ip": addr.ip().to_string(),
-                            "port": addr.port(),
-                            "countryCode": cc,
-                            "delivered": delivered,
-                            "packetsSent": stats.packets_sent,
-                            "bytesSent": stats.bytes_sent,
-                            "failedPackets": stats.failed_packets,
-                        }));
-                    }
-                    Err(err) => {
-                        results.push(json!({
-                            "ip": addr.ip().to_string(),
-                            "port": addr.port(),
-                            "countryCode": cc,
-                            "delivered": false,
-                            "packetsSent": 0,
-                            "bytesSent": 0,
-                            "error": err,
-                        }));
-                    }
-                },
-                Err(err) => {
+                Err((_, _, err)) => {
                     results.push(json!({
                         "ip": addr.ip().to_string(),
                         "port": addr.port(),
@@ -429,6 +461,7 @@ impl HostBridgeDispatcher {
             }
         }
 
+        let bypassed_tunnel = egress_interface.is_some();
         HostBridgeResponse::ok(
             &req.id,
             json!({
@@ -436,6 +469,8 @@ impl HostBridgeDispatcher {
                 "deliveredCount": delivered_count,
                 "totalBytesSent": total_bytes_sent,
                 "totalPacketsSent": total_packets_sent,
+                "egressInterface": egress_interface,
+                "bypassedTunnel": bypassed_tunnel,
                 "results": results,
             }),
         )
@@ -634,8 +669,8 @@ impl HostBridgeDispatcher {
             );
         }
 
-        let socket = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
+        let bound_bcast = match self.udp_egress_pool.bind_ipv4_broadcast_socket().await {
+            Ok(b) => b,
             Err(e) => {
                 return HostBridgeResponse::err(
                     &req.id,
@@ -646,111 +681,78 @@ impl HostBridgeDispatcher {
                 );
             }
         };
-        let _ = socket.set_broadcast(true);
-        let bcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_UDP_PORT);
-        if let Ok(stats) = send_datagrams_with_socket(&socket, bcast_target, &payload).await {
-            if stats.bytes_sent > 0 {
-                return HostBridgeResponse::ok(
+        let initial_iface = bound_bcast.egress_interface().map(|i| i.name.clone());
+        let first_attempt =
+            send_field_broadcast_with_socket(bound_bcast.socket(), &payload, initial_iface).await;
+        let final_outcome = match first_attempt {
+            Ok(ok) => Ok(ok),
+            Err(_) if bound_bcast.bypassed_tunnel() => match UdpSocket::bind("0.0.0.0:0").await {
+                Ok(fallback_sock) => {
+                    send_field_broadcast_with_socket(&fallback_sock, &payload, None).await
+                }
+                Err(e) => Err(format!("failed to bind fallback field broadcast socket: {e}")),
+            },
+            Err(err) => Err(err),
+        };
+
+        match final_outcome {
+            Ok((transport, target, stats, egress_iface)) => {
+                let bypassed_tunnel = egress_iface.is_some();
+                HostBridgeResponse::ok(
                     &req.id,
                     json!({
                         "ok": true,
-                        "transport": "udp_lan_broadcast",
-                        "target": bcast_target.to_string(),
+                        "transport": transport,
+                        "target": target.to_string(),
                         "packetsSent": stats.packets_sent,
                         "bytesSent": stats.bytes_sent,
                         "failedPackets": stats.failed_packets,
+                        "egressInterface": egress_iface,
+                        "bypassedTunnel": bypassed_tunnel,
                     }),
-                );
+                )
             }
-        }
-
-        let _ = socket.set_multicast_ttl_v4(1);
-        let _ = socket.set_multicast_loop_v4(true);
-        let mcast_target = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(239, 255, 108, 108)),
-            DEFAULT_UDP_PORT,
-        );
-        match send_datagrams_with_socket(&socket, mcast_target, &payload).await {
-            Ok(stats) if stats.bytes_sent > 0 => HostBridgeResponse::ok(
-                &req.id,
-                json!({
-                    "ok": true,
-                    "transport": "udp_multicast",
-                    "target": mcast_target.to_string(),
-                    "packetsSent": stats.packets_sent,
-                    "bytesSent": stats.bytes_sent,
-                    "failedPackets": stats.failed_packets,
-                }),
-            ),
-            Ok(_) => HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_NETWORK_BLOCKED,
-                "NETWORK_BLOCKED",
-                "local LAN broadcast and link-local multicast both sent 0 bytes",
-                None,
-            ),
             Err(msg) => HostBridgeResponse::err(
                 &req.id,
                 RPC_ERR_NETWORK_BLOCKED,
                 "NETWORK_BLOCKED",
-                format!("local LAN/multicast field broadcast unavailable: {msg}"),
+                msg,
                 None,
             ),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn udp_target_validator_enforces_public_ip_and_safe_ports() {
-        assert!(parse_validated_public_udp_target("1.0.1.0", 9999).is_ok());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 9999).is_ok());
-        assert!(parse_validated_public_udp_target("127.0.0.1", 9999).is_err());
-        assert!(parse_validated_public_udp_target("10.0.0.1", 9999).is_err());
-        assert!(parse_validated_public_udp_target("192.168.1.1", 9999).is_err());
-        assert!(parse_validated_public_udp_target("169.254.169.254", 9999).is_err());
-        assert!(parse_validated_public_udp_target("example.com", 9999).is_err());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 53).is_err());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 123).is_err());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 1900).is_err());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 5353).is_err());
-        assert!(parse_validated_public_udp_target("8.8.8.8", 11211).is_err());
+async fn send_field_broadcast_with_socket(
+    socket: &UdpSocket,
+    payload: &[u8],
+    egress_iface: Option<String>,
+) -> Result<(&'static str, SocketAddr, UdpDeliveryStats, Option<String>), String> {
+    let bcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_UDP_PORT);
+    let _ = socket.set_broadcast(true);
+    if let Ok(stats) = send_datagrams_with_socket(socket, bcast_target, payload).await
+        && stats.bytes_sent > 0
+    {
+        return Ok(("udp_lan_broadcast", bcast_target, stats, egress_iface));
     }
 
-    #[tokio::test]
-    async fn udp_datagram_fragmentation_delivers_exact_bytes_over_real_os_socket() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").await.expect("bind receiver");
-        let recv_addr = receiver.local_addr().expect("receiver addr");
-        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
-
-        let payload: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
-        let recv_task = tokio::spawn(async move {
-            let mut got = Vec::new();
-            let mut pkt_sizes = Vec::new();
-            let mut buf = [0u8; 2048];
-            for _ in 0..4 {
-                let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
-                    .await
-                    .expect("recv timeout")
-                    .expect("recv_from");
-                pkt_sizes.push(n);
-                got.extend_from_slice(&buf[..n]);
-            }
-            (got, pkt_sizes)
-        });
-
-        let stats = send_datagrams_with_socket(&sender, recv_addr, &payload)
-            .await
-            .expect("send datagrams");
-        assert_eq!(stats.packets_sent, 4);
-        assert_eq!(stats.bytes_sent, 5_000);
-        assert_eq!(stats.failed_packets, 0);
-
-        let (received, pkt_sizes) = recv_task.await.expect("join receiver");
-        assert_eq!(pkt_sizes, vec![1400, 1400, 1400, 800]);
-        assert_eq!(received, payload);
+    let mcast_target = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(239, 255, 108, 108)),
+        DEFAULT_UDP_PORT,
+    );
+    let _ = socket.set_multicast_ttl_v4(1);
+    let _ = socket.set_multicast_loop_v4(true);
+    match send_datagrams_with_socket(socket, mcast_target, payload).await {
+        Ok(stats) if stats.bytes_sent > 0 => {
+            Ok(("udp_multicast", mcast_target, stats, egress_iface))
+        }
+        Ok(_) => Err("local LAN broadcast and link-local multicast both sent 0 bytes".to_string()),
+        Err(msg) => Err(format!(
+            "local LAN/multicast field broadcast unavailable: {msg}"
+        )),
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_udp_tests.rs"]
+mod tests;

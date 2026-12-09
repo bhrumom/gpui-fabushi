@@ -26,6 +26,7 @@ use super::wasm_runtime::{WasmLogicRuntime, WasmiModuleCache};
 use crate::security::approval::{ApprovalLedger, sanitize_tool_arguments};
 use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 use crate::security::http_client::SafeHttpClient;
+use crate::security::udp_egress::UdpEgressSocketPool;
 use crate::skills::{FabushiSkillsManager, scan_skill_content};
 use crate::tools::catalog::{FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource};
 use crate::vault::KeyringBackend;
@@ -93,6 +94,7 @@ pub struct HostBridgeDispatcher {
     pub(super) auth_payment_delegate: RwLock<Option<Arc<dyn HostAuthPaymentDelegate>>>,
     pub(super) host_server_url: RwLock<Option<String>>,
     pub(super) http_client: Option<SafeHttpClient>,
+    pub(super) udp_egress_pool: UdpEgressSocketPool,
     pub(super) wasm_runtime: WasmLogicRuntime,
     pub(super) wasmi_cache: Arc<WasmiModuleCache>,
     pub(super) app_states: Mutex<BTreeMap<String, Value>>,
@@ -123,6 +125,7 @@ impl HostBridgeDispatcher {
             auth_payment_delegate: RwLock::new(None),
             host_server_url: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
+            udp_egress_pool: UdpEgressSocketPool::new(),
             wasm_runtime: WasmLogicRuntime::default(),
             wasmi_cache: Arc::new(WasmiModuleCache::new()),
             app_states: Mutex::new(BTreeMap::new()),

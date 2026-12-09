@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.29.1",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.29.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全球法布施原生 UDP 直发与本地场能广播全面支持「物理网卡直绑绕过系统 TUN 代理」：在 `fabushi_harness` 新增跨平台物理出口识别与原生免特权 Socket 绑定（macOS 自动检测 `en0`/`en*` 并设置 `IP_BOUND_IF`/`IPV6_BOUND_IF`，Windows 自动跳过 Wintun 并设置 `IP_UNICAST_IF`/`IPV6_UNICAST_IF`，Linux 尽力使用 `SO_BINDTODEVICE`），开启 v2rayN / sing-box / Clash 等 TUN 模式时，全球法布施 UDP 流量将在内核层直接从物理网卡发出，不再进入 `utun` 虚拟网卡，彻底消除代理软件高能耗与机场节点流量消耗（同时保留其他应用的 TUN 代理不受影响）。",
+            "上线线程安全的 `UdpEgressSocketPool` UDP 套接字复用池并加固网络切换自适应回退：跨 250 国连续发送复用同一绑定物理网卡的本地 UDP Socket，消除每秒频繁 `bind` 造成的随机端口与会话表抖动；每 15 秒无阻塞复检物理出口以响应 Wi-Fi/有线切换，若物理直出在纯 VPN 专网环境下受阻则自动无缝回退至系统默认路由，并支持通过 `FABUSHI_UDP_BYPASS_TUN=0` 按需关闭绕过。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Added kernel-level physical NIC binding to bypass system TUN VPN/proxy interfaces for Global Fabushi native UDP direct broadcasts (`net.udp.send` / `net.udp.sendBatch`) and Local Field Energy (`net.udp.fieldBroadcast`): `fabushi_harness` now detects the active physical egress interface (skipping `utun*`, Wintun, WireGuard, Tailscale, and virtual bridges) and pins UDP sockets via unprivileged OS options (`IP_BOUND_IF`/`IPV6_BOUND_IF` on macOS, `IP_UNICAST_IF`/`IPV6_UNICAST_IF` on Windows, best-effort `SO_BINDTODEVICE` on Linux), eliminating v2rayN / sing-box / Clash TUN battery drain and unintended proxy bandwidth usage while keeping TUN active for all other apps.",
+            "Introduced a reusable `UdpEgressSocketPool` with bounded TTL interface refresh and automatic unbound fallback: consecutive 250-country UDP sends now share a single bound UDP socket instead of re-binding a new ephemeral port per country, automatically re-probe on Wi-Fi/Ethernet handoffs or fatal send errors, fall back transparently to standard OS routing on VPN-only corporate networks, and honor `FABUSHI_UDP_BYPASS_TUN=0` opt-out."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.29.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.29.0",

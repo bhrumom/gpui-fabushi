@@ -4336,3 +4336,27 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
   - `python3 scripts/clean_build_garbage.py`: **PASS**.
+
+
+### 2026-12-09 — Fabushi v2.29.1: Physical-Interface UDP TUN Bypass (`IP_BOUND_IF` / `IP_UNICAST_IF` / `SO_BINDTODEVICE`) & Reusable `UdpEgressSocketPool` (Append-Only)
+
+- **Root Cause & Scope (`crates/fabushi_harness/src/security/{mod.rs, udp_egress.rs, udp_egress_tests.rs}`, `crates/fabushi_harness/src/apps/{runtime.rs, runtime_udp.rs, runtime_udp_tests.rs}`, `crates/fabushi_harness/src/lib.rs`)**:
+  - **Physical-NIC Kernel TUN Bypass**:
+    - When system-wide TUN VPN/proxy tools (v2rayN, sing-box, Clash, Surge, WireGuard) are active on macOS or Windows, unbound `0.0.0.0:0` UDP sockets enter `utun*` / Wintun virtual interfaces, waking the userspace proxy stack for every packet, burning battery/CPU, and consuming proxy traffic on global 250-country UDP broadcasts.
+    - Added `fabushi_harness::security::udp_egress` (`723` lines, keeping `crates/fabushi_harness/src/apps/mod.rs` `#![forbid(unsafe_code)]` 100% intact) to discover the highest-priority active physical default egress NIC (skipping `utun*`, `tun*`, `tap*`, `wg*`, `tailscale*`, `ipsec*`, `ppp*`, `awdl*`, `bridge*`, Wintun, Hyper-V/VMware/Docker virtual adapters) and pin public-IP UDP sockets via unprivileged OS socket options:
+      - **macOS**: `/usr/sbin/netstat -rn -f inet|inet6` dynamic-column parser (handles split `0/1`+`128.0/1` and hijacked `default` with `IFSCOPE` `UGScIg` physical routes) + `libc::if_nametoindex` + `libc::IP_BOUND_IF` / `libc::IPV6_BOUND_IF`.
+      - **Windows**: locale-independent `powershell.exe` (`CREATE_NO_WINDOW`) route+adapter probe + WinSock2 `ws2_32::setsockopt` `IP_UNICAST_IF` (network byte order) / `IPV6_UNICAST_IF` (host byte order).
+      - **Linux**: zero-subprocess `/proc/net/route` & `/proc/net/ipv6_route` parser + best-effort `SO_BINDTODEVICE` with clean unprivileged degradation.
+    - Added host-level opt-out via canonical env var `FABUSHI_UDP_BYPASS_TUN=0|false` (enabled by default).
+  - **Reusable `UdpEgressSocketPool`, LAN Field Broadcast Bypass & Adaptive Fallback**:
+    - Attached `UdpEgressSocketPool` to `HostBridgeDispatcher` (`runtime.rs`) and routed `net.udp.send`, `net.udp.sendBatch`, and `net.udp.fieldBroadcast` through it (`runtime_udp.rs`), eliminating per-country `UdpSocket::bind()` ephemeral port churn and emitting non-breaking `egressInterface` / `bypassedTunnel` response metadata.
+    - Refreshes physical interface discovery every `15s` via non-blocking `spawn_blocking` (reusing the same `UdpSocket` when the interface is unchanged) and automatically invalidates, re-probes, and falls back transparently to unbound OS routing if a physical-bound socket fails fatally (Wi-Fi/Ethernet handoff or VPN-only corporate networks).
+- **Automated Verification (`--offline` / `--locked`)**:
+  - `cargo test --offline -p fabushi_harness --lib -- --test-threads=2`: **292 / 292 PASS (`0` failures)** at `v2.29.1` (incl. `security::udp_egress::tests::*` 7/7 PASS, `apps::runtime_udp::tests::*` 2/2 PASS, `apps::tests_security::net_udp_*` PASS).
+  - `jq -e 'length == 130 and .[0].version == "2.29.1" and .[1].version == "2.29.0"' crates/gpui_telegram_desktop/assets/whats_new_releases.json`: **PASS**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.29.1` atop `v2.29.0` (`f4e1d612`) across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.29.0 -> 2.29.1`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (130 entries, `2.29.1` at index `0`, `2.29.0` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7; `udp_egress.rs` 723 lines, `runtime_udp.rs` 758 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

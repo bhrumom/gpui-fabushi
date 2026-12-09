@@ -7,6 +7,7 @@ pub mod capability;
 pub mod http_client;
 pub mod policy;
 pub mod sandbox;
+pub mod udp_egress;
 
 pub use bot_policy::{
     BOT_POLICY_KV_PREFIX, BotAccessLevel, BotPolicyStore, BotRuntimePolicy,
@@ -16,4 +17,11 @@ pub use http_client::{
     SafeHttpClient, SafePublicDnsResolver, is_desktop_tun_fake_ip_allowed,
     is_safe_resolved_ip_for_host, is_tun_fake_ip_v4, read_body_bounded,
     set_desktop_tun_fake_ip_allowed,
+};
+pub use udp_egress::{
+    BoundUdpSocket, PhysicalEgressInterface, UDP_BYPASS_TUN_ENV_VAR, UdpEgressSocketPool,
+    is_udp_tun_bypass_enabled, is_virtual_or_tunnel_interface,
+    is_virtual_or_tunnel_windows_adapter, parse_linux_proc_net_ipv6_route_default_physical_iface,
+    parse_linux_proc_net_route_default_physical_iface, parse_macos_netstat_default_physical_iface,
+    parse_udp_tun_bypass_env, parse_windows_egress_adapter_output,
 };

@@ -218,6 +218,10 @@ pub use security::sandbox::{
     SandboxBackend, SandboxCapability, SandboxError, SandboxProfile, SupervisedChild,
     SupervisedCommandSpec, SupervisedOutput, TimeoutReason, probe_sandbox_capability,
 };
+pub use security::udp_egress::{
+    BoundUdpSocket, PhysicalEgressInterface, UDP_BYPASS_TUN_ENV_VAR, UdpEgressSocketPool,
+    is_udp_tun_bypass_enabled,
+};
 pub use skills::{
     FabushiSkillsManager, SkillIndexBudget, SkillIndexEntry, SkillProgressiveIndex,
     SkillProposalStatus, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,

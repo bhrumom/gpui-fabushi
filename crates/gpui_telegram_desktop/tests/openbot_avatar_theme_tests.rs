@@ -1499,3 +1499,99 @@ fn throttled_window_frame_animation_loop_does_not_panic_and_repaints() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn collectible_vinyl_porcelain_doll_material_and_face_overlay_verify() {
+    use fabushi_ui_specs::contracts::avatar::{BloubExpression, EngineShapeId, PlushState};
+    use gpui_telegram_desktop::components::bloub_avatar::plush_felt::{
+        BundledPlushAssets, PlushCharacterId, PlushFeltRenderer, composite_plush_rgba_with_assets,
+        tint_rgba_image,
+    };
+
+    let assets = BundledPlushAssets::new();
+    // 1. Chroma-preserving two-material shader: vibrant blue hood tint preserves warm porcelain face
+    let base_cercle = assets
+        .decode_rgba("bloub/forme-cercle.webp")
+        .expect("decode forme-cercle.webp");
+    assert_eq!(
+        base_cercle.get_pixel(0, 0).0[3],
+        0,
+        "corner background pixel must be fully transparent"
+    );
+    let tinted = tint_rgba_image(&base_cercle, "#1893FF");
+    let w = tinted.width();
+    let h = tinted.height();
+    let face_px = tinted.get_pixel(w / 2, (h as f32 * 0.40) as u32).0;
+    assert!(face_px[3] > 240, "porcelain face center must be opaque");
+    assert!(
+        face_px[0] > face_px[2] + 10,
+        "porcelain face must retain warm ivory tone (R > B) even under vivid blue hood tint: {face_px:?}"
+    );
+    let torso_px = tinted.get_pixel(w / 2, (h as f32 * 0.72) as u32).0;
+    assert!(torso_px[3] > 240, "matte-vinyl torso must be opaque");
+    assert!(
+        torso_px[2] > torso_px[0] + 40,
+        "neutral matte-vinyl hood/torso must take vibrant blue tint (B > R): {torso_px:?}"
+    );
+
+    // 2. All 14 sculpted shapes + 6 signature characters composite cleanly across live expressions
+    for &shape in &[
+        EngineShapeId::Cercle,
+        EngineShapeId::Galet,
+        EngineShapeId::Squircle,
+        EngineShapeId::Capsule,
+        EngineShapeId::Triangle,
+        EngineShapeId::Hexagone,
+        EngineShapeId::Nuage,
+        EngineShapeId::Goutte,
+        EngineShapeId::Carre,
+        EngineShapeId::Losange,
+        EngineShapeId::Pentagone,
+        EngineShapeId::Fantome,
+        EngineShapeId::Meduse,
+        EngineShapeId::Poulpe,
+    ] {
+        for (expr, state) in [
+            (BloubExpression::Neutre, PlushState::Idle),
+            (BloubExpression::Heureux, PlushState::Wink),
+            (BloubExpression::Surpris, PlushState::Wide),
+            (BloubExpression::Somnolent, PlushState::Asleep),
+            (BloubExpression::Triste, PlushState::Failed),
+        ] {
+            let mut r = PlushFeltRenderer::new(shape, "#B096F0", expr, state);
+            let sample = r.sample_plush_frame(0.25, true);
+            let rgba = composite_plush_rgba_with_assets(&sample, 96, 1.0, &assets);
+            assert_eq!(rgba.width(), 96);
+            assert_eq!(rgba.height(), 96);
+            assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
+            let opaque_count = rgba.pixels().filter(|p| p.0[3] > 200).count();
+            assert!(
+                opaque_count > 1200,
+                "doll {shape:?}/{expr:?}/{state:?} should paint substantial silhouette, got {opaque_count} opaque px"
+            );
+        }
+    }
+
+    for &character in &[
+        PlushCharacterId::Malu,
+        PlushCharacterId::Nexo,
+        PlushCharacterId::Vita,
+        PlushCharacterId::Cloe,
+        PlushCharacterId::Yoshi,
+        PlushCharacterId::Fred,
+    ] {
+        let mut r = PlushFeltRenderer::for_character(character, PlushState::Idle);
+        let sample = r.sample_plush_frame(0.0, true);
+        let rgba = composite_plush_rgba_with_assets(&sample, 96, 1.0, &assets);
+        assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
+        let dark_eye_pixels = rgba
+            .pixels()
+            .filter(|p| p.0[3] > 220 && p.0[0] < 65 && p.0[1] < 55 && p.0[2] < 70)
+            .count();
+        assert!(
+            dark_eye_pixels >= 12,
+            "signature doll {character:?} must render crisp obsidian eyes & smile (got {dark_eye_pixels} dark px)"
+        );
+    }
+}
+

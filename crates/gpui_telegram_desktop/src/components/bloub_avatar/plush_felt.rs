@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use fabushi_ui_specs::contracts::avatar::{
-    AvatarHue, AvatarMood, BloubShape, EngineShapeId, PlushState, PlushTransition,
+    AvatarHue, AvatarMood, BloubExpression, BloubShape, EngineShapeId, PlushState, PlushTransition,
 };
 use gpui::{ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
 use parking_lot::Mutex;
@@ -418,14 +418,77 @@ impl BundledPlushAssets {
 }
 
 #[inline]
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-9)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Two-material Soft-Touch Matte Vinyl & Satin Porcelain shader:
+/// neutral matte-vinyl hoods & ceramic spheres take the target bot color with soft
+/// designer-toy studio sheen, while chromatic bisque-porcelain faces and sculptural
+/// accents (gold crown/pom-pom, sage leaf sprout, cream beret dots) stay intact with
+/// a gentle 3.5% ambient hood color bounce.
+#[inline]
 pub fn tint_rgba_image(src: &image::RgbaImage, hex: &str) -> image::RgbaImage {
-    let ramp = tint_ramp(hex);
+    let resolved = resolve_ink_hex(hex);
+    let [tr8, tg8, tb8] = parse_hex_rgb(&resolved);
+    let tr = f64::from(tr8) / 255.0;
+    let tg = f64::from(tg8) / 255.0;
+    let tb = f64::from(tb8) / 255.0;
+
+    let sh = [
+        (tr * 0.48 + 0.030).min(1.0),
+        (tg * 0.48 + 0.026).min(1.0),
+        (tb * 0.48 + 0.038).min(1.0),
+    ];
+    let mid = [
+        (tr * 0.94 + 0.048).min(1.0),
+        (tg * 0.94 + 0.048).min(1.0),
+        (tb * 0.94 + 0.052).min(1.0),
+    ];
+    let hi = [
+        lerp(tr, 0.992, 0.48),
+        lerp(tg, 0.986, 0.48),
+        lerp(tb, 0.990, 0.46),
+    ];
+
     let mut out = src.clone();
     for px in out.chunks_exact_mut(4) {
-        let entry = ramp[px[0] as usize];
-        px[0] = entry[0];
-        px[1] = entry[1];
-        px[2] = entry[2];
+        if px[3] == 0 {
+            continue;
+        }
+        let r = f64::from(px[0]) / 255.0;
+        let g = f64::from(px[1]) / 255.0;
+        let b = f64::from(px[2]) / 255.0;
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let preserve = smoothstep(0.026, 0.068, chroma);
+
+        let l_adj = lum.clamp(0.0, 1.0).powf(0.88);
+        let (mut vr, mut vg, mut vb) = if l_adj < 0.62 {
+            let t = l_adj / 0.62;
+            (lerp(sh[0], mid[0], t), lerp(sh[1], mid[1], t), lerp(sh[2], mid[2], t))
+        } else {
+            let t = (l_adj - 0.62) / 0.38;
+            (lerp(mid[0], hi[0], t), lerp(mid[1], hi[1], t), lerp(mid[2], hi[2], t))
+        };
+        if lum > 0.78 {
+            let sheen = ((lum - 0.78) / 0.22).clamp(0.0, 1.0).powi(2) * 0.15;
+            vr = lerp(vr, 1.0, sheen);
+            vg = lerp(vg, 0.992, sheen);
+            vb = lerp(vb, 0.985, sheen);
+        }
+
+        let fr = lerp(r, mid[0], 0.035);
+        let fg = lerp(g, mid[1], 0.035);
+        let fb = lerp(b, mid[2], 0.035);
+
+        let out_r = lerp(vr, fr, preserve);
+        let out_g = lerp(vg, fg, preserve);
+        let out_b = lerp(vb, fb, preserve);
+        px[0] = (out_r.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+        px[1] = (out_g.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+        px[2] = (out_b.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
     }
     out
 }
@@ -696,92 +759,11 @@ pub fn dissolve_blend_bodies(
 }
 
 #[inline]
-fn mul_affine(m1: &[f64; 6], m2: &[f64; 6]) -> [f64; 6] {
-    [
-        m1[0] * m2[0] + m1[2] * m2[1],
-        m1[1] * m2[0] + m1[3] * m2[1],
-        m1[0] * m2[2] + m1[2] * m2[3],
-        m1[1] * m2[2] + m1[3] * m2[3],
-        m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-        m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
-    ]
-}
-
-#[inline]
-fn invert_affine(m: &[f64; 6]) -> Option<[f64; 6]> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() <= 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let ia = m[3] * inv;
-    let ib = -m[1] * inv;
-    let ic = -m[2] * inv;
-    let id = m[0] * inv;
-    Some([
-        ia,
-        ib,
-        ic,
-        id,
-        -(ia * m[4] + ic * m[5]),
-        -(ib * m[4] + id * m[5]),
-    ])
-}
-
-#[inline]
-fn apply_affine(m: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-}
-
-#[inline]
 fn blend_over_premul(dst: &mut [f64; 4], src: [f64; 4]) {
     let inv_a = (1.0 - src[3]).clamp(0.0, 1.0);
     for i in 0..4 {
         dst[i] = (src[i] + dst[i] * inv_a).clamp(0.0, 1.0);
     }
-}
-
-#[inline]
-fn rrect_inside(lx: f64, ly: f64, half_w: f64, half_h: f64, r: f64) -> f64 {
-    let rr = r.min(half_w).min(half_h).max(0.0);
-    let qx = lx.abs() - (half_w - rr);
-    let qy = ly.abs() - (half_h - rr);
-    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr;
-    clamp01(0.5 - dist)
-}
-
-fn sample_pieces_isolated_plus_lighter(
-    lx: f64,
-    ly: f64,
-    pieces: &[PlushPiece],
-    tex_x: &image::RgbaImage,
-    tex_y: &image::RgbaImage,
-) -> [f64; 4] {
-    let additive = pieces.len() > 1;
-    let mut acc = [0.0_f64; 4];
-    for piece in pieces {
-        if piece.w <= 1e-9 || piece.h <= 1e-9 {
-            continue;
-        }
-        if lx < piece.x || lx > piece.x + piece.w || ly < piece.y || ly > piece.y + piece.h {
-            continue;
-        }
-        let u = piece.sx + ((lx - piece.x) / piece.w) * piece.sw;
-        let v = piece.sy + ((ly - piece.y) / piece.h) * piece.sh;
-        let tex = match piece.src {
-            PadAxis::X => tex_x,
-            PadAxis::Y => tex_y,
-        };
-        let s = sample_rgba_premul_bilinear(tex, u, v);
-        if additive {
-            for c in 0..4 {
-                acc[c] = (acc[c] + s[c]).min(1.0);
-            }
-        } else {
-            blend_over_premul(&mut acc, s);
-        }
-    }
-    acc
 }
 
 fn rasterize_round_polyline(
@@ -1054,25 +1036,7 @@ pub fn composite_plush_rgba_with_assets(
             }
         }
 
-        let vp_body = [
-            px_per_vb * body_sx,
-            0.0,
-            0.0,
-            px_per_vb * body_sy,
-            half_px,
-            half_px,
-        ];
-        for eye in &sample.eyes {
-            paint_plush_eye_layer(
-                &mut buf,
-                sz,
-                &vp_body,
-                eye,
-                sample.eye_scale,
-                body_alpha,
-                assets,
-            );
-        }
+        paint_doll_face_overlay(&mut buf, sz, sample, body_sx, body_sy, body_alpha);
     }
 
     if !sample.busy_dots.is_empty() {
@@ -1145,184 +1109,418 @@ pub fn composite_plush_rgba_with_assets(
     }
 }
 
-fn paint_plush_eye_layer(
+/// Measured porcelain face oval anchor `(cx, cy, rx, ry)` in normalized `[0, 1]` asset coordinates
+/// for each of the 14 collectible matte-vinyl hooded doll sculpts.
+fn doll_face_anchor(shape: EngineShapeId) -> (f64, f64, f64, f64) {
+    match shape {
+        EngineShapeId::Meduse => (0.496, 0.445, 0.160, 0.107),
+        EngineShapeId::Losange => (0.499, 0.410, 0.160, 0.137),
+        EngineShapeId::Fantome => (0.496, 0.397, 0.163, 0.134),
+        EngineShapeId::Carre => (0.495, 0.400, 0.167, 0.139),
+        EngineShapeId::Galet => (0.495, 0.400, 0.161, 0.137),
+        _ => (0.496, 0.400, 0.164, 0.138),
+    }
+}
+
+fn paint_soft_gaussian_ellipse(
     buf: &mut [[f64; 4]],
     sz: u32,
-    vp_body: &[f64; 6],
-    eye: &PlushEyeLayer,
-    eye_scale: f64,
-    body_alpha: f64,
-    assets: &BundledPlushAssets,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    rgb_f: [f64; 3],
+    peak_alpha: f64,
 ) {
-    if eye.transform.culled || eye.transform.alpha <= 0.001 {
+    if rx <= 0.5 || ry <= 0.5 || peak_alpha <= 0.001 {
         return;
     }
-    let trans_mat = [1.0, 0.0, 0.0, 1.0, eye.translate_x, eye.translate_y];
-    let scale_mat = [eye_scale, 0.0, 0.0, eye_scale, 0.0, 0.0];
-    let c_mat = mul_affine(&mul_affine(&trans_mat, &eye.transform.matrix), &scale_mat);
-    let m_pad_vb = match eye.inner_unsquash {
-        Some(inner) => mul_affine(&c_mat, &inner),
-        None => c_mat,
+    let x0 = (cx - rx * 1.4).floor().max(0.0) as u32;
+    let x1 = (cx + rx * 1.4).ceil().min(f64::from(sz)) as u32;
+    let y0 = (cy - ry * 1.4).floor().max(0.0) as u32;
+    let y1 = (cy + ry * 1.4).ceil().min(f64::from(sz)) as u32;
+    for py in y0..y1 {
+        let dy = (f64::from(py) + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        for px in x0..x1 {
+            let dx = (f64::from(px) + 0.5 - cx) / rx;
+            let d2 = dx * dx + dy2;
+            if d2 >= 2.0 {
+                continue;
+            }
+            let a = (-d2 * 2.15).exp() * peak_alpha;
+            if a > 1e-4 {
+                blend_over_premul(
+                    &mut buf[(py * sz + px) as usize],
+                    [rgb_f[0] * a, rgb_f[1] * a, rgb_f[2] * a, a],
+                );
+            }
+        }
+    }
+}
+
+fn paint_filled_aa_ellipse(
+    buf: &mut [[f64; 4]],
+    sz: u32,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    rgb_f: [f64; 3],
+    opacity: f64,
+) {
+    if rx <= 0.25 || ry <= 0.25 || opacity <= 0.001 {
+        return;
+    }
+    let x0 = (cx - rx - 1.5).floor().max(0.0) as u32;
+    let x1 = (cx + rx + 1.5).ceil().min(f64::from(sz)) as u32;
+    let y0 = (cy - ry - 1.5).floor().max(0.0) as u32;
+    let y1 = (cy + ry + 1.5).ceil().min(f64::from(sz)) as u32;
+    let min_r = rx.min(ry).max(0.5);
+    for py in y0..y1 {
+        let dy = (f64::from(py) + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        for px in x0..x1 {
+            let dx = (f64::from(px) + 0.5 - cx) / rx;
+            let dist_norm = (dx * dx + dy2).sqrt();
+            let dist_px = (dist_norm - 1.0) * min_r;
+            let cov = clamp01(0.5 - dist_px) * opacity;
+            if cov > 1e-4 {
+                blend_over_premul(
+                    &mut buf[(py * sz + px) as usize],
+                    [rgb_f[0] * cov, rgb_f[1] * cov, rgb_f[2] * cov, cov],
+                );
+            }
+        }
+    }
+}
+
+fn paint_glossy_obsidian_eye(
+    buf: &mut [[f64; 4]],
+    sz: u32,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    opacity: f64,
+    bright_sparkle: bool,
+) {
+    if rx <= 0.35 || ry <= 0.35 || opacity <= 0.001 {
+        return;
+    }
+    let x0 = (cx - rx - 1.5).floor().max(0.0) as u32;
+    let x1 = (cx + rx + 1.5).ceil().min(f64::from(sz)) as u32;
+    let y0 = (cy - ry - 1.5).floor().max(0.0) as u32;
+    let y1 = (cy + ry + 1.5).ceil().min(f64::from(sz)) as u32;
+    let min_r = rx.min(ry).max(0.5);
+    for py in y0..y1 {
+        let dy = (f64::from(py) + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        for px in x0..x1 {
+            let dx = (f64::from(px) + 0.5 - cx) / rx;
+            let dist_norm = (dx * dx + dy2).sqrt();
+            let dist_px = (dist_norm - 1.0) * min_r;
+            let cov = clamp01(0.5 - dist_px) * opacity;
+            if cov <= 1e-4 {
+                continue;
+            }
+            // Subtle resin dome shading: rich deep obsidian rim with warm velvet sheen lower-right
+            let dome = clamp01(0.5 + 0.35 * dx + 0.42 * dy);
+            let r = lerp(0.090, 0.195, dome);
+            let g = lerp(0.070, 0.155, dome);
+            let b = lerp(0.112, 0.225, dome);
+            blend_over_premul(
+                &mut buf[(py * sz + px) as usize],
+                [r * cov, g * cov, b * cov, cov],
+            );
+        }
+    }
+
+    // Crisp upper-left studio catchlight + tiny secondary crystal gleam
+    let main_r = (min_r * if bright_sparkle { 0.35 } else { 0.31 }).max(0.65);
+    paint_filled_aa_ellipse(
+        buf,
+        sz,
+        cx - rx * 0.27,
+        cy - ry * 0.28,
+        main_r,
+        main_r * 0.94,
+        [1.0, 0.996, 1.0],
+        opacity * 0.96,
+    );
+    if min_r >= 2.2 {
+        let sec_r = (min_r * 0.145).max(0.5);
+        paint_filled_aa_ellipse(
+            buf,
+            sz,
+            cx + rx * 0.27,
+            cy + ry * 0.26,
+            sec_r,
+            sec_r,
+            [1.0, 0.97, 0.99],
+            opacity * 0.72,
+        );
+    }
+}
+
+fn paint_quad_bezier_arc(
+    buf: &mut [[f64; 4]],
+    sz: u32,
+    p0: (f64, f64),
+    ctrl: (f64, f64),
+    p1: (f64, f64),
+    stroke_px: f64,
+    rgb8: [u8; 3],
+    opacity: f64,
+) {
+    let steps = 16_usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let it = 1.0 - t;
+        let x = it * it * p0.0 + 2.0 * it * t * ctrl.0 + t * t * p1.0;
+        let y = it * it * p0.1 + 2.0 * it * t * ctrl.1 + t * t * p1.1;
+        pts.push((x, y));
+    }
+    rasterize_round_polyline(buf, sz, &pts, stroke_px, rgb8, opacity);
+}
+
+/// Paints the collectible vinyl-porcelain doll's live facial features (soft watercolor cheek
+/// blush, glossy obsidian resin bead eyes with twin specular catchlights, blink/wink/asleep
+/// lash curves, and a warm approachable smile) pixel-anchored to the sculpted porcelain face.
+fn paint_doll_face_overlay(
+    buf: &mut [[f64; 4]],
+    sz: u32,
+    sample: &PlushFrameSample,
+    body_sx: f64,
+    body_sy: f64,
+    body_alpha: f64,
+) {
+    if body_alpha <= 0.001 {
+        return;
+    }
+    let sz_f = f64::from(sz);
+    let active_shape = match sample.character {
+        Some(ch) => ch.spec().engine_shape,
+        None => sample.shape,
     };
-    let t_pad = mul_affine(vp_body, &m_pad_vb);
+    let (fn_cx, fn_cy, fn_rx, fn_ry) = doll_face_anchor(active_shape);
+    let cx = (0.5 + (fn_cx - 0.5) * body_sx) * sz_f;
+    let cy = (0.5 + (fn_cy - 0.5) * body_sy) * sz_f;
+    let rx = fn_rx * body_sx.abs() * sz_f;
+    let ry = fn_ry * body_sy.abs() * sz_f;
+    if rx < 2.0 || ry < 2.0 {
+        return;
+    }
 
-    let pad_alpha = clamp01(eye.transform.alpha * eye.pad_opacity * body_alpha);
-    if pad_alpha > 0.001 && !eye.pieces.is_empty() {
-        if let (Ok(tex_x), Ok(tex_y), Some(inv_pad)) = (
-            assets.decode_rgba(eye.pad.file_x),
-            assets.decode_rgba(eye.pad.file_y),
-            invert_affine(&t_pad),
-        ) {
-            let fade_tex = eye.fade_from_pad.and_then(|fp| {
-                Some((
-                    assets.decode_rgba(fp.file_x).ok()?,
-                    assets.decode_rgba(fp.file_y).ok()?,
-                ))
-            });
-            let inv_lid = eye.lid.as_ref().and_then(|lid| {
-                let cx = eye.translate_x + lid.cx;
-                let cy = eye.translate_y + lid.cy;
-                let lid_squash = [1.0, 0.0, 0.0, lid.s, 0.0, cy * (1.0 - lid.s)];
-                let _ = cx;
-                let m_lid_vb = mul_affine(&lid_squash, &m_pad_vb);
-                invert_affine(&mul_affine(vp_body, &m_lid_vb))
-            });
+    let gx = (sample.gaze.yaw / 36.0).clamp(-1.0, 1.0) * rx * 0.13;
+    let gy = (-sample.gaze.pitch / 36.0).clamp(-1.0, 1.0) * ry * 0.11;
+    let eye_opt = sample.eye_scale.clamp(0.95, 1.24);
 
-            let (ext_x, ext_y) = pad_extent(&eye.pieces);
-            let corners = [
-                apply_affine(&t_pad, -ext_x, -ext_y),
-                apply_affine(&t_pad, ext_x, -ext_y),
-                apply_affine(&t_pad, -ext_x, ext_y),
-                apply_affine(&t_pad, ext_x, ext_y),
-            ];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for (cx, cy) in corners {
-                min_x = min_x.min(cx - 1.0);
-                max_x = max_x.max(cx + 1.0);
-                min_y = min_y.min(cy - 1.0);
-                max_y = max_y.max(cy + 1.0);
-            }
-            let x0 = min_x.floor().max(0.0) as u32;
-            let x1 = max_x.ceil().min(f64::from(sz)) as u32;
-            let y0 = min_y.floor().max(0.0) as u32;
-            let y1 = max_y.ceil().min(f64::from(sz)) as u32;
+    // 1. Soft rosy watercolor cheek blush
+    let blush_strength = match sample.expression {
+        BloubExpression::Heureux
+        | BloubExpression::Hilare
+        | BloubExpression::Excite
+        | BloubExpression::Timide
+        | BloubExpression::Fier => 0.36,
+        BloubExpression::Somnolent | BloubExpression::Triste | BloubExpression::Colere => 0.18,
+        _ if sample.state == PlushState::Wink => 0.35,
+        _ if sample.state == PlushState::Asleep || sample.state == PlushState::Failed => 0.18,
+        _ => 0.28,
+    } * body_alpha;
+    let blush_rx = rx * 0.22;
+    let blush_ry = ry * 0.15;
+    let blush_y = cy + gy * 0.45 + ry * 0.23;
+    let blush_dx = rx * 0.50;
+    for sign in [-1.0_f64, 1.0_f64] {
+        paint_soft_gaussian_ellipse(
+            buf,
+            sz,
+            cx + gx * 0.45 + sign * blush_dx,
+            blush_y,
+            blush_rx,
+            blush_ry,
+            [0.955, 0.525, 0.565],
+            blush_strength,
+        );
+    }
 
-            for py in y0..y1 {
-                let sy = f64::from(py) + 0.5;
-                for px in x0..x1 {
-                    let sx = f64::from(px) + 0.5;
-                    let (lx, ly) = apply_affine(&inv_pad, sx, sy);
-                    let mut isolated =
-                        sample_pieces_isolated_plus_lighter(lx, ly, &eye.pieces, &tex_x, &tex_y);
-                    if let Some((ref fx, ref fy)) = fade_tex {
-                        let prev = sample_pieces_isolated_plus_lighter(
-                            lx,
-                            ly,
-                            &eye.fade_from_pieces,
-                            fx,
-                            fy,
-                        );
-                        let pf = clamp01(eye.pad_fade);
-                        for ch in 0..4 {
-                            isolated[ch] = lerp(prev[ch], isolated[ch], pf);
-                        }
-                    }
-                    if isolated[3] <= 1e-5 {
-                        continue;
-                    }
-                    if let (Some(lid), Some(inv_l)) = (&eye.lid, &inv_lid) {
-                        let (mx, my) = apply_affine(inv_l, sx, sy);
-                        let mut mask_a = 0.0_f64;
-                        for band in &lid.bands {
-                            let cov = rrect_inside(mx, my, band.w, band.h, band.r) * band.alpha;
-                            mask_a += cov * (1.0 - mask_a);
-                        }
-                        for ch in &mut isolated {
-                            *ch *= clamp01(mask_a);
-                        }
-                    }
-                    for ch in &mut isolated {
-                        *ch *= pad_alpha;
-                    }
-                    if isolated[3] > 1e-5 {
-                        blend_over_premul(&mut buf[(py * sz + px) as usize], isolated);
-                    }
-                }
+    // 2. Glossy obsidian bead eyes (or expressive smiling/winking/sleeping curved arcs)
+    let eye_spread = rx * 0.375;
+    let eye_y = cy + gy + ry * 0.015;
+    let base_r = (rx * 0.145 * eye_opt).max(1.2);
+    let is_wide = sample.state == PlushState::Wide
+        || matches!(
+            sample.expression,
+            BloubExpression::Surpris | BloubExpression::Excite | BloubExpression::Effraye
+        );
+    let is_happy_closed = matches!(
+        sample.expression,
+        BloubExpression::Heureux | BloubExpression::Hilare
+    );
+    let is_worried = sample.state == PlushState::Failed
+        || matches!(
+            sample.expression,
+            BloubExpression::Triste | BloubExpression::Colere | BloubExpression::Effraye
+        );
+
+    for (side_idx, eye) in sample.eyes.iter().enumerate() {
+        let sign = if side_idx == 0 { -1.0_f64 } else { 1.0_f64 };
+        let eye_alpha = clamp01(eye.transform.alpha * body_alpha);
+        if eye.transform.culled || eye_alpha <= 0.001 {
+            continue;
+        }
+        let ex = cx + gx + sign * eye_spread;
+        let ey = eye_y;
+        let open = eye.transform.open.clamp(0.0, 1.0);
+        let is_wink_eye = sample.state == PlushState::Wink && side_idx == 1;
+        let is_asleep =
+            sample.state == PlushState::Asleep || sample.expression == BloubExpression::Somnolent;
+        let draw_closed_arc = is_wink_eye
+            || is_asleep
+            || is_happy_closed
+            || open < 0.30
+            || eye.closed_arc.is_some_and(|a| a.opacity > 0.40);
+
+        if draw_closed_arc {
+            let arc_w = base_r * 1.15;
+            let stroke_px = (base_r * 0.44).clamp(1.25, 9.0);
+            if is_asleep {
+                // Peaceful resting downward sleep lashes `︶`
+                paint_quad_bezier_arc(
+                    buf,
+                    sz,
+                    (ex - arc_w, ey - base_r * 0.12),
+                    (ex, ey + base_r * 0.72),
+                    (ex + arc_w, ey - base_r * 0.12),
+                    stroke_px,
+                    [42, 32, 44],
+                    eye_alpha,
+                );
+            } else {
+                // Cheerful winking / happy / blink upward curve `◠`
+                paint_quad_bezier_arc(
+                    buf,
+                    sz,
+                    (ex - arc_w, ey + base_r * 0.24),
+                    (ex, ey - base_r * 0.88),
+                    (ex + arc_w, ey + base_r * 0.24),
+                    stroke_px,
+                    [34, 26, 36],
+                    eye_alpha,
+                );
             }
-        } else if let Some(inv_pad) = invert_affine(&t_pad) {
-            // Procedural dark/paper eye oval fallback when eye `.webp` pads are missing.
-            let (ext_x, ext_y) = pad_extent(&eye.pieces);
-            let half_w = ext_x.max(10.0) * 0.52;
-            let half_h = ext_y.max(12.0) * 0.56;
-            let radius = half_w.min(half_h);
-            let corners = [
-                apply_affine(&t_pad, -half_w - 2.0, -half_h - 2.0),
-                apply_affine(&t_pad, half_w + 2.0, -half_h - 2.0),
-                apply_affine(&t_pad, -half_w - 2.0, half_h + 2.0),
-                apply_affine(&t_pad, half_w + 2.0, half_h + 2.0),
-            ];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for (cx, cy) in corners {
-                min_x = min_x.min(cx - 1.0);
-                max_x = max_x.max(cx + 1.0);
-                min_y = min_y.min(cy - 1.0);
-                max_y = max_y.max(cy + 1.0);
-            }
-            let x0 = min_x.floor().max(0.0) as u32;
-            let x1 = max_x.ceil().min(f64::from(sz)) as u32;
-            let y0 = min_y.floor().max(0.0) as u32;
-            let y1 = max_y.ceil().min(f64::from(sz)) as u32;
-            let [er, eg, eb] = parse_hex_rgb(CLOSED_EYE_COLOR);
-            let cr = f64::from(er) / 255.0;
-            let cg = f64::from(eg) / 255.0;
-            let cb = f64::from(eb) / 255.0;
-            for py in y0..y1 {
-                let sy = f64::from(py) + 0.5;
-                for px in x0..x1 {
-                    let sx = f64::from(px) + 0.5;
-                    let (lx, ly) = apply_affine(&inv_pad, sx, sy);
-                    let cov = rrect_inside(lx, ly, half_w, half_h, radius) * pad_alpha;
-                    if cov > 1e-4 {
-                        blend_over_premul(
-                            &mut buf[(py * sz + px) as usize],
-                            [cr * cov, cg * cov, cb * cov, cov],
-                        );
-                    }
-                }
+        } else {
+            let scale_boost = if is_wide {
+                1.14
+            } else if sample.expression == BloubExpression::Curieux && side_idx == 1 {
+                1.08
+            } else if sample.expression == BloubExpression::Blase {
+                0.92
+            } else {
+                1.0
+            };
+            let erx = base_r * 0.96 * scale_boost;
+            let ery = (base_r * 1.05 * scale_boost * open.clamp(0.32, 1.0)).max(1.0);
+            paint_glossy_obsidian_eye(buf, sz, ex, ey, erx, ery, eye_alpha, is_wide);
+
+            if is_worried {
+                let brow_y = ey - ery * 1.48;
+                let tilt = if sample.expression == BloubExpression::Colere {
+                    -sign * base_r * 0.34
+                } else {
+                    sign * base_r * 0.32
+                };
+                rasterize_round_polyline(
+                    buf,
+                    sz,
+                    &[
+                        (ex - base_r * 0.85, brow_y - tilt),
+                        (ex + base_r * 0.85, brow_y + tilt),
+                    ],
+                    (base_r * 0.30).clamp(1.0, 6.0),
+                    [74, 52, 56],
+                    eye_alpha * 0.82,
+                );
             }
         }
     }
 
-    if let Some(closed) = eye.closed_arc {
-        let arc_alpha = clamp01(eye.transform.alpha * closed.opacity * body_alpha);
-        if arc_alpha > 0.001 {
-            let t_arc = mul_affine(vp_body, &c_mat);
-            let steps = 16_usize;
-            let half_w = closed.w * 0.5;
-            let mut pts = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let t = (i as f64) / (steps as f64);
-                let inv_t = 1.0 - t;
-                let lx = inv_t * inv_t * (-half_w) + t * t * half_w;
-                let ly = 2.0 * inv_t * t * closed.bend_y;
-                pts.push(apply_affine(&t_arc, lx, ly));
-            }
-            let scale_est = t_arc[0].hypot(t_arc[1]).max(t_arc[2].hypot(t_arc[3]));
-            rasterize_round_polyline(
-                buf,
-                sz,
-                &pts,
-                closed.stroke_width * scale_est,
-                parse_hex_rgb(closed.color),
-                arc_alpha,
-            );
-        }
+    // 3. Sweet delicate Muse-style smile / expression mouth
+    let mx = cx + gx * 0.72;
+    let my = cy + gy * 0.65 + ry * 0.24;
+    let stroke_m = (rx * 0.044).clamp(1.15, 7.5);
+    let mouth_rgb = [58, 40, 46];
+    if sample.state == PlushState::Wide
+        || matches!(
+            sample.expression,
+            BloubExpression::Surpris | BloubExpression::Effraye
+        )
+    {
+        paint_filled_aa_ellipse(
+            buf,
+            sz,
+            mx,
+            my + ry * 0.04,
+            (rx * 0.075).max(1.1),
+            (ry * 0.090).max(1.1),
+            [0.34, 0.21, 0.24],
+            body_alpha * 0.88,
+        );
+    } else if is_worried {
+        let mw = rx * 0.145;
+        paint_quad_bezier_arc(
+            buf,
+            sz,
+            (mx - mw, my + ry * 0.08),
+            (mx, my - ry * 0.08),
+            (mx + mw, my + ry * 0.08),
+            stroke_m,
+            mouth_rgb,
+            body_alpha * 0.88,
+        );
+    } else if sample.state == PlushState::Asleep
+        || sample.expression == BloubExpression::Somnolent
+    {
+        let mw = rx * 0.11;
+        paint_quad_bezier_arc(
+            buf,
+            sz,
+            (mx - mw, my),
+            (mx, my + ry * 0.07),
+            (mx + mw, my),
+            stroke_m * 0.9,
+            mouth_rgb,
+            body_alpha * 0.78,
+        );
+    } else if is_happy_closed
+        || sample.state == PlushState::Wink
+        || sample.expression == BloubExpression::Excite
+    {
+        let mw = rx * 0.19;
+        paint_quad_bezier_arc(
+            buf,
+            sz,
+            (mx - mw, my - ry * 0.02),
+            (mx, my + ry * 0.22),
+            (mx + mw, my - ry * 0.02),
+            stroke_m,
+            mouth_rgb,
+            body_alpha * 0.94,
+        );
+    } else {
+        let mw = rx * 0.165;
+        paint_quad_bezier_arc(
+            buf,
+            sz,
+            (mx - mw, my - ry * 0.01),
+            (mx, my + ry * 0.16),
+            (mx + mw, my - ry * 0.01),
+            stroke_m,
+            mouth_rgb,
+            body_alpha * 0.92,
+        );
     }
 }
 
@@ -1379,6 +1577,8 @@ fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     ((sample.body_alpha * 32.0).round() as i32).hash(&mut h);
     ((sample.breath_sy * 120.0).round() as i32).hash(&mut h);
     ((sample.eye_scale * 50.0).round() as i32).hash(&mut h);
+    ((sample.gaze.yaw * 2.0).round() as i32).hash(&mut h);
+    ((sample.gaze.pitch * 2.0).round() as i32).hash(&mut h);
     std::mem::discriminant(&sample.transition_sample.corps).hash(&mut h);
     sample.transition_sample.fini.hash(&mut h);
     sample.transition_sample.bascule.hash(&mut h);

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.31.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.31.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面重构侧边栏与左侧图标导航栏的视觉风格，对齐克制宁静的原生桌面美学：统一左侧导轨、顶部窗口栏与对话列表为哑光碳灰平面（`#181819`）配 1px 极细分割线（`#272728` / `#29292A`），导轨激活态升级为圆形柔浮胶囊（`#28292B`），搜索框与 `+` 按钮收口为柔和圆角胶囊与无边框单色图标，分组标签去除生硬下划线与横线，改用轻量圆角胶囊；置顶区与对话列表新增极简分组标题与右侧 `#1893FF` 未读蓝点提示。",
+            "全面升级全套 3D Bot 玩偶形象与材质：告别旧版粗糙毛绒材质，重新精雕 14 款像素对齐的「柔触哑光软胶 + 釉面素瓷」收藏级盲盒玩偶造型（经典连帽糯米团、小熊、兔耳、猫咪、云朵、水蜜桃、嫩芽、垂耳狗、星夜金球睡帽、狐狸、披风幽灵、波点蘑菇贝雷帽、花瓣领、皇家金冠）与 6 款专属角色，并为顶部聊天头像与侧边栏头像配上精致的圆形暗色棚拍肖像底托。",
+            "重写双材质着色器与实时表情合成引擎（`plush_felt.rs`、`crew_pile.rs`）：中性哑光软胶帽身可随任意助手主题色自然呈色并带柔和绸光，同时完整保留温润素瓷脸蛋与金冠、金球、绿芽、蘑菇波点等原色装饰；实时绘制黑曜石双高光圆眼、水彩腮红与暖意微笑，支持眨眼、悬停眨眼、思考视线偏移、开心弧眼、惊讶、沉睡与异常神态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the left navigation rail, sidebar chrome, and stage portrait framing with a serene matte-charcoal desktop aesthetic: unified `#181819` rail/sidebar/chrome surfaces separated by crisp 1px hairlines (`#272728` / `#29292A`), circular active nav pills (`#28292B`), a quiet rounded search pill paired with a borderless monochrome `+` trigger, borderless rounded folder pills without harsh underlines, subtle Pinned / Chats section headers, and signature `#1893FF` right-edge unread dots.",
+            "Upgraded the entire bundled 3D Bot avatar collection from furry plush to collectible Soft-Touch Matte Vinyl & Satin Bisque Porcelain designer dolls: crafted 14 pixel-aligned hooded doll sculpts (classic mochi hood, bear cub, bunny, kitten, cloud puff, peach pixie, sage sprout, floppy puppy, gold-pom nightcap, fox, scalloped cloak, polka-dot mushroom beret, blossom collar, and royal mini-crown) plus 6 signature characters, each framed inside a studio circular portrait medallion across the sidebar, pinned grid, and stage header.",
+            "Rebuilt the real-time avatar shader and expression compositor (`plush_felt.rs`, `crew_pile.rs`) with chroma-preserving two-material tinting that colors the matte-vinyl hood cleanly while keeping the warm bisque-porcelain face and sculptural accents intact, paired with live glossy obsidian resin eyes, twin specular catchlights, soft watercolor cheek blush, and expressive smiles across idle, wink, blink, thinking gaze, happy, wide, asleep, and worried states."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.30.2",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.2",

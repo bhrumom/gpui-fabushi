@@ -4461,3 +4461,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.31.0 Muse-Style Sidebar Chrome Redesign & Collectible Soft-Touch Matte Vinyl / Satin Porcelain Doll Bot Avatars (2026-12-09) — Append-Only Validation Log
+
+- **Scope (`v2.31.0` atop `v2.30.2` `02e8c7a0`)**:
+  - **Muse-Style Left Navigation Rail, Sidebar Chrome & Stage Portrait Framing (`crates/gpui_telegram_desktop/src/views/{apple_sidebar.rs, shell.rs, sidebar/{openbot_sidebar_chrome.rs, dialogs_overlays.rs, dialogs_renderer.rs, dialogs_row_view.rs, sidebar_main_render.rs, gemini_unified_sidebar.rs}, stage/stage_bars.rs}`)**:
+    - Unified the `52px` left icon navigation rail (`AppleAppSidebar`), sidebar (`ChatSidebar`, compact sidebar), and outer chrome frame (`AppShell`) onto a serene matte-charcoal plane (`#181819` dark / `#F3F3F5`–`#F5F5F7` light) separated by crisp 1px hairlines (`#272728` / `#29292A`), while keeping all 9 `R5` exported layout constants and all 58 `OpenBotPalette` base tokens strictly untouched.
+    - Upgraded left rail active pills to Muse's circular elevated medallion (`rounded_full()`, `#28292B` dark / `#E2E2E8` light), added a subtle `22×1px` hairline before pinned `.fapp` icons, switched the rail unread indicator to `#1893FF`, and framed the bottom workspace account doll inside a studio circular medallion.
+    - Restyled the top sidebar search row into a soft charcoal rounded pill (`#2C2C2E`) paired with a quiet borderless monochrome `+` trigger (replacing the glaring `#F0F0F0` white disk), replaced heavy underlined folder tabs with borderless rounded pill tabs (`#272729`), quieted the Moments strip (`动态`) into a compact `30px` Muse section row, added curated `置顶` / `Pinned` and `对话` / `Chats` section headers, and upgraded dialog rows to `#272729` active rounded pills with studio circular portrait medallions and Muse's signature `#1893FF` right-edge unread dot.
+    - Framed the centered stage header bot doll in `render_muse_apple_stage_header` inside a subtle circular dark studio portrait medallion (`#0D0D0F` with whisper rim & drop shadow).
+  - **Collectible Soft-Touch Matte Vinyl & Satin Bisque Porcelain Doll Avatars (`crates/gpui_telegram_desktop/assets/openbot_plush/**`, `crates/gpui_telegram_desktop/src/components/bloub_avatar/{plush_felt.rs, crew_pile.rs, clusters_and_editor.rs}`, `crates/gpui_telegram_desktop/src/views/{boxes/peers/create_managed_bot_box.rs, drawer/bot_computer_inspector.rs, app_shell/shell_overlays_render.rs}`)**:
+    - Replaced the furry/shaggy plush texture across all 73 bundled `.webp` assets (`14` pixel-aligned `forme-*.webp` matte-vinyl + bisque-porcelain hooded doll sculpts, `6` pre-colored signature characters `malu`/`nexo`/`vita`/`cloe`/`yoshi`/`fred`, smooth ceramic `boule.webp`, `ui/*` ceramic spheres/pills, and `ui/server/*` palette/shape thumbnails; `EXPECTED_BUNDLED_WEBP_COUNT == 73` + `fishing.webm` intact).
+    - Rebuilt `tint_rgba_image` with a chroma-preserving two-material shader that tints neutral matte-vinyl hoods cleanly to any bot color with soft studio sheen while preserving warm bisque-porcelain faces and colored sculptural accents (gold crown, gold nightcap pom-pom, sage leaf sprout, cream mushroom dots) with 3.5% ambient bounce.
+    - Replaced legacy off-center felt eye pads in `composite_plush_rgba_with_assets` with `paint_doll_face_overlay` (and aligned `crew_pile.rs` canvas eyes/blush/smile): paints rosy watercolor cheek blush, glossy obsidian resin bead eyes with twin specular catchlights, live gaze tracking + blink/wink/happy/asleep/worried arcs, and warm approachable smiles pixel-anchored per sculpt; updated user-facing `"毛绒"` / `"Plush"` labels to `"玩偶"` / `"Doll"` while preserving wire protocol identifiers (`plush:*`, `AvatarStyle::Plush`).
+- **Automated Verification (`--offline --locked`, `v2.31.0`)**:
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (`0` errors, `0` warnings in newly written code).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests -- --test-threads=2`: **5 / 5 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_views_tests -- --test-threads=2`: **18 / 18 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests -- --test-threads=2`: **17 / 17 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test openbot_avatar_theme_tests -- --test-threads=2`: **12 / 12 PASS** (including new `collectible_vinyl_porcelain_doll_material_and_face_overlay_verify` validating all 14 sculpts + 6 signature characters, chroma-preserving vinyl/porcelain tinting, and glossy eye/smile rendering across 5 expressions).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test openbot_ui_fusion_tests -- --test-threads=2`: **5 / 5 PASS**.
+  - `cargo test --offline --locked -p fabushi_ui_specs -- --test-threads=2`: **14 / 14 PASS**.
+  - **Total Verified: 71 / 71 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.31.0` atop `v2.30.2` `02e8c7a0` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.30.2 -> 2.31.0`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`134` entries, `2.31.0` at index `0`, `2.30.2` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

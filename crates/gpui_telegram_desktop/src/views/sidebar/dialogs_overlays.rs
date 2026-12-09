@@ -98,13 +98,14 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
         is_edit_menu_open,
         palette,
     );
-    let ob = palette.openbot_palette();
-    let text_pri = ob.text_primary();
-    let text_sec = ob.text_secondary();
-    let text_muted = ob.text_muted();
-    let hover_bg = ob.hover();
-    let badge_idle_bg = ob.bg_control_active();
-    let badge_active_bg = ob.accent();
+    let is_dark = palette.mode.is_dark();
+    let text_pri = if is_dark { rgb(0xF2F2F5) } else { rgb(0x18181A) };
+    let text_sec = if is_dark { rgb(0xA8A8B0) } else { rgb(0x5A5A62) };
+    let text_muted = if is_dark { rgb(0x82828A) } else { rgb(0x7A7A84) };
+    let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
+    let active_pill_bg = if is_dark { rgb(0x272729) } else { rgb(0xE6E6EB) };
+    let badge_idle_bg = if is_dark { rgb(0x2E2E32) } else { rgb(0xDFDFE6) };
+    let badge_active_bg = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
 
     // Always lead with "All", then "Unread" (visible by default unless hidden), then other visible folders.
     let mut visible_tabs: Vec<(String, u32)> = Vec::new();
@@ -139,16 +140,24 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
                 .id(("sidebar-folder-tab", idx as u64))
                 .cursor_pointer()
                 .relative()
-                .h(px(tabs_layout.height_px))
+                .h(px(26.0))
                 .flex_shrink_0()
-                .px(px(6.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .when(is_active, |el| el.bg(active_pill_bg))
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .text_size(px(13.0))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_active { text_pri } else { text_muted })
-                .hover(move |s| if is_active { s } else { s.text_color(text_pri) })
+                .hover(move |s| {
+                    if is_active {
+                        s
+                    } else {
+                        s.bg(hover_bg).text_color(text_pri)
+                    }
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _w, cx| {
@@ -159,13 +168,13 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
                 .when(show_badge, |el| {
                     el.child(
                         div()
-                            .h(px(tabs_layout.unread_badge_height_px))
-                            .min_w(px(tabs_layout.unread_badge_height_px))
+                            .h(px(16.0))
+                            .min_w(px(16.0))
                             .px(px(4.0))
                             .rounded_full()
                             .bg(if is_active { badge_active_bg } else { badge_idle_bg })
                             .text_color(if is_active { rgb(0xFFFFFF) } else { text_sec })
-                            .text_size(px(11.0))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
                             .items_center()
@@ -177,33 +186,19 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
                             }),
                     )
                 })
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(tabs_layout.active_underline_px))
-                            .rounded_full()
-                            .bg(text_pri),
-                    )
-                })
                 .into_any_element()
         })
         .collect();
 
     div()
         .id("openbot-sidebar-tabs")
-        .mx(px(4.0))
-        .mb(px(4.0))
-        .pr(px(4.0))
+        .px(px(10.0))
+        .pb(px(4.0))
         .h(px(tabs_layout.height_px))
         .flex_shrink_0()
-        .border_b_1()
-        .border_color(hover_bg)
         .flex()
         .items_center()
+        .gap(px(4.0))
         .child(
             div()
                 .flex_1()
@@ -211,17 +206,18 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
                 .overflow_x_hidden()
                 .flex()
                 .items_center()
+                .gap(px(2.0))
                 .children(tabs),
         )
         .child(
             div()
                 .id("openbot-sidebar-tabs-edit-btn")
                 .cursor_pointer()
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(26.0))
+                .h(px(26.0))
                 .flex_shrink_0()
                 .rounded_full()
-                .when(is_edit_menu_open, |el| el.bg(badge_idle_bg))
+                .when(is_edit_menu_open, |el| el.bg(active_pill_bg))
                 .hover(move |s| s.bg(hover_bg))
                 .flex()
                 .items_center()
@@ -235,7 +231,7 @@ pub fn render_openbot_sidebar_tabs<V: 'static>(
                 )
                 .child(openbot_vector_icon(
                     OpenBotChromeIcon::SlidersHorizontal,
-                    15.0,
+                    14.0,
                     if is_edit_menu_open { text_pri } else { text_muted },
                 )),
         )
@@ -387,13 +383,14 @@ pub fn render_folder_tabs_strip<V: 'static>(
     let is_apple = palette.is_apple_style();
 
     if is_apple {
-        let ob = palette.openbot_palette();
-        let text_pri = ob.text_primary();
-        let text_sec = ob.text_secondary();
-        let text_muted = ob.text_muted();
-        let hover_bg = ob.hover();
-        let badge_idle_bg = ob.bg_control_active();
-        let badge_active_bg = ob.accent();
+        let is_dark = palette.mode.is_dark();
+        let text_pri = if is_dark { rgb(0xF2F2F5) } else { rgb(0x18181A) };
+        let text_sec = if is_dark { rgb(0xA8A8B0) } else { rgb(0x5A5A62) };
+        let text_muted = if is_dark { rgb(0x82828A) } else { rgb(0x7A7A84) };
+        let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
+        let active_pill_bg = if is_dark { rgb(0x272729) } else { rgb(0xE6E6EB) };
+        let badge_idle_bg = if is_dark { rgb(0x2E2E32) } else { rgb(0xDFDFE6) };
+        let badge_active_bg = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
         let tabs: Vec<AnyElement> = folders
             .iter()
             .enumerate()
@@ -407,16 +404,24 @@ pub fn render_folder_tabs_strip<V: 'static>(
                     .id(("sidebar-folder-tab", idx as u64))
                     .cursor_pointer()
                     .relative()
-                    .h(px(OPENBOT_TABS_HEIGHT))
+                    .h(px(26.0))
                     .flex_shrink_0()
-                    .px(px(6.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .when(is_active, |el| el.bg(active_pill_bg))
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active { text_pri } else { text_muted })
-                    .hover(move |s| if is_active { s } else { s.text_color(text_pri) })
+                    .hover(move |s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(hover_bg).text_color(text_pri)
+                        }
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
@@ -427,13 +432,13 @@ pub fn render_folder_tabs_strip<V: 'static>(
                     .when(*unread > 0 && folder != "All", |el| {
                         el.child(
                             div()
-                                .h(px(18.0))
-                                .min_w(px(18.0))
+                                .h(px(16.0))
+                                .min_w(px(16.0))
                                 .px(px(4.0))
                                 .rounded_full()
                                 .bg(if is_active { badge_active_bg } else { badge_idle_bg })
                                 .text_color(if is_active { rgb(0xFFFFFF) } else { text_sec })
-                                .text_size(px(11.0))
+                                .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
                                 .items_center()
@@ -441,31 +446,18 @@ pub fn render_folder_tabs_strip<V: 'static>(
                                 .child(format!("{}", unread)),
                         )
                     })
-                    .when(is_active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(2.0))
-                                .rounded_full()
-                                .bg(text_pri),
-                        )
-                    })
                     .into_any_element()
             })
             .collect();
 
         return div()
-            .mx(px(4.0))
-            .mb(px(4.0))
+            .px(px(10.0))
+            .pb(px(4.0))
             .h(px(OPENBOT_TABS_HEIGHT))
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(hover_bg)
             .flex()
             .items_center()
+            .gap(px(2.0))
             .overflow_x_hidden()
             .children(tabs)
             .into_any_element();

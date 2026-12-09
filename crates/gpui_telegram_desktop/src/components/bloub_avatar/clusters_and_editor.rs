@@ -3361,7 +3361,7 @@ fn render_shape_header(
                     el.bg(rgb(0x3A3A3D)).text_color(rgb(text_pri))
                 })
                 .text_size(px(12.0))
-                .child("Plush"),
+                .child("Doll"),
         )
         .child(
             div()

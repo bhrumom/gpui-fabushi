@@ -5587,9 +5587,22 @@ impl Render for AppShell {
         self.schedule_current_toast_dismiss(cx);
         let pal = self.theme_state.palette;
         let ob = pal.openbot_palette();
-        let ob_frame = ob.bg_frame();
-        let ob_canvas = ob.bg_canvas();
-        let ob_border = ob.frame_card_border();
+        let is_dark_chrome = pal.mode.is_dark();
+        let ob_frame = if is_dark_chrome {
+            rgb(0x181819)
+        } else {
+            rgb(0xF3F3F5)
+        };
+        let ob_canvas = if is_dark_chrome {
+            rgb(0x1E1E1F)
+        } else {
+            ob.bg_canvas()
+        };
+        let ob_border = if is_dark_chrome {
+            rgb(0x272728)
+        } else {
+            ob.frame_card_border()
+        };
         let current_toast = self
             .window_runtime
             .controller

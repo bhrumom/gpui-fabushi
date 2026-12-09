@@ -408,16 +408,27 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
         palette,
         lang_id,
     );
-    let ob = palette.openbot_palette();
-    let pill_bg = ob.bg_control();
-    let pill_hover = ob.bg_control_hover();
-    let filter_active_bg = ob.bg_control_active();
-    let filter_hover_bg = ob.hover();
-    let muted = ob.text_muted();
-    let primary = ob.text_primary();
-    let plus_bg = ob.surface_light();
-    let plus_hover = ob.text_secondary();
-    let plus_fg = ob.text_on_light();
+    let is_dark = palette.mode.is_dark();
+    let pill_bg = if is_dark { rgb(0x2C2C2E) } else { rgb(0xEAEAEF) };
+    let pill_hover = if is_dark { rgb(0x343437) } else { rgb(0xE2E2E8) };
+    let pill_border = if is_dark {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.05)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(0x000000, 0.05)
+    };
+    let filter_active_bg = if is_dark { rgb(0x3A3A3E) } else { rgb(0xDCDCE3) };
+    let filter_hover_bg = if is_dark { rgb(0x36363A) } else { rgb(0xE0E0E6) };
+    let muted = if is_dark { rgb(0x88888F) } else { rgb(0x787882) };
+    let primary = if is_dark { rgb(0xF2F2F5) } else { rgb(0x18181A) };
+    let plus_active_bg = if is_dark { rgb(0x28292B) } else { rgb(0xE4E4EA) };
+    let plus_hover = if is_dark { rgb(0x252528) } else { rgb(0xEAEAEF) };
+    let plus_fg = if layout.add_menu_open {
+        primary
+    } else if is_dark {
+        rgb(0xA4A4AC)
+    } else {
+        rgb(0x6C6C74)
+    };
 
     let on_search = on_action.clone();
     let on_filter = on_action.clone();
@@ -428,9 +439,9 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .pt(px(if external_topbar_hosted { 11.0 } else { 8.0 }))
-        .px(px(8.0))
-        .pb(px(10.0))
+        .pt(px(if external_topbar_hosted { 10.0 } else { 8.0 }))
+        .px(px(10.0))
+        .pb(px(8.0))
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -443,20 +454,22 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                 .h(px(layout.height_px))
                 .rounded(px(layout.radius_px))
                 .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
                 .hover(move |s| s.bg(pill_hover))
                 .cursor_pointer()
                 .pl(px(12.0))
-                .pr(px(34.0))
+                .pr(px(32.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         on_search(this, UnifiedSidebarAction::OpenGlobalSearch, cx);
                     }),
                 )
-                .child(tg_icon_rgba(IconName::Search, 14.5, muted))
+                .child(tg_icon_rgba(IconName::Search, 14.0, muted))
                 .child(
                     div()
                         .flex_1()
@@ -464,7 +477,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(14.0))
+                        .text_size(px(13.5))
                         .text_color(muted)
                         .child(tr_str(lang_id, "搜索", "Search")),
                 )
@@ -473,7 +486,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                         .id("openbot-sidebar-filter-btn")
                         .absolute()
                         .right(px(2.0))
-                        .top(px(2.0))
+                        .top(px(1.5))
                         .w(px(layout.funnel_size_px))
                         .h(px(layout.funnel_size_px))
                         .rounded_full()
@@ -492,7 +505,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                         )
                         .child(openbot_vector_icon(
                             OpenBotChromeIcon::Filter,
-                            13.5,
+                            13.0,
                             if is_filter_open || layout.filter_active { primary } else { muted },
                         ))
                         .when(layout.filter_active, |el| {
@@ -504,7 +517,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded_full()
-                                    .bg(primary),
+                                    .bg(if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) }),
                             )
                         }),
                 ),
@@ -517,7 +530,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                 .flex_shrink_0()
                 .rounded_full()
                 .cursor_pointer()
-                .bg(if layout.add_menu_open { plus_hover } else { plus_bg })
+                .when(layout.add_menu_open, |el| el.bg(plus_active_bg))
                 .hover(move |s| s.bg(plus_hover))
                 .flex()
                 .items_center()
@@ -529,7 +542,7 @@ pub fn render_openbot_sidebar_search_row<V: 'static>(
                         on_plus(this, UnifiedSidebarAction::ToggleNewMenu, cx);
                     }),
                 )
-                .child(openbot_vector_icon(OpenBotChromeIcon::Plus, 18.0, plus_fg)),
+                .child(openbot_vector_icon(OpenBotChromeIcon::Plus, 16.5, plus_fg)),
         )
         .into_any_element()
 }

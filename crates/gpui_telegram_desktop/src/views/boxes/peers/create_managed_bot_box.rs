@@ -2404,7 +2404,7 @@ impl Render for CreateManagedBotBoxPeers {
                                         }),
                                     )
                                     .child(if self.use_dynamic_avatar {
-                                        tr_str(lang, "3D 毛绒头像", "3D Plush")
+                                        tr_str(lang, "3D 玩偶头像", "3D Doll")
                                     } else {
                                         tr_str(lang, "经典首字母", "Classic")
                                     }),

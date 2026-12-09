@@ -1015,6 +1015,11 @@ impl Render for ChatSidebar {
 
             if !list.is_empty() {
                 if is_apple {
+                    let is_dark = palette.mode.is_dark();
+                    let section_muted = if is_dark { rgb(0x787880) } else { rgb(0x82828B) };
+                    let section_hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
+                    let section_hover_fg = if is_dark { rgb(0xECECF2) } else { rgb(0x18181A) };
+                    let show_section_header = has_any_dialog && query.trim().is_empty();
                     scroll_sections.push(
                         div()
                             .w_full()
@@ -1022,6 +1027,54 @@ impl Render for ChatSidebar {
                             .py(px(palette.scaled_px(4.0)))
                             .flex()
                             .flex_col()
+                            .when(show_section_header, |col| {
+                                col.child(
+                                    div()
+                                        .id("sidebar-chats-section-header")
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .px(px(4.0))
+                                        .mb(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(section_muted)
+                                                .child(tr_str(&lang_id, "对话", "Chats")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sidebar-chats-section-plus-btn")
+                                                .cursor_pointer()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(section_muted)
+                                                .hover(move |s| {
+                                                    s.bg(section_hover_bg).text_color(section_hover_fg)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.handle_unified_action(
+                                                            UnifiedSidebarAction::ToggleNewMenu,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("+"),
+                                        ),
+                                )
+                            })
                             .children(list)
                             .into_any_element(),
                     );
@@ -1070,16 +1123,17 @@ impl Render for ChatSidebar {
         };
 
         let _ = (contact_kind, active_field, &primary_val, &secondary_val, &tertiary_val);
+        let is_dark = palette.mode.is_dark();
         let resize_hover = if is_apple {
-            ob.border_strong_hairline()
+            if is_dark { rgb(0x36363A) } else { rgb(0xD4D4DC) }
         } else {
             rgb(palette.accent)
         };
         let border_col = if is_apple {
-            if palette.mode.is_dark() {
-                ob.border_hairline()
+            if is_dark {
+                rgb(0x29292A)
             } else {
-                ob.border()
+                rgb(0xE3E3E8)
             }
         } else {
             rgb(palette.border_fg)
@@ -1096,7 +1150,7 @@ impl Render for ChatSidebar {
             .h_full()
             .overflow_hidden()
             .bg(if is_apple {
-                ob.bg_sidebar()
+                if is_dark { rgb(0x181819) } else { rgb(0xF5F5F7) }
             } else {
                 rgb(palette.dialogs_bg)
             })

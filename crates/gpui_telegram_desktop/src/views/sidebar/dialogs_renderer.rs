@@ -497,13 +497,19 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
     if !grid.visible {
         return None;
     }
-    let ob = palette.openbot_palette();
     let is_dark = palette.mode.is_dark();
     let shown = &pinned_dialogs[..pinned_dialogs.len().min(9)];
     let avatar_size_px = grid.avatar_px;
-    let hover_bg = ob.hover();
-    let active_bg = if is_dark { ob.bg_surface() } else { rgb(0xE8E8EB) };
-    let text_pri = ob.text_primary();
+    let hover_bg = if is_dark { rgb(0x202022) } else { rgb(0xEFEFF3) };
+    let active_bg = if is_dark { rgb(0x272729) } else { rgb(0xE7E7EC) };
+    let text_pri = if is_dark { rgb(0xEFEFF2) } else { rgb(0x18181A) };
+    let section_muted = if is_dark { rgb(0x787880) } else { rgb(0x82828B) };
+    let medallion_bg = if is_dark { rgb(0x0E0E10) } else { rgb(0xEBEBF0) };
+    let medallion_border = if is_dark {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.06)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(0x000000, 0.05)
+    };
     let drop_ring_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16);
     let drop_ring_border = rgb(palette.accent);
     let float_badge_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.90);
@@ -518,11 +524,11 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
             let drop_cb = on_drop_tab.clone();
             let floating_count = meta.floating_window_count;
             let tile_surface_hex = if is_selected {
-                if is_dark { 0x212121 } else { 0xE8E8EB }
+                if is_dark { 0x272729 } else { 0xE7E7EC }
             } else if is_dark {
-                0x1A1A1A
+                0x181819
             } else {
-                0xF5F5F6
+                0xF5F5F7
             };
             let badge_state = resolve_dialog_felt_badge_state(
                 item,
@@ -553,8 +559,8 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
                 .h(px(grid.tile_h_px))
                 .flex_shrink_0()
                 .px(px(2.0))
-                .py(px(4.0))
-                .rounded(px(8.0))
+                .py(px(5.0))
+                .rounded(px(12.0))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .when(is_selected, |el| el.bg(active_bg))
@@ -574,7 +580,7 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
                 .flex_col()
                 .items_center()
                 .justify_start()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _w, cx| {
@@ -587,7 +593,19 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
                         ctx_cb(this, did, ev.position, cx);
                     }),
                 )
-                .child(avatar)
+                .child(
+                    div()
+                        .w(px(avatar_size_px))
+                        .h(px(avatar_size_px))
+                        .rounded_full()
+                        .bg(medallion_bg)
+                        .border_1()
+                        .border_color(medallion_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(avatar),
+                )
                 .when(floating_count > 0, |el| {
                     el.child(
                         div()
@@ -624,8 +642,8 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_center()
-                                .text_size(px(13.0))
-                                .line_height(px(16.0))
+                                .text_size(px(12.0))
+                                .line_height(px(15.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(text_pri)
                                 .child(item.peer_name.clone()),
@@ -640,22 +658,38 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
             .id("sidebar-pinned-chats-grid")
             .w_full()
             .flex_shrink_0()
-            .pt(px(4.0))
-            .pb(px(4.0))
+            .pt(px(2.0))
+            .pb(px(6.0))
             .flex()
-            .justify_center()
+            .flex_col()
+            .gap(px(4.0))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(grid.max_width_px))
-                    .mx_auto()
-                    .p(px(2.0))
+                    .px(px(12.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(section_muted)
+                    .child(tr_str(lang_id, "置顶", "Pinned")),
+            )
+            .child(
+                div()
+                    .w_full()
                     .flex()
-                    .flex_wrap()
                     .justify_center()
-                    .content_start()
-                    .gap(px(grid.gap_px))
-                    .children(tiles),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(grid.max_width_px))
+                            .mx_auto()
+                            .p(px(2.0))
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .content_start()
+                            .gap(px(grid.gap_px))
+                            .children(tiles),
+                    ),
             )
             .into_any_element(),
     )
@@ -777,6 +811,148 @@ pub fn render_stories_strip_interactive<V: 'static>(
         return None;
     }
     let is_apple = palette.is_apple_style();
+    let is_dark = palette.mode.is_dark();
+    if is_apple {
+        let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
+        let label_muted = if is_dark { rgb(0x7E7E86) } else { rgb(0x7E7E88) };
+        let label_hover = if is_dark { rgb(0xE8E8EE) } else { rgb(0x18181A) };
+        let icon_muted = if is_dark { rgb(0x888890) } else { rgb(0x787882) };
+        let unread_ring = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
+        let idle_ring = if is_dark { rgb(0x2E2E32) } else { rgb(0xDCDCE3) };
+        let limit = if stories.is_expanded { stories.elements.len() } else { 4 };
+        let shown: Vec<_> = stories.elements.iter().take(limit).cloned().collect();
+        let story_buttons: Vec<AnyElement> = shown
+            .into_iter()
+            .map(|s| {
+                let sid = s.id;
+                let peer = s.peer_name.clone();
+                let cb = on_click_story.clone();
+                div()
+                    .id(("sidebar-story-pill", sid))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        cb(this, sid, peer.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .bg(rgb(s.avatar_color))
+                            .border_1()
+                            .border_color(if s.unread_count > 0 { unread_ring } else { idle_ring })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(s.avatar_initials),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        return Some(
+            div()
+                .h(px(30.0))
+                .flex_shrink_0()
+                .w_full()
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("sidebar-stories-moments-btn")
+                                .cursor_pointer()
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(label_muted)
+                                .hover(move |s| s.bg(hover_bg).text_color(label_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        on_click_moments_header(this, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang_id, "动态", "Moments")),
+                        )
+                        .children(story_buttons),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("sidebar-stories-add-btn")
+                                .cursor_pointer()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(hover_bg).text_color(label_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(icon_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        on_click_add_story(this, cx);
+                                    }),
+                                )
+                                .child("+"),
+                        )
+                        .when(!stories.elements.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id("sidebar-stories-expand-btn")
+                                    .cursor_pointer()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            on_toggle_expand(this, cx);
+                                        }),
+                                    )
+                                    .child(tg_icon_rgba(
+                                        if stories.is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        11.0,
+                                        icon_muted,
+                                    )),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
     let hover_bg = palette.dialogs_hover_bg;
     let limit = if stories.is_expanded { stories.elements.len() } else { 4 };
     let shown: Vec<_> = stories.elements.iter().take(limit).cloned().collect();
@@ -874,11 +1050,7 @@ pub fn render_stories_strip_interactive<V: 'static>(
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(if is_apple {
-                palette.separator_rgba()
-            } else {
-                rgb(palette.border_fg)
-            })
+            .border_color(rgb(palette.border_fg))
             .child(
                 div()
                     .flex()

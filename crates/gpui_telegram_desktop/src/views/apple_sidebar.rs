@@ -940,16 +940,18 @@ impl AppleAppSidebar {
         badge_count: u32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let ob = self.palette.openbot_palette();
-        let hover_bg = ob.bg_control_hover();
-        let active_bg = ob.bg_control_active();
+        let is_dark = self.palette.mode.is_dark();
+        let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEBEBF0) };
+        let active_bg = if is_dark { rgb(0x28292B) } else { rgb(0xE2E2E8) };
         let icon_color = if is_active {
-            ob.text_primary()
+            if is_dark { rgb(0xF4F4F6) } else { rgb(0x161618) }
+        } else if is_dark {
+            rgb(0x9C9CA3)
         } else {
-            ob.text_muted()
+            rgb(0x6E6E76)
         };
-        let frame_bg = ob.bg_frame();
-        let (plum_top, _) = ob.felt_plum();
+        let frame_bg = if is_dark { rgb(0x181819) } else { rgb(0xF3F3F5) };
+        let unread_dot_col = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
         let label = SharedString::from(section.localized_label(&self.language_id));
         let hover_label = label.clone();
         let show_tooltip = !self.more_menu_open
@@ -962,7 +964,7 @@ impl AppleAppSidebar {
             .cursor_pointer()
             .w(px(RAIL_BUTTON_SIZE_PX))
             .h(px(RAIL_BUTTON_SIZE_PX))
-            .rounded(px(RAIL_BUTTON_RADIUS_PX))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
@@ -1007,10 +1009,10 @@ impl AppleAppSidebar {
                         .absolute()
                         .top(px(5.0))
                         .right(px(5.0))
-                        .w(px(8.0))
-                        .h(px(8.0))
+                        .w(px(7.0))
+                        .h(px(7.0))
                         .rounded_full()
-                        .bg(plum_top)
+                        .bg(unread_dot_col)
                         .border_1()
                         .border_color(frame_bg),
                 )
@@ -1026,13 +1028,15 @@ impl Render for AppleAppSidebar {
             return div().id("apple-app-sidebar").size_0().overflow_hidden();
         }
         let ob = self.palette.openbot_palette();
+        let is_dark = self.palette.mode.is_dark();
         let lang = self.language_id.clone();
-        let frame_bg = ob.bg_frame();
-        let hover_bg = ob.bg_control_hover();
-        let active_bg = ob.bg_control_active();
-        let icon_muted = ob.text_muted();
-        let icon_primary = ob.text_primary();
-        let divider_col = ob.border_hairline();
+        let frame_bg = if is_dark { rgb(0x181819) } else { rgb(0xF3F3F5) };
+        let rail_border = if is_dark { rgb(0x272728) } else { rgb(0xE4E4E8) };
+        let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEBEBF0) };
+        let active_bg = if is_dark { rgb(0x28292B) } else { rgb(0xE2E2E8) };
+        let icon_muted = if is_dark { rgb(0x9C9CA3) } else { rgb(0x6E6E76) };
+        let icon_primary = if is_dark { rgb(0xF4F4F6) } else { rgb(0x161618) };
+        let divider_col = if is_dark { rgb(0x2A2A2D) } else { rgb(0xE0E0E5) };
         let badge_new_col = ob.badge_new();
         let active_dest = self.active_rail_destination();
         let marketplace_active = matches!(
@@ -1107,7 +1111,7 @@ impl Render for AppleAppSidebar {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(RAIL_GROUP_GAP_PX))
+            .gap(px(8.0))
             .child(self.render_section_button(
                 AppleSidebarSection::Chats,
                 active_dest == Some(AppleSidebarSection::Chats),
@@ -1129,6 +1133,17 @@ impl Render for AppleAppSidebar {
                 badge,
                 cx,
             ));
+        }
+
+        let has_pinned_fapps = self.fapp_nav_items.iter().any(|i| i.pinned);
+        if has_pinned_fapps {
+            top_group = top_group.child(
+                div()
+                    .w(px(22.0))
+                    .h(px(1.0))
+                    .my(px(2.0))
+                    .bg(divider_col),
+            );
         }
 
         for item in &self.fapp_nav_items {
@@ -1163,7 +1178,7 @@ impl Render for AppleAppSidebar {
                     .cursor_pointer()
                     .w(px(RAIL_BUTTON_SIZE_PX))
                     .h(px(RAIL_BUTTON_SIZE_PX))
-                    .rounded(px(RAIL_BUTTON_RADIUS_PX))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1191,10 +1206,10 @@ impl Render for AppleAppSidebar {
                     .child(
                         div()
                             .absolute()
-                            .bottom(px(4.0))
-                            .right(px(4.0))
-                            .w(px(7.0))
-                            .h(px(7.0))
+                            .bottom(px(5.0))
+                            .right(px(5.0))
+                            .w(px(6.5))
+                            .h(px(6.5))
                             .rounded_full()
                             .bg(rgb(dot_color))
                             .border_1()
@@ -1211,7 +1226,7 @@ impl Render for AppleAppSidebar {
                 .cursor_pointer()
                 .w(px(RAIL_BUTTON_SIZE_PX))
                 .h(px(RAIL_BUTTON_SIZE_PX))
-                .rounded(px(RAIL_BUTTON_RADIUS_PX))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1477,7 +1492,7 @@ impl Render for AppleAppSidebar {
                         .cursor_pointer()
                         .w(px(layout.button_size_px))
                         .h(px(layout.button_size_px))
-                        .rounded(px(layout.button_radius_px))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1531,7 +1546,7 @@ impl Render for AppleAppSidebar {
                         .cursor_pointer()
                         .w(px(layout.button_size_px))
                         .h(px(layout.button_size_px))
-                        .rounded(px(layout.button_radius_px))
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1590,14 +1605,14 @@ impl Render for AppleAppSidebar {
                         .w(px(layout.button_size_px))
                         .h(px(22.0))
                         .rounded(px(6.0))
-                        .bg(ob.bg_control_active())
+                        .bg(active_bg)
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(10.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_primary())
+                        .text_color(icon_primary)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -1616,7 +1631,7 @@ impl Render for AppleAppSidebar {
                     .cursor_pointer()
                     .w(px(layout.button_size_px))
                     .h(px(layout.button_size_px))
-                    .rounded(px(layout.button_radius_px))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1683,7 +1698,7 @@ impl Render for AppleAppSidebar {
                     .cursor_pointer()
                     .w(px(layout.button_size_px))
                     .h(px(layout.button_size_px))
-                    .rounded(px(layout.button_radius_px))
+                    .rounded_full()
                     .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .items_center()
@@ -1710,9 +1725,17 @@ impl Render for AppleAppSidebar {
                     .child(
                         div()
                             .relative()
-                            .w(px(layout.bottom_items.account_tile_px))
-                            .h(px(layout.bottom_items.account_tile_px))
+                            .w(px(layout.bottom_items.account_tile_px + 2.0))
+                            .h(px(layout.bottom_items.account_tile_px + 2.0))
                             .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if is_dark { rgb(0x101012) } else { rgb(0xE8E8EC) })
+                            .border_1()
+                            .border_color(if is_dark {
+                                TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.08)
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(0x000000, 0.06)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1753,6 +1776,8 @@ impl Render for AppleAppSidebar {
             .h_full()
             .flex_shrink_0()
             .bg(frame_bg)
+            .border_r_1()
+            .border_color(rail_border)
             .pb(px(layout.padding_bottom_px))
             .flex()
             .flex_col()

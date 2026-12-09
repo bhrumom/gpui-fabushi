@@ -3595,7 +3595,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
         .into_any_element()
     } else if is_bot {
         let fallback_seed = format!("bot_{}_{}", chat_id_val, props.title);
-        super::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
+        let doll = super::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
             format!("muse-stage-bot:{chat_id_val}"),
             Some(&hover_key),
             props.active_fabushi_bot,
@@ -3607,8 +3607,32 @@ pub fn render_muse_apple_stage_header<V: 'static>(
             crate::components::bloub_avatar::AvatarMotionMode::Hover,
             true,
             is_dark,
-        )
-        .into_any_element()
+        );
+        let medallion_bg = if is_dark { rgb(0x0D0D0F) } else { rgb(0xEBEBF0) };
+        let medallion_rim = if is_dark {
+            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.08)
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.06)
+        };
+        div()
+            .w(px(52.0))
+            .h(px(52.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(medallion_bg)
+            .border_1()
+            .border_color(medallion_rim)
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if is_dark { 0.40 } else { 0.12 }),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(10.0),
+                spread_radius: px(0.0),
+            }])
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(doll)
+            .into_any_element()
     } else {
         let pid = chat_id_val as i64;
         let (grad_top, grad_bot) = palette.peer_avatar_gradient(pid);

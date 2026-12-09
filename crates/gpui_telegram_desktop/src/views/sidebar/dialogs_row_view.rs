@@ -1444,31 +1444,42 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
     pill.is_muted = item.is_muted;
 
     if palette.is_apple_style() {
-        // OpenBot `383a35d2` sidebar row rhythm: 62px height, 8px radius, 46px 3D plush/cluster
-        // avatar + felt status badge, active #212121/#e8e8eb, hide timestamp <= 210px, D6-safe ellipsis.
+        // Muse-inspired calm sidebar row: 62px height, 10px rounded pill (#272729 active),
+        // studio circular medallion framing each collectible doll, crisp typography, and
+        // Muse's signature #1893FF right-edge unread indicator dot.
         let row_layout = compute_openbot_dialog_row_layout(item, meta, sidebar_width_px, lang_id);
         let ob = palette.openbot_palette();
         let is_dark = palette.mode.is_dark();
         let row_height = palette.scaled_px(row_layout.height_px);
-        let row_hover_bg = ob.hover();
-        let row_active_bg = if is_dark {
-            ob.bg_surface()
-        } else {
-            rgb(0xE8E8EB)
-        };
+        let row_hover_bg = if is_dark { rgb(0x202022) } else { rgb(0xEFEFF3) };
+        let row_active_bg = if is_dark { rgb(0x272729) } else { rgb(0xE7E7EC) };
         let row_surface_hex = if is_selected {
-            if is_dark { 0x212121 } else { 0xE8E8EB }
+            if is_dark { 0x272729 } else { 0xE7E7EC }
         } else if is_dark {
-            0x1A1A1A
+            0x181819
         } else {
-            0xF5F5F6
+            0xF5F5F7
         };
-        let name_fg = ob.text_primary();
-        let sub_fg = ob.text_muted();
-        let time_fg = ob.text_readable();
-        let avatar_size_px = palette.scaled_px(row_layout.avatar_px);
+        let medallion_bg = if is_dark { rgb(0x0E0E10) } else { rgb(0xEBEBF0) };
+        let medallion_border = if is_dark {
+            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.06)
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.05)
+        };
+        let name_fg = if is_dark { rgb(0xF0F0F2) } else { rgb(0x18181A) };
+        let sub_fg = if is_dark { rgb(0x7A7A82) } else { rgb(0x787882) };
+        let time_fg = if is_dark { rgb(0x62626A) } else { rgb(0x8C8C94) };
+        let unread_dot_col = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
+        let avatar_size_px = palette.scaled_px(42.0);
         let row_hover_key = format!("sidebar-row:{}", item.id);
         let is_row_hovered = is_live_avatar_group_hovered(&row_hover_key);
+        let has_unread = item.unread_count > 0 || meta.is_unread_marked;
+        // Surface unread cleanly via Muse's right-edge #1893FF dot instead of a heavy avatar pill,
+        // while keeping active working/waiting/error status badges anchored to the avatar.
+        let avatar_badge = match row_layout.felt_badge {
+            Some(FeltStatusBadgeState::UnreadPlum(_)) => None,
+            other => other,
+        };
         let avatar = render_openbot_dialog_avatar_with_badge_interactive(
             item,
             meta,
@@ -1476,15 +1487,26 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             avatar_size_px,
             row_surface_hex,
             is_selected,
-            row_layout.felt_badge,
+            avatar_badge,
             "sidebar-row",
             Some(&row_hover_key),
             is_row_hovered,
             true,
         );
+        let framed_avatar = div()
+            .w(px(avatar_size_px))
+            .h(px(avatar_size_px))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(medallion_bg)
+            .border_1()
+            .border_color(medallion_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(avatar);
 
         let preview_priority = resolve_dialog_preview_priority(item, meta, lang_id);
-        let has_unread = item.unread_count > 0 || meta.is_unread_marked;
 
         let mut title_row = div()
             .flex_1()
@@ -1501,8 +1523,8 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .pr(px(2.0))
-                    .text_size(px(palette.scaled_px(15.0)))
-                    .line_height(px(palette.scaled_px(20.0)))
+                    .text_size(px(palette.scaled_px(13.5)))
+                    .line_height(px(palette.scaled_px(18.0)))
                     .font_weight(if is_selected || has_unread {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1514,22 +1536,22 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
         if meta.is_verified {
             title_row = title_row.child(tg_icon_rgba(
                 IconName::Verified,
-                palette.scaled_px(12.0),
-                ob.accent_text(),
+                palette.scaled_px(11.5),
+                unread_dot_col,
             ));
         }
         if meta.is_premium {
             title_row = title_row.child(tg_icon_rgba(
                 IconName::PremiumStar,
-                palette.scaled_px(11.5),
-                ob.text_muted(),
+                palette.scaled_px(11.0),
+                sub_fg,
             ));
         }
         if item.is_muted {
             title_row = title_row.child(tg_icon_rgba(
                 IconName::Mute,
-                palette.scaled_px(11.0),
-                ob.text_dim(),
+                palette.scaled_px(10.5),
+                time_fg,
             ));
         }
 
@@ -1538,25 +1560,36 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             .min_w(px(0.0))
             .overflow_hidden()
             .flex()
-            .items_baseline()
+            .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(title_row)
             .when(row_layout.time_visible, |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(palette.scaled_px(13.0)))
-                        .line_height(px(palette.scaled_px(16.0)))
+                        .text_size(px(palette.scaled_px(11.5)))
+                        .line_height(px(palette.scaled_px(15.0)))
                         .text_color(time_fg)
                         .child(item.timestamp.clone()),
+                )
+            })
+            .when(has_unread, |el| {
+                el.child(
+                    div()
+                        .id(("sidebar-dialog-unread-dot", item.id))
+                        .w(px(7.5))
+                        .h(px(7.5))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if item.is_muted { time_fg } else { unread_dot_col }),
                 )
             });
 
         // D6 bulletproof GPUI 0.2.2 CJK truncation: apply flex_1 + min_w(0) + overflow_hidden +
         // whitespace_nowrap + text_ellipsis DIRECTLY on flex children with NO non-flex w_full wrapper.
-        let preview_font = px(palette.scaled_px(14.0));
-        let preview_lh = px(palette.scaled_px(18.0));
+        let preview_font = px(palette.scaled_px(12.0));
+        let preview_lh = px(palette.scaled_px(16.0));
         let preview_slot: AnyElement = match preview_priority {
             DialogPreviewPriority::BlockedApproval(detail) => div()
                 .flex_1()
@@ -1624,7 +1657,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                 .text_size(preview_font)
                 .line_height(preview_lh)
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(ob.text_secondary())
+                .text_color(if is_dark { rgb(0xB4B4BC) } else { rgb(0x4E4E56) })
                 .child(activity)
                 .into_any_element(),
             DialogPreviewPriority::Message(_) => {
@@ -1681,13 +1714,13 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     .h(px(16.0))
                     .px(px(5.0))
                     .rounded_full()
-                    .bg(ob.bg_control())
+                    .bg(if is_dark { rgb(0x2C2C30) } else { rgb(0xE4E4EA) })
                     .flex()
                     .items_center()
                     .gap(px(2.5))
                     .text_size(px(9.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(ob.text_muted())
+                    .text_color(sub_fg)
                     .child(format!(
                         "{} {t_count}",
                         tr_str(lang_id, "标签", "Tabs")
@@ -1730,10 +1763,10 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     .px(px(palette.scaled_px(8.0)))
                     .py(px(palette.scaled_px(2.0)))
                     .rounded_full()
-                    .bg(ob.bg_control_active())
+                    .bg(if is_dark { rgb(0x2E2E32) } else { rgb(0xE2E2E8) })
                     .text_size(px(palette.scaled_px(10.5)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ob.text_primary())
+                    .text_color(name_fg)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
@@ -1759,7 +1792,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     .px(px(4.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .bg(ob.bg_control_active())
+                    .bg(if is_dark { rgb(0x2E2E32) } else { rgb(0xE2E2E8) })
                     .flex()
                     .items_center()
                     .on_mouse_down(
@@ -1769,7 +1802,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                             on_toggle_topics(this, cx);
                         }),
                     )
-                    .child(tg_icon_rgba(chev, 10.0, ob.text_secondary())),
+                    .child(tg_icon_rgba(chev, 10.0, sub_fg)),
             );
         }
 
@@ -1793,9 +1826,10 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             .h(px(row_height))
             .flex_shrink_0()
             .w_full()
-            .p(px(palette.scaled_px(8.0)))
+            .px(px(palette.scaled_px(8.0)))
+            .py(px(palette.scaled_px(7.0)))
             .mb(px(2.0))
-            .rounded(px(row_layout.radius_px))
+            .rounded(px(10.0))
             .border_1()
             .border_color(gpui::transparent_black())
             .opacity(row_layout.opacity)
@@ -1814,7 +1848,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             }))
             .flex()
             .items_center()
-            .gap(px(palette.scaled_px(8.0)))
+            .gap(px(palette.scaled_px(10.0)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _w, cx| {
@@ -1827,7 +1861,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     on_context(this, ev.position, cx);
                 }),
             )
-            .child(avatar)
+            .child(framed_avatar)
             .child(
                 div()
                     .flex_1()
@@ -1837,7 +1871,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(palette.scaled_px(2.0)))
+                    .gap(px(palette.scaled_px(2.5)))
                     .child(top_row)
                     .child(bottom_row),
             )

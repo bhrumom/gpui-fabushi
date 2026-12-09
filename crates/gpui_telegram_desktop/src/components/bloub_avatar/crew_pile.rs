@@ -211,29 +211,60 @@ fn render_crew_member_node(
                         }
                     }
 
+                    let side = f32::from(min_dim);
+                    let face_cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.496;
+                    let face_cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.400;
+                    let face_rx = side * 0.164;
+                    let face_ry = side * 0.138;
                     let expr_def = expression_def(face.expression());
-                    let eye_spread = (expr_def.split as f32) * px_per_vb * 1.15;
+                    let eye_spread = face_rx * 0.375;
                     let eye_scale = if face.state == CrewFaceState::Wide {
-                        1.28_f32
+                        1.18_f32
                     } else {
                         1.0_f32
                     };
-                    for (side_idx, spec) in expr_def.eyes.iter().enumerate() {
+                    let base_r = (face_rx * 0.155 * eye_scale).max(1.4);
+
+                    // Rosy porcelain cheek blush
+                    let blush_col = gpui::rgba(0xF287914A);
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let bx = face_cx + sign * face_rx * 0.50;
+                        let by = face_cy + face_ry * 0.23;
+                        let brx = (face_rx * 0.21).max(1.2);
+                        let bry = (face_ry * 0.14).max(1.0);
+                        let mut oval = PathBuilder::fill();
+                        for step in 0..=14 {
+                            let ang = (step as f32 / 14.0) * std::f32::consts::TAU;
+                            let pt = point(px(bx + brx * ang.cos()), px(by + bry * ang.sin()));
+                            if step == 0 {
+                                oval.move_to(pt);
+                            } else {
+                                oval.line_to(pt);
+                            }
+                        }
+                        oval.close();
+                        if let Ok(path) = oval.build() {
+                            window.paint_path(path, blush_col);
+                        }
+                    }
+
+                    // Glossy obsidian bead eyes (or cheerful smiling arcs) + specular catchlight
+                    for (side_idx, _spec) in expr_def.eyes.iter().enumerate() {
                         let sign = if side_idx == 0 { -1.0_f32 } else { 1.0_f32 };
-                        let ex = f32::from(center.x) + sign * eye_spread;
-                        let ey = f32::from(center.y) - 4.0 * px_per_vb;
-                        let rx = ((spec.w as f32) * 42.0 * px_per_vb * eye_scale).max(1.5);
-                        let ry = ((spec.h as f32) * 42.0 * px_per_vb * eye_scale).max(1.5);
+                        let ex = face_cx + sign * eye_spread;
+                        let ey = face_cy + face_ry * 0.015;
+                        let rx = base_r * 0.96;
+                        let ry = base_r * 1.04;
                         if face.happy {
-                            let stroke_w = (rx * 0.38).max(1.5);
+                            let stroke_w = (base_r * 0.44).max(1.3);
                             let mut arc = PathBuilder::stroke(px(stroke_w));
-                            let p0 = point(px(ex - rx), px(ey + ry * 0.2));
-                            let ctrl = point(px(ex), px(ey - ry * 0.95));
-                            let p1 = point(px(ex + rx), px(ey + ry * 0.2));
+                            let p0 = point(px(ex - rx * 1.15), px(ey + ry * 0.24));
+                            let ctrl = point(px(ex), px(ey - ry * 0.88));
+                            let p1 = point(px(ex + rx * 1.15), px(ey + ry * 0.24));
                             arc.move_to(p0);
                             arc.curve_to(p1, ctrl);
                             if let Ok(path) = arc.build() {
-                                window.paint_path(path, rgb(0x1C1A1D));
+                                window.paint_path(path, rgb(0x221A24));
                             }
                         } else {
                             let mut oval = PathBuilder::fill();
@@ -248,9 +279,40 @@ fn render_crew_member_node(
                             }
                             oval.close();
                             if let Ok(path) = oval.build() {
-                                window.paint_path(path, rgb(0x1C1A1D));
+                                window.paint_path(path, rgb(0x1E1624));
+                            }
+                            // Studio white catchlight
+                            let cr = (base_r * 0.31).max(0.75);
+                            let cx_hl = ex - rx * 0.27;
+                            let cy_hl = ey - ry * 0.28;
+                            let mut hl = PathBuilder::fill();
+                            for step in 0..=10 {
+                                let ang = (step as f32 / 10.0) * std::f32::consts::TAU;
+                                let pt = point(px(cx_hl + cr * ang.cos()), px(cy_hl + cr * ang.sin()));
+                                if step == 0 {
+                                    hl.move_to(pt);
+                                } else {
+                                    hl.line_to(pt);
+                                }
+                            }
+                            hl.close();
+                            if let Ok(path) = hl.build() {
+                                window.paint_path(path, rgb(0xFFFFFF));
                             }
                         }
+                    }
+
+                    // Sweet approachable smile
+                    let mw = face_rx * if face.happy { 0.19 } else { 0.16 };
+                    let my = face_cy + face_ry * 0.24;
+                    let mut smile = PathBuilder::stroke(px((face_rx * 0.045).max(1.1)));
+                    smile.move_to(point(px(face_cx - mw), px(my)));
+                    smile.curve_to(
+                        point(px(face_cx + mw), px(my)),
+                        point(px(face_cx), px(my + face_ry * if face.happy { 0.22 } else { 0.16 })),
+                    );
+                    if let Ok(path) = smile.build() {
+                        window.paint_path(path, rgb(0x3A282E));
                     }
                 },
             )

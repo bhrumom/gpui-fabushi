@@ -302,10 +302,11 @@ pub fn render_openbot_compact_sidebar_with_drop<V: 'static>(
     );
     let ob = palette.openbot_palette();
     let is_dark = palette.mode.is_dark();
-    let hover_bg = ob.hover();
-    let active_bg = if is_dark { ob.bg_surface() } else { rgb(0xE8E8EB) };
-    let border_col = if is_dark { ob.border_hairline() } else { ob.border() };
-    let muted = ob.text_muted();
+    let sidebar_bg = if is_dark { rgb(0x181819) } else { rgb(0xF5F5F7) };
+    let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
+    let active_bg = if is_dark { rgb(0x272729) } else { rgb(0xE7E7EC) };
+    let border_col = if is_dark { rgb(0x29292A) } else { rgb(0xE3E3E8) };
+    let muted = if is_dark { rgb(0x9898A0) } else { rgb(0x707078) };
 
     let on_toggle = on_action.clone();
     let on_search = on_action.clone();
@@ -316,7 +317,7 @@ pub fn render_openbot_compact_sidebar_with_drop<V: 'static>(
         .w(px(OPENBOT_SIDEBAR_COMPACT_WIDTH))
         .flex_shrink_0()
         .h_full()
-        .bg(ob.bg_sidebar())
+        .bg(sidebar_bg)
         .border_r_1()
         .border_color(border_col)
         .flex()

@@ -6724,7 +6724,7 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(lang, "毛绒", "Plush")),
+                            .child(tr_str(lang, "玩偶", "Doll")),
                     )
                     .child(
                         div()

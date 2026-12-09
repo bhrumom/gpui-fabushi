@@ -6,54 +6,76 @@
   <title>全球法布施 / 禅房</title>
   <link rel="fabushi-manifest" href="/.well-known/fabushi-miniapp.json" />
   <style>
-    :root{--bg:#0B0E14;--bg2:#1B263B;--text:#E8EAF6;--purple:#7B1FA2;--pink:#E91E63;--gold:#FFD700;--zen:#D4AF37;--glass:rgba(255,255,255,.10);--border:rgba(255,255,255,.16)}
+    :root{--bg:#080C14;--bg2:#131C30;--text:#EEF2FF;--muted:rgba(226,232,240,.68);--purple:#7C3AED;--pink:#EC4899;--gold:#FFD76B;--gold-hi:#FFF0B5;--zen:#D4AF37;--glass:rgba(255,255,255,.08);--border:rgba(255,255,255,.14);--gold-border:rgba(255,215,107,.34)}
     *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
     html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif}
-    #app{position:relative;width:100%;height:100%;display:flex;flex-direction:column;background:radial-gradient(circle at 50% 28%,#1A237E 0%,var(--bg) 70%)}
+    #app{position:relative;width:100%;height:100%;display:flex;flex-direction:column;background:radial-gradient(circle at 50% 28%,#18264E 0%,var(--bg) 72%)}
     #scene{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;contain:strict}
-    #hud{position:relative;flex:1;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:12px 14px 8px;z-index:2;overflow-y:auto;contain:layout style}
+    #hud{position:relative;flex:1;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:10px 12px 10px;z-index:2;overflow-y:auto;contain:layout style}
     .pe{pointer-events:auto}.row{display:flex;align-items:center;gap:8px}.col{display:flex;flex-direction:column;gap:8px}.wrap{display:flex;flex-wrap:wrap;gap:6px}.sp{justify-content:space-between}.grow{flex:1;min-width:0}
-    .glass{background:linear-gradient(180deg,rgba(18,24,38,.86) 0%,rgba(12,16,28,.92) 100%);border:1px solid var(--border);border-radius:18px;box-shadow:0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.08);contain:layout style paint}
-    .pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;background:rgba(11,14,20,.78);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer}
-    .seg{display:inline-flex;padding:3px;border-radius:999px;background:rgba(0,0,0,.36);border:1px solid var(--border)}
-    .seg button{border:0;background:transparent;color:rgba(232,234,246,.72);padding:5px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer}
-    .seg button.on{background:var(--purple);color:#fff}.zen-seg button.on{background:var(--zen);color:#000}
-    .btn{border:1px solid var(--border);background:var(--glass);color:var(--text);padding:8px 14px;border-radius:12px;font-size:13px;font-weight:600;cursor:pointer}
-    .btn-gold{background:linear-gradient(135deg,var(--zen),#A67C00);color:#111;border:0;font-weight:700}
-    .btn-red{background:linear-gradient(135deg,#8B3A3A,#602020);color:#fff;border:0;font-weight:700}
+    .glass{background:linear-gradient(180deg,rgba(14,19,32,.84) 0%,rgba(9,13,22,.92) 100%);border:1px solid var(--border);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.07);contain:layout style paint}
+    .pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;background:rgba(10,14,24,.76);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;line-height:1.15;white-space:nowrap}
+    .top-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .top-pill{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;background:rgba(9,14,26,.76);border:1px solid var(--gold-border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;max-width:66%;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 14px rgba(0,0,0,.28)}
+    .top-pill .dot-gold{width:7px;height:7px;border-radius:50%;background:var(--gold);box-shadow:0 0 8px rgba(255,215,107,.85);flex-shrink:0}
+    .top-icon{width:32px;height:32px;border-radius:50%;border:1px solid var(--border);background:rgba(9,14,26,.76);color:var(--gold);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;flex-shrink:0;box-shadow:0 4px 14px rgba(0,0,0,.28)}
+    .seg{display:inline-flex;padding:2px;height:32px;align-items:center;border-radius:999px;background:rgba(9,14,26,.76);border:1px solid var(--border);box-shadow:0 4px 14px rgba(0,0,0,.24)}
+    .seg button{border:0;background:transparent;color:rgba(226,232,240,.68);padding:0 10px;height:26px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap}
+    .seg button.on{background:linear-gradient(135deg,#D4AF37,#A67C00);color:#111}.zen-seg button.on{background:var(--zen);color:#000}
+    .btn{border:1px solid var(--border);background:var(--glass);color:var(--text);padding:8px 13px;border-radius:12px;font-size:12.5px;font-weight:600;cursor:pointer}
+    .btn-gold{background:linear-gradient(135deg,#F5D061,#C8961E);color:#12100A;border:0;font-weight:700}
+    .btn-red{background:linear-gradient(135deg,#B91C1C,#7F1D1D);color:#fff;border:0;font-weight:700}
     .btn-purple{background:linear-gradient(135deg,var(--purple),var(--pink));color:#fff;border:0;font-weight:700}
-    .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:rgba(123,31,162,.22);border:1px solid rgba(255,215,0,.35);color:var(--gold);font-size:12px;font-weight:600;cursor:pointer}
-    .composer{background:rgba(26,28,36,.94);border:1px solid var(--border);border-radius:22px;padding:8px 10px}
+    .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:rgba(255,215,107,.12);border:1px solid var(--gold-border);color:var(--gold);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+    .chip-subtle{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:rgba(238,242,255,.88);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+    .chip-loop-on{background:rgba(212,175,55,.20);border-color:rgba(255,215,107,.65);color:var(--gold-hi)}
+    .tx-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:linear-gradient(180deg,rgba(10,15,28,.86) 0%,rgba(8,12,22,.92) 100%);border:1px solid var(--gold-border);box-shadow:0 8px 24px rgba(0,0,0,.42);display:flex;flex-direction:column;gap:6px}
+    .tx-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .tx-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tx-stat{font-size:12px;font-weight:700;color:var(--gold);white-space:nowrap;flex-shrink:0}
+    .tx-loc{font-size:12px;font-weight:600;color:var(--gold-hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .tx-meta{font-size:11px;color:var(--muted);white-space:nowrap;flex-shrink:0}
+    .tx-trail{display:flex;align-items:center;justify-content:flex-end;gap:4px;overflow:hidden;min-width:0;flex:1}
+    .tx-tag{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(255,215,107,.12);border:1px solid rgba(255,215,107,.24);color:rgba(255,240,181,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78px;flex-shrink:0}
+    .dock{align-self:center;width:min(100%,440px);background:linear-gradient(180deg,rgba(13,18,30,.86) 0%,rgba(8,12,21,.95) 100%);border:1px solid rgba(255,255,255,.14);border-radius:22px;padding:9px 10px 10px;box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.08);display:flex;flex-direction:column;gap:8px;contain:layout style paint}
+    .dock-attach{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:12px;background:rgba(255,215,107,.10);border:1px solid rgba(255,215,107,.28);color:var(--gold-hi);font-size:12px;font-weight:600}
+    .dock-attach-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+    .dock-attach-x{border:0;background:rgba(255,255,255,.10);color:#fff;width:20px;height:20px;border-radius:50%;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0}
+    .dock-bar{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    .dock-input{display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.11);border-radius:16px;padding:5px 6px 5px 7px}
     .inp{width:100%;background:rgba(255,255,255,.08);border:1px solid var(--border);border-radius:12px;color:#fff;padding:9px 12px;font-size:14px;outline:none}
-    .inp-bare{flex:1;background:transparent;border:0;color:#fff;font-size:14px;outline:none;padding:6px 4px;min-width:0}
-    .icon-btn{width:38px;height:38px;border-radius:50%;border:1px solid var(--border);background:var(--glass);color:#fff;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;flex-shrink:0}
-    .chat-box{max-height:170px;overflow-y:auto;padding:8px;background:rgba(0,0,0,.25);border-radius:14px;border:1px solid rgba(255,255,255,.08)}
-    .bub{max-width:86%;padding:8px 11px;border-radius:12px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
-    .bub.u{align-self:flex-end;background:rgba(123,31,162,.35)}.bub.a{align-self:flex-start;background:rgba(255,255,255,.09)}
-    .menu{max-height:220px;overflow-y:auto;padding:10px;border-radius:16px;background:rgba(24,26,34,.96);border:1px solid var(--border)}
+    .inp-bare{flex:1;background:transparent;border:0;color:#fff;font-size:13.5px;outline:none;padding:5px 2px;min-width:0}
+    .inp-bare::placeholder{color:rgba(226,232,240,.46)}
+    .icon-btn{width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;flex-shrink:0}
+    .icon-btn.btn-gold{background:linear-gradient(135deg,#F5D061,#C8961E);color:#12100A;border:0;box-shadow:0 2px 10px rgba(245,208,97,.35)}
+    .icon-btn.btn-red{background:linear-gradient(135deg,#DC2626,#991B1B);color:#fff;border:0;box-shadow:0 2px 10px rgba(220,38,38,.35)}
+    .icon-btn.btn-purple{background:linear-gradient(135deg,var(--purple),var(--pink));color:#fff;border:0}
+    .chat-box{max-height:150px;overflow-y:auto;padding:8px;background:rgba(0,0,0,.28);border-radius:14px;border:1px solid rgba(255,255,255,.08)}
+    .bub{max-width:86%;padding:7px 11px;border-radius:12px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+    .bub.u{align-self:flex-end;background:rgba(124,58,237,.35)}.bub.a{align-self:flex-start;background:rgba(255,255,255,.09)}
+    .menu{max-height:210px;overflow-y:auto;padding:10px;border-radius:14px;background:rgba(15,20,34,.96);border:1px solid rgba(255,215,107,.22);display:flex;flex-direction:column;gap:8px}
     .zen-counter{align-self:center;text-align:center;padding:16px 28px;border-radius:26px;background:rgba(0,0,0,.48);border:1px solid rgba(212,175,55,.35)}
     .zen-num{font-size:52px;font-weight:800;color:var(--zen);line-height:1}
-    .prog{height:5px;background:rgba(255,255,255,.15);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;background:linear-gradient(90deg,var(--purple),var(--gold))}
+    .prog{height:4px;background:rgba(255,255,255,.14);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;background:linear-gradient(90deg,#F59E0B,var(--gold),#FFF5CC)}
     .card{padding:14px;border-radius:16px;background:var(--glass);border:1px solid var(--border)}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-    #tabs{position:relative;z-index:3;display:flex;height:62px;background:rgba(14,18,30,.95);border-top:1px solid var(--border);contain:layout style paint}
-    #tabs button{flex:1;border:0;background:transparent;color:rgba(232,234,246,.65);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer}
-    #tabs button.on{color:var(--gold);background:rgba(123,31,162,.24)}
+    #tabs{position:relative;z-index:3;display:flex;height:56px;background:rgba(9,13,22,.96);border-top:1px solid rgba(255,255,255,.10);contain:layout style paint}
+    #tabs button{flex:1;border:0;background:transparent;color:rgba(226,232,240,.58);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer}
+    #tabs button.on{color:var(--gold);box-shadow:inset 0 2px 0 var(--gold);background:rgba(255,215,107,.06)}
     #sheet{position:fixed;inset:0;z-index:10;background:rgba(5,7,12,.76);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
-    .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:22px 22px 0 0;background:#161922;border-top:1px solid var(--border);overflow:hidden}
+    .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:22px 22px 0 0;background:#131824;border-top:1px solid var(--border);overflow:hidden}
     .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0}
-    #toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(20,24,36,.95);border:1px solid var(--gold);color:#fff;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;display:none;max-width:90%;text-align:center}
+    #toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(12,16,28,.96);border:1px solid var(--gold);color:#fff;padding:8px 15px;border-radius:999px;font-size:12px;font-weight:600;display:none;max-width:90%;text-align:center}
     .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px}
-    .mode-badge{font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid rgba(255,215,0,.35);color:var(--gold);background:rgba(11,14,20,.65)}
     .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
     .pill-warn{border-color:rgba(251,191,36,.5);color:#FDE68A}
     .pill-err{border-color:rgba(248,113,113,.5);color:#FECACA}
-    .pill-loop-on{border-color:rgba(255,215,0,.72);background:rgba(123,31,162,.42);color:var(--gold)}
-    .chip-off{background:rgba(255,255,255,.07);border-color:var(--border);color:rgba(232,234,246,.78)}
+    .pill-loop-on{border-color:rgba(255,215,107,.72);background:rgba(212,175,55,.22);color:var(--gold-hi)}
+    .chip-off{background:rgba(255,255,255,.06);border-color:var(--border);color:rgba(226,232,240,.72)}
     .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--border);flex-shrink:0}
     .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer}
     .rail-btn.on{background:rgba(212,175,55,.22);border-color:var(--gold);color:var(--gold)}
-    .receipt-card{padding:10px 14px;border-radius:14px;background:rgba(16,42,30,.9);border:1px solid rgba(74,222,128,.45);color:#DCFCE7;font-size:12px;line-height:1.45}
-    .err-card{padding:10px 14px;border-radius:14px;background:rgba(58,18,22,.9);border:1px solid rgba(248,113,113,.45);color:#FEE2E2;font-size:12px;line-height:1.45}
+    .receipt-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:rgba(12,28,24,.90);border:1px solid rgba(74,222,128,.38);color:#DCFCE7;font-size:12px;line-height:1.45;display:flex;flex-direction:column;gap:5px}
+    .err-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:rgba(52,16,20,.92);border:1px solid rgba(248,113,113,.45);color:#FEE2E2;font-size:12px;line-height:1.45}
   </style>
 </head>
 <body>
@@ -489,7 +511,23 @@
   }
 
   function directTransportLabel(transport) {
-    return transport === 'udp_direct' ? 'UDP 全球直发 (IP:9999)' : 'HTTPS 全球直发 (no-cors)';
+    return transport === 'udp_direct' ? 'UDP 直发' : 'HTTPS 直发';
+  }
+
+  function formatCoordShort(lat, lng) {
+    const la = Number(lat) || 0, lo = Number(lng) || 0;
+    const ns = la >= 0 ? 'N' : 'S';
+    const ew = lo >= 0 ? 'E' : 'W';
+    return `${Math.abs(la).toFixed(1)}°${ns} ${Math.abs(lo).toFixed(1)}°${ew}`;
+  }
+
+  function formatTargetLocationLine(target, transport) {
+    if (!target) return '🌍 全球 249 个国家/地区';
+    const cap = target.capital && target.capital !== target.name_zh ? ` · ${target.capital}` : '';
+    const detail = transport === 'udp_direct' && target.udp_ip
+      ? `${target.udp_ip}:${target.udp_port || 9999}`
+      : formatCoordShort(target.lat, target.lng);
+    return `📍 ${target.name_zh}${cap} (${target.code}) · ${detail}`;
   }
 
   function bytesToBase64(u8) {
@@ -516,7 +554,10 @@
     startedAtMs: 0,
     nodeLabel: '',
     currentTargetLabel: '',
+    currentTarget: null,
+    recentTargets: [],
     deliveredNodes: [],
+    deliveredCodes: [],
     sha256: '',
     status: 'idle',
     receiptText: '',
@@ -1534,8 +1575,11 @@
       speedBps: 0,
       startedAtMs: Date.now(),
       nodeLabel: transportLbl,
-      currentTargetLabel: targets[0] ? targets[0].name_zh : '全球',
+      currentTargetLabel: targets[0] ? formatTargetLocationLine(targets[0], transport) : '🌍 全球',
+      currentTarget: targets[0] || null,
+      recentTargets: [],
       deliveredNodes: [],
+      deliveredCodes: [],
       sha256: '',
       status: 'uploading',
       receiptText: '',
@@ -1596,15 +1640,28 @@
         if (countryBytes > 0) {
           deliveredCountries.push(target.code);
           totalDeliveredBytes += countryBytes;
+          activeBroadcast.deliveredCodes.push(target.code);
+          activeBroadcast.recentTargets.push({
+            code: target.code,
+            name_zh: target.name_zh,
+            capital: target.capital || '',
+            lat: Number(target.lat) || 0,
+            lng: Number(target.lng) || 0,
+            udp_ip: target.udp_ip || '',
+            udp_port: target.udp_port || 9999,
+            ts: performance.now(),
+          });
+          if (activeBroadcast.recentTargets.length > 16) {
+            activeBroadcast.recentTargets.shift();
+          }
         }
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
         const throughputBps = Math.round(totalDeliveredBytes / elapsedSec);
         activeBroadcast.uploadedBytes = totalDeliveredBytes;
         activeBroadcast.chunksAcked = deliveredCountries.length;
         activeBroadcast.speedBps = throughputBps;
-        activeBroadcast.currentTargetLabel = transport === 'udp_direct'
-          ? `${target.name_zh} (${target.udp_ip}:${target.udp_port || 9999})`
-          : `${target.name_zh} (${target.code})`;
+        activeBroadcast.currentTarget = target;
+        activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
 
         if (wasm && lastVm) {
           dispatch({
@@ -2750,6 +2807,45 @@
     return dpr;
   }
 
+  function projectLatLngOnGlobe(latDeg, lngDeg, f) {
+    const tiltRad = (f.is_3d ? (f.tilt_lat_deg || 0) : 0) * (Math.PI / 180);
+    const cosT = Math.cos(tiltRad), sinT = Math.sin(tiltRad);
+    const rel = ((((Number(lngDeg) || 0) - (f.rot_lon_deg || 0) + 540) % 360 + 360) % 360 - 180) * (Math.PI / 180);
+    const lat = (Number(latDeg) || 0) * (Math.PI / 180);
+    const cl = Math.cos(lat);
+    const x0 = cl * Math.sin(rel), y0 = Math.sin(lat), z0 = cl * Math.cos(rel);
+    const y1 = y0 * cosT - z0 * sinT, z1 = y0 * sinT + z0 * cosT;
+    return { x: f.cx + f.radius * x0, y: f.cy - f.radius * y1, z: z1 };
+  }
+
+  function drawGlobePillTag(x, y, text, accent) {
+    if (!ctx || !text) return;
+    ctx.save();
+    ctx.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
+    const tw = ctx.measureText(text).width;
+    const pw = tw + 14, ph = 20;
+    const px = Math.max(8, Math.min(Math.max(8, viewW - pw - 8), x - pw * 0.5));
+    const py = Math.max(48, y - ph - 8);
+    const r = 10;
+    ctx.beginPath();
+    ctx.moveTo(px + r, py);
+    ctx.arcTo(px + pw, py, px + pw, py + ph, r);
+    ctx.arcTo(px + pw, py + ph, px, py + ph, r);
+    ctx.arcTo(px, py + ph, px, py, r);
+    ctx.arcTo(px, py, px + pw, py, r);
+    ctx.closePath();
+    ctx.fillStyle = accent ? 'rgba(14,20,36,.88)' : 'rgba(10,14,26,.78)';
+    ctx.fill();
+    ctx.strokeStyle = accent ? 'rgba(255,215,107,.75)' : 'rgba(255,215,107,.38)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = accent ? '#FFF0B5' : '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, px + pw * 0.5, py + ph * 0.5 + 0.5);
+    ctx.restore();
+  }
+
   function renderHomeFrameLite(f) {
     if (!ctx || !f || f.w <= 0 || f.h <= 0) return;
     if (canvas.style.visibility === 'hidden') canvas.style.visibility = 'visible';
@@ -2777,6 +2873,26 @@
 
     renderGlobeSphere(f.cx, f.cy, f.radius, f.rot_lon_deg, f.tilt_lat_deg, f.is_3d, dpr);
 
+    // Illuminate reached countries on the globe so users see global coverage spreading across Earth
+    const reachedList = (activeBroadcast.deliveredCodes && activeBroadcast.deliveredCodes.length > 0)
+      ? activeBroadcast.deliveredCodes
+      : (activeBroadcast.deliveredNodes || []);
+    if (reachedList.length > 0 && globalTargetsByCode.size > 0) {
+      ctx.save();
+      for (let i = 0; i < reachedList.length; i++) {
+        const t = globalTargetsByCode.get(String(reachedList[i] || '').toUpperCase());
+        if (!t) continue;
+        const p = projectLatLngOnGlobe(t.lat, t.lng, f);
+        if (p.z < 0.04) continue;
+        const alpha = 0.35 + Math.min(0.6, p.z * 0.65);
+        ctx.fillStyle = `rgba(255,215,107,${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 2.1, 0, 6.2831853);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     // Pre-baked sacred lotus sprites (1 drawImage each instead of 6 blurred path+gradient cmds)
     const lotuses = f.lotuses || [];
     for (let i = 0; i < lotuses.length; i++) {
@@ -2791,19 +2907,50 @@
       ctx.lineCap = 'round';
       for (let i = 0; i < beams.length; i++) {
         const b = beams[i];
-        ctx.strokeStyle = 'rgba(255,215,107,.28)';
-        ctx.lineWidth = 1.15;
+        ctx.strokeStyle = 'rgba(255,215,107,.32)';
+        ctx.lineWidth = 1.2;
         ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey); ctx.stroke();
         const lg = ctx.createLinearGradient(b.tx, b.ty, b.hx, b.hy);
-        lg.addColorStop(0, 'rgba(255,215,107,0)'); lg.addColorStop(0.65, 'rgba(255,215,107,.88)'); lg.addColorStop(1, '#FFFFFF');
+        lg.addColorStop(0, 'rgba(255,215,107,0)'); lg.addColorStop(0.65, 'rgba(255,215,107,.90)'); lg.addColorStop(1, '#FFFFFF');
         ctx.strokeStyle = lg; ctx.lineWidth = 3.0;
         ctx.beginPath(); ctx.moveTo(b.tx, b.ty); ctx.lineTo(b.hx, b.hy); ctx.stroke();
         ctx.drawImage(sp.glowWarm, b.hx - 10, b.hy - 10, 20, 20);
-        ctx.fillStyle = '#FFF8D4'; ctx.beginPath(); ctx.arc(b.hx, b.hy, 2.2, 0, 6.2831853); ctx.fill();
+        ctx.fillStyle = '#FFF8D4'; ctx.beginPath(); ctx.arc(b.hx, b.hy, 2.3, 0, 6.2831853); ctx.fill();
         if (b.label) {
-          ctx.font = '700 12px sans-serif'; ctx.textAlign = 'center';
-          ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillText(b.label, b.ex + 1, b.ey + 17);
-          ctx.fillStyle = '#FFFFFF'; ctx.fillText(b.label, b.ex, b.ey + 16);
+          drawGlobePillTag(b.ex, b.ey, b.label, false);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Live pulsing beacons + floating location pill for most recent delivered targets
+    const recents = activeBroadcast.recentTargets || [];
+    if (recents.length > 0 && (activeBroadcast.running || activeBroadcast.status === 'loop_waiting')) {
+      const nowPerf = performance.now();
+      let labeledCount = 0;
+      ctx.save();
+      for (let i = recents.length - 1; i >= Math.max(0, recents.length - 6); i--) {
+        const item = recents[i];
+        const p = projectLatLngOnGlobe(item.lat, item.lng, f);
+        if (p.z < 0.02) continue;
+        const ageSec = Math.max(0, (nowPerf - (item.ts || nowPerf)) / 1000);
+        const fade = Math.max(0.25, 1 - ageSec / 6);
+        const ringPhase = ((f.time_s * 1.4 + i * 0.27) % 1 + 1) % 1;
+        const ringR = 4 + ringPhase * 15;
+        ctx.strokeStyle = `rgba(255,215,107,${((1 - ringPhase) * 0.85 * fade).toFixed(2)})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, ringR, 0, 6.2831853);
+        ctx.stroke();
+        ctx.drawImage(sp.glowWarm, p.x - 12, p.y - 12, 24, 24);
+        ctx.fillStyle = '#FFFDF0';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 2.8, 0, 6.2831853);
+        ctx.fill();
+        if (labeledCount < 2) {
+          const cap = item.capital && item.capital !== item.name_zh ? ` · ${item.capital}` : '';
+          drawGlobePillTag(p.x, p.y, `📍 ${item.name_zh}${cap}`, labeledCount === 0);
+          labeledCount += 1;
         }
       }
       ctx.restore();
@@ -3332,18 +3479,46 @@
   }
 
   let liveEls = {};
-  let lastLiveRendered = { oh: null, ohCls: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
+  let lastLiveRendered = { oh: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
   function resetLiveElCache() {
     liveEls = {
-      oh: document.getElementById('online-home-pill'),
+      oh: document.getElementById('online-home-pill-text'),
       xt: document.getElementById('xfer-title'),
       xs: document.getElementById('xfer-stat'),
+      xl: document.getElementById('xfer-loc'),
       xb: document.getElementById('xfer-sub'),
+      xtr: document.getElementById('xfer-trail'),
       xp: document.getElementById('xfer-prog-bar'),
       oz: document.getElementById('online-zen-pill'),
       zt: document.getElementById('zen-timer'),
     };
-    lastLiveRendered = { oh: null, ohCls: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
+    lastLiveRendered = { oh: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
+  }
+
+  function formatScopeLabel(vm) {
+    const countryTotal = globalCountryTargets.length || 249;
+    const codes = Array.isArray(vm && vm.country_list) ? vm.country_list : ['ALL'];
+    if (codes.length === 0 || codes.includes('ALL')) {
+      return `全球 ${countryTotal} 国`;
+    }
+    if (codes.length === 1) {
+      const t = globalTargetsByCode.get(String(codes[0]).toUpperCase());
+      return t ? t.name_zh : (vm.region_summary || codes[0]);
+    }
+    const first = globalTargetsByCode.get(String(codes[0]).toUpperCase());
+    return `${first ? first.name_zh : codes[0]} 等 ${codes.length} 国`;
+  }
+
+  function formatReachedPreview(codes, limit = 6) {
+    if (!Array.isArray(codes) || codes.length === 0) return '';
+    const names = [];
+    for (let i = 0; i < codes.length && names.length < limit; i++) {
+      const c = String(codes[i] || '').toUpperCase();
+      const t = globalTargetsByCode.get(c);
+      names.push(t ? t.name_zh : c);
+    }
+    const suffix = codes.length > names.length ? ` 等 ${codes.length} 个国家/地区` : '';
+    return names.join(' · ') + suffix;
   }
 
   function mergeLiveIntoVm(live) {
@@ -3387,24 +3562,12 @@
   let lastReportedStatus = '', lastStatusPushAt = 0;
   function syncLiveMetrics(vm, forceReport = false) {
     if (!vm) return;
-    const isAuthed = !!(authState.authenticated || vm.authenticated);
-    const activeTransport = resolveDirectBroadcastTransport();
+    const activeTransport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
     const countryTotal = globalCountryTargets.length || 249;
+    const modeTag = directTransportLabel(activeTransport);
     if (liveEls.oh) {
-      let txt, cls;
-      const modeTag = activeTransport === 'udp_direct' ? 'UDP 直发' : 'HTTPS 直发';
-      if (serverReachable && isAuthed) {
-        txt = `🟢 ${modeTag} · ${countryTotal} 国`;
-        cls = 'pill pill-ok';
-      } else if (serverReachable && !isAuthed) {
-        txt = `🌐 ${modeTag} · ${countryTotal} 国 · 未登录云榜`;
-        cls = 'pill pill-warn';
-      } else {
-        txt = `🟢 ${modeTag} · ${countryTotal} 国 · 本地`;
-        cls = 'pill pill-ok';
-      }
+      const txt = `${formatScopeLabel(vm)} · ${modeTag} ▾`;
       if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; }
-      if (cls !== lastLiveRendered.ohCls) { lastLiveRendered.ohCls = cls; liveEls.oh.className = cls; }
     }
     const sent = activeBroadcast.running ? activeBroadcast.uploadedBytes : (vm.verified_bytes_sent || 0);
     const total = activeBroadcast.running ? activeBroadcast.totalBytes : (vm.total_bytes_to_send || 0);
@@ -3416,23 +3579,38 @@
       : (total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0);
     const pct = Math.round(ratio * 100);
     if (liveEls.xt) {
-      const title = activeBroadcast.title || vm.current_sending_scripture || '文件';
-      const txMode = activeBroadcast.transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发';
-      const roundPrefix = activeBroadcast.loopActive
-        ? `🔁 第 ${activeBroadcast.loopRound + 1}${activeBroadcast.loopMaxRounds > 0 ? '/' + activeBroadcast.loopMaxRounds : ''} 轮 · `
+      const title = activeBroadcast.title || vm.current_sending_scripture || '经文';
+      const roundTag = activeBroadcast.loopActive
+        ? ` · 第 ${activeBroadcast.loopRound + 1}${activeBroadcast.loopMaxRounds > 0 ? '/' + activeBroadcast.loopMaxRounds : ''} 轮`
         : '';
-      const v = `${roundPrefix}${txMode}《${title}》`;
+      const v = `《${title}》${roundTag}`;
       if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
     }
     if (liveEls.xs) {
-      const v = `${chunksAcked}/${totalChunks || countryTotal} 国 · ${formatBytesShort(sent)} (${pct}%)`;
+      const v = `${chunksAcked} / ${totalChunks || countryTotal} 国 (${pct}%)`;
       if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; }
     }
+    if (liveEls.xl) {
+      const locLine = activeBroadcast.currentTarget
+        ? formatTargetLocationLine(activeBroadcast.currentTarget, activeBroadcast.transport)
+        : (activeBroadcast.currentTargetLabel || (vm.current_sending_country ? `📍 ${vm.current_sending_country}` : '🌍 正在定位全球目标...'));
+      if (locLine !== lastLiveRendered.xl) { lastLiveRendered.xl = locLine; liveEls.xl.textContent = locLine; }
+    }
     if (liveEls.xb) {
-      const speedTxt = bps > 0 ? formatSpeed(bps) : '正在直发...';
-      const curTarget = activeBroadcast.currentTargetLabel || vm.current_sending_country || '全球';
-      const v = `当前: ${curTarget} · ${speedTxt} · ${activeBroadcast.nodeLabel || directTransportLabel(activeTransport)}`;
+      const speedTxt = bps > 0 ? formatSpeed(bps) : '直发中';
+      const v = `${formatBytesShort(sent)} · ${speedTxt}`;
       if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; }
+    }
+    if (liveEls.xtr) {
+      const recent = (activeBroadcast.recentTargets || []).slice(-3);
+      const trailKey = recent.map(r => r.code).join(',');
+      if (trailKey !== lastLiveRendered.xtr) {
+        lastLiveRendered.xtr = trailKey;
+        liveEls.xtr.innerHTML = '';
+        for (let i = 0; i < recent.length; i++) {
+          liveEls.xtr.append(h('span', { class: 'tx-tag', text: recent[i].name_zh || recent[i].code }));
+        }
+      }
     }
     if (liveEls.xp) {
       const scaled = ratio.toFixed(4);
@@ -3442,7 +3620,7 @@
       }
     }
     if (liveEls.oz) {
-      const v = serverReachable ? `🧘 ${Number(vm.online_zen_room_count) || 0}` : '🧘 离线';
+      const v = serverReachable ? `🧘 ${Number(vm.online_zen_room_count) || 0}` : '🧘 静心';
       if (v !== lastLiveRendered.oz) { lastLiveRendered.oz = v; liveEls.oz.textContent = v; }
     }
     if (liveEls.zt) {
@@ -3482,70 +3660,71 @@
     if (vm.toast_message) { toastEl.textContent = vm.toast_message; toastEl.style.display = 'block'; clearTimeout(toastEl._t); toastEl._t = setTimeout(() => { toastEl.style.display = 'none'; dispatch({ type: 'clear_toast' }); }, 3200); }
     if (vm.recent_unlocked_achievement) {
       const a = vm.recent_unlocked_achievement;
-      hud.append(h('div', { class: 'ach-pop pe', onClick: () => dispatch({ type: 'dismiss_achievement_popup' }) }, h('span', { style: 'font-size:24px', text: a.icon }), h('div', null, h('div', { style: 'font-weight:700;color:#FFD700', text: a.title }), h('div', { style: 'font-size:12px;opacity:.8', text: a.description }))));
+      hud.append(h('div', { class: 'ach-pop pe', onClick: () => dispatch({ type: 'dismiss_achievement_popup' }) }, h('span', { style: 'font-size:24px', text: a.icon }), h('div', null, h('div', { style: 'font-weight:700;color:#FFD76B', text: a.title }), h('div', { style: 'font-size:12px;opacity:.8', text: a.description }))));
     }
     if (vm.active_tab === 'home') {
-      const top = h('div', { class: 'row sp pe' },
-        h('div', { class: 'row' },
-          h('button', {
-            id: 'online-home-pill',
-            class: 'pill',
-            onClick: async () => {
-              if (!serverReachable) {
-                const ok = await probeServerHealthAndNodes();
-                if (ok) { await attemptSilentLoginOnBoot(); showDirectToast(`已重新连接 ${serverHostLabel}`); }
-                else showDirectToast('仍无法连接服务器，请检查网络');
-                forceHudRefresh();
-              } else if (!isAuthed) {
-                await loginWithFabushi();
-              }
-            },
-          }),
-          isPackagedFappBundle() && h('span', { class: 'mode-badge', text: '.fapp' })
+      const scopeLabel = formatScopeLabel(vm);
+      const activeTransport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
+      const top = h('div', { class: 'top-bar pe' },
+        h('button', {
+          id: 'online-home-pill',
+          class: 'top-pill',
+          title: '选择全球法布施目标国家/地区（直接发往全球，无需连接中转节点）',
+          onClick: () => dispatch({ type: 'open_region_selector', open: true }),
+        },
+          h('span', { class: 'dot-gold' }),
+          h('span', { id: 'online-home-pill-text', text: `${scopeLabel} · ${directTransportLabel(activeTransport)} ▾` })
         ),
-        h('button', { class: 'pill', text: '🏆 排行榜', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
+        h('div', { class: 'row', style: 'gap:6px;flex-shrink:0' },
+          segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false),
+          h('button', { class: 'top-icon', title: '全球功德排行榜', text: '🏆', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
+        )
       );
 
-      let mid = null;
+      let telemetry = null;
       if (activeBroadcast.running || vm.is_transferring) {
-        mid = h('div', { class: 'glass col pe', style: 'padding:10px 14px;align-self:center;width:min(96%,420px)' },
-          h('div', { class: 'row sp' }, h('strong', { id: 'xfer-title', style: 'font-size:13px' }), h('span', { id: 'xfer-stat', style: 'font-size:12px;color:#FFD700' })),
-          h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.85' }),
-          h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' }))
+        telemetry = h('div', { class: 'tx-card pe' },
+          h('div', { class: 'tx-head' },
+            h('div', { class: 'tx-title' },
+              h('span', { style: 'color:#FFD76B;font-size:10px', text: '●' }),
+              h('span', { id: 'xfer-title' })
+            ),
+            h('span', { id: 'xfer-stat', class: 'tx-stat' })
+          ),
+          h('div', { id: 'xfer-loc', class: 'tx-loc' }),
+          h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' })),
+          h('div', { class: 'row sp', style: 'gap:8px' },
+            h('div', { id: 'xfer-sub', class: 'tx-meta' }),
+            h('div', { id: 'xfer-trail', class: 'tx-trail' })
+          )
         );
       } else if (activeBroadcast.status === 'loop_waiting' && activeBroadcast.loopActive) {
         const roundCap = activeBroadcast.loopMaxRounds > 0 ? ` / ${activeBroadcast.loopMaxRounds}` : '';
         const waitSecs = Math.max(1, Math.ceil(Math.max(0, activeBroadcast.loopNextAtMs - Date.now()) / 1000));
-        const modeTxt = activeBroadcast.transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS (no-cors) 全球直发';
-        mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
+        const reachedStr = formatReachedPreview(activeBroadcast.deliveredNodes, 5);
+        telemetry = h('div', { class: 'receipt-card pe' },
           h('div', { class: 'row sp' },
-            h('strong', { text: `🔁 持续循环法布施 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
-            h('button', { class: 'btn btn-red', style: 'padding:2px 9px;font-size:11px', text: '停止循环', onClick: () => cancelRealBroadcast() })
+            h('strong', { style: 'font-size:12.5px', text: `🔁 持续循环 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
+            h('button', { class: 'btn btn-red', style: 'padding:3px 9px;font-size:11px;border-radius:999px', text: '停止', onClick: () => cancelRealBroadcast() })
           ),
-          h('div', { text: activeBroadcast.receiptText || `《${activeBroadcast.title || '内容'}》全球直发完成` }),
-          h('div', { style: 'font-size:11px;opacity:.88', text: `约 ${waitSecs}s 后自动发起第 ${activeBroadcast.loopRound + 1} 轮 ${modeTxt}${activeBroadcast.sha256 ? ` · SHA-256: ${activeBroadcast.sha256.slice(0, 16)}…` : ''}` })
+          h('div', { style: 'font-size:12px', text: `《${activeBroadcast.title || '经文'}》 · ${formatBytesShort(activeBroadcast.uploadedBytes || 0)} · ${directTransportLabel(activeBroadcast.transport)}` }),
+          reachedStr && h('div', { style: 'font-size:11px;color:#FFF0B5;opacity:.92', text: `📍 已送达：${reachedStr}` }),
+          h('div', { style: 'font-size:11px;opacity:.75', text: `约 ${waitSecs}s 后继续第 ${activeBroadcast.loopRound + 1} 轮全球直发` })
         );
       } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
-        mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
+        const reachedStr = formatReachedPreview(activeBroadcast.deliveredNodes, 6);
+        telemetry = h('div', { class: 'receipt-card pe' },
           h('div', { class: 'row sp' },
-            h('strong', { text: '✅ 全球法布施完成' }),
-            h('button', { class: 'btn', style: 'padding:2px 8px;font-size:11px', text: '关闭', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.receiptText = ''; forceHudRefresh(); } })
+            h('strong', { style: 'font-size:12.5px', text: '✅ 全球直发完成' }),
+            h('button', { class: 'dock-attach-x', title: '关闭', text: '×', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.receiptText = ''; forceHudRefresh(); } })
           ),
-          h('div', { text: activeBroadcast.receiptText }),
-          activeBroadcast.sha256 && h('div', { style: 'font-size:11px;opacity:.85;font-family:monospace', text: `SHA-256: ${activeBroadcast.sha256.slice(0, 24)}…` })
+          h('div', { style: 'font-size:12px', text: activeBroadcast.receiptText }),
+          reachedStr && h('div', { style: 'font-size:11px;color:#FFF0B5;opacity:.92', text: `📍 已送达：${reachedStr}` })
         );
       } else if (activeBroadcast.status === 'error' && activeBroadcast.errorText) {
-        mid = h('div', { class: 'err-card row sp pe', style: 'align-self:center;width:min(96%,420px)' },
+        telemetry = h('div', { class: 'err-card row sp pe' },
           h('span', { text: `⚠️ ${activeBroadcast.errorText}` }),
-          h('button', { class: 'btn', style: 'padding:2px 8px;font-size:11px', text: '×', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.errorText = ''; forceHudRefresh(); } })
-        );
-      } else if (serverReachable && !isAuthed) {
-        mid = h('div', { class: 'glass row sp pe', style: 'padding:10px 14px;align-self:center;width:min(96%,420px)' },
-          h('div', { class: 'col', style: 'gap:2px' },
-            h('strong', { style: 'font-size:13px', text: '使用 Fabushi 账号登录' }),
-            h('span', { style: 'font-size:11.5px;opacity:.78', text: '可直接全球发送；登录后同步云端排行榜与会员权益' })
-          ),
-          h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '登录中...' : '登录', onClick: () => loginWithFabushi() })
+          h('button', { class: 'dock-attach-x', text: '×', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.errorText = ''; forceHudRefresh(); } })
         );
       }
 
@@ -3563,65 +3742,82 @@
           }
         },
       });
-      inp.placeholder = vm.is_dharma_composer_mode ? s.dharma_hint : s.ask_ai_hint;
+      inp.placeholder = vm.is_dharma_composer_mode ? '输入经文、佛号，或点 + 选经典/本地文件' : '向法布施助手请教佛学问题…';
       if (!keepInp || vm.composer_text === '') inp.value = vm.composer_text;
       const loopOn = !!(vm.is_looping || activeBroadcast.loopActive);
       const loopBtnLabel = activeBroadcast.loopActive
-        ? `🔁 循环中${activeBroadcast.loopRound > 0 ? ` · ${activeBroadcast.loopRound}轮` : ''}`
+        ? `🔁 循环中${activeBroadcast.loopRound > 0 ? ` · 第${activeBroadcast.loopRound}轮` : ''}`
         : (loopOn ? '🔁 循环开' : '🔁 单轮');
       const isBusyOrLooping = !!(activeBroadcast.running || activeBroadcast.loopActive || vm.is_transferring);
-      hud.append(top, mid || h('div'), h('div', { class: 'glass col pe', style: 'padding:12px' },
-        h('div', { class: 'row sp' },
-          h('strong', { style: 'font-size:14px', text: s.global_pudu }),
-          h('div', { class: 'row', style: 'gap:6px' },
+
+      const bottomGroup = h('div', { class: 'col pe', style: 'gap:8px;align-items:center;width:100%' },
+        telemetry,
+        h('div', { class: 'dock' },
+          !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' },
+            vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), style: m.is_error ? 'border:1px solid rgba(248,113,113,.5);color:#FECACA' : '', text: m.text })),
+            vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })
+          ),
+          vm.is_plus_menu_open && h('div', { class: 'menu' },
+            h('div', { class: 'row sp', style: 'gap:6px' },
+              h('button', { class: 'btn btn-gold grow', style: 'padding:7px 10px', text: '📎 选择本机文件', onClick: () => filePicker.click() }),
+              vm.is_dharma_composer_mode
+                ? h('button', { class: 'btn', style: 'padding:7px 10px', text: '💬 佛学问答', onClick: () => { dispatch({ type: 'clear_dharma_mode' }); dispatch({ type: 'toggle_plus_menu', open: false }); } })
+                : h('button', { class: 'btn', style: 'padding:7px 10px', text: '🌍 回到法布施', onClick: () => { dispatch({ type: 'activate_dharma_mode' }); dispatch({ type: 'toggle_plus_menu', open: false }); } })
+            ),
+            h('div', { style: 'font-size:11px;color:var(--muted)', text: '内置八大经典（点击即选，直接全球直发）' }),
+            h('div', { class: 'wrap' }, vm.sutras.map(su => h('button', {
+              class: 'chip',
+              text: su.title,
+              onClick: () => {
+                selectedLocalFile = null;
+                selectedInlineBytes = null;
+                selectedInlineMeta = null;
+                dispatch({ type: 'select_dharma_sutra', title: su.title });
+              },
+            })))
+          ),
+          vm.selected_content && h('div', { class: 'dock-attach' },
+            h('span', { class: 'dock-attach-name', text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} · ${formatBytesShort(vm.selected_content.size_bytes)}` }),
+            h('button', {
+              class: 'dock-attach-x',
+              title: '移除已选内容',
+              text: '×',
+              onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_selected_content' }); },
+            })
+          ),
+          h('div', { class: 'dock-bar' },
+            h('div', { class: 'row', style: 'gap:6px;min-width:0' },
+              h('button', {
+                class: 'chip-subtle',
+                title: '选择全球或指定国家/地区',
+                text: `🌐 ${scopeLabel}`,
+                onClick: () => dispatch({ type: 'open_region_selector', open: true }),
+              }),
+              !vm.is_dharma_composer_mode && h('button', {
+                class: 'chip-subtle',
+                style: 'border-color:rgba(167,139,250,.45);color:#DDD6FE',
+                text: '✨ 佛学问答 ×',
+                onClick: () => dispatch({ type: 'activate_dharma_mode' }),
+              })
+            ),
             h('button', {
               id: 'btn-loop-toggle',
-              class: 'pill' + (loopOn ? ' pill-loop-on' : ''),
-              style: 'padding:5px 10px;font-size:11.5px',
-              title: loopOn ? '持续循环全球法布施已开启（离线 UDP 直发 IP / 在线 HTTPS no-cors 直发，点击切回单轮）' : '当前为单轮全球直发（点击开启持续循环法布施）',
+              class: 'chip-subtle' + (loopOn ? ' chip-loop-on' : ''),
+              title: loopOn ? '持续循环全球直发已开启（点击切回单轮）' : '单轮全球直发（点击开启持续循环）',
               text: loopBtnLabel,
               onClick: () => toggleLoopMode(),
-            }),
-            segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)
+            })
+          ),
+          h('div', { class: 'dock-input' },
+            h('button', { id: 'btn-plus', class: 'icon-btn', title: '选择佛经或本机文件', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }),
+            inp,
+            (isBusyOrLooping || vm.is_ai_generating)
+              ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', title: '停止传输', text: '■', onClick: () => isBusyOrLooping ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
+              : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', title: vm.is_dharma_composer_mode ? '发起全球法布施' : '发送', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
           )
-        ),
-        !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' }, vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), style: m.is_error ? 'border:1px solid rgba(248,113,113,.5);color:#FECACA' : '', text: m.text })), vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })),
-        vm.is_plus_menu_open && h('div', { class: 'menu col' },
-          h('div', { class: 'row sp' }, h('button', { class: 'btn btn-purple grow', text: '🙏 全球法布施', onClick: () => dispatch({ type: 'activate_dharma_mode' }) }), h('button', { class: 'btn', text: '📎 选择本机文件', onClick: () => filePicker.click() })),
-          h('div', { style: 'font-size:11px;opacity:.7', text: '八大经典（真实 UTF-8 原文传输）' }),
-          h('div', { class: 'wrap' }, vm.sutras.map(su => h('button', {
-            class: 'chip',
-            text: su.title,
-            onClick: () => {
-              selectedLocalFile = null;
-              selectedInlineBytes = null;
-              selectedInlineMeta = null;
-              dispatch({ type: 'select_dharma_sutra', title: su.title });
-            },
-          })))
-        ),
-        vm.is_dharma_composer_mode && h('div', { class: 'wrap' },
-          h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_dharma_mode' }); } }),
-          h('span', { class: 'chip', text: `🌐 地区 ${vm.region_summary}`, onClick: () => dispatch({ type: 'open_region_selector', open: true }) }),
-          h('span', {
-            id: 'chip-loop-toggle',
-            class: 'chip' + (loopOn ? '' : ' chip-off'),
-            text: loopOn ? '🔁 持续循环: 开' : '🔁 持续循环: 关',
-            onClick: () => toggleLoopMode(),
-          }),
-          vm.selected_content && h('span', {
-            class: 'chip',
-            text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} (${formatBytesShort(vm.selected_content.size_bytes)}) ×`,
-            onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_selected_content' }); },
-          })
-        ),
-        h('div', { class: 'composer row' },
-          h('button', { id: 'btn-plus', class: 'icon-btn', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }), inp,
-          (isBusyOrLooping || vm.is_ai_generating)
-            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => isBusyOrLooping ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
-            : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
         )
-      ));
+      );
+      hud.append(top, h('div', { style: 'flex:1;min-height:12px' }), bottomGroup);
       if (compFocused && canRestoreMiniAppFocus()) inp.focus();
     } else if (vm.active_tab === 'zen_room') {
       const top = h('div', { class: 'row sp pe' }, h('div', { class: 'row' }, h('div', { id: 'online-zen-pill', class: 'pill' }), h('button', { class: 'pill', text: '🏆', onClick: () => dispatch({ type: 'open_practice_leaderboard', open: true }) }), segPill(vm.zen_render_mode, vm.can_use_3d, 'select_zen_render_mode', true)), h('div', { id: 'zen-timer', class: 'pill', style: 'font-family:monospace;border-color:rgba(212,175,55,.45)' }));
@@ -5596,6 +5792,9 @@
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
+    if (lastVm && !lastVm.is_dharma_composer_mode) {
+      dispatch({ type: 'activate_dharma_mode' });
+    }
     if ((Number(localStore.updated_at_ms) || 0) > 0) {
       await reconcilePersistedStateIntoWasm();
     }

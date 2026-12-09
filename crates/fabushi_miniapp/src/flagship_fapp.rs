@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.0";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.1";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -590,7 +590,6 @@ mod tests {
         let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
         for required in [
             "btn-loop-toggle",
-            "chip-loop-toggle",
             "toggleLoopMode",
             "toggle_looping",
             "loopActive",
@@ -604,6 +603,10 @@ mod tests {
                 "flagship ui/web/app.js missing required loop toggle/orchestration hook `{required}`"
             );
         }
+        assert!(
+            !app_js.contains("chip-loop-toggle"),
+            "flagship ui/web/app.js must keep a single clean loop toggle without duplicate chips"
+        );
     }
 
     #[test]
@@ -655,10 +658,20 @@ mod tests {
             "broadcast/direct-receipt",
             "getGlobalTargetsCount",
             "getDirectTransport",
+            "xfer-loc",
+            "xfer-trail",
+            "projectLatLngOnGlobe",
+            "drawGlobePillTag",
         ] {
             assert!(
                 app_js.contains(required),
-                "flagship ui/web/app.js missing global direct broadcast symbol `{required}`"
+                "flagship ui/web/app.js missing global direct broadcast / location UI symbol `{required}`"
+            );
+        }
+        for forbidden in ["已连接 ·", "1 节点", "1 个节点"] {
+            assert!(
+                !app_js.contains(forbidden),
+                "flagship ui/web/app.js must not regress misleading single-node UI copy `{forbidden}`"
             );
         }
     }

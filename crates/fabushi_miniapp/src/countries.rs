@@ -44,6 +44,7 @@ fn default_udp_port() -> u16 {
 pub struct GlobalCountryTarget {
     pub code: String,
     pub name_zh: String,
+    pub capital: String,
     pub lat: f64,
     pub lng: f64,
     pub udp_ip: String,
@@ -530,6 +531,7 @@ pub fn global_country_targets() -> Vec<GlobalCountryTarget> {
             out.push(GlobalCountryTarget {
                 code: c.code.clone(),
                 name_zh: c.name_zh.clone(),
+                capital: c.capital.clone(),
                 lat: c.latitude,
                 lng: c.longitude,
                 udp_ip: c.udp_ip.clone(),
@@ -543,6 +545,7 @@ pub fn global_country_targets() -> Vec<GlobalCountryTarget> {
             out.push(GlobalCountryTarget {
                 code: c.code.clone(),
                 name_zh: c.name_zh.clone(),
+                capital: c.capital.clone(),
                 lat: c.latitude,
                 lng: c.longitude,
                 udp_ip: c.udp_ip.clone(),

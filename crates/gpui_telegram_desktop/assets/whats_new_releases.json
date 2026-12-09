@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.28.1",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面重构「全球法布施 / 禅房」（`v1.6.1`）首页界面，呈现极简、通透的黑金禅意悬浮视觉：彻底移除顶部误导性的「已连接 · connect.ombhrum.com · 1 节点」服务器状态胶囊与居中登录弹窗（全球直发无需连接任何中转节点），顶部收口为清爽的「全球 249 国 · HTTPS/UDP 直发 ▾」目标选择器、`2D | 3D` 切换与 `🏆` 排行榜入口，让 3D/2D 地球与光束画面充盈视野。",
+            "上线实时全球发送位置可视化与地球点亮轨迹：在 3D/2D 地球画布上按真实经纬度实时点亮已送达国家光点、脉冲金环与目标位置浮动胶囊（如 `📍 日本 · Tokyo`），并在地球下方新增紧凑实时遥测卡，清晰展示当前正在发往的国家/首都、经纬度坐标或 UDP IP:9999、覆盖进度（`128 / 249 国`）、速率及最近送达国家轨迹，循环等待与完成回执同样展示已覆盖位置列表。",
+            "精简底部操作坞并修复云端部署磁盘空间告警：合并并消除重复的「循环开 / 持续循环：开」双开关与冗余「法布施 ×」标签，默认即处于全球直发态、精简为单行地区/循环控制栏 + 统一圆角输入框（附独立紧凑附件条与 `+` 快捷经文/文件抽屉）；同时加固云端后端部署流水线自动清理旧发布备份与残留临时文件，确保在线小程序即刻更新生效。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the Global Dharma & Zen Room MiniApp (`v1.6.1`) Home interface into a serene, spacious obsidian-gold floating HUD: removed the misleading `Connected · connect.ombhrum.com · 1 node` pill and center login nag (direct global broadcast requires no relay node connection), streamlining the top bar into a clickable `Global 249 Countries · HTTPS/UDP Direct ▾` scope selector, `2D | 3D` toggle, and `🏆` leaderboard button.",
+            "Added live global delivery location telemetry and illuminated Earth beacons: the 2D/3D globe canvas now lights up reached countries across all 249 targets with pulsing golden rings and floating location pills (`📍 Japan · Tokyo`), paired with a compact live telemetry card displaying the exact active country/capital, lat/lng coordinates or UDP `IP:9999` endpoint, delivery fraction (`128 / 249`), throughput, and a scrolling trail of recently reached countries.",
+            "De-cluttered the bottom composer dock and hardened Cloud VM backend deployment: removed duplicate loop toggles and redundant mode chips into a clean 2-row floating Zen dock (defaulting directly to broadcast mode with a single loop toggle, slim attachment bar, and `+` quick sutra/file tray), and added automatic stale backup & temp cleanup to `deploy-backend.yml` so online MiniApp updates deploy reliably."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.0",

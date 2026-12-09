@@ -202,6 +202,27 @@ jobs:
             exit 0
           fi
 
+          gcloud compute ssh "$dest" "${gce_flags[@]}" --command "bash -s" <<EOF
+          set -euo pipefail
+          echo "[disk-before-cleanup]"
+          df -h / /opt/fabushi || true
+          sudo du -xh --max-depth=2 /opt/fabushi 2>/dev/null | sort -hr | head -n 15 || true
+          sudo mkdir -p /opt/fabushi
+          # Prune old release backup dirs (keep only the single newest backup before creating a new one)
+          mapfile -t old_backups < <( (sudo find /opt/fabushi -maxdepth 1 -mindepth 1 -type d -name 'gpui-release-backup.*' -printf '%T@ %p\n' 2>/dev/null || true) | sort -rn | awk 'NR>1 {print \$2}' )
+          if [ "\${#old_backups[@]}" -gt 0 ]; then
+            echo "Pruning \${#old_backups[@]} stale backup dir(s) under /opt/fabushi..."
+            sudo rm -rf -- "\${old_backups[@]}"
+          fi
+          # Remove orphaned staging dirs from failed deploys and leftover *.deploy-new binaries
+          sudo find /tmp -maxdepth 1 -mindepth 1 -type d -name 'gpui-release.*' -exec rm -rf -- {} + 2>/dev/null || true
+          sudo rm -f "${REMOTE_DIR}/target/release/"*.deploy-new 2>/dev/null || true
+          sudo journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "[disk-after-cleanup]"
+          df -h / /opt/fabushi || true
+          EOF
+
           stage="$(gcloud compute ssh "$dest" "${gce_flags[@]}" --command 'mktemp -d /tmp/gpui-release.XXXXXXXX' | tr -d '\r' | tail -n 1)"
           if [[ ! "$stage" =~ ^/tmp/gpui-release\.[A-Za-z0-9]+$ ]]; then
             echo "::error::Unexpected staging directory path from VM: ${stage}"
@@ -236,6 +257,11 @@ jobs:
             sudo install -m 0755 "${stage}/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new"
             sudo mv -f "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new" "${REMOTE_DIR}/target/release/\${bin_name}"
           done
+          # Retain at most the 2 most recent backup directories so VM disk never exhausts
+          mapfile -t excess_backups < <(sudo find /opt/fabushi -maxdepth 1 -mindepth 1 -type d -name 'gpui-release-backup.*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR>2 {print \$2}')
+          if [ "\${#excess_backups[@]}" -gt 0 ]; then
+            sudo rm -rf -- "\${excess_backups[@]}"
+          fi
           echo "Previous binaries and environment retained at \$backup"
 
           sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'

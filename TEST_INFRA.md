@@ -4146,3 +4146,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-09 — Fabushi v2.28.1: Global Dharma MiniApp (`v1.6.1`) Celestial Home HUD Redesign, Live 250-Country Globe Locations & Cloud VM Deploy Disk Pruning (Append-Only)
+
+- **Root Cause & Scope (`crates/fabushi_miniapp/src/{countries.rs, flagship_fapp.rs}`, `crates/fabushi_miniapp_wasm/host_shell.html`, `crates/fabushi_miniapp/assets/{hosted_bundle.html, fabushi_miniapp.wasm}`, `crates/fabushi_miniapp/fapp/{manifest.json, skills/SKILL.md}`, `.github/workflows/deploy-backend.yml`)**:
+  - **Cloud VM Disk Exhaustion Fix (`.github/workflows/deploy-backend.yml`)**:
+    - Diagnosed why `https://connect.ombhrum.com` was still serving `v2.27.0` (`已连接 · connect.ombhrum.com · 1 节点`): `Deploy Backend Server to Cloud VM` (run `48126085756`) failed with `No space left on device` during `install` because every prior deploy created an uncapped `/opt/fabushi/gpui-release-backup.XXXXXXXX` directory.
+    - Added pre-deploy SSH disk logging & cleanup before `scp` (prunes stale `gpui-release-backup.*` leaving 1 newest before backup creation and capping at 2 post-install, removes orphaned `/tmp/gpui-release.*` and `*.deploy-new`, vacuums systemd journal to `100M`, cleans apt cache).
+  - **Redesigned Celestial Home HUD & Real-Time Sending Locations (`host_shell.html` / `hosted_bundle.html` / `countries.rs`, Flagship `v1.6.1`)**:
+    - Removed all misleading `"已连接 · connect.ombhrum.com · 1 节点"` / `"未登录云榜"` status chips and center login nag card — global broadcast requires zero server-node connection.
+    - Streamlined top bar to `[ ● 全球 250 国 · HTTPS/UDP 直发 ▾ ]` (opens region selector), `[ 2D | 3D ]`, and `[ 🏆 ]`.
+    - Added `capital: String` metadata to `GlobalCountryTarget` in `crates/fabushi_miniapp/src/countries.rs` (`250` targets synced to WASM) and added `projectLatLngOnGlobe` / `drawGlobePillTag` (canvas-clamped location badges) plus live illuminated country points, pulsing rings, and a compact floating telemetry card showing exact active country/capital/coordinates (or UDP `IP:9999`), progress fraction, throughput/bytes, and 3-tag recent delivery trail.
+    - Eliminated duplicate loop switches (`chip-loop-toggle` removed; single `#btn-loop-toggle` retained), defaulted Home composer directly to Dharma broadcast mode on boot, and unified the bottom dock into a clean 2-row floating bar with `.icon-btn.btn-gold` (`↑`) and `.icon-btn.btn-red` (`■`) buttons while keeping zero forbidden primitives (`backdrop-filter`, `ctx.filter`, `requestAnimationFrame`, `setInterval`).
+- **Live Visual & Automated Verification (`--locked`)**:
+  - **Browser Visual Verification (`420×780` desktop sidebar viewport, host-verified `final_step_18.png`)**: **PASS** — verified clean top bar (`● 全球 250 国 · HTTPS 直发 ▾`), zero `已连接`/`1 节点` remnants, illuminated globe dots + pulsing rings + non-clipping floating location badges, crisp telemetry card (`106 / 250 国 (42%)`, capital & coordinates, non-clipping 3-chip trail), single loop switch, and luminous gold Send / crimson Stop buttons.
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,357,366` bytes, `27` exports verified); extracted JS `node --check` + single `<script>` + zero forbidden tokens/primitives: **PASS**.
+  - `cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`: **14 / 14 PASS**.
+  - `cargo test -p fabushi_miniapp --all-features`: **35 / 35 PASS** (`33` unit + `2` integration, incl. `flagship_v1_6_bundles_global_249_targets_https_no_cors_and_offline_udp` forbidding `"已连接 ·"`, `"1 节点"`, `"chip-loop-toggle"` and asserting `"xfer-loc"`, `"xfer-trail"`, `"projectLatLngOnGlobe"`, `"drawGlobePillTag"`).
+  - `cargo test --locked -p fabushi_harness --lib apps::`: **54 / 54 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_server --test fabushi_miniapp_mount_e2e_tests --test fapp_apps_routes_tests`: **7 / 7 PASS** (`1` + `6`).
+  - `cargo test --locked -p gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.28.1`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --lib components::bots::fapp_host::tests::`: **34 / 34 PASS** (incl. SemVer auto-upgrade to `v1.6.1` & strict CSP).
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (`0` warnings in modified crates).
+  - **Total Verified: 164 / 164 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.1` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.0 -> 2.28.1` + `fabushi_miniapp` `1.6.0 -> 1.6.1`, 0 third-party drift), `crates/fabushi_miniapp_wasm/Cargo.toml` + `Cargo.lock`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (124 entries, `2.28.1` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

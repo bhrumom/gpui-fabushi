@@ -3426,9 +3426,21 @@ fn inbound_gemini_to_unified(
         .and_then(|tc| {
             tc.get("thinkingBudget")
                 .or_else(|| tc.get("thinking_budget"))
-        })
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| {
+                    tc.get("thinkingLevel")
+                        .or_else(|| tc.get("thinking_level"))
+                        .and_then(Value::as_str)
+                        .and_then(|lvl| match lvl.trim().to_ascii_lowercase().as_str() {
+                            "minimal" => Some(256),
+                            "low" => Some(1024),
+                            "medium" => Some(4096),
+                            "high" | "xhigh" | "max" => Some(12_288),
+                            _ => None,
+                        })
+                })
+        });
 
     Ok(UnifiedRequest {
         model: model.to_string(),
@@ -7004,5 +7016,34 @@ mod cloud_oauth_boundary_tests {
 
         state.shutdown();
     }
+
+    #[test]
+    fn inbound_gemini_thinking_level_maps_to_unified_budget() {
+        let body = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "summarize" }] }],
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingLevel": "HIGH",
+                    "includeThoughts": true
+                }
+            }
+        });
+        let req = inbound_gemini_to_unified("gemini-4-argon", false, &body)
+            .expect("valid inbound Gemini thinkingLevel request");
+        assert_eq!(req.thinking_budget_tokens, Some(12_288));
+
+        let body_low = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "quick" }] }],
+            "generation_config": {
+                "thinking_config": {
+                    "thinking_level": "low"
+                }
+            }
+        });
+        let req_low = inbound_gemini_to_unified("gemini-3.8-flash", true, &body_low)
+            .expect("valid snake_case thinking_level request");
+        assert_eq!(req_low.thinking_budget_tokens, Some(1024));
+    }
 }
+
 

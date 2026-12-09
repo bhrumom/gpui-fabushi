@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.28.2",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复本机模式（Local Bot）下通过辅助发送通道（`send_rich_text_options`）触发消息时漏判本地执行路由的问题：此前点击动态面板「总结发动态」等快捷动作会跳过本机 Harness 并落到云端服务端回复；现已与正常输入框发送保持一致，自动识别本机 Fabushi Bot 目标并设置 `skip_server_bot_reply` 在本机直接执行。",
+            "修复 Google Vertex AI 与 Gemini 3+ / Gemini 4+ 模型在携带推理预算时返回 HTTP 400（`Thinking budget is not supported for this model. Use thinking level instead.`）的协议错误：`fabushi_harness` 统一在 `build_gemini_generate_content_payload` 中为 Gemini 3+ / 4+ 模型改发 `thinkingConfig.thinkingLevel`（`LOW` / `MEDIUM` / `HIGH`），并在上游意外拒绝 `thinkingBudget` / `thinkingLevel` 时提供一次性自动改写重试兜底，同时兼容入站 Gemini 网关 `thinkingLevel` 解析。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "优化动态面板「总结发动态 / AI 总结」交互体验：点击后不再自动直接发送消息，而是自动切回对应 Bot 对话并将预设总结发动态提示词预填到聊天输入框且聚焦光标，由用户确认或编辑无误后自行点击发送。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed `send_rich_text_options` bypassing Local Fabushi Bot execution in local mode: quick actions such as Moments \"AI Post\" previously omitted `local_bot_target` and fell through to server-side bot replies; `send_rich_text_options` now honors `can_run_local_fabushi_turn` + `resolve_fabushi_bot_target`, sets `skip_server_bot_reply`, and dispatches the local turn just like normal composer sends.",
+            "Fixed Google Vertex AI & Gemini 3+/4+ HTTP 400 (`Thinking budget is not supported for this model. Use thinking level instead.`) errors: `fabushi_harness` now emits `thinkingConfig.thinkingLevel` (`LOW` / `MEDIUM` / `HIGH`) for Gemini 3+ and 4+ models while keeping `thinkingBudget` for Gemini 2.5, adds a one-shot HTTP 400 `thinkingConfig` auto-rewrite retry in Vertex AI and Gemini provider adapters, and parses inbound `thinkingLevel` on the gateway endpoint."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Improved the Moments \"AI Post / Ask Bot to Post\" workflow: clicking the button no longer auto-sends immediately; instead it selects the Bot chat, prefills the preset summary-and-publish prompt into the chat composer, and focuses the input so users can review or edit before clicking Send."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.1",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.1",

@@ -15,7 +15,7 @@ use fabushi_harness::gateway::{
     build_gemini_generate_content_payload, discover_subscriptions_in_home, extract_jwt_exp_ms,
     is_cloudcode_pa_url, parse_gemini_response_json, parse_gemini_sse_data,
     parse_retry_after_header, resolve_anthropic_messages_url, resolve_gemini_endpoint_url,
-    resolve_group_targets,
+    resolve_group_targets, rewrite_gemini_payload_thinking_config_for_400,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6228,19 +6228,19 @@ impl ProviderRouter {
         };
 
         let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
-        let headers = build_vertex_headers(&token);
+        let mut active_headers = build_vertex_headers(&token);
         let resp = send_provider_http_json_with_recovery(
             Some(self),
             http,
             &url,
-            &headers,
+            &active_headers,
             &payload,
             timeout,
         )
         .await?;
 
-        let mut resp = match check_http_error(resp).await {
-            Ok(r) => r,
+        let checked = match check_http_error(resp).await {
+            Ok(r) => Ok(r),
             Err(ProviderError::Authentication(ref msg))
                 if msg.starts_with("HTTP 401") && api_key.trim().is_empty() =>
             {
@@ -6255,19 +6255,50 @@ impl ProviderRouter {
                                 "Google Vertex AI OAuth token refresh failed after 401: {e}"
                             ))
                         })?;
-                    let retry_headers = build_vertex_headers(&token);
+                    active_headers = build_vertex_headers(&token);
                     let retry_resp = send_provider_http_json_with_recovery(
                         Some(self),
                         &http_retry,
                         &url,
-                        &retry_headers,
+                        &active_headers,
                         &payload,
+                        timeout,
+                    )
+                    .await?;
+                    check_http_error(retry_resp).await
+                } else {
+                    Err(ProviderError::Authentication(msg.clone()))
+                }
+            }
+            Err(other) => Err(other),
+        };
+
+        let mut resp = match checked {
+            Ok(r) => r,
+            Err(ProviderError::UpstreamHttp {
+                status: 400,
+                ref message,
+            }) => {
+                if let Some(rewritten_payload) = rewrite_gemini_payload_thinking_config_for_400(
+                    &payload,
+                    message,
+                    wire_req.thinking_budget_tokens,
+                ) {
+                    let retry_resp = send_provider_http_json_with_recovery(
+                        Some(self),
+                        http,
+                        &url,
+                        &active_headers,
+                        &rewritten_payload,
                         timeout,
                     )
                     .await?;
                     check_http_error(retry_resp).await?
                 } else {
-                    return Err(ProviderError::Authentication(msg.clone()));
+                    return Err(ProviderError::UpstreamHttp {
+                        status: 400,
+                        message: message.clone(),
+                    });
                 }
             }
             Err(other) => return Err(other),
@@ -11499,17 +11530,47 @@ async fn execute_gemini_generate_content(
         }
     }
 
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
     let resp = send_provider_http_json_with_recovery(
         router,
         client,
         &url,
         &headers,
         &payload,
-        Duration::from_secs(cfg.timeout_secs.max(5)),
+        timeout,
     )
     .await?;
 
-    let mut resp = check_http_error(resp).await?;
+    let mut resp = match check_http_error(resp).await {
+        Ok(r) => r,
+        Err(ProviderError::UpstreamHttp {
+            status: 400,
+            ref message,
+        }) => {
+            if let Some(rewritten_payload) = rewrite_gemini_payload_thinking_config_for_400(
+                &payload,
+                message,
+                wire_req.thinking_budget_tokens,
+            ) {
+                let retry_resp = send_provider_http_json_with_recovery(
+                    router,
+                    client,
+                    &url,
+                    &headers,
+                    &rewritten_payload,
+                    timeout,
+                )
+                .await?;
+                check_http_error(retry_resp).await?
+            } else {
+                return Err(ProviderError::UpstreamHttp {
+                    status: 400,
+                    message: message.clone(),
+                });
+            }
+        }
+        Err(other) => return Err(other),
+    };
 
     let is_sse = request.stream
         && resp
@@ -13498,5 +13559,116 @@ mod tests {
             "global transport exhaustion must not lock primary provider in cooldown"
         );
     }
+
+    #[tokio::test]
+    async fn vertex_gemini_4_sends_thinking_level_instead_of_thinking_budget_on_first_try() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let base_url = spawn_mock_http_server(move |_path, body| {
+            attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let val: Value = serde_json::from_str(&body).expect("valid vertex JSON");
+            let tc = &val["generationConfig"]["thinkingConfig"];
+            if tc.get("thinkingBudget").is_some() {
+                return (
+                    400,
+                    vec![],
+                    r#"{"error":{"code":400,"message":"Thinking budget is not supported for this model. Use thinking level instead. See https://ai.google.dev/gemini-api/docs/thinking for details."}}"#
+                        .to_string(),
+                );
+            }
+            assert_eq!(tc["thinkingLevel"], "LOW");
+            assert_eq!(tc["includeThoughts"], true);
+            (200, vec![], gemini_ok_json("Vertex Gemini 4 OK"))
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:test@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        cfg.credentials
+            .add_entry(CredentialEntry::new("vertex_tok", "ya29.test", "test"));
+        router.register_provider(cfg);
+        router
+            .set_active("google_vertex:test@gmail.com", Some("gemini-4-neon"))
+            .unwrap();
+
+        let mut req = ProviderRequest::new(
+            "gemini-4-neon",
+            vec![ProviderChatMessage::user("请总结发布动态")],
+        );
+        req.stream = false;
+        req.thinking_budget_tokens = Some(1024);
+
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("Gemini 4 on Vertex AI must emit thinkingLevel on first request");
+        assert_eq!(resp.content, "Vertex Gemini 4 OK");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn vertex_unknown_model_400_thinking_budget_auto_rewrites_to_thinking_level_and_recovers() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let base_url = spawn_mock_http_server(move |_path, body| {
+            let n = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let val: Value = serde_json::from_str(&body).expect("valid vertex JSON");
+            let tc = &val["generationConfig"]["thinkingConfig"];
+            if n == 1 {
+                assert_eq!(tc["thinkingBudget"], 4096);
+                assert!(tc.get("thinkingLevel").is_none());
+                (
+                    400,
+                    vec![],
+                    r#"{"error":{"code":400,"message":"Thinking budget is not supported for this model. Use thinking level instead. See https://ai.google.dev/gemini-api/docs/thinking for details."}}"#
+                        .to_string(),
+                )
+            } else {
+                assert!(tc.get("thinkingBudget").is_none());
+                assert_eq!(tc["thinkingLevel"], "MEDIUM");
+                assert_eq!(tc["includeThoughts"], true);
+                (200, vec![], gemini_ok_json("Recovered via thinkingLevel"))
+            }
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:test@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "vertex-next-reasoning",
+            Some("proj-1".into()),
+        );
+        cfg.credentials
+            .add_entry(CredentialEntry::new("vertex_tok", "ya29.test", "test"));
+        router.register_provider(cfg);
+        router
+            .set_active("google_vertex:test@gmail.com", Some("vertex-next-reasoning"))
+            .unwrap();
+
+        let mut req = ProviderRequest::new(
+            "vertex-next-reasoning",
+            vec![ProviderChatMessage::user("Summarize recent work")],
+        );
+        req.stream = false;
+        req.thinking_budget_tokens = Some(4096);
+
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("HTTP 400 thinkingBudget rejection must auto-retry with thinkingLevel");
+        assert_eq!(resp.content, "Recovered via thinkingLevel");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }
+
 

@@ -657,9 +657,34 @@ impl AppShell {
         }
         let (wire_text, proto_entities) =
             crate::views::stage::entities::parse_composer_markup_to_entities(&trimmed);
-        let run_local_group = scheduled_at_ms.is_none()
+        let local_bot_target = if scheduled_at_ms.is_none() && self.can_run_local_fabushi_turn(cx) {
+            self.resolve_fabushi_bot_target(chat_id, cx)
+        } else {
+            None
+        };
+        let run_local_group = local_bot_target.is_none()
+            && scheduled_at_ms.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
+        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+        let target_thread_id = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                st.active_thread_id.clone()
+            } else {
+                None
+            }
+        };
+        let bot_prompt = if let Some((rid, ref snippet)) = reply_tuple {
+            let s = snippet.trim();
+            if !s.is_empty() {
+                format!("[Replying to message #{rid}: \"{s}\"]\n{trimmed}")
+            } else {
+                trimmed.clone()
+            }
+        } else {
+            trimmed.clone()
+        };
         let trimmed_for_group = wire_text.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let comment_target = self
@@ -702,7 +727,7 @@ impl AppShell {
             scheduled_at_ms,
             inline_keyboard: None,
             send_as_peer_id,
-            skip_server_bot_reply: run_local_group,
+            skip_server_bot_reply,
             ..Default::default()
         };
         let Some(fence) = self.capture_client_fence() else {
@@ -842,7 +867,14 @@ impl AppShell {
                                 dto,
                             );
                         }
-                        if let Some((_, _, post_mid)) = comment_target {
+                        if let Some(ref tid) = target_thread_id {
+                            if let Some(sid) = server_msg_id {
+                                s.stage.update(cx, |st, _| {
+                                    st.side_chat_server_msg_owners
+                                        .insert((chat_id, sid), tid.clone());
+                                });
+                            }
+                        } else if let Some((_, _, post_mid)) = comment_target {
                             s.open_comments_thread(chat_id, post_mid, cx);
                         } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
                             s.load_historical_messages(chat_id, cx);
@@ -858,7 +890,16 @@ impl AppShell {
                                 s.arm_slowmode_timer(wire_chat_id, secs, cx);
                             }
                         }
-                        if run_local_group {
+                        if let Some(target) = local_bot_target {
+                            s.spawn_local_fabushi_turn_in_thread(
+                                chat_id,
+                                target_thread_id,
+                                target,
+                                None,
+                                bot_prompt,
+                                cx,
+                            );
+                        } else if run_local_group {
                             s.dispatch_local_group_turn(
                                 chat_id,
                                 server_msg_id,

@@ -4177,3 +4177,27 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.28.2 Moments Composer Prefill, Local Bot `send_rich_text_options` Parity & Google Vertex AI / Gemini 3+/4+ `thinkingLevel` Verification (Append-Only)
+
+- **Root Cause & Architecture Changes**:
+  1. **Local Bot Mode Parity in `AppShell::send_rich_text_options`** (`crates/gpui_telegram_desktop/src/views/app_shell/shell_composer_actions.rs`): resolved `local_bot_target` via `self.can_run_local_fabushi_turn(cx)` + `self.resolve_fabushi_bot_target(chat_id, cx)` (matching `append_outgoing_text_inner`, `upload_and_send_paths_with_caption`, and `send_ai_talk_audio_turn`), set `skip_server_bot_reply = local_bot_target.is_some() || run_local_group`, tracked active side-chat ownership, and dispatched `s.spawn_local_fabushi_turn_in_thread(...)` so quick actions in local mode (`本机`) never silently fall through to server-side bot execution.
+  2. **Moments "总结发动态 / AI 总结" Composer Prefill UX** (`crates/gpui_telegram_desktop/src/views/app_shell/shell_community.rs`): updated `CommunityWorkspaceAction::AskBotPublishMoment` to select the target Bot chat, keep the Moments pane synchronized, blur the Moments workspace input, bump `draft_op_gen` to guard against async draft clobbering, prefill the preset Moment summary-and-publish prompt into `self.composer` (`c.set_text(prompt)` + `c.sync_autocomplete()`), focus the chat composer (`self.set_composer_focused(true, cx)`), and display a confirmation toast so users review/edit before clicking Send themselves.
+  3. **Google Vertex AI & Gemini 3+/4+ `thinkingConfig.thinkingLevel` + HTTP 400 Auto-Rewrite** (`crates/fabushi_harness/src/gateway/protocol/{mod.rs, part_4.rs}`, `crates/fabushi_harness/src/gateway/mod.rs`, `crates/gpui_telegram_agent/src/hermes/providers.rs`, `crates/gpui_telegram_server/src/routes/magpie_api.rs`): added `gemini_model_uses_thinking_level` (routes `gemini-3*`, `gemini-4*`, and newer generations to `thinkingLevel` while preserving `thinkingBudget` for `gemini-2.5*`), `thinking_budget_to_gemini_level` (`LOW` / `MEDIUM` / `HIGH`, never `MINIMAL`), and `rewrite_gemini_payload_thinking_config_for_400` wired into one-shot HTTP 400 recovery in both `call_google_vertex` and `execute_gemini_generate_content` (including Cloud Code Assist envelopes), plus inbound `thinkingLevel` / `thinking_level` parsing in `inbound_gemini_to_unified`.
+- **Automated Verification Executed**:
+  - `cargo test --offline -p fabushi_harness --test gateway_gemini_thinking_tests`: **4 / 4 PASS** (`gemini_model_generation_detection_routes_3_and_4_to_thinking_level`, `budget_to_level_maps_to_universal_low_medium_high_without_minimal`, `build_gemini_payload_uses_thinking_level_for_gemini_3_and_4_and_budget_for_2_5`, `rewrite_gemini_payload_handles_vertex_400_budget_and_level_errors_including_cloudcode_envelope`).
+  - `cargo test --offline -p fabushi_harness --lib audio_protocol_tests`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib vertex_`: **5 / 5 PASS** (incl. `vertex_gemini_4_sends_thinking_level_instead_of_thinking_budget_on_first_try` & `vertex_unknown_model_400_thinking_budget_auto_rewrites_to_thinking_level_and_recovers`).
+  - `cargo test --offline -p gpui_telegram_server --lib inbound_gemini_thinking_level_maps_to_unified_budget`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test moments_publish_prefill_and_local_send_tests --test desktop_autoupdate_e2e_tests`: **7 / 7 PASS** (`2` + `5` at `v2.28.2`).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests --test desktop_views_tests --test hermes_desktop_bugfix_tests`: **38 / 38 PASS** (`9` + `18` + `11`).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` warnings in modified files).
+  - **Total Verified: 56 / 56 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.2` atop `v2.28.1` `4688093c` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.1 -> 2.28.2`, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (125 entries, `2.28.2` at index `0`, `2.28.1` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

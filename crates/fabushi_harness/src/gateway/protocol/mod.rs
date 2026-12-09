@@ -506,13 +506,18 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
     }
     if let Some(budget) = req.thinking_budget_tokens {
         if budget > 0 {
-            gen_cfg.insert(
-                "thinkingConfig".to_string(),
+            let thinking_cfg = if gemini_model_uses_thinking_level(&req.model) {
+                json!({
+                    "thinkingLevel": thinking_budget_to_gemini_level(budget),
+                    "includeThoughts": true,
+                })
+            } else {
                 json!({
                     "thinkingBudget": budget,
                     "includeThoughts": true,
-                }),
-            );
+                })
+            };
+            gen_cfg.insert("thinkingConfig".to_string(), thinking_cfg);
         }
     }
     if !gen_cfg.is_empty() {

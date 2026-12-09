@@ -1729,7 +1729,26 @@ impl AppShell {
                         cw.update(cx, |w, wcx| w.blur_active_input(wcx));
                         self.community_ime_preedit_input_gen = None;
                     }
-                    self.send_rich_text_options(prompt, false, None, cx);
+                    self.session_sync.bump_draft_op_gen_and_clear_in_flight(cid);
+                    self.session_sync
+                        .last_draft_text_by_chat
+                        .insert(cid, prompt.clone());
+                    self.composer.update(cx, |c, ccx| {
+                        c.set_text(prompt);
+                        c.sync_autocomplete();
+                        ccx.notify();
+                    });
+                    self.set_composer_focused(true, cx);
+                    self.show_chat_toast(
+                        cid,
+                        tr_str(
+                            lang,
+                            "已填入总结发动态提示词，确认无误后点击发送",
+                            "Summary prompt filled in chat input — review and click Send",
+                        ),
+                        2600,
+                        cx,
+                    );
                 } else {
                     self.show_non_chat_toast(
                         tr_str(

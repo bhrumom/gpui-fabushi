@@ -614,3 +614,132 @@ pub fn parse_anthropic_sse_event(
         _ => Ok(None),
     }
 }
+
+/// Returns `true` when the Gemini / Google Vertex AI model uses `thinkingConfig.thinkingLevel`
+/// (Gemini 3.x, Gemini 4.x, and newer generations) instead of legacy `thinkingConfig.thinkingBudget`
+/// (Gemini 2.5 series). Passing `thinkingBudget` to Gemini 3+ / 4+ models on Vertex AI returns
+/// HTTP 400 `"Thinking budget is not supported for this model. Use thinking level instead."`.
+pub fn gemini_model_uses_thinking_level(model: &str) -> bool {
+    let trimmed = model.trim();
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = tail.to_ascii_lowercase();
+    let Some(pos) = lower.find("gemini-") else {
+        return false;
+    };
+    let rest = &lower[pos + "gemini-".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().is_ok_and(|major| major >= 3)
+}
+
+/// Maps a numeric thinking token budget to a Google Vertex AI / Gemini 3+/4+ `thinkingLevel`.
+/// Never emits `"MINIMAL"`, because Gemini 4 models and Gemini 3 Pro reject `"MINIMAL"` with HTTP 400.
+pub fn thinking_budget_to_gemini_level(budget: usize) -> &'static str {
+    if budget <= 1536 {
+        "LOW"
+    } else if budget <= 6144 {
+        "MEDIUM"
+    } else {
+        "HIGH"
+    }
+}
+
+/// Rewrites a Gemini / Vertex AI (or Cloud Code Assist envelope) `generateContent` JSON payload
+/// after an HTTP 400 rejection caused by a `thinkingBudget` vs `thinkingLevel` mismatch.
+/// Returns `Some(rewritten_payload)` when a safe one-shot retry payload can be produced.
+pub fn rewrite_gemini_payload_thinking_config_for_400(
+    payload: &Value,
+    err_msg: &str,
+    budget_hint: Option<usize>,
+) -> Option<Value> {
+    let lower = err_msg.to_ascii_lowercase();
+    let budget_unsupported = lower.contains("thinking budget is not supported")
+        || lower.contains("use thinking level instead")
+        || lower.contains("thinking_budget is not supported")
+        || (lower.contains("thinking_budget") && lower.contains("thinking_level"));
+    let level_unsupported = !budget_unsupported
+        && (lower.contains("thinking level is not supported")
+            || lower.contains("use thinking budget instead")
+            || lower.contains("thinking_level is not supported")
+            || ((lower.contains("thinkinglevel") || lower.contains("thinking_level"))
+                && (lower.contains("not supported")
+                    || lower.contains("unknown name")
+                    || lower.contains("invalid"))));
+    let config_unsupported = !budget_unsupported
+        && !level_unsupported
+        && (lower.contains("thinkingconfig") || lower.contains("thinking_config"))
+        && (lower.contains("not supported")
+            || lower.contains("unknown name")
+            || lower.contains("invalid"));
+
+    if !budget_unsupported && !level_unsupported && !config_unsupported {
+        return None;
+    }
+
+    let mut next = payload.clone();
+    let target = if next.get("request").and_then(Value::as_object).is_some() {
+        next.get_mut("request")?.as_object_mut()?
+    } else {
+        next.as_object_mut()?
+    };
+
+    let gen_key = if target.contains_key("generationConfig") {
+        "generationConfig"
+    } else if target.contains_key("generation_config") {
+        "generation_config"
+    } else {
+        return None;
+    };
+    let gen_cfg = target.get_mut(gen_key)?.as_object_mut()?;
+    let tc_key = if gen_cfg.contains_key("thinkingConfig") {
+        "thinkingConfig"
+    } else if gen_cfg.contains_key("thinking_config") {
+        "thinking_config"
+    } else {
+        return None;
+    };
+
+    let mut changed = false;
+    if budget_unsupported {
+        let tc = gen_cfg.get_mut(tc_key)?.as_object_mut()?;
+        let existing_budget = tc
+            .remove("thinkingBudget")
+            .or_else(|| tc.remove("thinking_budget"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        if existing_budget.is_some() || !tc.contains_key("thinkingLevel") {
+            let eff_budget = existing_budget.or(budget_hint).unwrap_or(1024).max(1);
+            tc.insert(
+                "thinkingLevel".to_string(),
+                Value::String(thinking_budget_to_gemini_level(eff_budget).to_string()),
+            );
+            tc.entry("includeThoughts".to_string())
+                .or_insert(Value::Bool(true));
+            changed = true;
+        }
+    } else if level_unsupported && lower.contains("use thinking budget instead") {
+        let tc = gen_cfg.get_mut(tc_key)?.as_object_mut()?;
+        let had_level =
+            tc.remove("thinkingLevel").is_some() || tc.remove("thinking_level").is_some();
+        if had_level {
+            if let Some(b) = budget_hint.filter(|&n| n > 0) {
+                tc.insert("thinkingBudget".to_string(), json!(b));
+                tc.entry("includeThoughts".to_string())
+                    .or_insert(Value::Bool(true));
+            } else {
+                gen_cfg.remove(tc_key);
+            }
+            changed = true;
+        }
+    } else if gen_cfg.remove(tc_key).is_some() {
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    if gen_cfg.is_empty() {
+        target.remove(gen_key);
+    }
+    Some(next)
+}
+

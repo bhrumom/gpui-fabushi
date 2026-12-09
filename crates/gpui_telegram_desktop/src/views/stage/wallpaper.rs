@@ -1,7 +1,7 @@
 //! Authentic Telegram Desktop Chat Wallpaper & Empty-State Rendering.
 
-use crate::i18n::tr_key_or;
-use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::i18n::{tr_key_or, tr_str};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon, tg_icon_rgba};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -161,6 +161,205 @@ pub fn render_empty_no_chat_pill(palette: &TdesktopThemePalette, lang_id: &str) 
                     "Select a chat to start messaging",
                 )),
         )
+        .into_any_element()
+}
+
+/// Renders a minimal, Apple-clean guest welcome card when `!is_authenticated` and no chat is active,
+/// reminding guests that local Browser, Workflows, and Moments work immediately while offering a
+/// clean one-click Sign In action.
+pub fn render_guest_welcome_stage(
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    on_login_requested: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+) -> AnyElement {
+    let is_apple = palette.is_apple_style();
+    let is_dark = palette.mode.is_dark();
+    let ob = palette.openbot_palette();
+
+    let card_bg = if is_apple {
+        ob.bg_surface()
+    } else {
+        palette.card_surface_rgba()
+    };
+    let card_border = if is_apple {
+        ob.border_hairline()
+    } else {
+        rgb(palette.border_fg)
+    };
+    let badge_bg = if is_apple {
+        ob.accent_soft()
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, if is_dark { 0.18 } else { 0.12 })
+    };
+    let badge_border = TdesktopThemePalette::rgba_with_alpha(
+        palette.accent,
+        if is_dark { 0.34 } else { 0.24 },
+    );
+    let badge_icon_color = if is_apple {
+        ob.accent_text()
+    } else {
+        rgb(palette.accent)
+    };
+    let title_color = if is_apple {
+        ob.text_primary()
+    } else {
+        rgb(palette.text_primary)
+    };
+    let body_color = if is_apple {
+        ob.text_muted()
+    } else {
+        rgb(palette.text_secondary)
+    };
+    let chip_bg = if is_apple {
+        ob.bg_control()
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.08)
+    };
+    let chip_fg = if is_apple {
+        ob.text_secondary()
+    } else {
+        rgb(palette.text_secondary)
+    };
+    let btn_bg = if is_apple {
+        ob.accent()
+    } else {
+        rgb(palette.accent)
+    };
+    let btn_hover = if is_apple {
+        ob.accent_hover()
+    } else {
+        rgb(palette.accent_hover)
+    };
+
+    let feature_pills: [(IconName, &'static str); 3] = [
+        (IconName::ScreenShare, tr_str(lang_id, "浏览器", "Browser")),
+        (
+            IconName::WorkflowWaypoints,
+            tr_str(lang_id, "工作流", "Workflows"),
+        ),
+        (IconName::CommunityGlobe, tr_str(lang_id, "动态", "Moments")),
+    ];
+
+    let card = div()
+        .id("stage-guest-welcome-card")
+        .relative()
+        .w_full()
+        .max_w(px(408.0))
+        .px(px(28.0))
+        .py(px(28.0))
+        .rounded(px(18.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .shadow(palette.popover_shadows())
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(14.0))
+        .child(
+            div()
+                .w(px(52.0))
+                .h(px(52.0))
+                .rounded_full()
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon_rgba(IconName::HubSparkles, 24.0, badge_icon_color)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(px(19.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(title_color)
+                        .child(tr_str(lang_id, "欢迎使用 Fabushi", "Welcome to Fabushi")),
+                )
+                .child(
+                    div()
+                        .max_w(px(340.0))
+                        .text_center()
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(body_color)
+                        .child(tr_str(
+                            lang_id,
+                            "内置浏览器、工作流与动态广场现已就绪，无需登录即可使用。登录账号后可同步云端消息与联系人。",
+                            "Browser, Workflows, and Moments are ready right away — no sign-in required. Sign in anytime to sync cloud chats and contacts.",
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .children(feature_pills.into_iter().map(move |(icon, label)| {
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(chip_bg)
+                        .border_1()
+                        .border_color(card_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(chip_fg)
+                        .child(tg_icon_rgba(icon, 12.5, chip_fg))
+                        .child(label)
+                })),
+        )
+        .child(
+            div()
+                .id("stage-guest-welcome-signin-btn")
+                .mt(px(4.0))
+                .cursor_pointer()
+                .h(px(38.0))
+                .px(px(24.0))
+                .rounded(px(10.0))
+                .bg(btn_bg)
+                .hover(move |s| s.bg(btn_hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(7.0))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFFFFFF))
+                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = on_login_requested {
+                        cb(window, cx);
+                    }
+                })
+                .child(tg_icon_rgba(IconName::ContactsUsers, 14.0, rgb(0xFFFFFF)))
+                .child(tr_str(lang_id, "登录账号", "Sign In")),
+        );
+
+    div()
+        .id("stage-guest-welcome-root")
+        .flex_1()
+        .size_full()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(28.0))
+        .when(!is_apple, |el| el.child(render_themed_wallpaper(palette)))
+        .child(card)
         .into_any_element()
 }
 

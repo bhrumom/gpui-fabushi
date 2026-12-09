@@ -6187,17 +6187,11 @@ impl AppShell {
         let Some(cmd) = parse_local_vault_command(text) else {
             return false;
         };
-        let lang = self.active_lang_id();
-        if !self.is_authenticated {
-            self.show_non_chat_toast(
-                tr_str(
-                    lang,
-                    "请先登录后再操作安全保险库",
-                    "Sign in before running vault commands",
-                ),
-                2600,
-                cx,
-            );
+        if !self.require_auth_or_prompt_login(
+            "登录后即可操作安全保险库",
+            "Sign in before running vault commands",
+            cx,
+        ) {
             return true;
         }
         let Some(user_id) = self.session_sync.user_id else {

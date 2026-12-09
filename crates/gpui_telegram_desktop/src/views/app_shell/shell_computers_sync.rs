@@ -4565,6 +4565,29 @@ impl AppShell {
         ev: &SettingsComputersEvent,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_authenticated
+            && matches!(
+                ev,
+                SettingsComputersEvent::OpenRemoteWorkbench(_)
+                    | SettingsComputersEvent::OpenRemoteTerminal(_)
+                    | SettingsComputersEvent::SaveCloudServer(_)
+                    | SettingsComputersEvent::UpdatePolicy { .. }
+                    | SettingsComputersEvent::DeleteNode(_)
+                    | SettingsComputersEvent::TestNode(_)
+                    | SettingsComputersEvent::ResetAssistTempCode
+                    | SettingsComputersEvent::SetAssistCustomCode(_)
+                    | SettingsComputersEvent::SetAssistAllow(_)
+                    | SettingsComputersEvent::ResumeRemoteControl
+                    | SettingsComputersEvent::StartAssistConnect(_)
+            )
+        {
+            let _ = self.require_auth_or_prompt_login(
+                "登录后即可连接与控制远程电脑",
+                "Sign in to connect and control remote computers",
+                cx,
+            );
+            return;
+        }
         match ev {
             SettingsComputersEvent::OpenRemoteComputersHub => {
                 self.open_remote_computers_hub(cx);

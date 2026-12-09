@@ -111,6 +111,9 @@ pub struct CommunityWorkspace {
     pub focus_handle: FocusHandle,
     pub host_sidebar_width_px: f32,
     pub last_layout_mode: CommunityLayoutMode,
+    /// Host `AppShell` authentication state (`true` by default for standalone unit tests;
+    /// synchronized live by `AppShell` on creation, sign-in, and sign-out).
+    pub host_authenticated: bool,
     pending_actions: Vec<CommunityWorkspaceAction>,
 }
 
@@ -144,10 +147,35 @@ impl CommunityWorkspace {
             focus_handle: cx.focus_handle(),
             host_sidebar_width_px: 288.0,
             last_layout_mode: CommunityLayoutMode::ThreeColumn,
+            host_authenticated: true,
             pending_actions: Vec::new(),
         };
         ws.bootstrap_initial_load(cx);
         ws
+    }
+
+    pub fn set_host_authenticated(&mut self, authenticated: bool) {
+        self.host_authenticated = authenticated;
+    }
+
+    pub(crate) fn require_host_auth_for_write(
+        &mut self,
+        zh_title: &str,
+        en_title: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.host_authenticated {
+            true
+        } else {
+            self.emit_action(
+                CommunityWorkspaceAction::RequestLogin {
+                    zh_title: zh_title.to_string(),
+                    en_title: en_title.to_string(),
+                },
+                cx,
+            );
+            false
+        }
     }
 
     pub fn emit_action(&mut self, action: CommunityWorkspaceAction, cx: &mut Context<Self>) {
@@ -1948,6 +1976,13 @@ impl CommunityWorkspace {
     }
 
     pub fn submit_quick_post(&mut self, cx: &mut Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可发布社区动态",
+            "Sign in to publish a post",
+            cx,
+        ) {
+            return;
+        }
         if self.state.quick_post_submitting {
             return;
         }
@@ -2523,6 +2558,13 @@ impl CommunityWorkspace {
     }
 
     pub fn toggle_like(&mut self, post_id: String, cx: &mut Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可点赞互动",
+            "Sign in to like posts",
+            cx,
+        ) {
+            return;
+        }
         let baseline_liked = self
             .state
             .post_like_pending_liked
@@ -3508,6 +3550,13 @@ impl CommunityWorkspace {
     }
 
     pub fn toggle_follow_actor(&mut self, actor_id: String, follow: bool, cx: &mut Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可关注创作者",
+            "Sign in to follow creators",
+            cx,
+        ) {
+            return;
+        }
         if actor_id == self.state.active_actor_id {
             return;
         }

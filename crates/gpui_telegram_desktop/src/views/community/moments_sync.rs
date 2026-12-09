@@ -1185,6 +1185,13 @@ impl super::workspace::CommunityWorkspace {
     }
 
     pub(super) fn save_moment_profile_bio(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可编辑动态主页简介",
+            "Sign in to edit your Moments bio",
+            cx,
+        ) {
+            return;
+        }
         let bio = self.state.moments.bio_draft.trim().to_string();
         self.state.moments.editing_bio = false;
         if self.state.active_input == super::state::ActiveCommunityInput::MomentProfileBio {
@@ -1195,6 +1202,13 @@ impl super::workspace::CommunityWorkspace {
     }
 
     pub(super) fn open_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可发布动态",
+            "Sign in to publish a Moment",
+            cx,
+        ) {
+            return;
+        }
         self.state.moments.close_transient_popovers();
         self.state.moments.composer_open = true;
         self.state.moments.composer_error = None;
@@ -1284,6 +1298,13 @@ impl super::workspace::CommunityWorkspace {
     }
 
     pub(super) fn submit_moment_post(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可发布动态",
+            "Sign in to publish a Moment",
+            cx,
+        ) {
+            return;
+        }
         let lang = self.language_id.as_str();
         let is_zh = lang.starts_with("zh");
         let body = self.state.moments.composer_body_draft.trim().to_string();
@@ -1400,6 +1421,13 @@ impl super::workspace::CommunityWorkspace {
 
     pub(super) fn toggle_moment_like(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
         self.state.moments.action_popover_post_id = None;
+        if !self.require_host_auth_for_write(
+            "登录后即可点赞互动",
+            "Sign in to like Moments",
+            cx,
+        ) {
+            return;
+        }
         let is_zh = self.language_id.starts_with("zh");
         let actor = self
             .state
@@ -1452,6 +1480,13 @@ impl super::workspace::CommunityWorkspace {
         cx: &mut gpui::Context<Self>,
     ) {
         self.state.moments.close_transient_popovers();
+        if !self.require_host_auth_for_write(
+            "登录后即可发表评论",
+            "Sign in to comment on Moments",
+            cx,
+        ) {
+            return;
+        }
         if self.state.moments.commenting_post_id.as_deref() != Some(post_id.as_str()) {
             self.state.moments.comment_draft.clear();
         }
@@ -1475,6 +1510,13 @@ impl super::workspace::CommunityWorkspace {
     }
 
     pub(super) fn submit_moment_comment(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.require_host_auth_for_write(
+            "登录后即可发表评论",
+            "Sign in to post a comment",
+            cx,
+        ) {
+            return;
+        }
         let Some(post_id) = self.state.moments.commenting_post_id.clone() else {
             return;
         };
@@ -1538,6 +1580,13 @@ impl super::workspace::CommunityWorkspace {
         comment_id: String,
         cx: &mut gpui::Context<Self>,
     ) {
+        if !self.require_host_auth_for_write(
+            "登录后即可管理评论",
+            "Sign in to manage comments",
+            cx,
+        ) {
+            return;
+        }
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.delete_moment_comment(&comment_id, None);
             self.refresh_editorial_feed(cx);
@@ -1554,6 +1603,13 @@ impl super::workspace::CommunityWorkspace {
 
     pub(super) fn delete_moment_post(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
         self.state.moments.action_popover_post_id = None;
+        if !self.require_host_auth_for_write(
+            "登录后即可删除动态",
+            "Sign in to delete Moments",
+            cx,
+        ) {
+            return;
+        }
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.delete_moment_post(&post_id);
             self.refresh_editorial_feed(cx);
@@ -1594,6 +1650,13 @@ impl super::workspace::CommunityWorkspace {
         self.state.moments.composer_open = false;
         self.state.moments.close_transient_popovers();
         self.state.blur_input();
+        if !self.require_host_auth_for_write(
+            "登录后即可让 AI 助手发布动态",
+            "Sign in to ask your bot to publish a Moment",
+            cx,
+        ) {
+            return;
+        }
         self.emit_action(
             super::state::CommunityWorkspaceAction::AskBotPublishMoment {
                 bot_user_id,

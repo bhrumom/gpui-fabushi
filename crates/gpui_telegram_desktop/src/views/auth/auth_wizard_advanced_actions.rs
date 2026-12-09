@@ -12,7 +12,8 @@ use gpui_telegram_client::{
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::auth_wizard_state::{
-    AuthWizardEvent, LoginWizardStep, PendingAuthVaultBootstrap,
+    AuthWizardEvent, AuthWizardTab, LoginInputField, LoginQrMode, LoginWizardStep,
+    PendingAuthVaultBootstrap,
 };
 use super::auth_wizard_view::AuthWizardView;
 use super::local_passkey_store::{find_local_credential_for_login, sign_webauthn_assertion};
@@ -29,6 +30,7 @@ impl AuthWizardView {
         self.two_factor_qr_pair_token = None;
         self.two_factor_password_input.zeroize();
         self.pending_2fa_vault_bootstrap = None;
+        self.show_two_factor_plaintext = false;
     }
 
     pub fn cancel_two_factor_step(&mut self, cx: &mut Context<Self>) {
@@ -36,8 +38,24 @@ impl AuthWizardView {
         self.is_authenticating = false;
         self.clear_two_factor_state();
         self.login_error = None;
+        self.active_field_selected_all = false;
         self.ime.clear_ime_state();
         self.login_step = LoginWizardStep::Start;
+        self.auth_wizard_tab = self.right_form_tab;
+        if self.modal_is_open {
+            match self.qr_mode {
+                LoginQrMode::AlipayQr => {
+                    if !self.alipay_is_loading && self.alipay_attempt_id.is_none() {
+                        self.start_alipay_flow(cx);
+                    }
+                }
+                LoginQrMode::DeviceQr => {
+                    if !self.qr_pair_is_loading && self.qr_pair_token.is_none() {
+                        self.start_device_qr_pair_flow(cx);
+                    }
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -227,7 +245,16 @@ impl AuthWizardView {
                         wizard.verification_code.clear();
                         wizard.ime.clear_ime_state();
                         wizard.login_error = None;
-                        wizard.login_step = LoginWizardStep::Code;
+                        wizard.active_field_selected_all = false;
+                        wizard.country_picker_open = false;
+                        if wizard.login_step == LoginWizardStep::Phone {
+                            wizard.login_step = LoginWizardStep::Code;
+                        } else {
+                            wizard.login_step = LoginWizardStep::Start;
+                            wizard.auth_wizard_tab = AuthWizardTab::PhoneOtp;
+                            wizard.right_form_tab = AuthWizardTab::PhoneOtp;
+                            wizard.active_login_field = LoginInputField::PhoneCode;
+                        }
                         cx.emit(AuthWizardEvent::Toast {
                             message: wizard.loc(
                                 "短信验证码已发送，请查收",
@@ -368,15 +395,19 @@ impl AuthWizardView {
 
     pub fn start_device_qr_pair_flow(&mut self, cx: &mut Context<Self>) {
         self.ime.clear_ime_state();
-        self.login_step = LoginWizardStep::QrCode;
-        self.login_error = None;
+        self.qr_mode = LoginQrMode::DeviceQr;
+        self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
+        self.alipay_is_loading = false;
+        if self.login_step == LoginWizardStep::TwoFactorPassword {
+            self.login_step = LoginWizardStep::Start;
+        }
         self.qr_pair_is_loading = true;
         self.qr_pair_token = None;
         self.qr_pair_url = None;
         self.qr_pair_expires_at_ms = 0;
         self.qr_pair_status_text = self.loc(
             "正在生成设备配对二维码...",
-            "Generating device pairing QR code...",
+            "Generating device pairing QR...",
         );
         self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
         let poll_gen = self.qr_pair_poll_generation;
@@ -393,7 +424,8 @@ impl AuthWizardView {
                 .update(app, |wizard, cx| {
                     if wizard.is_authenticated
                         || wizard.qr_pair_poll_generation != poll_gen
-                        || wizard.login_step != LoginWizardStep::QrCode
+                        || wizard.qr_mode != LoginQrMode::DeviceQr
+                        || wizard.login_step == LoginWizardStep::TwoFactorPassword
                         || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                         || !wizard.client.is_same_session_epoch(expected_epoch)
                     {
@@ -408,16 +440,15 @@ impl AuthWizardView {
                             wizard.qr_pair_url = Some(resp.qr_url);
                             wizard.qr_pair_expires_at_ms = resp.expires_at_ms;
                             wizard.qr_pair_status_text = wizard.loc(
-                                "请在已登录设备的「设置 → 活跃设备」中扫码或粘贴配对码",
-                                "Scan or paste token in Settings → Active Sessions on a signed-in device",
+                                "打开已登录的 Fabushi 扫一扫或粘贴配对码",
+                                "Scan or paste code in Fabushi Settings → Devices",
                             );
                             cx.notify();
                             true
                         }
-                        Err(err) => {
+                        Err(_) => {
                             wizard.qr_pair_status_text =
-                                wizard.loc("无法生成配对二维码", "Failed to generate QR code");
-                            wizard.login_error = Some(err.to_string());
+                                wizard.loc("二维码加载失败，点击刷新", "Failed to load QR — click to refresh");
                             cx.notify();
                             false
                         }
@@ -443,7 +474,8 @@ impl AuthWizardView {
                     .update(app, |w, _| {
                         !w.is_authenticated
                             && w.qr_pair_poll_generation == poll_gen
-                            && w.login_step == LoginWizardStep::QrCode
+                            && w.qr_mode == LoginQrMode::DeviceQr
+                            && w.login_step != LoginWizardStep::TwoFactorPassword
                             && std::sync::Arc::ptr_eq(&w.client, &client)
                             && w.client.is_same_session_epoch(expected_epoch)
                             && w.qr_pair_token.as_deref() == Some(pair_token.as_str())
@@ -456,8 +488,8 @@ impl AuthWizardView {
                     let _ = weak_wizard.update(app, |w, cx| {
                         if w.qr_pair_poll_generation == poll_gen {
                             w.qr_pair_status_text = w.loc(
-                                "二维码已过期，请点击下方刷新",
-                                "QR code expired — click Refresh below",
+                                "二维码已过期，点击刷新",
+                                "QR code expired — click to refresh",
                             );
                             cx.notify();
                         }
@@ -471,8 +503,8 @@ impl AuthWizardView {
                     let _ = weak_wizard.update(app, |w, cx| {
                         if w.qr_pair_poll_generation == poll_gen {
                             w.qr_pair_status_text = w.loc(
-                                "二维码已过期，请点击下方刷新",
-                                "QR code expired — click Refresh below",
+                                "二维码已过期，点击刷新",
+                                "QR code expired — click to refresh",
                             );
                             cx.notify();
                         }
@@ -528,6 +560,8 @@ impl AuthWizardView {
     }
 
     pub fn submit_passkey_login(&mut self, cx: &mut Context<Self>) {
+        self.country_picker_open = false;
+        self.active_field_selected_all = false;
         let server_url = self.client.config.server_url.clone();
         let username_hint = self.username_input.trim().to_string();
         let app_root = self.app_root_dir.clone();

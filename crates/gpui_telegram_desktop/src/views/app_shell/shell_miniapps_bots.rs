@@ -472,6 +472,13 @@ impl AppShell {
 
     /// Opens the first-class Fabushi Bot creator modal (isolated workspace + Hermes agent).
     pub fn open_fabushi_creator_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.require_auth_or_prompt_login(
+            "登录后即可创建云端 Fabushi Bot",
+            "Sign in to create a Fabushi Bot",
+            cx,
+        ) {
+            return;
+        }
         self.occlude_browser_for_overlay(cx);
         self.clear_ime_and_blur_content_hub_for_transition(true, cx);
         self.blur_composer_and_cancel_ime(cx);

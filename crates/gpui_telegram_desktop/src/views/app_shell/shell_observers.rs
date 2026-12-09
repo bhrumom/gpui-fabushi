@@ -146,7 +146,7 @@ impl AppShell {
                     w.active_login_field,
                 )
             };
-            if !shell.is_authenticated && cur_target != prev_auth_target {
+            if shell.overlays.login_modal_open && cur_target != prev_auth_target {
                 let wizard_dirty = {
                     let w = wizard.read(cx);
                     w.ime.ime_preedit.is_some()
@@ -564,7 +564,15 @@ impl AppShell {
                             return false;
                         }
                         let was_connected = shell.nav_rail.read(cx).is_connected;
-                        shell.nav_rail.update(cx, |r, _| r.set_connected(is_connected));
+                        let effective_connected = shell.is_authenticated && is_connected;
+                        shell.nav_rail.update(cx, |r, _| r.set_connected(effective_connected));
+                        if !shell.is_authenticated {
+                            shell
+                                .window_runtime
+                                .set_connection_status(BannerConnectionStatus::Connected, None);
+                            cx.notify();
+                            return true;
+                        }
                         let banner = match &status {
                             ConnectionStatus::Connected => BannerConnectionStatus::Connected,
                             ConnectionStatus::Connecting => BannerConnectionStatus::Connecting,
@@ -606,8 +614,8 @@ impl AppShell {
                         if !is_connected {
                             shell.coding_host.registered_for_auth_gen = None;
                         }
-                        if is_connected && !was_connected {
-                            if shell.is_authenticated && !shell.session_sync.ws_stream_started {
+                        if is_connected && !was_connected && shell.is_authenticated {
+                            if !shell.session_sync.ws_stream_started {
                                 shell.start_ws_inbound_stream(cx);
                             }
                             let is_reconnect = shell.session_sync.has_connected_ws_once;
@@ -630,9 +638,8 @@ impl AppShell {
                                     shell.load_historical_messages(cid, cx);
                                 }
                             }
-                            if shell.is_authenticated
-                                && shell.coding_host.registered_for_auth_gen
-                                    != Some(shell.session_sync.auth_generation)
+                            if shell.coding_host.registered_for_auth_gen
+                                != Some(shell.session_sync.auth_generation)
                             {
                                 shell.announce_coding_host_to_server(cx);
                             }
@@ -640,13 +647,12 @@ impl AppShell {
                         if let ConnectionStatus::Offline { ref reason } = status {
                             if reason.contains("401") || reason.contains("unauthorized") {
                                 shell.logout(cx);
-                                shell.auth_wizard.update(cx, |w, wcx| {
-                                    w.set_login_error(Some(
-                                        "Session expired or revoked from another device. Please sign in again."
-                                            .to_string(),
-                                    ));
-                                    wcx.notify();
-                                });
+                                shell.enqueue_localized_non_chat_toast(
+                                    "登录状态已过期，可随时重新登录",
+                                    "Session expired — you can sign in again anytime",
+                                    3600,
+                                    cx,
+                                );
                             }
                         }
                         cx.notify();
@@ -1196,8 +1202,14 @@ impl AppShell {
                 shell_dirty = true;
             }
             if open_new_channel {
-                let title = tr_str(shell.active_lang_id(), "新建频道", "New Channel");
-                shell.open_modal_dialog(title, ModalDialogKind::NewChannel, 420.0, 380.0, cx);
+                if shell.require_auth_or_prompt_login(
+                    "登录后即可创建频道",
+                    "Sign in to create a channel",
+                    cx,
+                ) {
+                    let title = tr_str(shell.active_lang_id(), "新建频道", "New Channel");
+                    shell.open_modal_dialog(title, ModalDialogKind::NewChannel, 420.0, 380.0, cx);
+                }
                 shell_dirty = true;
             }
             if let Some(action) = context_action {
@@ -1307,11 +1319,23 @@ impl AppShell {
                 shell_dirty = true;
             }
             if let Some(req) = pending_contact {
-                shell.dispatch_add_contact(req, cx);
+                if shell.require_auth_or_prompt_login(
+                    "登录后即可添加联系人",
+                    "Sign in to add contacts",
+                    cx,
+                ) {
+                    shell.dispatch_add_contact(req, cx);
+                }
                 shell_dirty = true;
             }
             if let Some(req) = pending_group {
-                shell.dispatch_create_group(req, cx);
+                if shell.require_auth_or_prompt_login(
+                    "登录后即可创建群聊",
+                    "Sign in to create a group",
+                    cx,
+                ) {
+                    shell.dispatch_create_group(req, cx);
+                }
                 shell_dirty = true;
             }
             if search_focused
@@ -2509,7 +2533,7 @@ impl AppShell {
         .detach();
     }
 
-    /// Dispatches events emitted by `AuthWizardView` (authentication, server URL updates, theme/locale toggles, toasts).
+    /// Dispatches events emitted by `AuthWizardView` (authentication, close, server URL updates, theme/locale toggles, toasts).
     pub fn handle_auth_wizard_event(&mut self, ev: &AuthWizardEvent, cx: &mut Context<Self>) {
         match ev {
             AuthWizardEvent::Authenticated(auth) => {
@@ -2518,11 +2542,25 @@ impl AppShell {
                     .update(cx, |w, _| w.take_pending_vault_bootstrap());
                 if self.is_authenticated {
                     drop(vault_bootstrap);
+                    self.close_login_modal(cx);
                     return;
                 }
+                self.close_login_modal(cx);
                 self.apply_authenticated_session_with_vault(auth.clone(), vault_bootstrap, cx);
+                self.enqueue_localized_non_chat_toast(
+                    "已登录 Fabushi 账号",
+                    "Signed in to Fabushi",
+                    2200,
+                    cx,
+                );
+            }
+            AuthWizardEvent::CloseRequested => {
+                self.close_login_modal(cx);
             }
             AuthWizardEvent::ServerUrlApplied(url) => {
+                let was_modal_open = self.overlays.login_modal_open;
+                let saved_modal_title = self.overlays.login_modal_title.clone();
+                let saved_modal_subtitle = self.overlays.login_modal_subtitle.clone();
                 self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
                 let wizard_client = self.auth_wizard.read(cx).client.clone();
                 let reuse_wizard_client = !Arc::ptr_eq(&wizard_client, &self.client)
@@ -2545,9 +2583,25 @@ impl AppShell {
                     handler.set_local_node_id(None);
                 }
                 let client_for_wizard = self.client.clone();
-                self.auth_wizard.update(cx, |w, _| {
+                self.auth_wizard.update(cx, |w, wcx| {
                     w.sync_client_for_server_url(client_for_wizard, url.clone());
+                    if was_modal_open {
+                        if !reuse_wizard_client {
+                            w.prepare_for_modal_open(
+                                saved_modal_title.clone(),
+                                saved_modal_subtitle.clone(),
+                                wcx,
+                            );
+                        }
+                    } else {
+                        w.on_modal_closed(wcx);
+                    }
                 });
+                if was_modal_open {
+                    self.overlays.login_modal_open = true;
+                    self.overlays.login_modal_title = saved_modal_title;
+                    self.overlays.login_modal_subtitle = saved_modal_subtitle;
+                }
                 self.reset_conversation_views(url, None, cx);
                 self.spawn_ws_status_observer(cx);
                 self.sync_settings_advanced_to_active_proxy(cx);
@@ -2586,6 +2640,9 @@ impl AppShell {
             SettingsRouterEvent::CloseRequested => {
                 self.stop_settings_mic_test_capture(cx);
                 self.close_settings(cx);
+            }
+            SettingsRouterEvent::OpenLoginModal { reason } => {
+                self.open_login_modal(reason.clone(), None, cx);
             }
             SettingsRouterEvent::LogoutRequested => {
                 self.stop_settings_mic_test_capture(cx);
@@ -2714,6 +2771,13 @@ impl AppShell {
                 phone,
                 bio,
             } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可编辑个人资料",
+                    "Sign in to edit your profile",
+                    cx,
+                ) {
+                    return;
+                }
                 let req = ProtoUpdateProfileRequest {
                     first_name: Some(first_name.clone()),
                     last_name: Some(last_name.clone()),
@@ -2753,6 +2817,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::UploadProfileAvatar => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可上传个人头像",
+                    "Sign in to upload a profile photo",
+                    cx,
+                ) {
+                    return;
+                }
                 let prompt_title = tr_str(
                     self.active_lang_id(),
                     "选择个人头像照片",
@@ -2902,6 +2973,13 @@ impl AppShell {
                 .detach();
             }
             SettingsRouterEvent::OpenProfileQrCard => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可生成个人二维码名片",
+                    "Sign in to view your profile QR card",
+                    cx,
+                ) {
+                    return;
+                }
                 let info_ent = self
                     .settings_router
                     .update(cx, |r, rcx| r.ensure_information(rcx));
@@ -2947,6 +3025,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::TwoFactorMutation(pw_opt) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理两步验证云密码",
+                    "Sign in to manage Two-Step Verification",
+                    cx,
+                ) {
+                    return;
+                }
                 let pw_opt = pw_opt.clone();
                 let enabled = pw_opt.is_some();
                 self.spawn_authed_shell_fut(
@@ -3000,6 +3085,13 @@ impl AppShell {
             }
             SettingsRouterEvent::PushUserSettings => self.push_user_settings_to_backend(cx),
             SettingsRouterEvent::RevokeSession(sid) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理活跃设备会话",
+                    "Sign in to manage active sessions",
+                    cx,
+                ) {
+                    return;
+                }
                 let sid = sid.clone();
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3021,6 +3113,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::RevokeOtherSessions => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理活跃设备会话",
+                    "Sign in to manage active sessions",
+                    cx,
+                ) {
+                    return;
+                }
                 self.spawn_authed_shell_fut(
                     cx,
                     |fence| async move {
@@ -3041,6 +3140,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::ApproveQrPairing(token) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可批准新设备扫码登录",
+                    "Sign in to approve device QR pairing",
+                    cx,
+                ) {
+                    return;
+                }
                 let tok = token.clone();
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3094,6 +3200,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::UnblockPeer { user_id, .. } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理屏蔽名单",
+                    "Sign in to manage blocked users",
+                    cx,
+                ) {
+                    return;
+                }
                 let uid = *user_id;
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3270,6 +3383,13 @@ impl AppShell {
                 self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::CreateFolder { id, title } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端对话分组",
+                    "Sign in to manage cloud chat folders",
+                    cx,
+                ) {
+                    return;
+                }
                 let dto = ChatFolderDto {
                     id: *id as i64,
                     title: title.clone(),
@@ -3292,6 +3412,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::UpdateFolder(dto) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端对话分组",
+                    "Sign in to manage cloud chat folders",
+                    cx,
+                ) {
+                    return;
+                }
                 let dto_owned = dto.clone();
                 let fid = dto_owned.id;
                 self.spawn_authed_shell_fut(
@@ -3324,6 +3451,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::ReorderFolders(dtos) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端对话分组",
+                    "Sign in to manage cloud chat folders",
+                    cx,
+                ) {
+                    return;
+                }
                 let dtos_owned = dtos.clone();
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3344,6 +3478,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::DeleteFolder(fid) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端对话分组",
+                    "Sign in to manage cloud chat folders",
+                    cx,
+                ) {
+                    return;
+                }
                 let fid = *fid as i64;
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3380,6 +3521,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::CreateFolderLink(fid) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可生成分组分享链接",
+                    "Sign in to create folder share links",
+                    cx,
+                ) {
+                    return;
+                }
                 let fid = *fid;
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3427,6 +3575,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::DeleteFolderLink { folder_id, slug } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理分组分享链接",
+                    "Sign in to manage folder share links",
+                    cx,
+                ) {
+                    return;
+                }
                 let fid = *folder_id;
                 let slug = slug.clone();
                 self.spawn_authed_shell_fut(
@@ -3466,6 +3621,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::ImportFolderLink(slug) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可导入分组分享链接",
+                    "Sign in to import a chat folder link",
+                    cx,
+                ) {
+                    return;
+                }
                 let slug = slug.clone();
                 self.spawn_authed_shell_fut(
                     cx,
@@ -3690,7 +3852,11 @@ impl AppShell {
                 self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::TopupStars(amount) => {
-                if !self.is_authenticated || self.session_sync.session_token.is_none() {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可充值额度",
+                    "Sign in to top up credits",
+                    cx,
+                ) {
                     return;
                 }
                 let amount = i64::from(*amount);
@@ -3723,7 +3889,11 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::WithdrawStars => {
-                if !self.is_authenticated || self.session_sync.session_token.is_none() {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可申请创作者提现",
+                    "Sign in to request creator payout",
+                    cx,
+                ) {
                     return;
                 }
                 self.spawn_authed_shell_fut(
@@ -3760,13 +3930,11 @@ impl AppShell {
             }
             SettingsRouterEvent::ActivatePremium(months) => {
                 let months = *months;
-                if !self.is_authenticated || self.session_sync.session_token.is_none() {
-                    self.enqueue_localized_non_chat_toast(
-                        "请先登录后再订阅方案",
-                        "Sign in before starting subscription checkout",
-                        2400,
-                        cx,
-                    );
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可订阅 Fabushi 方案",
+                    "Sign in to subscribe to a Fabushi plan",
+                    cx,
+                ) {
                     return;
                 }
                 let (plan_id, rail, seat_count, currency, duration_days) =
@@ -3942,6 +4110,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::RegisterPasskey(device_name) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可绑定通行密钥",
+                    "Sign in to register a passkey",
+                    cx,
+                ) {
+                    return;
+                }
                 let app_root = self.app_root_dir.clone();
                 let server_url = self.client.config.server_url.clone();
                 let user_id = self.session_sync.user_id.unwrap_or(0);
@@ -4014,6 +4189,13 @@ impl AppShell {
                 );
             }
             SettingsRouterEvent::DeletePasskey(credential_id) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理通行密钥",
+                    "Sign in to manage passkeys",
+                    cx,
+                ) {
+                    return;
+                }
                 let cid = credential_id.clone();
                 let app_root = self.app_root_dir.clone();
                 self.spawn_authed_shell_fut(
@@ -4104,7 +4286,16 @@ impl AppShell {
             SettingsRouterEvent::Computers(ev) => self.handle_computer_settings_event(ev, cx),
             SettingsRouterEvent::AiProviders(ev) => self.handle_ai_providers_settings_event(ev, cx),
             SettingsRouterEvent::Browser(ev) => self.handle_browser_settings_event(ev, cx),
-            SettingsRouterEvent::VaultCustody(act) => self.handle_settings_vault_action(act, cx),
+            SettingsRouterEvent::VaultCustody(act) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端保险库与密钥同步",
+                    "Sign in to manage Cloud Vault & key sync",
+                    cx,
+                ) {
+                    return;
+                }
+                self.handle_settings_vault_action(act, cx);
+            }
             SettingsRouterEvent::ActiveInputFieldChanged => {
                 if self.is_settings_unoccluded(cx) {
                     self.clear_all_ime_preedits(cx);
@@ -4229,6 +4420,13 @@ impl AppShell {
     /// Opens the unified Fabushi Subscription & Billing Center (`SettingsSectionType::Billing`)
     /// focused on the requested sub-tab and refreshes live `/api/v1/billing/*` state.
     pub fn open_billing_center(&mut self, tab: BillingCenterTab, cx: &mut Context<Self>) {
+        if !self.require_auth_or_prompt_login(
+            "登录后查看套餐与钱包",
+            "Sign in to view plans & wallet",
+            cx,
+        ) {
+            return;
+        }
         self.close_usage_dialog(cx);
         self.settings_router.update(cx, |sr, scx| {
             let sb = sr.ensure_billing(scx);

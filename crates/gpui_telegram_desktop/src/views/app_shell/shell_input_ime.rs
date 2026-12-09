@@ -118,8 +118,8 @@ impl AppShell {
 
     /// Resolves the single topmost visible input/IME target strictly matching `shell.rs` render Z-order.
     pub(crate) fn resolve_input_target(&self, cx: &App) -> ShellInputTarget {
-        // Z #17: AuthWizardView
-        if !self.is_authenticated {
+        // Z #17: Floating AuthWizardView Login Modal
+        if self.overlays.login_modal_open {
             return ShellInputTarget::AuthWizard;
         }
         // Z #16: PasscodeLock
@@ -439,7 +439,8 @@ impl AppShell {
     /// `Calls`, `TaskCenter`, `McpTools`) so `Cmd+E`, `Cmd+[`, `Cmd+,`, `Cmd+1..8` remain functional.
     pub(crate) fn has_blocking_modal_or_fullscreen_overlay_for_shortcuts(&self, cx: &App) -> bool {
         let sb = self.sidebar.read(cx);
-        self.overlays.is_passcode_locked
+        self.overlays.login_modal_open
+            || self.overlays.is_passcode_locked
             || self.has_active_orca_security_modal(cx)
             || self.has_blocking_fullscreen_overlay(cx)
             || self.is_publish_review_modal_active(cx)
@@ -470,7 +471,7 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::StudioInput
     }
 
-    /// Returns `true` when an authenticated shell modal, overlay, drawer, or popover visually
+    /// Returns `true` when a shell modal, login modal, overlay, drawer, or popover visually
     /// occludes `BrowserWorkspace`.
     pub fn has_browser_visual_occlusion_overlay(&self, cx: &App) -> bool {
         let sb_occluded = {
@@ -479,7 +480,8 @@ impl AppShell {
                 || sb.active_creation_modal.is_some()
                 || sb.is_account_popover_open
         };
-        sb_occluded
+        self.overlays.login_modal_open
+            || sb_occluded
             || self.main_menu_drawer.read(cx).is_open
             || self.downloads_manager.read(cx).is_open
             || self.modal_container.read(cx).is_modal_active()
@@ -595,7 +597,7 @@ impl AppShell {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return false;
         }
         let Some(ov_any) = self.overlays.computer_overlay.clone() else {
@@ -669,7 +671,7 @@ impl AppShell {
         event: &KeyUpEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return false;
         }
         let Some(ov) = self.active_computer_desktop_overlay(cx) else {
@@ -2346,7 +2348,7 @@ impl AppShell {
     }
 
     fn handle_escape_key(&mut self, is_shift: bool, cx: &mut Context<Self>) -> bool {
-        if !self.is_authenticated {
+        if self.overlays.login_modal_open {
             if self.auth_wizard.update(cx, |w, wcx| {
                 w.handle_non_char_key("escape", is_shift, false, wcx)
             }) {
@@ -2358,7 +2360,8 @@ impl AppShell {
                 cx.notify();
                 return true;
             }
-            return false;
+            self.close_login_modal(cx);
+            return true;
         }
         if self.overlays.is_passcode_locked {
             self.clear_all_ime_preedits(cx);
@@ -3924,7 +3927,7 @@ impl AppShell {
                 && self.composer.read(cx).ime_machine.is_composing());
         self.insert_committed_text(text, cx);
         if was_composing {
-            if self.is_authenticated {
+            if !self.overlays.login_modal_open {
                 self.ime.mark_ime_committed();
             } else {
                 self.auth_wizard

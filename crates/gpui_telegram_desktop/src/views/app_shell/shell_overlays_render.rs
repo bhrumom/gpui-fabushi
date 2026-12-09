@@ -780,7 +780,7 @@ impl AppShell {
                 r.presentation_mode == MiniAppPresentationMode::ModalSheet && r.is_open
             });
 
-        let has_full_window_modal = !self.is_authenticated
+        let has_full_window_modal = self.overlays.login_modal_open
             || contacts_open
             || creation_modal_open
             || self.main_menu_drawer.read(cx).is_open
@@ -3566,7 +3566,8 @@ impl AppShell {
                 .into_any_element()
         };
 
-        let has_passcode = self.has_local_passcode_configured();
+        let has_passcode = self.is_authenticated && self.has_local_passcode_configured();
+        let is_authenticated = self.is_authenticated;
 
         div()
             .id("account-popover-backdrop")
@@ -3600,24 +3601,70 @@ impl AppShell {
                     .flex_col()
                     .gap(px(2.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu_row(
-                        "account-popover-profile",
-                        IconName::ContactsUsers,
-                        tr_str(lang, "个人资料", "Profile"),
-                        pal.text_primary,
-                        false,
-                        |this, cx| this.handle_main_menu_command(MainMenuCommand::MyProfile, cx),
-                    ))
-                    .child(menu_row(
-                        "account-popover-saved",
-                        IconName::SavedMessages,
-                        tr_str(lang, "收藏夹", "Saved"),
-                        pal.text_primary,
-                        false,
-                        |this, cx| {
-                            this.handle_main_menu_command(MainMenuCommand::SavedMessages, cx)
-                        },
-                    ))
+                    .when(!is_authenticated, |col| {
+                        col.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(tr_str(lang, "访客模式", "Guest Mode")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(tr_str(
+                                            lang,
+                                            "登录以同步云端消息与社交数据",
+                                            "Sign in to sync cloud chats & data",
+                                        )),
+                                ),
+                        )
+                        .child(menu_row(
+                            "account-popover-signin",
+                            IconName::ContactsUsers,
+                            tr_str(lang, "登录 / 注册账号", "Sign In / Register"),
+                            pal.accent,
+                            false,
+                            |this, cx| this.open_login_modal(None, None, cx),
+                        ))
+                        .child(
+                            div()
+                                .mx(px(8.0))
+                                .h(px(1.0))
+                                .my(px(4.0))
+                                .bg(pal.separator_rgba()),
+                        )
+                    })
+                    .when(is_authenticated, |col| {
+                        col.child(menu_row(
+                            "account-popover-profile",
+                            IconName::ContactsUsers,
+                            tr_str(lang, "个人资料", "Profile"),
+                            pal.text_primary,
+                            false,
+                            |this, cx| {
+                                this.handle_main_menu_command(MainMenuCommand::MyProfile, cx)
+                            },
+                        ))
+                        .child(menu_row(
+                            "account-popover-saved",
+                            IconName::SavedMessages,
+                            tr_str(lang, "收藏夹", "Saved"),
+                            pal.text_primary,
+                            false,
+                            |this, cx| {
+                                this.handle_main_menu_command(MainMenuCommand::SavedMessages, cx)
+                            },
+                        ))
+                    })
                     .child(menu_row(
                         "account-popover-connectors",
                         IconName::MarketplacePlug,
@@ -3692,14 +3739,16 @@ impl AppShell {
                         false,
                         |this, cx| this.toggle_language(cx),
                     ))
-                    .child(menu_row(
-                        "account-popover-logout",
-                        IconName::BackArrow,
-                        tr_str(lang, "退出登录", "Log Out"),
-                        pal.danger,
-                        true,
-                        |this, cx| this.handle_main_menu_command(MainMenuCommand::Logout, cx),
-                    )),
+                    .when(is_authenticated, |col| {
+                        col.child(menu_row(
+                            "account-popover-logout",
+                            IconName::BackArrow,
+                            tr_str(lang, "退出登录", "Log Out"),
+                            pal.danger,
+                            true,
+                            |this, cx| this.handle_main_menu_command(MainMenuCommand::Logout, cx),
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -5938,7 +5987,7 @@ impl AppShell {
                                                     sb.compose_draft.creation_error = None;
                                                     scx.notify();
                                                 });
-                                                let focus_composer = this.is_authenticated
+                                                let focus_composer = !this.overlays.login_modal_open
                                                     && this.active_panel == ActiveWorkspacePanel::Chats
                                                     && !this.should_hide_composer(cx)
                                                     && !this.overlays.is_passcode_locked

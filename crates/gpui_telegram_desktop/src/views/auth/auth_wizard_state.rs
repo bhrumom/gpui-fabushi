@@ -61,6 +61,18 @@ pub enum AuthWizardTab {
     PasswordLogin,
     AlipayQr,
     EmailRegister,
+    PhoneOtp,
+    QrPairing,
+    Passkey,
+    TwoFactorPassword,
+}
+
+/// Selected QR scan mode in the left column of the floating login modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginQrMode {
+    #[default]
+    AlipayQr,
+    DeviceQr,
 }
 
 /// Focusable text input fields inside the Auth Wizard.
@@ -71,6 +83,8 @@ pub enum LoginInputField {
     FirstName,
     Email,
     EmailCode,
+    PhoneNumber,
+    PhoneCode,
 }
 
 /// Events emitted by `AuthWizardView` for `AppShell` to coordinate session, theme, locale, and toasts.
@@ -81,6 +95,7 @@ pub enum AuthWizardEvent {
     Toast { message: String, duration_ms: u64 },
     ToggleTheme,
     ToggleLanguage,
+    CloseRequested,
 }
 
 /// Cycles focus to the next input field when Tab is pressed on `LoginWizardStep::Start`.
@@ -89,16 +104,22 @@ pub fn next_login_field(
     current: LoginInputField,
     is_register_mode: bool,
 ) -> LoginInputField {
-    if tab == AuthWizardTab::EmailRegister {
-        match current {
+    match tab {
+        AuthWizardTab::EmailRegister => match current {
             LoginInputField::Email => LoginInputField::EmailCode,
             LoginInputField::EmailCode => LoginInputField::Username,
-            LoginInputField::Username => LoginInputField::Password,
-            LoginInputField::Password => LoginInputField::FirstName,
-            LoginInputField::FirstName => LoginInputField::Email,
-        }
-    } else {
-        match current {
+            LoginInputField::Username => LoginInputField::FirstName,
+            LoginInputField::FirstName => LoginInputField::Password,
+            LoginInputField::Password => LoginInputField::Email,
+            _ => LoginInputField::Email,
+        },
+        AuthWizardTab::PhoneOtp => match current {
+            LoginInputField::PhoneNumber => LoginInputField::PhoneCode,
+            LoginInputField::PhoneCode => LoginInputField::PhoneNumber,
+            _ => LoginInputField::PhoneNumber,
+        },
+        _ => match current {
+            LoginInputField::FirstName => LoginInputField::Username,
             LoginInputField::Username => LoginInputField::Password,
             LoginInputField::Password => {
                 if is_register_mode {
@@ -107,9 +128,49 @@ pub fn next_login_field(
                     LoginInputField::Username
                 }
             }
+            _ => {
+                if is_register_mode {
+                    LoginInputField::FirstName
+                } else {
+                    LoginInputField::Username
+                }
+            }
+        },
+    }
+}
+
+/// Cycles focus to the previous input field when Shift+Tab is pressed on `LoginWizardStep::Start`.
+pub fn prev_login_field(
+    tab: AuthWizardTab,
+    current: LoginInputField,
+    is_register_mode: bool,
+) -> LoginInputField {
+    match tab {
+        AuthWizardTab::EmailRegister => match current {
+            LoginInputField::Email => LoginInputField::Password,
+            LoginInputField::EmailCode => LoginInputField::Email,
+            LoginInputField::Username => LoginInputField::EmailCode,
             LoginInputField::FirstName => LoginInputField::Username,
+            LoginInputField::Password => LoginInputField::FirstName,
+            _ => LoginInputField::Password,
+        },
+        AuthWizardTab::PhoneOtp => match current {
+            LoginInputField::PhoneCode => LoginInputField::PhoneNumber,
+            LoginInputField::PhoneNumber => LoginInputField::PhoneCode,
+            _ => LoginInputField::PhoneNumber,
+        },
+        _ => match current {
+            LoginInputField::Password => LoginInputField::Username,
+            LoginInputField::Username => {
+                if is_register_mode {
+                    LoginInputField::FirstName
+                } else {
+                    LoginInputField::Password
+                }
+            }
+            LoginInputField::FirstName => LoginInputField::Password,
             _ => LoginInputField::Username,
-        }
+        },
     }
 }
 

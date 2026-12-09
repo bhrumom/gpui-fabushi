@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.32.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.32.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级为「免登录直入主界面」访客优先体验，彻底移除启动强制登录墙与任何静默自动登录：冷启动即可直接进入 Fabushi 主工作台，立即使用内置浏览器、工作流与本地 AI 助手、应用市场浏览与离线 `.fapp` 插件、动态信息流浏览、本地外观/语言/代理及快捷键设置等全部本地能力，仅当用户主动点击登录或触发需要云端账号的操作时才请求登录。",
+            "上线按需触发的场景化悬浮登录弹窗与全界面登录入口：点击顶部栏「登录」胶囊按钮、左侧导轨底部账号徽章、侧边栏/空会话区引导或「设置 → 账号信息」卡片均可一键唤起登录弹窗；未登录状态下尝试发送云端消息、新建群组/频道/云端 Bot、发布/点赞/评论动态、解锁云端密钥库、查看套餐账单或连接远程电脑时，会自动弹出带场景标题的悬浮登录框，并完整保留输入草稿，关闭弹窗、点击外部遮罩或按 `Esc` 均可随时返回访客浏览且自动取消后台扫码轮询。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面重构双栏悬浮登录弹窗的视觉与交互体验（完整适配浅色与深色主题）：采用居中圆角浮层卡片与顶部柔和双色环境光晕过渡，顶部提供清晰场景标题与圆形 `×` 关闭按钮；左侧「扫码登录」集成实时支付宝 OAuth 二维码与多设备扫码配对切换（支持到期一键刷新与网页授权），右侧提供简洁下划线标签页切换「密码登录 / 短信登录 / 邮箱注册」（含区号选择、内联获取验证码倒计时与密码显隐切换），底部收纳「通行密钥登录」与默认折叠的「服务器设置」，并内置居中二步验证步骤与原生 WebView 遮挡隔离。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced a guest-first entry experience with zero startup login wall and zero silent auto-login: Fabushi now opens directly into the live main workspace on cold launch so Built-in Browser, Workflows & local AI Harness, Marketplace browsing & offline `.fapp` plugins, Moments browsing, and local Appearance/Language/Proxy/Shortcut settings work immediately without signing in.",
+            "Added on-demand contextual login gating and natural sign-in entry points across the desktop chrome: sign in anytime from the top-right Sign In pill, bottom-left rail badge, sidebar/stage guest welcome cards, or Settings → Account; attempting cloud-dependent actions (cloud messaging, groups/channels/cloud bots, Moments publish/like/comment, Cloud Vault, Billing & Plans, or Remote Computers) opens a contextual floating login modal while preserving composer drafts and allowing instant dismissal via `×`, backdrop click, or `Esc` with automatic QR poll cancellation."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the authentication flow as an Apple-refined two-column floating modal across both Light and Dark themes: features a centered rounded card with a seamless dual-tone top ambient wash, dismissible `×` button, a left Scan-to-Sign-In column toggling live Alipay OAuth QR and multi-device QR pairing, a right underline-tabbed form for Password Login, SMS OTP (with country picker and inline cooldown), and Email Registration, a discreet footer with Passkey sign-in and a collapsible Server URL bar, focused in-modal 2FA verification, and full native WebView occlusion protection."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.31.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.31.0",

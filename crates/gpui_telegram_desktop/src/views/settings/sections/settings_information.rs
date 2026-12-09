@@ -59,6 +59,8 @@ pub struct SettingsInformationSections {
     pub avatar_local_path: Option<String>,
     pub pending_upload_avatar: bool,
     pub pending_open_qr_card: bool,
+    pub is_authenticated: bool,
+    pub pending_open_login_reason: Option<String>,
 }
 
 impl SettingsInformationSections {
@@ -90,6 +92,8 @@ impl SettingsInformationSections {
             avatar_local_path: None,
             pending_upload_avatar: false,
             pending_open_qr_card: false,
+            is_authenticated: false,
+            pending_open_login_reason: None,
         }
     }
 
@@ -103,7 +107,22 @@ impl SettingsInformationSections {
         s.birthday = None;
         s.is_premium = false;
         s.accounts.clear();
+        s.is_authenticated = false;
+        s.pending_open_login_reason = None;
         s
+    }
+
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        if !authenticated {
+            self.active_field = ProfileEditField::None;
+            self.ime_preedit = None;
+            self.pending_save_profile = false;
+            self.pending_logout = false;
+            self.pending_upload_avatar = false;
+            self.pending_open_qr_card = false;
+        }
+        cx.notify();
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
@@ -281,6 +300,277 @@ impl Render for SettingsInformationSections {
         let bio_count = self.bio.chars().count();
         let bio_limit = self.bio_limit();
         let hover_ctrl = ob.bg_control_hover();
+
+        if !self.is_authenticated {
+            let is_dark = pal.mode.is_dark();
+            let badge_border = TdesktopThemePalette::rgba_with_alpha(
+                pal.accent,
+                if is_dark { 0.38 } else { 0.28 },
+            );
+            let btn_bg = ob.accent();
+            let btn_hover = ob.accent_hover();
+
+            let guest_hero_card = settings_card(pal).child(
+                div()
+                    .id("settings-info-guest-hero-card")
+                    .w_full()
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(ob.accent_soft())
+                                    .border_1()
+                                    .border_color(badge_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(tg_icon_rgba(
+                                        IconName::ContactsUsers,
+                                        21.0,
+                                        ob.accent_text(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(tr_str(
+                                                &lang,
+                                                "未登录 Fabushi 账号",
+                                                "Not signed in to Fabushi",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .line_height(px(18.0))
+                                            .text_color(ob.text_muted())
+                                            .child(tr_str(
+                                                &lang,
+                                                "登录后可同步云端消息、联系人、AI 助手与多端数据。外观、语言、代理、本地模型与浏览器设置无需登录即可使用。",
+                                                "Sign in to sync cloud messages, contacts, AI assistants, and devices. Appearance, language, proxy, AI providers, and browser settings work without an account.",
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-info-guest-signin-btn")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .h(px(36.0))
+                            .px(px(18.0))
+                            .rounded(px(10.0))
+                            .bg(btn_bg)
+                            .hover(move |s| s.bg(btn_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录 Fabushi 账号",
+                                            "Sign in to Fabushi",
+                                        )
+                                        .to_string(),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(&lang, "立即登录", "Sign In")),
+                    ),
+            );
+
+            let sign_in_badge = tr_str(&lang, "需登录", "Sign in");
+
+            return settings_container(pal)
+                .child(guest_hero_card)
+                .child(settings_section_block(
+                    tr_str(&lang, "账号资料与名片", "Profile & Identity"),
+                    Some(tr_str(
+                        &lang,
+                        "登录后可编辑个人资料、上传头像、查看个人二维码与设置状态表情。",
+                        "Sign in to edit your profile, upload a photo, view your QR code, or set an emoji status.",
+                    )),
+                    pal,
+                    settings_group_card(
+                        pal,
+                        vec![
+                            settings_action_row_desc(
+                                Some(IconName::Edit),
+                                tr_str(&lang, "编辑个人资料", "Edit Profile"),
+                                Some(tr_str(
+                                    &lang,
+                                    "设置姓名、@用户名、手机号与个人简介。",
+                                    "Set your display name, @username, phone number, and bio.",
+                                )),
+                                sign_in_badge,
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录后即可编辑个人资料",
+                                            "Sign in to edit your profile",
+                                        )
+                                        .to_string(),
+                                    );
+                                },
+                                cx,
+                            ),
+                            settings_action_row_desc(
+                                Some(IconName::Camera),
+                                tr_str(&lang, "更换头像", "Upload Profile Photo"),
+                                Some(tr_str(
+                                    &lang,
+                                    "上传并同步您的 Fabushi 个人头像。",
+                                    "Upload and sync your Fabushi profile photo.",
+                                )),
+                                sign_in_badge,
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录后即可更换个人头像",
+                                            "Sign in to upload a profile photo",
+                                        )
+                                        .to_string(),
+                                    );
+                                },
+                                cx,
+                            ),
+                            settings_action_row_desc(
+                                Some(IconName::Forward),
+                                tr_str(&lang, "个人二维码名片", "My QR Code"),
+                                Some(tr_str(
+                                    &lang,
+                                    "生成个人名片二维码，方便好友扫码添加。",
+                                    "Share your personal QR code so friends can add you.",
+                                )),
+                                sign_in_badge,
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录后即可查看个人二维码",
+                                            "Sign in to view your QR code",
+                                        )
+                                        .to_string(),
+                                    );
+                                },
+                                cx,
+                            ),
+                            settings_action_row_desc(
+                                Some(IconName::PremiumStar),
+                                tr_str(&lang, "状态表情", "Emoji Status"),
+                                Some(tr_str(
+                                    &lang,
+                                    "展示当前工作或在线状态表情。",
+                                    "Display a custom status emoji next to your name.",
+                                )),
+                                sign_in_badge,
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录后即可设置状态表情",
+                                            "Sign in to set an emoji status",
+                                        )
+                                        .to_string(),
+                                    );
+                                },
+                                cx,
+                            ),
+                        ],
+                    ),
+                ))
+                .child(settings_section_block(
+                    tr_str(&lang, "订阅与扩展", "Subscription & Extras"),
+                    None,
+                    pal,
+                    settings_group_card(
+                        pal,
+                        vec![
+                            settings_action_row_desc(
+                                Some(IconName::WalletStars),
+                                tr_str(&lang, "订阅与账单", "Subscription & Billing"),
+                                Some(tr_str(
+                                    &lang,
+                                    "管理 Fabushi Go 方案、预充额度、发票收据、API 密钥与月度预算。",
+                                    "Manage Fabushi Go plans, prepaid credits, invoices, API keys, and budgets.",
+                                )),
+                                tr_str(&lang, "查看方案", "Plans"),
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_open_login_reason = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "登录后查看套餐与账单",
+                                            "Sign in to view plans & billing",
+                                        )
+                                        .to_string(),
+                                    );
+                                },
+                                cx,
+                            ),
+                            settings_action_row_desc(
+                                Some(IconName::ChannelMegaphone),
+                                tr_str(&lang, "商业功能", "Business"),
+                                Some(tr_str(
+                                    &lang,
+                                    "营业时间、快捷回复、欢迎语与自动离开回复。",
+                                    "Opening hours, quick replies, greetings, and away messages.",
+                                )),
+                                "",
+                                pal,
+                                false,
+                                |this| {
+                                    this.pending_nav_section = Some(SettingsSectionType::Business);
+                                },
+                                cx,
+                            ),
+                        ],
+                    ),
+                ))
+                .into_any_element();
+        }
 
         let full_name = format!("{} {}", self.first_name.trim(), self.last_name.trim())
             .trim()

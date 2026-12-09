@@ -744,7 +744,7 @@ impl AppShell {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return None;
         }
         let kind = self.overlays.floating_dock.kind?;

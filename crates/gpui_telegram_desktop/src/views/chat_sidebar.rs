@@ -28,7 +28,7 @@
 use std::fs;
 use std::path::Path;
 
-use gpui::{Context, Entity, Pixels, Point};
+use gpui::{App, Context, Entity, Pixels, Point, Window};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::TdesktopThemePalette;
@@ -431,6 +431,8 @@ pub struct ChatSidebar {
     pub side_panel_tab_counts_by_chat: std::collections::HashMap<u64, usize>,
     /// Bounded render cache for [`ChatSidebar::filtered_dialogs`] keyed by a zero-alloc filter/dialog fingerprint.
     pub(crate) filtered_dialogs_cache: std::cell::RefCell<FilteredDialogsCache>,
+    pub is_authenticated: bool,
+    pub on_login_requested: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 #[derive(Debug, Default)]
@@ -575,7 +577,18 @@ impl ChatSidebar {
             floating_window_counts_by_chat: std::collections::HashMap::new(),
             side_panel_tab_counts_by_chat: std::collections::HashMap::new(),
             filtered_dialogs_cache: std::cell::RefCell::new(FilteredDialogsCache::default()),
+            is_authenticated: false,
+            on_login_requested: None,
         }
+    }
+
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        cx.notify();
+    }
+
+    pub fn set_on_login_requested(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_login_requested = Some(std::rc::Rc::new(cb));
     }
 
     pub fn set_width(&mut self, width: f32) {

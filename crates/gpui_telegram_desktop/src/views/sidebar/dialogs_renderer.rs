@@ -457,6 +457,138 @@ pub fn compute_sidebar_empty_state_layout(
     }
 }
 
+/// Layout copy snapshot for the unauthenticated guest sidebar empty state.
+pub fn compute_guest_sidebar_empty_state_layout(lang_id: &str) -> SidebarEmptyStateLayout {
+    SidebarEmptyStateLayout {
+        visible: true,
+        title: tr_str(
+            lang_id,
+            "登录后同步云端对话与联系人",
+            "Sign in to sync cloud chats",
+        ),
+        subtitle: tr_str(
+            lang_id,
+            "未登录时可直接浏览浏览器、工作流与动态广场",
+            "Browse Browser, Workflows, and Moments anytime without signing in",
+        ),
+        cta_label: tr_str(lang_id, "立即登录", "Sign In"),
+    }
+}
+
+/// Renders a calm, Apple-clean guest empty state in the sidebar when `!is_authenticated`
+/// and the dialog list is empty, with a subtle pill button triggering the login modal.
+pub fn render_guest_sidebar_empty_state(
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    on_login_requested: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+) -> AnyElement {
+    let layout = compute_guest_sidebar_empty_state_layout(lang_id);
+    let ob = palette.openbot_palette();
+    let is_apple = palette.is_apple_style();
+    let is_dark = palette.mode.is_dark();
+
+    let badge_bg = if is_apple {
+        ob.accent_soft()
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, if is_dark { 0.18 } else { 0.12 })
+    };
+    let badge_border = TdesktopThemePalette::rgba_with_alpha(
+        palette.accent,
+        if is_dark { 0.32 } else { 0.24 },
+    );
+    let badge_icon_color = if is_apple {
+        ob.accent_text()
+    } else {
+        rgb(palette.accent)
+    };
+    let title_color = if is_apple {
+        ob.text_primary()
+    } else {
+        rgb(palette.text_primary)
+    };
+    let subtitle_color = if is_apple {
+        ob.text_muted()
+    } else {
+        rgb(palette.text_secondary)
+    };
+    let btn_bg = if is_apple {
+        ob.accent()
+    } else {
+        rgb(palette.accent)
+    };
+    let btn_hover = if is_apple {
+        ob.accent_hover()
+    } else {
+        rgb(palette.accent_hover)
+    };
+
+    div()
+        .id("sidebar-guest-empty-state")
+        .w_full()
+        .py(px(36.0))
+        .px(px(18.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w(px(44.0))
+                .h(px(44.0))
+                .rounded_full()
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon_rgba(IconName::FolderChat, 20.0, badge_icon_color)),
+        )
+        .child(
+            div()
+                .text_center()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(title_color)
+                .child(layout.title),
+        )
+        .child(
+            div()
+                .max_w(px(224.0))
+                .text_center()
+                .text_size(px(11.5))
+                .line_height(px(17.0))
+                .text_color(subtitle_color)
+                .child(layout.subtitle),
+        )
+        .child(
+            div()
+                .id("sidebar-guest-signin-btn")
+                .mt(px(4.0))
+                .cursor_pointer()
+                .h(px(32.0))
+                .px(px(16.0))
+                .rounded_full()
+                .bg(btn_bg)
+                .hover(move |s| s.bg(btn_hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFFFFFF))
+                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = on_login_requested {
+                        cb(window, cx);
+                    }
+                })
+                .child(layout.cta_label),
+        )
+        .into_any_element()
+}
+
 /// Localized variant of [`render_pinned_chats_grid`] for OpenBot `SidebarPinnedGroup`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_pinned_chats_grid_localized<V: 'static>(

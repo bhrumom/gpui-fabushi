@@ -41,6 +41,7 @@ use zeroize::Zeroize as _;
 #[derive(Debug, Clone)]
 pub enum SettingsRouterEvent {
     CloseRequested,
+    OpenLoginModal { reason: Option<String> },
     LogoutRequested,
     LockAppNow,
     CopyClipboard(String),
@@ -689,6 +690,7 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
 /// Manages settings navigation stack, modal rendering, and lazy instantiation of all settings sections.
 pub struct SettingsRouter {
     pub is_open: bool,
+    pub is_authenticated: bool,
     pub save_bar: super::settings_theme_ui::SaveBarDockState,
     pub settings_section: SettingsSectionType,
     pub settings_stack: Vec<SettingsSectionType>,
@@ -798,6 +800,7 @@ impl SettingsRouter {
         let lang_id = if is_chinese_locale { "zh-CN" } else { "en" };
         Self {
             is_open: true,
+            is_authenticated: false,
             save_bar: super::settings_theme_ui::SaveBarDockState::default(),
             settings_section: SettingsSectionType::Main,
             settings_stack: Vec::new(),
@@ -841,6 +844,17 @@ impl SettingsRouter {
             browser_snapshot: None,
             last_active_input_key: None,
         }
+    }
+
+    /// Updates authentication state on the settings router and propagates it into `SettingsInformationSections`.
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        if let Some(ref si) = self.settings_information {
+            si.update(cx, |sec, sec_cx| {
+                sec.set_authenticated(authenticated, sec_cx);
+            });
+        }
+        cx.notify();
     }
 
     /// Stores the latest updater snapshot and projects it into `SettingsAdvancedSections` if materialized.
@@ -1131,16 +1145,21 @@ impl SettingsRouter {
         )
     }
 
-    /// Lazily materializes `SettingsInformationSections`, applies theme/locale, and attaches its observer.
+    /// Lazily materializes `SettingsInformationSections`, applies theme/locale & auth state, and attaches its observer.
     pub fn ensure_information(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Entity<SettingsInformationSections> {
+        let is_auth = self.is_authenticated;
         lazy_section!(
             self,
             cx,
             settings_information,
-            |_, _| SettingsInformationSections::new_live(),
+            move |_, _| {
+                let mut view = SettingsInformationSections::new_live();
+                view.is_authenticated = is_auth;
+                view
+            },
             Self::observe_information
         )
     }
@@ -1385,8 +1404,41 @@ impl SettingsRouter {
         )
     }
 
+    pub(super) fn is_billing_section(section: SettingsSectionType) -> bool {
+        matches!(
+            section,
+            SettingsSectionType::Billing
+                | SettingsSectionType::Premium
+                | SettingsSectionType::Credits
+        )
+    }
+
+    pub(super) fn prompt_billing_login_if_unauthenticated(
+        &mut self,
+        target: SettingsSectionType,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_authenticated && Self::is_billing_section(target) {
+            let reason = crate::i18n::tr_str(
+                self.lang_id,
+                "登录后查看套餐与账单",
+                "Sign in to view plans & billing",
+            )
+            .to_string();
+            cx.emit(SettingsRouterEvent::OpenLoginModal {
+                reason: Some(reason),
+            });
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Focuses the requested [`BillingCenterTab`] on the unified Billing Center and opens `SettingsSectionType::Billing`.
     pub fn open_billing_tab(&mut self, tab: BillingCenterTab, cx: &mut Context<Self>) {
+        if self.prompt_billing_login_if_unauthenticated(SettingsSectionType::Billing, cx) {
+            return;
+        }
         let billing = self.ensure_billing(cx);
         billing.update(cx, |b, bcx| {
             b.set_tab(tab);
@@ -1658,6 +1710,9 @@ impl SettingsRouter {
         entering_settings_modal: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.prompt_billing_login_if_unauthenticated(target, cx) {
+            return;
+        }
         self.is_open = true;
         self.nav_search_focused = false;
         self.nav_search_ime_preedit = None;
@@ -1697,6 +1752,9 @@ impl SettingsRouter {
 
     /// Switches directly to a top-level left-rail settings tab without piling sibling tabs onto the drill-down back stack.
     pub fn select_nav_tab(&mut self, target: SettingsSectionType, cx: &mut Context<Self>) {
+        if self.prompt_billing_login_if_unauthenticated(target, cx) {
+            return;
+        }
         self.is_open = true;
         self.nav_search_focused = false;
         self.nav_search_ime_preedit = None;
@@ -1727,6 +1785,9 @@ impl SettingsRouter {
         self.nav_search_selected_index = 0;
         self.nav_search_focused = false;
         self.nav_search_ime_preedit = None;
+        if self.prompt_billing_login_if_unauthenticated(target, cx) {
+            return;
+        }
         if target.is_top_level_nav_tab() {
             self.select_nav_tab(target, cx);
             return;
@@ -1935,6 +1996,8 @@ impl SettingsRouter {
                 sec.active_field = ProfileEditField::None;
                 sec.pending_save_profile = false;
                 sec.pending_logout = false;
+                sec.pending_open_login_reason = None;
+                sec.is_authenticated = false;
                 sec.pending_nav_section = None;
                 sec.pending_copy_text = None;
                 sec.status_message = None;
@@ -1959,6 +2022,7 @@ impl SettingsRouter {
                 sec.ime_preedit = None;
             });
         }
+        self.is_authenticated = false;
         self.settings_main = None;
         self.settings_notifications = None;
         self.settings_notif_reactions = None;

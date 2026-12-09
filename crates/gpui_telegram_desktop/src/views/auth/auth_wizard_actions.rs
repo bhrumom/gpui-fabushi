@@ -24,8 +24,8 @@ use crate::components::ui::{
 };
 
 use super::auth_wizard_state::{
-    next_login_field, validate_email_address, AuthWizardEvent, AuthWizardTab, LoginInputField,
-    LoginWizardStep, PendingAuthVaultBootstrap,
+    next_login_field, prev_login_field, validate_email_address, AuthWizardEvent, AuthWizardTab,
+    LoginInputField, LoginQrMode, LoginWizardStep, PendingAuthVaultBootstrap,
 };
 use super::auth_wizard_view::AuthWizardView;
 
@@ -65,6 +65,8 @@ impl AuthWizardView {
             LoginInputField::FirstName => &mut self.first_name_input,
             LoginInputField::Email => &mut self.email_input,
             LoginInputField::EmailCode => &mut self.email_code_input,
+            LoginInputField::PhoneNumber => &mut self.phone_number,
+            LoginInputField::PhoneCode => &mut self.verification_code,
         }
     }
 
@@ -112,6 +114,7 @@ impl AuthWizardView {
             Err(err) => {
                 drop(pending_bootstrap);
                 self.pending_vault_bootstrap = None;
+                self.server_settings_dismissed = false;
                 self.login_error = Some(err_msg(err));
                 cx.notify();
             }
@@ -159,6 +162,7 @@ impl AuthWizardView {
             Err(err) => {
                 drop(pending_bootstrap);
                 self.pending_vault_bootstrap = None;
+                self.server_settings_dismissed = false;
                 self.login_error = Some(err_msg(err));
                 cx.notify();
             }
@@ -171,10 +175,18 @@ impl AuthWizardView {
         }
         self.is_authenticated = true;
         self.is_authenticating = false;
+        self.modal_is_open = false;
         self.login_error = None;
         self.password_input.zeroize();
         self.clear_two_factor_state();
         self.ime.clear_ime_state();
+        self.active_field_selected_all = false;
+        self.country_picker_open = false;
+        self.show_password_plaintext = false;
+        self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
+        self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
+        self.alipay_is_loading = false;
+        self.qr_pair_is_loading = false;
         cx.emit(AuthWizardEvent::Authenticated(auth));
         cx.notify();
     }
@@ -531,21 +543,61 @@ impl AuthWizardView {
     }
 
     pub fn switch_auth_tab(&mut self, tab: AuthWizardTab, cx: &mut Context<Self>) {
-        if self.auth_wizard_tab == tab {
+        if self.auth_wizard_tab == tab
+            && !(tab == AuthWizardTab::AlipayQr && self.qr_mode != LoginQrMode::AlipayQr)
+            && !(tab == AuthWizardTab::QrPairing && self.qr_mode != LoginQrMode::DeviceQr)
+        {
             return;
         }
         self.auth_request_generation = self.auth_request_generation.wrapping_add(1);
         self.email_send_generation = self.email_send_generation.wrapping_add(1);
+        self.phone_send_generation = self.phone_send_generation.wrapping_add(1);
         self.is_authenticating = false;
         self.is_sending_email_code = false;
+        self.is_sending_phone_code = false;
         self.pending_vault_bootstrap = None;
+        self.country_picker_open = false;
+        self.active_field_selected_all = false;
         self.auth_wizard_tab = tab;
         self.login_error = None;
         self.ime.clear_ime_state();
         match tab {
-            AuthWizardTab::PasswordLogin => self.active_login_field = LoginInputField::Username,
-            AuthWizardTab::AlipayQr => self.start_alipay_flow(cx),
-            AuthWizardTab::EmailRegister => self.active_login_field = LoginInputField::Email,
+            AuthWizardTab::PasswordLogin => {
+                self.login_step = LoginWizardStep::Start;
+                self.right_form_tab = AuthWizardTab::PasswordLogin;
+                self.active_login_field = if self.is_register_mode {
+                    LoginInputField::FirstName
+                } else {
+                    LoginInputField::Username
+                };
+            }
+            AuthWizardTab::PhoneOtp => {
+                self.login_step = LoginWizardStep::Start;
+                self.right_form_tab = AuthWizardTab::PhoneOtp;
+                self.active_login_field = LoginInputField::PhoneNumber;
+            }
+            AuthWizardTab::EmailRegister => {
+                self.login_step = LoginWizardStep::Start;
+                self.right_form_tab = AuthWizardTab::EmailRegister;
+                self.active_login_field = LoginInputField::Email;
+            }
+            AuthWizardTab::AlipayQr => {
+                self.login_step = LoginWizardStep::Start;
+                self.qr_mode = LoginQrMode::AlipayQr;
+                self.start_alipay_flow(cx);
+            }
+            AuthWizardTab::QrPairing => {
+                self.login_step = LoginWizardStep::Start;
+                self.qr_mode = LoginQrMode::DeviceQr;
+                self.start_device_qr_pair_flow(cx);
+            }
+            AuthWizardTab::Passkey => {
+                self.login_step = LoginWizardStep::Start;
+                self.submit_passkey_login(cx);
+            }
+            AuthWizardTab::TwoFactorPassword => {
+                self.login_step = LoginWizardStep::TwoFactorPassword;
+            }
         }
         cx.notify();
     }
@@ -555,6 +607,7 @@ impl AuthWizardView {
         if raw.is_empty() {
             self.ime.clear_ime_state();
             self.editing_server_url = false;
+            self.active_field_selected_all = false;
             cx.notify();
             return;
         }
@@ -585,6 +638,9 @@ impl AuthWizardView {
         self.pending_vault_bootstrap = None;
         self.clear_two_factor_state();
         self.alipay_is_loading = false;
+        self.alipay_attempt_id = None;
+        self.alipay_auth_url = None;
+        self.alipay_qr_payload = None;
         self.is_sending_email_code = false;
         self.email_code_cooldown = 0;
         self.is_sending_phone_code = false;
@@ -598,6 +654,9 @@ impl AuthWizardView {
         self.server_url_draft = normalized.clone();
         self.ime.clear_ime_state();
         self.editing_server_url = false;
+        self.server_settings_expanded = false;
+        self.server_settings_dismissed = false;
+        self.active_field_selected_all = false;
         self.login_error = None;
         cx.emit(AuthWizardEvent::ServerUrlApplied(normalized.clone()));
         cx.emit(AuthWizardEvent::Toast {
@@ -607,8 +666,11 @@ impl AuthWizardView {
             ),
             duration_ms: 2000,
         });
-        if self.auth_wizard_tab == AuthWizardTab::AlipayQr {
-            self.start_alipay_flow(cx);
+        if self.modal_is_open || self.auth_wizard_tab == AuthWizardTab::AlipayQr {
+            match self.qr_mode {
+                LoginQrMode::AlipayQr => self.start_alipay_flow(cx),
+                LoginQrMode::DeviceQr => self.start_device_qr_pair_flow(cx),
+            }
         } else {
             cx.notify();
         }
@@ -639,6 +701,9 @@ impl AuthWizardView {
     }
 
     pub fn start_alipay_flow(&mut self, cx: &mut Context<Self>) {
+        self.qr_mode = LoginQrMode::AlipayQr;
+        self.qr_pair_poll_generation = self.qr_pair_poll_generation.wrapping_add(1);
+        self.qr_pair_is_loading = false;
         self.alipay_is_loading = true;
         self.alipay_status_text = self.loc(
             "正在获取支付宝登录二维码...",
@@ -657,7 +722,8 @@ impl AuthWizardView {
                 .update(app, |wizard, _| {
                     !wizard.is_authenticated
                         && wizard.alipay_poll_generation == poll_gen
-                        && wizard.auth_wizard_tab == AuthWizardTab::AlipayQr
+                        && wizard.qr_mode == LoginQrMode::AlipayQr
+                        && wizard.login_step != LoginWizardStep::TwoFactorPassword
                         && std::sync::Arc::ptr_eq(&wizard.client, &client)
                         && wizard.client.is_same_session_epoch(expected_epoch)
                 })
@@ -671,7 +737,8 @@ impl AuthWizardView {
                 .update(app, |wizard, cx| {
                     if wizard.is_authenticated
                         || wizard.alipay_poll_generation != poll_gen
-                        || wizard.auth_wizard_tab != AuthWizardTab::AlipayQr
+                        || wizard.qr_mode != LoginQrMode::AlipayQr
+                        || wizard.login_step == LoginWizardStep::TwoFactorPassword
                         || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                         || !wizard.client.is_same_session_epoch(expected_epoch)
                     {
@@ -686,15 +753,17 @@ impl AuthWizardView {
                             wizard.alipay_auth_url = Some(resp.login_url.clone());
                             wizard.alipay_qr_payload = Some(resp.login_url.clone());
                             wizard.alipay_status_text = wizard.loc(
-                                "请使用手机支付宝 App 扫码登录",
-                                "Please scan with Alipay mobile app",
+                                "打开「支付宝」扫一扫快速登录",
+                                "Scan with Alipay app to sign in",
                             );
                             cx.notify();
                             true
                         }
-                        Err(err) => {
-                            wizard.alipay_status_text = format!("启动支付宝登录失败: {}", err);
-                            wizard.login_error = Some(err.to_string());
+                        Err(_) => {
+                            wizard.alipay_status_text = wizard.loc(
+                                "二维码加载失败，点击刷新",
+                                "Failed to load QR — click to refresh",
+                            );
                             cx.notify();
                             false
                         }
@@ -712,7 +781,8 @@ impl AuthWizardView {
                         let should_continue = weak_wizard
                             .update(app, |w, _| {
                                 w.alipay_poll_generation == poll_gen
-                                    && w.auth_wizard_tab == AuthWizardTab::AlipayQr
+                                    && w.qr_mode == LoginQrMode::AlipayQr
+                                    && w.login_step != LoginWizardStep::TwoFactorPassword
                                     && !w.is_authenticated
                                     && std::sync::Arc::ptr_eq(&w.client, &client)
                                     && w.client.is_same_session_epoch(expected_epoch)
@@ -728,7 +798,8 @@ impl AuthWizardView {
                             .update(app, |wizard, cx| {
                                 if wizard.is_authenticated
                                     || wizard.alipay_poll_generation != poll_gen
-                                    || wizard.auth_wizard_tab != AuthWizardTab::AlipayQr
+                                    || wizard.qr_mode != LoginQrMode::AlipayQr
+                                    || wizard.login_step == LoginWizardStep::TwoFactorPassword
                                     || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                                     || !wizard.client.is_same_session_epoch(expected_epoch)
                                 {
@@ -761,8 +832,8 @@ impl AuthWizardView {
                                     }
                                 } else if poll.is_expired() {
                                     wizard.alipay_status_text = wizard.loc(
-                                        "二维码已失效，请点击刷新",
-                                        "QR Code expired, please refresh",
+                                        "二维码已失效，点击刷新",
+                                        "QR Code expired — click to refresh",
                                     );
                                     cx.notify();
                                     return true;
@@ -865,7 +936,8 @@ impl AuthWizardView {
                 .update(app, |wizard, _| {
                     !wizard.is_authenticated
                         && wizard.email_send_generation == send_gen
-                        && wizard.auth_wizard_tab == AuthWizardTab::EmailRegister
+                        && (wizard.auth_wizard_tab == AuthWizardTab::EmailRegister
+                            || wizard.right_form_tab == AuthWizardTab::EmailRegister)
                         && std::sync::Arc::ptr_eq(&wizard.client, &client)
                         && wizard.client.is_same_session_epoch(expected_epoch)
                 })
@@ -877,7 +949,8 @@ impl AuthWizardView {
             let _ = weak_wizard.update(app, |wizard, cx| {
                 if wizard.is_authenticated
                     || wizard.email_send_generation != send_gen
-                    || wizard.auth_wizard_tab != AuthWizardTab::EmailRegister
+                    || (wizard.auth_wizard_tab != AuthWizardTab::EmailRegister
+                        && wizard.right_form_tab != AuthWizardTab::EmailRegister)
                     || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                     || !wizard.client.is_same_session_epoch(expected_epoch)
                 {
@@ -1106,6 +1179,8 @@ impl AuthWizardView {
                     LoginInputField::FirstName => &self.first_name_input,
                     LoginInputField::Email => &self.email_input,
                     LoginInputField::EmailCode => &self.email_code_input,
+                    LoginInputField::PhoneNumber => &self.phone_number,
+                    LoginInputField::PhoneCode => &self.verification_code,
                 };
                 self.ime.text_and_preedit(committed.clone())
             }
@@ -1118,8 +1193,23 @@ impl AuthWizardView {
         }
     }
 
+    fn is_active_field_masked(&self) -> bool {
+        if self.editing_server_url {
+            return false;
+        }
+        match self.login_step {
+            LoginWizardStep::Start => {
+                self.active_login_field == LoginInputField::Password
+                    && !self.show_password_plaintext
+            }
+            LoginWizardStep::TwoFactorPassword => !self.show_two_factor_plaintext,
+            _ => false,
+        }
+    }
+
     pub fn clear_active_field(&mut self, cx: &mut Context<Self>) {
         self.ime.clear_ime_state();
+        self.active_field_selected_all = false;
         if self.editing_server_url {
             self.server_url_draft.clear();
             cx.notify();
@@ -1142,6 +1232,20 @@ impl AuthWizardView {
             cx.notify();
             return;
         }
+        if self.active_field_selected_all {
+            self.active_field_selected_all = false;
+            if self.editing_server_url {
+                self.server_url_draft.clear();
+            } else {
+                match self.login_step {
+                    LoginWizardStep::Start => self.clear_specific_login_field(self.active_login_field),
+                    LoginWizardStep::Phone => self.phone_number.clear(),
+                    LoginWizardStep::Code => self.verification_code.clear(),
+                    LoginWizardStep::QrCode => {}
+                    LoginWizardStep::TwoFactorPassword => self.two_factor_password_input.zeroize(),
+                }
+            }
+        }
         if self.editing_server_url {
             self.server_url_draft.push_str(&clean);
             cx.notify();
@@ -1150,11 +1254,26 @@ impl AuthWizardView {
 
         match self.login_step {
             LoginWizardStep::Start => {
+                self.auth_wizard_tab = self.effective_right_form_tab();
                 let field = self.active_login_field;
                 if field == LoginInputField::EmailCode {
                     for ch in clean.chars().filter(|c| c.is_ascii_digit()) {
                         if self.email_code_input.len() < 6 {
                             self.email_code_input.push(ch);
+                        }
+                    }
+                } else if field == LoginInputField::PhoneNumber {
+                    let digits: String = clean
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == ' ' || *c == '-')
+                        .collect();
+                    if !digits.is_empty() {
+                        self.phone_number.push_str(&digits);
+                    }
+                } else if field == LoginInputField::PhoneCode {
+                    for ch in clean.chars().filter(|c| c.is_ascii_digit()) {
+                        if self.verification_code.len() < 6 {
+                            self.verification_code.push(ch);
                         }
                     }
                 } else {
@@ -1192,20 +1311,32 @@ impl AuthWizardView {
     pub fn handle_non_char_key(
         &mut self,
         key: &str,
-        _is_shift: bool,
+        is_shift: bool,
         is_alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if key == "escape" {
-            if self.editing_server_url {
-                self.ime.clear_ime_state();
-                self.editing_server_url = false;
-                self.server_url_draft = self.client.config.server_url.clone();
+            if self.ime.ime_preedit.take().is_some() {
+                self.ime.clear_commit_fence();
                 cx.notify();
                 return true;
             }
-            if self.ime.ime_preedit.take().is_some() {
-                self.ime.clear_commit_fence();
+            if self.active_field_selected_all {
+                self.active_field_selected_all = false;
+                cx.notify();
+                return true;
+            }
+            if self.country_picker_open {
+                self.country_picker_open = false;
+                cx.notify();
+                return true;
+            }
+            if self.editing_server_url || self.server_settings_expanded {
+                self.ime.clear_ime_state();
+                self.editing_server_url = false;
+                self.server_settings_expanded = false;
+                self.server_settings_dismissed = true;
+                self.server_url_draft = self.client.config.server_url.clone();
                 cx.notify();
                 return true;
             }
@@ -1213,7 +1344,8 @@ impl AuthWizardView {
                 self.cancel_two_factor_step(cx);
                 return true;
             }
-            return false;
+            self.request_close(cx);
+            return true;
         }
 
         if self.editing_server_url {
@@ -1231,7 +1363,10 @@ impl AuthWizardView {
                     return true;
                 }
                 "backspace" => {
-                    if self.ime.ime_preedit.take().is_none() {
+                    if self.active_field_selected_all {
+                        self.active_field_selected_all = false;
+                        self.server_url_draft.clear();
+                    } else if self.ime.ime_preedit.take().is_none() {
                         Self::delete_token(&mut self.server_url_draft, is_alt);
                     }
                     self.ime.clear_commit_fence();
@@ -1248,14 +1383,28 @@ impl AuthWizardView {
         match self.login_step {
             LoginWizardStep::Start => match key {
                 "enter" => {
+                    self.active_field_selected_all = false;
                     if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
                         self.insert_committed_text(&p, cx);
                     } else if self.ime.take_just_committed() {
                         cx.notify();
                     } else if self.auth_wizard_tab == AuthWizardTab::AlipayQr {
                             self.open_alipay_web_auth(cx);
+                    } else if self.auth_wizard_tab == AuthWizardTab::QrPairing {
+                        self.start_device_qr_pair_flow(cx);
                     } else if self.auth_wizard_tab == AuthWizardTab::EmailRegister {
                         self.submit_email_register(cx);
+                    } else if self.auth_wizard_tab == AuthWizardTab::PhoneOtp {
+                        if self.active_login_field == LoginInputField::PhoneNumber
+                            && self.verification_code.trim().is_empty()
+                            && self.phone_code_hash.is_none()
+                        {
+                            self.send_phone_code(cx);
+                        } else {
+                            self.submit_phone_verify(cx);
+                        }
+                    } else if self.auth_wizard_tab == AuthWizardTab::Passkey {
+                        self.submit_passkey_login(cx);
                     } else if self.is_register_mode {
                         self.submit_register(cx);
                     } else {
@@ -1265,16 +1414,25 @@ impl AuthWizardView {
                 }
                 "tab" => {
                     self.ime.clear_ime_state();
-                    self.active_login_field = next_login_field(
-                        self.auth_wizard_tab,
-                        self.active_login_field,
-                        self.is_register_mode,
-                    );
+                    self.active_field_selected_all = false;
+                    self.country_picker_open = false;
+                    let form_tab = self.effective_right_form_tab();
+                    self.auth_wizard_tab = form_tab;
+                    self.active_login_field = if is_shift {
+                        prev_login_field(form_tab, self.active_login_field, self.is_register_mode)
+                    } else {
+                        next_login_field(form_tab, self.active_login_field, self.is_register_mode)
+                    };
                     cx.notify();
                     true
                 }
                 "backspace" => {
-                    if self.ime.ime_preedit.take().is_none() {
+                    self.auth_wizard_tab = self.effective_right_form_tab();
+                    if self.active_field_selected_all {
+                        self.active_field_selected_all = false;
+                        let field = self.active_login_field;
+                        self.clear_specific_login_field(field);
+                    } else if self.ime.ime_preedit.take().is_none() {
                         let field = self.active_login_field;
                         Self::delete_token(self.login_field_mut(field), is_alt);
                     }
@@ -1312,6 +1470,7 @@ impl AuthWizardView {
             }
             LoginWizardStep::TwoFactorPassword => match key {
                 "enter" => {
+                    self.active_field_selected_all = false;
                     if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
                         self.insert_committed_text(&p, cx);
                     } else if self.ime.take_just_committed() {
@@ -1322,7 +1481,10 @@ impl AuthWizardView {
                     true
                 }
                 "backspace" => {
-                    if self.ime.ime_preedit.take().is_none() {
+                    if self.active_field_selected_all {
+                        self.active_field_selected_all = false;
+                        self.two_factor_password_input.zeroize();
+                    } else if self.ime.ime_preedit.take().is_none() {
                         Self::delete_token(&mut self.two_factor_password_input, is_alt);
                     }
                     self.ime.clear_commit_fence();
@@ -1337,6 +1499,31 @@ impl AuthWizardView {
 
     pub fn handle_shortcut_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         match key.to_ascii_lowercase().as_str() {
+            "a" => {
+                let (committed, _) = self.active_text_and_preedit();
+                self.active_field_selected_all = !committed.is_empty();
+                cx.notify();
+                true
+            }
+            "c" => {
+                if !self.is_active_field_masked() {
+                    let (committed, _) = self.active_text_and_preedit();
+                    if !committed.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(committed));
+                    }
+                }
+                true
+            }
+            "x" => {
+                if !self.is_active_field_masked() {
+                    let (committed, _) = self.active_text_and_preedit();
+                    if !committed.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(committed));
+                    }
+                }
+                self.clear_active_field(cx);
+                true
+            }
             "v" => {
                 if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let clean = sanitize_paste_text(&clip_text, false);
@@ -1344,7 +1531,7 @@ impl AuthWizardView {
                 }
                 true
             }
-            "backspace" | "a" | "u" => {
+            "backspace" | "u" => {
                 self.clear_active_field(cx);
                 true
             }

@@ -184,6 +184,13 @@ impl AppShell {
                 });
             }
             NavDestination::SavedMessages => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用云端收藏夹",
+                    "Sign in to access Saved Messages",
+                    cx,
+                ) {
+                    return;
+                }
                 self.active_panel = ActiveWorkspacePanel::Chats;
                 self.sync_apple_sidebar_to_active_panel(cx);
                 let target_saved = {
@@ -234,11 +241,25 @@ impl AppShell {
                 });
             }
             NavDestination::Calls => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用语音与视频通话",
+                    "Sign in to make voice and video calls",
+                    cx,
+                ) {
+                    return;
+                }
                 let shell = &mut *self;
                 shell.active_panel = ActiveWorkspacePanel::Calls;
                 shell.sync_calls_history(cx);
             }
             NavDestination::TalkMode => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用实时语音通话模式",
+                    "Sign in to start Talk Mode",
+                    cx,
+                ) {
+                    return;
+                }
                 let active_chat =
                     crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
                         self.stage.read(cx).active_chat_id,
@@ -344,7 +365,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let key_lower = key.to_ascii_lowercase();
-        if self.is_authenticated && self.overlays.is_passcode_locked {
+        if !self.overlays.login_modal_open && self.overlays.is_passcode_locked {
             match key_lower.as_str() {
                 "v" => {
                     if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -359,10 +380,10 @@ impl AppShell {
                 _ => return true,
             }
         }
-        if self.is_authenticated && self.has_active_orca_security_modal(cx) {
+        if !self.overlays.login_modal_open && self.has_active_orca_security_modal(cx) {
             return true;
         }
-        if self.is_authenticated {
+        if !self.overlays.login_modal_open {
             self.record_user_activity();
         }
         let target = self.resolve_input_target(cx);
@@ -441,7 +462,7 @@ impl AppShell {
                 return true;
             }
             "a" if is_shift
-                && self.is_authenticated
+                && !self.overlays.login_modal_open
                 && !publish_modal_ime_active
                 && !content_hub_ime_active =>
             {
@@ -468,12 +489,13 @@ impl AppShell {
             _ => {}
         }
 
-        if self.is_authenticated && self.has_blocking_modal_or_fullscreen_overlay_for_shortcuts(cx)
+        if !self.overlays.login_modal_open
+            && self.has_blocking_modal_or_fullscreen_overlay_for_shortcuts(cx)
         {
             return true;
         }
 
-        if !self.is_authenticated || !self.preferences.shortcuts_enabled {
+        if self.overlays.login_modal_open || !self.preferences.shortcuts_enabled {
             return false;
         }
 
@@ -609,7 +631,7 @@ impl AppShell {
                 }
                 _ => true,
             },
-            "," if self.is_authenticated => {
+            "," if !self.overlays.login_modal_open => {
                 self.navigate_settings_to(SettingsSectionType::Main, cx);
                 true
             }
@@ -678,6 +700,13 @@ impl AppShell {
                 true
             }
             "n" => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可发起新对话或群聊",
+                    "Sign in to start a new chat or group",
+                    cx,
+                ) {
+                    return true;
+                }
                 self.cleanup_settings_panel_if_active(cx);
                 self.leave_browser_panel_if_active(cx);
                 self.leave_community_panel_if_active(cx);
@@ -733,6 +762,13 @@ impl AppShell {
                 true
             }
             "p" => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可创建投票",
+                    "Sign in to create a poll",
+                    cx,
+                ) {
+                    return true;
+                }
                 let active_chat =
                     crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
                         self.stage.read(cx).active_chat_id,
@@ -772,7 +808,7 @@ impl AppShell {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return false;
         }
         let m = event.keystroke.modifiers;
@@ -839,7 +875,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if self.is_authenticated && self.overlays.is_passcode_locked {
+        if !self.overlays.login_modal_open && self.overlays.is_passcode_locked {
             if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
                 if self.handle_shortcut_key(key, event.keystroke.modifiers.shift, cx) {
                     cx.stop_propagation();

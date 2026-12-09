@@ -599,7 +599,7 @@ impl AppShell {
         section: AppleSidebarSection,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return;
         }
         if section == AppleSidebarSection::Marketplace {
@@ -636,6 +636,15 @@ impl AppShell {
             return;
         }
         if let Some(hub_section) = section.to_content_hub_section() {
+            if hub_section == ContentHubSection::MyCreations
+                && !self.require_auth_or_prompt_login(
+                    "登录后即可管理云端创作",
+                    "Sign in to manage My Creations",
+                    cx,
+                )
+            {
+                return;
+            }
             self.leave_workspace_modal_panel_for_hub(cx);
             self.dismiss_transient_popovers_for_hub(cx);
             self.switch_to_content_hub(hub_section, cx);
@@ -723,7 +732,10 @@ impl AppShell {
                     }
                     wcx.notify();
                 });
-                if section == AppleSidebarSection::Usage && !ws.read(cx).usage_credits.is_loading {
+                if section == AppleSidebarSection::Usage
+                    && self.is_authenticated
+                    && !ws.read(cx).usage_credits.is_loading
+                {
                     self.refresh_openbot_usage_and_credits(cx);
                 }
                 self.sync_apple_sidebar_to_active_panel(cx);
@@ -742,7 +754,7 @@ impl AppShell {
     /// Mounts `ContentHubWorkspace` at `section` while keeping `ChatSidebar`/`ConversationStage` intact.
     /// Books, Music, and Games now live exclusively under Moments (`动态`) tabs and redirect there cleanly.
     pub fn switch_to_content_hub(&mut self, section: ContentHubSection, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return;
         }
         if section == ContentHubSection::Marketplace {
@@ -889,7 +901,16 @@ impl AppShell {
 
     /// Toggles the sidebar-adjacent Quick Creations Drawer (works over Chats AND ContentHub).
     pub fn toggle_quick_creations_drawer(&mut self, open: bool, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
+            return;
+        }
+        if open
+            && !self.require_auth_or_prompt_login(
+                "登录后即可查看云端创作",
+                "Sign in to view your creations",
+                cx,
+            )
+        {
             return;
         }
         let drawer_owned_ime = !open
@@ -926,7 +947,14 @@ impl AppShell {
         creation: UserCreationDto,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
+            return;
+        }
+        if !self.require_auth_or_prompt_login(
+            "登录后即可推送审核与发布作品",
+            "Sign in to submit creations for review",
+            cx,
+        ) {
             return;
         }
         self.dismiss_transient_popovers_for_hub(cx);
@@ -947,7 +975,14 @@ impl AppShell {
         creation_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
+            return false;
+        }
+        if !self.require_auth_or_prompt_login(
+            "登录后即可管理作品审核状态",
+            "Sign in to manage creation review",
+            cx,
+        ) {
             return false;
         }
         let found = self
@@ -965,7 +1000,14 @@ impl AppShell {
 
     /// Opens the Reviewer Queue tab inside `PublishReviewModal`.
     pub fn open_reviewer_queue_modal(&mut self, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
+            return;
+        }
+        if !self.require_auth_or_prompt_login(
+            "登录后即可进入审核队列",
+            "Sign in to open the Reviewer Queue",
+            cx,
+        ) {
             return;
         }
         self.dismiss_transient_popovers_for_hub(cx);
@@ -982,7 +1024,7 @@ impl AppShell {
 
     /// Closes `PublishReviewModal` without altering `self.active_panel`.
     pub fn close_publish_review_modal(&mut self, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return;
         }
         let should_clear_ime = self.content_hub.update(cx, |h, hcx| {
@@ -1015,10 +1057,18 @@ impl AppShell {
 
     /// Handles events emitted by `AppleAppSidebar`.
     pub fn handle_apple_sidebar_event(&mut self, ev: &AppleSidebarEvent, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
             return;
         }
         match ev {
+            AppleSidebarEvent::OpenLoginRequested => {
+                self.apple_sidebar.update(cx, |sb, scx| {
+                    if sb.close_popovers() {
+                        scx.notify();
+                    }
+                });
+                self.open_login_modal(None, None, cx);
+            }
             AppleSidebarEvent::SelectSection(sec) => {
                 self.select_apple_sidebar_section(*sec, cx);
             }
@@ -1050,6 +1100,13 @@ impl AppShell {
                 cx.notify();
             }
             AppleSidebarEvent::OpenCreatorBot(kind_opt) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用 AI 创作助手",
+                    "Sign in to open the AI Creator Bot",
+                    cx,
+                ) {
+                    return;
+                }
                 let cmd = kind_opt.map(|k| match k {
                     CreationKind::Book => "/newbook ",
                     CreationKind::Music => "/newmusic ",
@@ -1179,16 +1236,52 @@ impl AppShell {
 
     /// Handles events emitted by `ContentHubWorkspace`.
     pub fn handle_content_hub_event(&mut self, ev: &ContentHubEvent, cx: &mut Context<Self>) {
-        if self.overlays.is_passcode_locked
-            || (!self.is_authenticated
-                && !matches!(
-                    ev,
-                    ContentHubEvent::FappManage(_)
-                        | ContentHubEvent::InstallRemoteFapp { .. }
-                        | ContentHubEvent::InstallFappAndLaunch { .. }
-                ))
-        {
+        if self.overlays.is_passcode_locked || self.overlays.login_modal_open {
             return;
+        }
+        if !self.is_authenticated {
+            match ev {
+                ContentHubEvent::RefreshMyCreations
+                | ContentHubEvent::RefreshReviewQueue
+                | ContentHubEvent::OpenCreatorBot(_)
+                | ContentHubEvent::OpenCreatorBotWithCommand(_)
+                | ContentHubEvent::OpenPublishModalForCreation(_)
+                | ContentHubEvent::SaveCreationDraft { .. }
+                | ContentHubEvent::SubmitCreationForReview { .. }
+                | ContentHubEvent::WithdrawCreationReview { .. }
+                | ContentHubEvent::UnpublishCreation { .. }
+                | ContentHubEvent::DeleteCreation { .. }
+                | ContentHubEvent::SubmitReviewDecision { .. }
+                | ContentHubEvent::SubmitCreationReview { .. }
+                | ContentHubEvent::SubmitGameScore { .. }
+                | ContentHubEvent::UninstallOnlineMiniApp { .. }
+                | ContentHubEvent::ReportStoreMiniApp { .. }
+                | ContentHubEvent::ForkStoreMiniAppWithBot { .. }
+                | ContentHubEvent::OpenMiniAppPublishStudio { .. }
+                | ContentHubEvent::MiniAppStudioInspectWebsite { .. }
+                | ContentHubEvent::MiniAppStudioPrepareWebsiteDraft
+                | ContentHubEvent::MiniAppStudioCoCreateWithBot
+                | ContentHubEvent::MiniAppStudioPrepareFappDraft { .. }
+                | ContentHubEvent::MiniAppStudioConfirmOfficialReview { .. }
+                | ContentHubEvent::MiniAppStudioRefreshSubmissions
+                | ContentHubEvent::MiniAppStudioManageSubmission { .. }
+                | ContentHubEvent::MiniAppStudioSendFixToBot { .. }
+                | ContentHubEvent::MiniAppStudioContinueWithBot { .. }
+                | ContentHubEvent::MiniAppStudioLoadRepoPanel { .. }
+                | ContentHubEvent::MiniAppStudioPullRepoToLocal { .. }
+                | ContentHubEvent::MiniAppStudioLoadRepoDiff { .. }
+                | ContentHubEvent::MiniAppStudioRevertRevision { .. }
+                | ContentHubEvent::MiniAppStudioBumpVersion { .. }
+                | ContentHubEvent::MiniAppStudioPrepareRepoRelease { .. } => {
+                    let _ = self.require_auth_or_prompt_login(
+                        "登录后即可发布与管理云端创作",
+                        "Sign in to publish and manage cloud creations",
+                        cx,
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
         match ev {
             ContentHubEvent::RefreshMyCreations => self.refresh_my_creations(cx),
@@ -4153,16 +4246,14 @@ impl AppShell {
     }
 
     /// Starts (or stops) the fenced periodic playback clock driving `MusicTransportEngine::tick_ms`.
-    /// Continues running globally across ALL workspace panels while music is playing.
+    /// Continues running globally across ALL workspace panels (including Guest Mode) while music is playing.
     pub fn sync_music_playback_loop(&mut self, cx: &mut Context<Self>) {
         let playing = self.content_hub.read(cx).music_engine.state() == MusicPlaybackState::Playing;
         let tick_gen = self.content_hub_state.bump_music_tick_gen();
-        if !playing || !self.is_authenticated {
+        if !playing {
             return;
         }
-        let Some(fence) = build_hub_fence(self, tick_gen) else {
-            return;
-        };
+        let auth_gen = self.session_sync.auth_generation;
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             loop {
                 app.background_executor()
@@ -4170,7 +4261,8 @@ impl AppShell {
                     .await;
                 let keep_going = weak
                     .update(app, |shell, cx| {
-                        if !hub_fence_matches(&fence, shell, shell.content_hub_state.music_tick_gen)
+                        if shell.session_sync.auth_generation != auth_gen
+                            || shell.content_hub_state.music_tick_gen != tick_gen
                         {
                             return false;
                         }
@@ -4249,7 +4341,8 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Drives real-time `MiniGameRuntime::step(dt_ms)` ticks for `ArcadeDodge`, `SnakeGrid`, and timed games.
+    /// Drives real-time `MiniGameRuntime::step(dt_ms)` ticks for `ArcadeDodge`, `SnakeGrid`, and timed games
+    /// (works locally in Guest Mode; cloud state/leaderboard submission remains auth-gated).
     pub fn start_game_tick_loop_if_needed(&mut self, cx: &mut Context<Self>) {
         let (needs_ticks, tick_ms) = {
             let h = self.content_hub.read(cx);
@@ -4259,12 +4352,10 @@ impl AppShell {
             }
         };
         let tick_gen = self.content_hub_state.bump_game_tick_gen();
-        if !needs_ticks || !self.is_authenticated {
+        if !needs_ticks {
             return;
         }
-        let Some(fence) = build_hub_fence(self, tick_gen) else {
-            return;
-        };
+        let auth_gen = self.session_sync.auth_generation;
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             loop {
                 app.background_executor()
@@ -4272,7 +4363,8 @@ impl AppShell {
                     .await;
                 let keep_going = weak
                     .update(app, |shell, cx| {
-                        if !hub_fence_matches(&fence, shell, shell.content_hub_state.game_tick_gen)
+                        if shell.session_sync.auth_generation != auth_gen
+                            || shell.content_hub_state.game_tick_gen != tick_gen
                         {
                             return false;
                         }
@@ -4302,11 +4394,13 @@ impl AppShell {
                             hcx.notify();
                             next.status == GameStatus::Playing
                         });
-                        if let Some((cid, req)) = emit_state {
-                            shell.upsert_creation_state_fenced(cid, req, cx);
-                        }
-                        if let Some((cid, req)) = emit_score {
-                            shell.submit_game_score_fenced(cid, req, cx);
+                        if shell.is_authenticated {
+                            if let Some((cid, req)) = emit_state {
+                                shell.upsert_creation_state_fenced(cid, req, cx);
+                            }
+                            if let Some((cid, req)) = emit_score {
+                                shell.submit_game_score_fenced(cid, req, cx);
+                            }
                         }
                         if shell.overlays.floating_dock.is_full_view()
                             && shell.overlays.floating_dock.kind

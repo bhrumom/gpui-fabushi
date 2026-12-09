@@ -61,7 +61,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to profile editor saves, clipboard copy, membership drill-down, and logout triggers.
+    /// Subscribes to profile editor saves, clipboard copy, membership drill-down, guest sign-in, and logout triggers.
     pub(super) fn observe_information(
         ent: &Entity<SettingsInformationSections>,
         cx: &mut Context<Self>,
@@ -76,6 +76,7 @@ impl SettingsRouter {
                     do_logout,
                     do_upload_avatar,
                     do_open_qr,
+                    login_reason,
                     nav_target,
                     copy_text,
                     first_name,
@@ -88,6 +89,7 @@ impl SettingsRouter {
                     let logout = std::mem::take(&mut s.pending_logout);
                     let upload_avatar = std::mem::take(&mut s.pending_upload_avatar);
                     let open_qr = std::mem::take(&mut s.pending_open_qr_card);
+                    let open_login = s.pending_open_login_reason.take();
                     let nav = s.pending_nav_section.take();
                     let copy = s.pending_copy_text.take();
                     (
@@ -95,6 +97,7 @@ impl SettingsRouter {
                         logout,
                         upload_avatar,
                         open_qr,
+                        open_login,
                         nav,
                         copy,
                         s.first_name.clone(),
@@ -104,25 +107,77 @@ impl SettingsRouter {
                         s.bio.clone(),
                     )
                 });
+                if let Some(reason) = login_reason {
+                    cx.emit(SettingsRouterEvent::OpenLoginModal {
+                        reason: (!reason.trim().is_empty()).then_some(reason),
+                    });
+                    return;
+                }
                 if let Some(txt) = copy_text {
                     cx.emit(SettingsRouterEvent::CopyClipboard(txt));
                 }
                 if do_upload_avatar {
+                    if !router.is_authenticated {
+                        cx.emit(SettingsRouterEvent::OpenLoginModal {
+                            reason: Some(
+                                tr_str(
+                                    router.lang_id,
+                                    "登录后即可更换个人头像",
+                                    "Sign in to upload a profile photo",
+                                )
+                                .to_string(),
+                            ),
+                        });
+                        return;
+                    }
                     cx.emit(SettingsRouterEvent::UploadProfileAvatar);
                 }
                 if do_open_qr {
+                    if !router.is_authenticated {
+                        cx.emit(SettingsRouterEvent::OpenLoginModal {
+                            reason: Some(
+                                tr_str(
+                                    router.lang_id,
+                                    "登录后即可查看个人二维码",
+                                    "Sign in to view your QR code",
+                                )
+                                .to_string(),
+                            ),
+                        });
+                        return;
+                    }
                     cx.emit(SettingsRouterEvent::OpenProfileQrCard);
                 }
                 if let Some(target) = nav_target {
+                    if router.prompt_billing_login_if_unauthenticated(target, cx) {
+                        return;
+                    }
                     router.navigate_to(target, false, cx);
                     return;
                 }
                 if do_logout {
-                    cx.emit(SettingsRouterEvent::LogoutRequested);
+                    if !router.is_authenticated {
+                        cx.emit(SettingsRouterEvent::OpenLoginModal { reason: None });
+                    } else {
+                        cx.emit(SettingsRouterEvent::LogoutRequested);
+                    }
                     return;
                 }
                 router.sync_active_input_key(cx);
                 if do_save {
+                    if !router.is_authenticated {
+                        cx.emit(SettingsRouterEvent::OpenLoginModal {
+                            reason: Some(
+                                tr_str(
+                                    router.lang_id,
+                                    "登录后即可编辑个人资料",
+                                    "Sign in to edit your profile",
+                                )
+                                .to_string(),
+                            ),
+                        });
+                        return;
+                    }
                     let username = (!uname.trim().is_empty()).then_some(uname);
                     cx.emit(SettingsRouterEvent::SaveProfile {
                         first_name,
@@ -956,7 +1011,9 @@ impl SettingsRouter {
     ) {
         cx.observe(
             ent,
-            |_, sc: Entity<SettingsCreditsSections>, cx: &mut Context<SettingsRouter>| {
+            |router: &mut SettingsRouter,
+             sc: Entity<SettingsCreditsSections>,
+             cx: &mut Context<SettingsRouter>| {
                 let (topup, withdraw, billing_events) = sc.update(cx, |s, _| {
                     (
                         s.pending_topup_stars.take(),
@@ -965,9 +1022,21 @@ impl SettingsRouter {
                     )
                 });
                 if let Some(amount) = topup {
+                    if router.prompt_billing_login_if_unauthenticated(
+                        SettingsSectionType::Credits,
+                        cx,
+                    ) {
+                        return;
+                    }
                     cx.emit(SettingsRouterEvent::TopupStars(amount as u32));
                 }
                 if withdraw {
+                    if router.prompt_billing_login_if_unauthenticated(
+                        SettingsSectionType::Credits,
+                        cx,
+                    ) {
+                        return;
+                    }
                     cx.emit(SettingsRouterEvent::WithdrawStars);
                 }
                 for ev in billing_events {
@@ -1118,7 +1187,7 @@ impl SettingsRouter {
     ) {
         cx.observe(
             ent,
-            |_router: &mut SettingsRouter,
+            |router: &mut SettingsRouter,
              sp: Entity<SettingsPremiumSections>,
              cx: &mut Context<SettingsRouter>| {
                 let (months_opt, billing_events) = sp.update(cx, |s, _| {
@@ -1128,6 +1197,12 @@ impl SettingsRouter {
                     )
                 });
                 if let Some(months) = months_opt {
+                    if router.prompt_billing_login_if_unauthenticated(
+                        SettingsSectionType::Premium,
+                        cx,
+                    ) {
+                        return;
+                    }
                     cx.emit(SettingsRouterEvent::ActivatePremium(months));
                     cx.notify();
                 }

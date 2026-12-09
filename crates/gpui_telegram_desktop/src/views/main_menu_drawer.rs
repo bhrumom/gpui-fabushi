@@ -38,11 +38,13 @@ pub enum MainMenuCommand {
     ExportData,
     ShortcutsLegend,
     AboutTelegram,
+    OpenLoginModal,
     Logout,
 }
 
 pub struct MainMenuDrawer {
     pub is_open: bool,
+    pub is_authenticated: bool,
     pub accounts_expanded: bool,
     pub emoji_status_picker_open: bool,
     pub accounts: Vec<AccountSessionRecord>,
@@ -62,6 +64,7 @@ impl MainMenuDrawer {
         let palette = TdesktopThemePalette::default();
         Self {
             is_open: false,
+            is_authenticated: false,
             accounts_expanded: false,
             emoji_status_picker_open: false,
             accounts,
@@ -75,6 +78,15 @@ impl MainMenuDrawer {
             pending_trigger_update: false,
             palette,
         }
+    }
+
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        if !authenticated {
+            self.accounts_expanded = false;
+            self.emoji_status_picker_open = false;
+        }
+        cx.notify();
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
@@ -372,7 +384,8 @@ impl Render for MainMenuDrawer {
             },
         ];
 
-        let secondary_rows = vec![
+        let is_authenticated = self.is_authenticated;
+        let mut secondary_rows = vec![
             MenuRowEntry::Action {
                 icon: IconName::WalletStars,
                 zh: "TON 钱包与 Stars",
@@ -391,13 +404,20 @@ impl Render for MainMenuDrawer {
                 en: "Keyboard Shortcuts",
                 cmd: MainMenuCommand::ShortcutsLegend,
             },
-            MenuRowEntry::Action {
+        ];
+        if is_authenticated {
+            secondary_rows.push(MenuRowEntry::Action {
                 icon: IconName::BackArrow,
                 zh: "退出登录",
                 en: "Log Out",
                 cmd: MainMenuCommand::Logout,
-            },
-        ];
+            });
+        }
+
+        let guest_badge_border = TdesktopThemePalette::rgba_with_alpha(
+            palette.accent,
+            if ob.scheme.is_dark() { 0.42 } else { 0.32 },
+        );
 
         div()
             .id("window-main-menu-backdrop")
@@ -467,7 +487,7 @@ impl Render for MainMenuDrawer {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .child(
+                                            .child(if is_authenticated {
                                                 div()
                                                     .w(px(40.0))
                                                     .h(px(40.0))
@@ -479,46 +499,77 @@ impl Render for MainMenuDrawer {
                                                     .text_size(px(15.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xFFFFFF))
-                                                    .child(active.avatar_initials.clone()),
-                                            )
+                                                    .child(active.avatar_initials.clone())
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id("main-menu-guest-avatar")
+                                                    .cursor_pointer()
+                                                    .w(px(40.0))
+                                                    .h(px(40.0))
+                                                    .rounded_full()
+                                                    .bg(ob.accent_soft())
+                                                    .border_1()
+                                                    .border_color(guest_badge_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _e, _w, cx| {
+                                                            this.pending_command =
+                                                                Some(MainMenuCommand::OpenLoginModal);
+                                                            this.is_open = false;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(tg_icon_rgba(
+                                                        IconName::ContactsUsers,
+                                                        18.0,
+                                                        ob.accent_text(),
+                                                    ))
+                                                    .into_any_element()
+                                            })
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .cursor_pointer()
-                                                            .px(px(8.0))
-                                                            .py(px(4.0))
-                                                            .rounded_full()
-                                                            .bg(row_hover)
-                                                            .hover(move |s| s.bg(row_active))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .text_size(px(11.5))
-                                                            .text_color(fg_secondary)
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(|this, _e, _w, cx| {
-                                                                    this.emoji_status_picker_open =
-                                                                        !this.emoji_status_picker_open;
-                                                                    cx.notify();
+                                                    .when(is_authenticated, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .cursor_pointer()
+                                                                .px(px(8.0))
+                                                                .py(px(4.0))
+                                                                .rounded_full()
+                                                                .bg(row_hover)
+                                                                .hover(move |s| s.bg(row_active))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .text_size(px(11.5))
+                                                                .text_color(fg_secondary)
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _e, _w, cx| {
+                                                                        this.emoji_status_picker_open =
+                                                                            !this.emoji_status_picker_open;
+                                                                        cx.notify();
+                                                                    }),
+                                                                )
+                                                                .child(tg_icon_rgba(
+                                                                    IconName::PremiumStar,
+                                                                    12.0,
+                                                                    fg_secondary,
+                                                                ))
+                                                                .child(if active.emoji_status.is_empty() {
+                                                                    tr_str(&lang, "设置状态", "Status")
+                                                                        .to_string()
+                                                                } else {
+                                                                    active.emoji_status.clone()
                                                                 }),
-                                                            )
-                                                            .child(tg_icon_rgba(
-                                                                IconName::PremiumStar,
-                                                                12.0,
-                                                                fg_secondary,
-                                                            ))
-                                                            .child(if active.emoji_status.is_empty() {
-                                                                tr_str(&lang, "设置状态", "Status")
-                                                                    .to_string()
-                                                            } else {
-                                                                active.emoji_status.clone()
-                                                            }),
-                                                    )
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .cursor_pointer()
@@ -546,7 +597,7 @@ impl Render for MainMenuDrawer {
                                                     ),
                                             ),
                                     )
-                                    .when(emoji_open, |el| {
+                                    .when(is_authenticated && emoji_open, |el| {
                                         el.child(
                                             div()
                                                 .w_full()
@@ -598,7 +649,7 @@ impl Render for MainMenuDrawer {
                                                 ),
                                         )
                                     })
-                                    .child(
+                                    .child(if is_authenticated {
                                         div()
                                             .cursor_pointer()
                                             .w_full()
@@ -670,11 +721,66 @@ impl Render for MainMenuDrawer {
                                                 },
                                                 13.0,
                                                 fg_muted,
-                                            )),
-                                    ),
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("main-menu-guest-header-cta")
+                                            .cursor_pointer()
+                                            .w_full()
+                                            .px(px(4.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(row_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, _w, cx| {
+                                                    this.pending_command =
+                                                        Some(MainMenuCommand::OpenLoginModal);
+                                                    this.is_open = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(fg_primary)
+                                                            .child(tr_str(
+                                                                &lang,
+                                                                "未登录 · 访客模式",
+                                                                "Guest Mode",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(fg_muted)
+                                                            .child(tr_str(
+                                                                &lang,
+                                                                "点击登录同步云端消息与数据",
+                                                                "Click to sign in and sync cloud data",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(tg_icon_rgba(
+                                                IconName::ChevronRight,
+                                                13.0,
+                                                fg_muted,
+                                            ))
+                                            .into_any_element()
+                                    }),
                             )
                             // 2. Expandable Multi-Account Switcher (+ Add Account)
-                            .when(expanded, |el| {
+                            .when(is_authenticated && expanded, |el| {
                                 el.child(
                                     div()
                                         .w_full()
@@ -1046,6 +1152,40 @@ impl Render for MainMenuDrawer {
                                     })),
                             ),
                     )
+                    .when(!is_authenticated, |el| {
+                        let cta_bg = ob.accent();
+                        let cta_hover = ob.accent_hover();
+                        el.child(
+                            div()
+                                .id("main-menu-guest-signin-btn")
+                                .cursor_pointer()
+                                .mx(px(4.0))
+                                .mt(px(2.0))
+                                .h(px(36.0))
+                                .px(px(12.0))
+                                .rounded(px(10.0))
+                                .bg(cta_bg)
+                                .hover(move |s| s.bg(cta_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _e, _w, cx| {
+                                        this.pending_command =
+                                            Some(MainMenuCommand::OpenLoginModal);
+                                        this.is_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon_rgba(IconName::ContactsUsers, 14.0, rgb(0xFFFFFF)))
+                                .child(tr_str(&lang, "登录 / 注册", "Sign In")),
+                        )
+                    })
                     // 4. Optional One-Click Update Pill + Footer Version Stamp
                     .when_some(self.available_update_version.clone(), |el, upd_ver| {
                         let upd_label = if lang.starts_with("zh") {

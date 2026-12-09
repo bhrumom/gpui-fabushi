@@ -1060,6 +1060,9 @@ pub struct ShellOverlayState {
     pub update_op_in_flight: bool,
     pub pending_update_release_notes: Option<String>,
     pub whats_new: crate::views::app_shell::shell_whats_new::ShellWhatsNewState,
+    pub login_modal_open: bool,
+    pub login_modal_title: Option<String>,
+    pub login_modal_subtitle: Option<String>,
 }
 
 impl Default for ShellOverlayState {
@@ -1098,6 +1101,9 @@ impl ShellOverlayState {
             update_op_in_flight: false,
             pending_update_release_notes: None,
             whats_new: crate::views::app_shell::shell_whats_new::ShellWhatsNewState::default(),
+            login_modal_open: false,
+            login_modal_title: None,
+            login_modal_subtitle: None,
         }
     }
 
@@ -1125,6 +1131,9 @@ impl ShellOverlayState {
         self.passcode_bad_tries = 0;
         self.passcode_lockout_until = None;
         self.mic_test_loop_gen = self.mic_test_loop_gen.wrapping_add(1);
+        self.login_modal_open = false;
+        self.login_modal_title = None;
+        self.login_modal_subtitle = None;
     }
 }
 

@@ -44,6 +44,18 @@ impl AppShell {
                 }
                 ccx.notify();
             });
+            self.open_login_modal(
+                Some(tr_str(lang, "登录后即可发送云端消息", "Sign in to send messages").to_string()),
+                Some(
+                    tr_str(
+                        lang,
+                        "输入内容已保留，登录 Fabushi 后即可继续发送",
+                        "Your draft is preserved — sign in to Fabushi to continue",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
             return;
         }
 
@@ -1069,7 +1081,14 @@ impl AppShell {
         caption: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_authenticated || paths.is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.require_auth_or_prompt_login(
+            "登录后即可发送文件与图片",
+            "Sign in to send files and images",
+            cx,
+        ) {
             return;
         }
         if self.theme_state.palette.is_apple_style() && self.sidebar.read(cx).is_plus_menu_open {
@@ -1687,6 +1706,68 @@ impl AppShell {
         let is_authenticated = self.is_authenticated;
         let session_token = self.session_sync.session_token.clone();
         let user_id = self.session_sync.user_id;
+        if !is_authenticated {
+            let (guest_submitted, guest_has_send_intent) = self.composer.update(cx, |c, ccx| {
+                let text_sub = c
+                    .submitted_message
+                    .take()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| c.pending_send_silent.take().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        c.pending_schedule_message
+                            .take()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let _ = c.pending_send_silent.take();
+                let _ = c.pending_schedule_message.take();
+                let other_sub = c.pending_edit_commit.take().is_some()
+                    || c.pending_attached_files.take().is_some()
+                    || c.pending_send_sticker_emoji.take().is_some()
+                    || c.pending_send_dice.take().is_some()
+                    || c.pending_send_gif.take().is_some()
+                    || c.pending_send_sticker_typed.take().is_some()
+                    || c.pending_send_gif_typed.take().is_some()
+                    || std::mem::take(&mut c.pending_open_poll_modal)
+                    || std::mem::take(&mut c.pending_open_location_modal)
+                    || std::mem::take(&mut c.pending_open_contact_modal)
+                    || std::mem::take(&mut c.pending_open_todo_modal)
+                    || c.pending_open_schedule_modal.take().is_some()
+                    || c.is_recording_voice();
+                let _ = c.pending_attached_caption.take();
+                if let Some(ref draft) = text_sub {
+                    if c.text().trim().is_empty() {
+                        c.set_text(draft.clone());
+                    }
+                    ccx.notify();
+                } else if other_sub {
+                    if c.is_recording_voice() {
+                        c.voice_gesture.state = VoiceGestureState::Idle;
+                        c.voice_press_started_at = None;
+                    }
+                    ccx.notify();
+                }
+                (text_sub.is_some(), other_sub)
+            });
+            if guest_submitted || guest_has_send_intent {
+                let lang = self.active_lang_id();
+                self.open_login_modal(
+                    Some(
+                        tr_str(lang, "登录后即可发送云端消息", "Sign in to send messages")
+                            .to_string(),
+                    ),
+                    Some(
+                        tr_str(
+                            lang,
+                            "登录 Fabushi 后即可与联系人、群聊及云端助手实时对话",
+                            "Sign in to Fabushi to message contacts, groups, and cloud bots",
+                        )
+                        .to_string(),
+                    ),
+                    cx,
+                );
+            }
+            return;
+        }
         let submitted = self.sidebar.update(cx, |sb, sb_cx| {
             self.stage.update(sb_cx, |st, st_cx| {
                 self.composer.update(st_cx, |c, _| {

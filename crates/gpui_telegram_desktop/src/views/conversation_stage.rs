@@ -75,9 +75,10 @@ use crate::views::stage::stage_bubble::{
 };
 use crate::views::stage::stage_context_menu::ReactionOverlayMode;
 use crate::views::stage::wallpaper::{
-    render_empty_history_placeholder, render_empty_no_chat_pill, render_loading_history_skeleton,
-    render_openbot_agent_empty_state, render_openbot_channel_empty_state,
-    render_openbot_stage_backdrop, render_syncing_workspace_placeholder, render_themed_wallpaper,
+    render_empty_history_placeholder, render_empty_no_chat_pill, render_guest_welcome_stage,
+    render_loading_history_skeleton, render_openbot_agent_empty_state,
+    render_openbot_channel_empty_state, render_openbot_stage_backdrop,
+    render_syncing_workspace_placeholder, render_themed_wallpaper,
     resolve_openbot_stage_backdrop_hex,
 };
 use opencode_core::{
@@ -1289,6 +1290,8 @@ pub struct ConversationStage {
     pub last_viewport_width_px: f32,
     pub pending_hud_action: Option<SessionHudAction>,
     pub pending_capsule_action: Option<ActivityCapsuleAction>,
+    pub is_authenticated: bool,
+    pub on_login_requested: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1568,9 +1571,20 @@ impl ConversationStage {
             last_viewport_width_px: 0.0,
             pending_hud_action: None,
             pending_capsule_action: None,
+            is_authenticated: false,
+            on_login_requested: None,
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
+    }
+
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        cx.notify();
+    }
+
+    pub fn set_on_login_requested(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_login_requested = Some(Rc::new(cb));
     }
 
     // -----------------------------------------------------------------------
@@ -6119,6 +6133,12 @@ impl Render for ConversationStage {
                     .when(!has_active_chat && total_msgs == 0 && bot_desc_card.is_none(), |el| {
                         if self.is_loading_workspace {
                             el.child(render_syncing_workspace_placeholder(&self.palette, &self.lang_id))
+                        } else if !self.is_authenticated {
+                            el.child(render_guest_welcome_stage(
+                                &self.palette,
+                                &self.lang_id,
+                                self.on_login_requested.clone(),
+                            ))
                         } else {
                             el.child(render_empty_no_chat_pill(&self.palette, &self.lang_id))
                         }

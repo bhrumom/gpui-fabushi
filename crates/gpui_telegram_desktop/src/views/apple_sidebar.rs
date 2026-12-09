@@ -429,6 +429,7 @@ pub enum AppleSidebarEvent {
     ToggleCollapsed(bool),
     OpenCreatorBot(Option<CreationKind>),
     OpenAccountMenu,
+    OpenLoginRequested,
     OpenSettings,
     TogglePin(AppleSidebarSection),
     OpenHelp,
@@ -469,6 +470,7 @@ pub struct AppleAppSidebar {
     pub pending_review_count: usize,
     pub account_name: String,
     pub account_initials: String,
+    pub is_authenticated: bool,
     pub is_connected: bool,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
@@ -518,6 +520,7 @@ impl AppleAppSidebar {
             pending_review_count: 0,
             account_name: String::new(),
             account_initials: String::new(),
+            is_authenticated: false,
             is_connected: false,
             palette,
             language_id: language_id.into(),
@@ -581,6 +584,7 @@ impl AppleAppSidebar {
         self.pending_review_count = 0;
         self.account_name.clear();
         self.account_initials.clear();
+        self.is_authenticated = false;
         self.is_connected = false;
         self.highlighted_destination = Some(AppleSidebarSection::Chats);
         self.pinned_sections = sanitize_pinned_sections(pins);
@@ -821,6 +825,14 @@ impl AppleAppSidebar {
         was_open
     }
 
+    pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
+        self.is_authenticated = authenticated;
+        if !authenticated {
+            self.is_connected = false;
+        }
+        cx.notify();
+    }
+
     pub fn set_account_info(
         &mut self,
         name: impl Into<String>,
@@ -872,6 +884,7 @@ impl AppleAppSidebar {
         self.pending_review_count = 0;
         self.account_name.clear();
         self.account_initials.clear();
+        self.is_authenticated = false;
         self.is_connected = false;
         self.more_menu_open = false;
         self.help_menu_open = false;
@@ -1071,7 +1084,9 @@ impl Render for AppleAppSidebar {
             && !self.help_menu_open
             && self.hovered_tooltip.as_ref() == Some(&settings_label);
 
-        let display_name = if self.account_name.trim().is_empty() {
+        let display_name = if !self.is_authenticated {
+            tr_str(&lang, "登录 Fabushi", "Sign In to Fabushi").to_string()
+        } else if self.account_name.trim().is_empty() {
             tr_str(&lang, "我的账号", "Account").to_string()
         } else {
             self.account_name.clone()
@@ -1718,11 +1733,15 @@ impl Render for AppleAppSidebar {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.close_popovers();
-                            cx.emit(AppleSidebarEvent::OpenAccountMenu);
+                            if this.is_authenticated {
+                                cx.emit(AppleSidebarEvent::OpenAccountMenu);
+                            } else {
+                                cx.emit(AppleSidebarEvent::OpenLoginRequested);
+                            }
                             cx.notify();
                         }),
                     )
-                    .child(
+                    .child(if self.is_authenticated {
                         div()
                             .relative()
                             .w(px(layout.bottom_items.account_tile_px + 2.0))
@@ -1763,8 +1782,32 @@ impl Render for AppleAppSidebar {
                                     })
                                     .border_1()
                                     .border_color(frame_bg),
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    } else {
+                        let guest_ring = TdesktopThemePalette::rgba_with_alpha(
+                            self.palette.accent,
+                            if self.palette.mode.is_dark() { 0.45 } else { 0.36 },
+                        );
+                        div()
+                            .id("apple-sidebar-guest-signin-badge")
+                            .w(px(layout.bottom_items.account_tile_px))
+                            .h(px(layout.bottom_items.account_tile_px))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(ob.accent_soft())
+                            .border_1()
+                            .border_color(guest_ring)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(tg_icon_rgba(
+                                IconName::ContactsUsers,
+                                13.0,
+                                ob.accent_text(),
+                            ))
+                            .into_any_element()
+                    })
                     .when(show_account_tip, |el| {
                         el.child(self.render_tooltip_pill(account_label))
                     }),

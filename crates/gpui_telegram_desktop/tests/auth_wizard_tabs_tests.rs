@@ -65,6 +65,12 @@ impl AuthWizardStateSimulator {
             AuthWizardTab::EmailRegister => {
                 self.active_field = LoginInputField::Email;
             }
+            AuthWizardTab::PhoneOtp => {
+                self.active_field = LoginInputField::PhoneNumber;
+            }
+            AuthWizardTab::QrPairing
+            | AuthWizardTab::Passkey
+            | AuthWizardTab::TwoFactorPassword => {}
         }
     }
 
@@ -307,5 +313,87 @@ fn test_shell_source_ast_tab_compliance() {
     assert!(
         content.contains("client.runtime().spawn(async {\n                            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;\n                        }).await;"),
         "start_alipay_flow must spawn tokio::time::sleep on client.runtime() to avoid non-Tokio main-thread panic"
+    );
+}
+
+#[test]
+fn test_floating_login_modal_contracts_and_field_cycling() {
+    use gpui_telegram_desktop::views::auth::auth_wizard_state::{
+        next_login_field, prev_login_field,
+    };
+    use gpui_telegram_desktop::views::shell::AuthWizardEvent;
+
+    // 1. CloseRequested event exists on AuthWizardEvent
+    assert_eq!(
+        AuthWizardEvent::CloseRequested,
+        AuthWizardEvent::CloseRequested
+    );
+
+    // 2. Forward & backward Tab field cycling for all right-column forms
+    assert_eq!(
+        next_login_field(AuthWizardTab::PasswordLogin, LoginInputField::Username, false),
+        LoginInputField::Password
+    );
+    assert_eq!(
+        next_login_field(AuthWizardTab::PasswordLogin, LoginInputField::Password, false),
+        LoginInputField::Username
+    );
+    assert_eq!(
+        next_login_field(AuthWizardTab::PasswordLogin, LoginInputField::Password, true),
+        LoginInputField::FirstName
+    );
+    assert_eq!(
+        prev_login_field(AuthWizardTab::PasswordLogin, LoginInputField::Username, true),
+        LoginInputField::FirstName
+    );
+    assert_eq!(
+        next_login_field(AuthWizardTab::PhoneOtp, LoginInputField::PhoneNumber, false),
+        LoginInputField::PhoneCode
+    );
+    assert_eq!(
+        prev_login_field(AuthWizardTab::PhoneOtp, LoginInputField::PhoneCode, false),
+        LoginInputField::PhoneNumber
+    );
+    assert_eq!(
+        next_login_field(AuthWizardTab::EmailRegister, LoginInputField::Email, false),
+        LoginInputField::EmailCode
+    );
+    assert_eq!(
+        next_login_field(AuthWizardTab::EmailRegister, LoginInputField::Username, false),
+        LoginInputField::FirstName
+    );
+    assert_eq!(
+        prev_login_field(AuthWizardTab::EmailRegister, LoginInputField::Email, false),
+        LoginInputField::Password
+    );
+
+    // 3. Required floating modal lifecycle methods & rendering boundary invariants
+    let auth_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/auth");
+    let view_src = fs::read_to_string(auth_dir.join("auth_wizard_view.rs"))
+        .expect("read auth_wizard_view.rs");
+    let tabs_src = fs::read_to_string(auth_dir.join("auth_wizard_tabs_render.rs"))
+        .expect("read auth_wizard_tabs_render.rs");
+
+    for required in [
+        "pub fn set_modal_context(",
+        "pub fn prepare_for_modal_open(",
+        "pub fn on_modal_closed(",
+        "pub fn request_close(",
+        "auth-modal-close-btn",
+        "auth-floating-modal-card",
+    ] {
+        assert!(
+            view_src.contains(required),
+            "auth_wizard_view.rs must contain floating modal contract `{required}`"
+        );
+    }
+
+    assert!(
+        !view_src.contains("simulate_alipay_scan") && !tabs_src.contains("simulate_alipay_scan"),
+        "Production login modal UI must never render a mock/dev simulate scan button"
+    );
+    assert!(
+        !view_src.contains("window_control_area(WindowControlArea::Drag)"),
+        "Floating login modal must not claim a full-window drag titlebar"
     );
 }

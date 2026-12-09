@@ -70,6 +70,7 @@ impl AppShell {
         }
         let feed_service = Arc::clone(harness.feed_service());
 
+        let is_auth = self.is_authenticated;
         let cw = if let Some(existing) = self.community_workspace.clone() {
             let needs_attach = existing
                 .read(cx)
@@ -77,6 +78,7 @@ impl AppShell {
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &feed_service));
             existing.update(cx, |w, wcx| {
+                w.set_host_authenticated(is_auth);
                 w.set_host_sidebar_width(sidebar_w);
                 w.set_known_owned_actor_ids(owned_actor_ids);
                 w.set_editorial_bot_profiles(editorial_bots, wcx);
@@ -90,6 +92,7 @@ impl AppShell {
             let feed_for_init = Arc::clone(&feed_service);
             let created = cx.new(|wcx| {
                 let mut w = CommunityWorkspace::new(client, pal, lang, wcx);
+                w.set_host_authenticated(is_auth);
                 w.set_host_sidebar_width(sidebar_w);
                 w.set_known_owned_actor_ids(owned_actor_ids);
                 w.set_editorial_bot_profiles(editorial_bots, wcx);
@@ -310,6 +313,8 @@ impl AppShell {
         open_composer: bool,
         cx: &mut Context<Self>,
     ) -> Entity<CommunityWorkspace> {
+        let wants_guest_login = open_composer && !self.is_authenticated;
+        let effective_open_composer = open_composer && self.is_authenticated;
         let cw = self.open_community_workspace(cx);
         let (human, identities) = self.build_moments_identity_catalog(cx);
         cw.update(cx, |w, wcx| {
@@ -320,8 +325,15 @@ impl AppShell {
                 None,
                 wcx,
             );
-            w.open_global_moments_view(open_composer, wcx);
+            w.open_global_moments_view(effective_open_composer, wcx);
         });
+        if wants_guest_login {
+            let _ = self.require_auth_or_prompt_login(
+                "登录后即可发布动态",
+                "Sign in to publish a Moment",
+                cx,
+            );
+        }
         cw
     }
 
@@ -2130,6 +2142,13 @@ impl AppShell {
                 cx.notify();
             }
             CommunityWorkspaceAction::OpenDmWithActor { linked_user_id } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可发起私聊对话",
+                    "Sign in to start a direct message",
+                    cx,
+                ) {
+                    return;
+                }
                 if linked_user_id <= 0 {
                     self.show_non_chat_toast(
                         tr_str(
@@ -2277,6 +2296,13 @@ impl AppShell {
                 }
             }
             CommunityWorkspaceAction::SharePostToChat { post_id, summary } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可分享动态到会话",
+                    "Sign in to share posts to chat",
+                    cx,
+                ) {
+                    return;
+                }
                 self.open_modal_dialog(
                     tr_str(lang, "分享帖子到会话", "Share Post to Chat"),
                     ModalDialogKind::ForwardMessages {
@@ -2334,6 +2360,13 @@ impl AppShell {
                 author_bot_id,
                 target_chat_hint,
             } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可在对话中讨论动态",
+                    "Sign in to discuss posts in chat",
+                    cx,
+                ) {
+                    return;
+                }
                 if self
                     .community_workspace
                     .as_ref()
@@ -2383,6 +2416,13 @@ impl AppShell {
                 author_bot_id,
                 target_chat_hint,
             } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可发送任务到云端助手",
+                    "Sign in to start this action with your assistant",
+                    cx,
+                ) {
+                    return;
+                }
                 if self
                     .community_workspace
                     .as_ref()
@@ -2613,6 +2653,13 @@ impl AppShell {
                 genre,
                 lyrics_or_style,
             } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可发布音乐作品",
+                    "Sign in to publish music",
+                    cx,
+                ) {
+                    return;
+                }
                 let lang_owned = lang.to_string();
                 let author_name = if !artist.trim().is_empty() {
                     artist.trim().to_string()
@@ -2753,6 +2800,13 @@ impl AppShell {
                 chapter_title,
                 chapter_content,
             } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可发布图书作品",
+                    "Sign in to publish books",
+                    cx,
+                ) {
+                    return;
+                }
                 let lang_owned = lang.to_string();
                 let author_name = if !author.trim().is_empty() {
                     author.trim().to_string()
@@ -2968,6 +3022,13 @@ impl AppShell {
                 );
             }
             CommunityWorkspaceAction::CreateGameMiniApp => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可创建与发布小游戏",
+                    "Sign in to create and publish Mini App games",
+                    cx,
+                ) {
+                    return;
+                }
                 self.miniapp_studio_open_game_creation_flow(cx);
             }
             CommunityWorkspaceAction::OpenMiniAppStoreGames => {
@@ -2989,6 +3050,13 @@ impl AppShell {
                 self.sync_moments_vertical_snapshots(cx);
             }
             CommunityWorkspaceAction::CreateShopGoods { request } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可上架与管理商品",
+                    "Sign in to list and manage shop items",
+                    cx,
+                ) {
+                    return;
+                }
                 let lang_owned = lang.to_string();
                 let viewer_uid = self.session_sync.user_id.unwrap_or(0) as i64;
                 let default_seller = self
@@ -3075,6 +3143,13 @@ impl AppShell {
                 .detach();
             }
             CommunityWorkspaceAction::UpdateShopGoods { goods_id, request } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可编辑商品信息",
+                    "Sign in to edit shop items",
+                    cx,
+                ) {
+                    return;
+                }
                 let lang_owned = lang.to_string();
                 if goods_id.starts_with("local_goods_") {
                     if let Some(existing) = self
@@ -3154,6 +3229,13 @@ impl AppShell {
                 .detach();
             }
             CommunityWorkspaceAction::DeleteShopGoods { goods_id } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可下架或删除商品",
+                    "Sign in to remove shop items",
+                    cx,
+                ) {
+                    return;
+                }
                 let lang_owned = lang.to_string();
                 let removed_backup = self
                     .content_hub_state
@@ -3221,6 +3303,9 @@ impl AppShell {
             }
             CommunityWorkspaceAction::RefreshShopGoods => {
                 self.refresh_moments_shop_goods(cx);
+            }
+            CommunityWorkspaceAction::RequestLogin { zh_title, en_title } => {
+                let _ = self.require_auth_or_prompt_login(&zh_title, &en_title, cx);
             }
         }
     }

@@ -347,6 +347,9 @@ impl AppShell {
             st.ttl_submenu_open = false;
         });
         match cmd {
+            MainMenuCommand::OpenLoginModal => {
+                self.open_login_modal(None, None, cx);
+            }
             MainMenuCommand::SwitchAccount(acc_id) => {
                 if Some(acc_id as u64) != self.session_sync.user_id {
                     self.switch_to_saved_account(acc_id as u64, cx);
@@ -354,6 +357,13 @@ impl AppShell {
             }
             MainMenuCommand::AddAccount => self.begin_add_account(cx),
             MainMenuCommand::SetEmojiStatus(emoji) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可设置个人状态",
+                    "Sign in to set your emoji status",
+                    cx,
+                ) {
+                    return;
+                }
                 let Some(fence) = self.capture_client_fence() else {
                     return;
                 };
@@ -380,8 +390,24 @@ impl AppShell {
             MainMenuCommand::MyProfile => {
                 self.navigate_settings_to(SettingsSectionType::Information, cx);
             }
-            MainMenuCommand::NewFabushiBot => self.open_fabushi_creator_modal(cx),
+            MainMenuCommand::NewFabushiBot => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可创建云端 Fabushi Bot",
+                    "Sign in to create a Fabushi Bot",
+                    cx,
+                ) {
+                    return;
+                }
+                self.open_fabushi_creator_modal(cx);
+            }
             MainMenuCommand::NewGroup => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可创建群聊",
+                    "Sign in to create a group",
+                    cx,
+                ) {
+                    return;
+                }
                 if self.theme_state.palette.is_apple_style() {
                     self.leave_browser_panel_if_active(cx);
                     self.leave_community_panel_if_active(cx);
@@ -408,14 +434,30 @@ impl AppShell {
                     );
                 }
             }
-            MainMenuCommand::NewChannel => self.open_modal_dialog(
-                tr_str(lang, "新建频道", "New Channel"),
-                ModalDialogKind::NewChannel,
-                420.0,
-                380.0,
-                cx,
-            ),
+            MainMenuCommand::NewChannel => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可创建频道",
+                    "Sign in to create a channel",
+                    cx,
+                ) {
+                    return;
+                }
+                self.open_modal_dialog(
+                    tr_str(lang, "新建频道", "New Channel"),
+                    ModalDialogKind::NewChannel,
+                    420.0,
+                    380.0,
+                    cx,
+                );
+            }
             MainMenuCommand::Contacts => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可查看与添加联系人",
+                    "Sign in to view and add contacts",
+                    cx,
+                ) {
+                    return;
+                }
                 self.refresh_contacts(cx);
                 self.open_modal_dialog(
                     tr_str(lang, "联系人", "Contacts"),
@@ -426,6 +468,13 @@ impl AppShell {
                 );
             }
             MainMenuCommand::Calls => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用语音与视频通话",
+                    "Sign in to make voice and video calls",
+                    cx,
+                ) {
+                    return;
+                }
                 self.cleanup_settings_panel_if_active(cx);
                 self.leave_browser_panel_if_active(cx);
                 self.leave_community_panel_if_active(cx);
@@ -435,6 +484,13 @@ impl AppShell {
                 self.sync_calls_history(cx);
             }
             MainMenuCommand::SavedMessages => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可使用云端收藏夹",
+                    "Sign in to access Saved Messages",
+                    cx,
+                ) {
+                    return;
+                }
                 self.cleanup_settings_panel_if_active(cx);
                 self.leave_browser_panel_if_active(cx);
                 self.leave_community_panel_if_active(cx);
@@ -498,6 +554,13 @@ impl AppShell {
                 self.apply_theme_selection(next, None, None, cx);
             }
             MainMenuCommand::WalletAndStars => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理订阅、额度与钱包",
+                    "Sign in to manage billing, credits, and wallet",
+                    cx,
+                ) {
+                    return;
+                }
                 self.open_billing_center(
                     crate::views::settings::sections::BillingCenterTab::CreditsAndInvoices,
                     cx,

@@ -42,7 +42,6 @@ use gpui_telegram_proto::miniapp_submission_contracts::{
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use crate::i18n::tr_str;
 use crate::views::app_shell::desktop_miniapp_studio_bridge::{
     PendingMiniAppReviewConsent, pull_app_to_local_workspace_with_client,
     record_preview_git_checkpoint, tag_published_git_release,
@@ -2533,17 +2532,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let is_zh = self.active_lang_id().starts_with("zh");
-        if !self.is_authenticated {
-            self.show_non_chat_toast(
-                tr_str(
-                    self.active_lang_id(),
-                    "请先登录后再 Fork 并二创商店小程序。",
-                    "Sign in first to Fork & Remix store MiniApps.",
-                )
-                .to_string(),
-                3_500,
-                cx,
-            );
+        if !self.require_auth_or_prompt_login(
+            "登录后即可 Fork 并二创商店小程序",
+            "Sign in to Fork & Remix store MiniApps",
+            cx,
+        ) {
             return;
         }
         let existing_slugs: Vec<String> = scan_local_miniapp_studio_projects()

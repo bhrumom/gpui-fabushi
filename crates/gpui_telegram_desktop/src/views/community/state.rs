@@ -150,6 +150,10 @@ pub enum CommunityWorkspaceAction {
         goods_id: String,
     },
     RefreshShopGoods,
+    RequestLogin {
+        zh_title: String,
+        en_title: String,
+    },
 }
 
 /// Focused text input field inside Community for centralized English + CJK IME routing.

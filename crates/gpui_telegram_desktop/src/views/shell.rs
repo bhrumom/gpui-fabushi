@@ -554,6 +554,26 @@ impl AppShell {
         shell_instance.ensure_remote_host_runtime_bootstrapped(cx);
         let _ = shell_instance.ensure_flagship_fapp_ready(cx);
 
+        let weak_for_sidebar = cx.entity().downgrade();
+        shell_instance.sidebar.update(cx, |sb, scx| {
+            sb.set_on_login_requested(move |_window, app| {
+                let _ = weak_for_sidebar.update(app, |shell, scx| {
+                    shell.open_login_modal(None, None, scx);
+                });
+            });
+            scx.notify();
+        });
+        let weak_for_stage = cx.entity().downgrade();
+        shell_instance.stage.update(cx, |st, stcx| {
+            st.set_on_login_requested(move |_window, app| {
+                let _ = weak_for_stage.update(app, |shell, scx| {
+                    shell.open_login_modal(None, None, scx);
+                });
+            });
+            stcx.notify();
+        });
+        shell_instance.sync_auth_chrome_state(cx);
+
         if let Some(stored) = shell_instance.load_stored_session_for_shell() {
             let provisional_auth = AuthResponse {
                 token: stored.token.clone(),
@@ -681,12 +701,12 @@ impl AppShell {
                                 },
                             ) => {
                                 shell.logout(cx);
-                                shell.auth_wizard.update(cx, |w, wcx| {
-                                    w.set_login_error(Some(
-                                        "Saved session expired. Please sign in again.".to_string(),
-                                    ));
-                                    wcx.notify();
-                                });
+                                shell.enqueue_localized_non_chat_toast(
+                                    "登录状态已过期，可随时重新登录",
+                                    "Saved session expired — you can sign in again anytime",
+                                    3600,
+                                    cx,
+                                );
                                 cx.notify();
                             }
                             Err(_) => {
@@ -1680,7 +1700,7 @@ impl AppShell {
         self.window_runtime.controller.clear_all_toasts();
         self.window_runtime.clear_session_user();
         self.window_runtime
-            .set_connection_status(BannerConnectionStatus::Connecting, None);
+            .set_connection_status(BannerConnectionStatus::Connected, None);
         self.scheduled_toast_id = None;
         self.last_observed_toast_chat_id = None;
         self.compose_isolation_snapshot = None;
@@ -1738,6 +1758,7 @@ impl AppShell {
             self.client.local_store.clear_all();
         }
         self.client.clear_session();
+        self.sync_auth_chrome_state(cx);
     }
 
     /// Binds an authenticated `AuthResponse`, opens WebSocket streaming, resets peer views,
@@ -1782,6 +1803,9 @@ impl AppShell {
             auth.username.clone(),
         );
         self.is_authenticated = true;
+        self.overlays.login_modal_open = false;
+        self.overlays.login_modal_title = None;
+        self.overlays.login_modal_subtitle = None;
         self.clear_all_ime_preedits(cx);
         self.ime.clear_commit_fence();
         self.panel_state.reset();
@@ -1789,7 +1813,7 @@ impl AppShell {
             w.is_authenticated = true;
             w.is_authenticating = false;
             w.set_login_error(None);
-            wcx.notify();
+            w.on_modal_closed(wcx);
         });
         self.client.set_auth_session(auth.clone());
         self.sync_fapp_host_auth_delegate();
@@ -1845,6 +1869,7 @@ impl AppShell {
 
         self.session_sync.clear_message_tracking();
         self.reset_conversation_views(&srv_url, Some(&auth.username), cx);
+        self.sync_auth_chrome_state(cx);
         if self.overlays.is_passcode_locked {
             self.blur_composer_and_cancel_ime(cx);
         }
@@ -1929,7 +1954,20 @@ impl AppShell {
             wcx.notify();
         });
         self.sync_settings_advanced_to_active_proxy(cx);
-        cx.notify();
+        self.sync_auth_chrome_state(cx);
+        let lang = self.active_lang_id();
+        self.open_login_modal(
+            Some(tr_str(lang, "添加新账号", "Add Another Account").to_string()),
+            Some(
+                tr_str(
+                    lang,
+                    "登录另一个 Fabushi 账号，现有账号本地数据将被保留",
+                    "Sign in to another Fabushi account while keeping saved accounts intact",
+                )
+                .to_string(),
+            ),
+            cx,
+        );
     }
 
     /// Switches seamlessly to another saved account on the active server while preserving
@@ -1958,8 +1996,8 @@ impl AppShell {
         self.apply_authenticated_session(auth, cx);
     }
 
-    /// Clears session credentials, tears down calls/overlays/Mini Apps, resets views,
-    /// returns to `AuthWizardView`, and revokes the remote session token asynchronously.
+    /// Clears session credentials, tears down calls/overlays/Mini Apps, resets views into
+    /// clean Guest Mode (without trapping on a login wall), and revokes the remote session token.
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         let token = self.session_sync.session_token.clone();
         let session_id = self.session_sync.session_id.clone();
@@ -1995,9 +2033,13 @@ impl AppShell {
         let reset_client = self.client.clone();
         self.auth_wizard.update(cx, |w, wcx| {
             w.reset_after_logout(reset_client);
-            wcx.notify();
+            w.on_modal_closed(wcx);
         });
+        self.overlays.login_modal_open = false;
+        self.overlays.login_modal_title = None;
+        self.overlays.login_modal_subtitle = None;
         self.sync_settings_advanced_to_active_proxy(cx);
+        self.sync_auth_chrome_state(cx);
 
         if let (Some(token), Some(session_id)) = (token, session_id) {
             let http = client.http_client.clone();
@@ -2006,6 +2048,117 @@ impl AppShell {
             });
         }
         cx.notify();
+    }
+
+    /// Synchronizes `self.is_authenticated` across all chrome, sidebar, stage, settings, and community views.
+    pub(crate) fn sync_auth_chrome_state(&mut self, cx: &mut Context<Self>) {
+        let authed = self.is_authenticated;
+        self.apple_sidebar.update(cx, |sb, scx| {
+            sb.set_authenticated(authed, scx);
+        });
+        self.main_menu_drawer.update(cx, |m, mcx| {
+            m.set_authenticated(authed, mcx);
+        });
+        self.settings_router.update(cx, |sr, scx| {
+            sr.set_authenticated(authed, scx);
+        });
+        self.sidebar.update(cx, |sb, scx| {
+            sb.set_authenticated(authed, scx);
+        });
+        self.stage.update(cx, |st, stcx| {
+            st.set_authenticated(authed, stcx);
+        });
+        if let Some(ref cw) = self.community_workspace {
+            cw.update(cx, |w, wcx| {
+                w.set_host_authenticated(authed);
+                wcx.notify();
+            });
+        }
+    }
+
+    /// Opens the floating dismissible `AuthWizardView` login modal over the live workspace.
+    pub fn open_login_modal(
+        &mut self,
+        title: Option<String>,
+        subtitle: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.is_passcode_locked {
+            return;
+        }
+        self.occlude_browser_for_overlay(cx);
+        self.hide_native_full_view_bot_dock_overlay();
+        self.blur_composer_and_cancel_ime(cx);
+        self.blur_community_if_focused(cx);
+        self.clear_all_ime_preedits(cx);
+        self.apple_sidebar.update(cx, |sb, scx| {
+            if sb.close_popovers() {
+                scx.notify();
+            }
+        });
+        self.main_menu_drawer.update(cx, |m, mcx| {
+            if m.is_open {
+                m.close();
+                mcx.notify();
+            }
+        });
+        self.sidebar.update(cx, |sb, scx| {
+            let changed = sb.is_account_popover_open || sb.search_focused;
+            sb.is_account_popover_open = false;
+            sb.search_focused = false;
+            if changed {
+                scx.notify();
+            }
+        });
+        self.overlays.login_modal_open = true;
+        self.overlays.login_modal_title = title.clone();
+        self.overlays.login_modal_subtitle = subtitle.clone();
+        self.auth_wizard.update(cx, |w, wcx| {
+            w.prepare_for_modal_open(title, subtitle, wcx);
+        });
+        cx.notify();
+    }
+
+    /// Dismisses the floating `AuthWizardView` login modal, cancelling active QR polling and clearing IME preedit.
+    pub fn close_login_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.overlays.login_modal_open {
+            return;
+        }
+        self.overlays.login_modal_open = false;
+        self.overlays.login_modal_title = None;
+        self.overlays.login_modal_subtitle = None;
+        self.auth_wizard.update(cx, |w, wcx| {
+            w.on_modal_closed(wcx);
+        });
+        self.clear_all_ime_preedits(cx);
+        cx.notify();
+    }
+
+    /// Returns `true` when authenticated; otherwise opens the floating login modal with a contextual
+    /// localized prompt and returns `false`.
+    pub fn require_auth_or_prompt_login(
+        &mut self,
+        zh_title: &str,
+        en_title: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_authenticated {
+            return true;
+        }
+        let lang = self.active_lang_id();
+        self.open_login_modal(
+            Some(tr_str(lang, zh_title, en_title).to_string()),
+            Some(
+                tr_str(
+                    lang,
+                    "登录 Fabushi 后即可继续操作",
+                    "Sign in to Fabushi to continue",
+                )
+                .to_string(),
+            ),
+            cx,
+        );
+        false
     }
 
     /// Returns `"zh-CN"` if Chinese locale is active, otherwise `"en"`.
@@ -4084,9 +4237,9 @@ impl AppShell {
     }
 
     /// Returns `true` when no strictly higher-Z layer (Z #15..#17: `ComputerWorkbench`,
-    /// `PasscodeLock`, `AuthWizard`) occludes `PublishReviewModal` (Z #14).
+    /// `PasscodeLock`, `AuthWizard` modal) occludes `PublishReviewModal` (Z #14).
     pub(crate) fn is_publish_review_modal_unoccluded(&self, _cx: &App) -> bool {
-        self.is_authenticated
+        !self.overlays.login_modal_open
             && !self.overlays.is_passcode_locked
             && self.overlays.computer_overlay.is_none()
     }
@@ -4612,6 +4765,7 @@ impl AppShell {
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
             || self.active_panel != ActiveWorkspacePanel::Chats
+            || self.overlays.login_modal_open
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
             || self.usage_dialog.is_some()
@@ -4628,7 +4782,7 @@ impl AppShell {
 
     pub fn is_chat_visible_for_toast(&self, chat_id: u64, cx: &gpui::App) -> bool {
         let sb = self.sidebar.read(cx);
-        self.is_authenticated
+        !self.overlays.login_modal_open
             && !sb.is_plus_menu_open
             && !self.is_compose_or_creation_modal_active(cx)
             && !self.has_blocking_overlay(cx)
@@ -4931,7 +5085,7 @@ impl AppShell {
     /// to retain `NSWindow.firstResponder`. Floating PiP Mini Apps and all GPUI inputs/modals
     /// return `false` so host `GPUIView` owns keyboard and IME routing.
     pub fn should_native_webview_own_keyboard(&self, cx: &App) -> bool {
-        if !self.is_authenticated
+        if self.overlays.login_modal_open
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
             || self.usage_dialog.is_some()
@@ -5057,7 +5211,7 @@ impl AppShell {
     /// SidePanel or FloatingWindow Mini App and blurs GPUI inline text inputs (composer/search/etc.)
     /// so keyboard focus hands off cleanly without `restore_native_host_focus` stealing it back.
     pub fn consume_embedded_miniapp_focus_claims(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.is_authenticated
+        if self.overlays.login_modal_open
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.has_blocking_overlay(cx)
             || self.has_miniapp_top_modal(cx)
@@ -5298,7 +5452,7 @@ impl Render for AppShell {
         };
         let global_search_open = self.global_search_modal.is_some();
         let channel_create_open = self.channel_create_dialog.is_some();
-        let modal_occluded = !self.is_authenticated
+        let modal_occluded = self.overlays.login_modal_open
             || self.has_browser_visual_occlusion_overlay(cx)
             || rail_more_open
             || rail_help_open
@@ -5307,10 +5461,10 @@ impl Render for AppShell {
         let drag_passthrough = cx.has_active_drag() || self.floating_tabs.resizing_window.is_some();
         self.sync_webview_drag_passthrough(drag_passthrough, cx);
         let active_chat_for_floating = self.stage.read(cx).active_chat_id;
-        let want_side_panel_browser = self.is_authenticated
+        let want_side_panel_browser = !self.overlays.login_modal_open
             && self.active_panel == ActiveWorkspacePanel::Chats
             && self.is_side_panel_browser_visible();
-        if !self.is_authenticated {
+        if self.overlays.login_modal_open {
             if let Some(ref bw) = self.browser_workspace {
                 let bw_read = bw.read(cx);
                 if bw_read.is_workspace_visible()
@@ -5331,7 +5485,7 @@ impl Render for AppShell {
             }
         }
 
-        if self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Browser {
+        if !self.overlays.login_modal_open && self.active_panel == ActiveWorkspacePanel::Browser {
             let has_shell_blocker = self.has_browser_shell_blocker(cx)
                 || rail_more_open
                 || rail_help_open
@@ -5381,7 +5535,7 @@ impl Render for AppShell {
                     }
                 }
             }
-        } else if self.is_authenticated && want_side_panel_browser && !modal_occluded {
+        } else if !self.overlays.login_modal_open && want_side_panel_browser && !modal_occluded {
             if let Some(bw) = self.browser_workspace.clone() {
                 let has_native_claim = bw.read(cx).has_pending_webview_focus_claim();
                 if has_native_claim
@@ -5400,13 +5554,13 @@ impl Render for AppShell {
                 }
             }
         }
-        if self.is_authenticated
+        if !self.overlays.login_modal_open
             && self.active_panel == ActiveWorkspacePanel::Chats
             && !modal_occluded
         {
             let _ = self.consume_embedded_miniapp_focus_claims(cx);
         }
-        if self.is_authenticated
+        if !self.overlays.login_modal_open
             && self.active_panel == ActiveWorkspacePanel::Chats
             && self.composer.read(cx).is_input_focused
             && self
@@ -5468,15 +5622,18 @@ impl Render for AppShell {
             });
         }
 
-        if self.is_authenticated {
+        {
+            let is_authed = self.is_authenticated;
             let apple_sb_dirty = {
                 let r = self.nav_rail.read(cx);
                 let sb = self.apple_sidebar.read(cx);
                 rail_more_open = sb.more_menu_open;
                 rail_help_open = sb.help_menu_open;
+                let effective_conn = is_authed && r.is_connected;
                 sb.account_name != r.account_name
                     || sb.account_initials != r.account_initials
-                    || sb.is_connected != r.is_connected
+                    || sb.is_connected != effective_conn
+                    || sb.is_authenticated != is_authed
                     || sb.narrow_hidden != is_narrow_viewport
                     || sb.has_update_notice != has_update_notice
             };
@@ -5486,15 +5643,18 @@ impl Render for AppShell {
                     (
                         r.account_name.clone(),
                         r.account_initials.clone(),
-                        r.is_connected,
+                        is_authed && r.is_connected,
                     )
                 };
-                self.apple_sidebar.update(cx, |sb, _| {
+                self.apple_sidebar.update(cx, |sb, scx| {
                     if sb.account_name != acc_name
                         || sb.account_initials != acc_initials
                         || sb.is_connected != is_conn
                     {
                         sb.set_account_info(acc_name, acc_initials, is_conn);
+                    }
+                    if sb.is_authenticated != is_authed {
+                        sb.set_authenticated(is_authed, scx);
                     }
                     if sb.narrow_hidden != is_narrow_viewport {
                         sb.set_narrow_hidden(is_narrow_viewport);
@@ -5517,7 +5677,7 @@ impl Render for AppShell {
             }
         }
 
-        if self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Community {
+        if !self.overlays.login_modal_open && self.active_panel == ActiveWorkspacePanel::Community {
             let sb_w = self.apple_sidebar.read(cx).effective_width();
             let occluded = self.has_community_visual_occlusion_overlay(cx)
                 || rail_more_open
@@ -5550,18 +5710,18 @@ impl Render for AppShell {
         }
 
         let cdp_surface_focused =
-            self.is_authenticated && self.is_browser_cdp_viewport_focused(window, cx);
+            !self.overlays.login_modal_open && self.is_browser_cdp_viewport_focused(window, cx);
         if let Some(ref cc) = self.channel_create_dialog {
             let cc_fh = cc.read(cx).focus_handle.clone();
-            if self.is_authenticated && !cc_fh.is_focused(window) {
+            if !self.overlays.login_modal_open && !cc_fh.is_focused(window) {
                 cc_fh.focus(window);
             }
         } else if let Some(ref gs) = self.global_search_modal {
             let gs_fh = gs.read(cx).focus_handle.clone();
-            if self.is_authenticated && !gs_fh.is_focused(window) {
+            if !self.overlays.login_modal_open && !gs_fh.is_focused(window) {
                 gs_fh.focus(window);
             }
-        } else if self.is_authenticated
+        } else if !self.overlays.login_modal_open
             && !cdp_surface_focused
             && !self.focus_handle.is_focused(window)
         {
@@ -5615,42 +5775,8 @@ impl Render for AppShell {
             });
         let update_banner = self.render_in_app_update_banner(cx);
 
-        if !self.is_authenticated {
+        if self.overlays.login_modal_open {
             self.hide_native_full_view_bot_dock_overlay();
-            return div()
-                .id("app-shell-login-root")
-                .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, _| {
-                    this.restore_native_host_focus(window);
-                }))
-                .size_full()
-                .bg(ob_canvas)
-                .flex()
-                .flex_col()
-                .relative()
-                .when(cfg!(target_os = "macos"), |el| {
-                    el.child(
-                        div()
-                            .id("login-titlebar-drag-strip")
-                            .w_full()
-                            .h(px(44.0))
-                            .flex_shrink_0()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                })
-                .when_some(update_banner, |el, banner| el.child(banner))
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.auth_wizard.clone()),
-                )
-                .when_some(current_toast, |el, toast| {
-                    el.child(self.render_toast_banner(toast.text, pal, cx))
-                })
-                .into_any_element();
         }
 
         let focus_handle = self.focus_handle.clone();
@@ -5669,7 +5795,8 @@ impl Render for AppShell {
         .inset_0()
         .size_full();
 
-        let show_conn_banner = self.window_runtime.connecting_widget.should_show_banner();
+        let show_conn_banner =
+            self.is_authenticated && self.window_runtime.connecting_widget.should_show_banner();
         let conn_banner_text = self
             .window_runtime
             .connecting_widget
@@ -5776,6 +5903,7 @@ impl Render for AppShell {
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
             || self.active_panel != ActiveWorkspacePanel::Chats
+            || self.overlays.login_modal_open
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
             || self.usage_dialog.is_some()
@@ -6736,6 +6864,11 @@ impl Render for AppShell {
                 let mods = event.keystroke.modifiers;
                 let cmd = mods.platform || mods.control;
                 if key.eq_ignore_ascii_case("escape") {
+                    if this.overlays.login_modal_open {
+                        this.handle_window_key_down(event, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.overlay_stack_top_escape_target() == Some("command_palette")
                         || this.command_palette.is_some()
                     {
@@ -6953,7 +7086,7 @@ impl Render for AppShell {
                         return;
                     }
                 }
-                if this.is_authenticated && !this.overlays.is_passcode_locked {
+                if !this.overlays.login_modal_open && !this.overlays.is_passcode_locked {
                     if this.active_panel == ActiveWorkspacePanel::Browser
                         && !this.has_browser_visual_occlusion_overlay(cx)
                     {
@@ -7392,7 +7525,43 @@ impl Render for AppShell {
                                                         ),
                                                 )
                                             },
-                                        ),
+                                        )
+                                        .when(!self.is_authenticated, |strip| {
+                                            let lang_login = self.active_lang_id();
+                                            let login_btn_bg = rgb(pal.accent);
+                                            let login_btn_hover =
+                                                TdesktopThemePalette::rgba_with_alpha(
+                                                    pal.accent,
+                                                    0.88,
+                                                );
+                                            strip.child(
+                                                div()
+                                                    .id("app-shell-topbar-login-btn")
+                                                    .cursor_pointer()
+                                                    .h(px(26.0))
+                                                    .px(px(13.0))
+                                                    .ml(px(6.0))
+                                                    .mr(px(8.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(login_btn_bg)
+                                                    .hover(move |s| s.bg(login_btn_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_login_modal(None, None, cx);
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang_login, "登录", "Sign In")),
+                                            )
+                                        }),
                                 )
                             })
                             .when(
@@ -7534,6 +7703,38 @@ impl Render for AppShell {
                         && self.bot_browser.last_recovery_key_notice.is_some(),
                     |el| el.child(self.render_vault_first_setup_notice_banner(cx)),
                 )
+                .when(self.overlays.login_modal_open, |el| {
+                    let backdrop_bg =
+                        crate::views::app_shell::modal_container::macos_modal_backdrop_rgba(pal);
+                    el.child(
+                        div()
+                            .id("app-shell-login-modal-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .occlude()
+                            .bg(backdrop_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p(px(24.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_login_modal(cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("app-shell-login-modal-card-host")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(self.auth_wizard.clone()),
+                            ),
+                    )
+                })
                 .when(has_blocking_overlay, |el| {
                     el.when_some(current_toast, |el, toast| {
                         el.child(self.render_toast_banner(toast.text, pal, cx))
@@ -7661,14 +7862,26 @@ impl AppShell {
             self.open_global_search_palette(None, cx);
         }
         if open_agent_studio {
-            self.open_fabushi_creator_modal(cx);
+            if self.require_auth_or_prompt_login(
+                "登录后即可创建云端 Fabushi Bot",
+                "Sign in to create a Fabushi Bot",
+                cx,
+            ) {
+                self.open_fabushi_creator_modal(cx);
+            }
         }
         if open_new_group {
-            if self.theme_state.palette.is_apple_style() {
-                self.open_channel_create_dialog(cx);
-            } else {
-                let title = tr_str(self.active_lang_id(), "新建群聊", "New Group").to_string();
-                self.open_modal_dialog(title, ModalDialogKind::NewGroup, 420.0, 520.0, cx);
+            if self.require_auth_or_prompt_login(
+                "登录后即可创建群聊",
+                "Sign in to create a group",
+                cx,
+            ) {
+                if self.theme_state.palette.is_apple_style() {
+                    self.open_channel_create_dialog(cx);
+                } else {
+                    let title = tr_str(self.active_lang_id(), "新建群聊", "New Group").to_string();
+                    self.open_modal_dialog(title, ModalDialogKind::NewGroup, 420.0, 520.0, cx);
+                }
             }
         }
         if open_new_folder {
@@ -7926,6 +8139,13 @@ impl AppShell {
 
     /// Opens OpenBot's `440px` `ChannelCreateDialogModal` populated with live bots & contacts.
     pub fn open_channel_create_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.require_auth_or_prompt_login(
+            "登录后即可创建群聊或频道",
+            "Sign in to create a group or channel",
+            cx,
+        ) {
+            return;
+        }
         self.occlude_browser_for_overlay(cx);
         self.ime.clear_preedit();
         self.global_search_modal = None;

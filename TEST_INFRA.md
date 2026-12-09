@@ -4492,3 +4492,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### Release v2.32.0: Guest-First Main Entry, On-Demand Contextual Login Gating & Floating Two-Column Login Modal UX (2026-12-09)
+- **Scope**:
+  - **Guest-First Cold Entry & Decoupled Floating Login Modal Lifecycle (`crates/gpui_telegram_desktop/src/views/{shell.rs, app_shell/{shell_state.rs, shell_input_ime.rs, shell_shortcuts.rs, shell_overlays_render.rs, shell_floating_dock.rs, shell_modals.rs, shell_composer_actions.rs, shell_content_hub.rs, shell_observers.rs, shell_community.rs, shell_miniapps_bots.rs, shell_miniapp_studio.rs, shell_computers_sync.rs, shell_magpie_sync.rs, shell_bot_browser.rs}, community/{state.rs, workspace.rs, moments_sync.rs}}`)**:
+    - Removed the full-window startup login wall in `AppShell::render` (`if !self.is_authenticated`) with zero silent/mock auto-login; cold launch opens directly into the live workspace (`is_authenticated = false`, `overlays.login_modal_open = false`), suppresses guest connecting-pill spam, and allows local Built-in Browser, Workflows/local Harness, Marketplace & offline `.fapp` MiniApps, Moments browsing + local music/game loops, Local Settings, Theme/Language, and Shortcuts without login.
+    - Added `ShellOverlayState::{login_modal_open, login_modal_title, login_modal_subtitle}` and `AppShell::{open_login_modal, close_login_modal, require_auth_or_prompt_login, sync_auth_chrome_state}`, mounted the dimmed Z #17 floating login modal backdrop with stop-propagation host and native WebView occlusion (`has_browser_visual_occlusion_overlay`), preserved composer drafts across cloud-send gating (`submitted_message`, `pending_send_silent`, `pending_schedule_message`), preserved open login modal state across custom Server URL updates, and gated all cloud/account-dependent actions (cloud messaging, groups/channels/bots, contacts/calls/folders, Moments cloud writes, Cloud Vault, Billing/Wallet/Plans, Cloud Creations, Remote Computers).
+  - **Floating Two-Column Aesthetic Login Modal (`crates/gpui_telegram_desktop/src/views/auth/{auth_wizard_state.rs, auth_wizard_view.rs, auth_wizard_tabs_render.rs, auth_wizard_actions.rs, auth_wizard_advanced_actions.rs}`)**:
+    - Redesigned `AuthWizardView` into a `696px` rounded-`20px` floating card with seamless dual-layer top ambient wash (`450×260px`, Light & Dark themes), circular `×` close button + `Esc` / backdrop dismiss (`AuthWizardEvent::CloseRequested`) that atomically cancels in-flight QR polling, left Scan-to-Sign-In column toggling real Alipay OAuth QR and multi-device QR pairing (zero dev/mock simulate buttons in UI), right underline-tabbed Password Login / SMS OTP / Email Register form with full CJK IME support, discreet Passkey + collapsible Server URL footer, and focused in-modal 2FA step.
+  - **Guest Chrome, Settings & Welcome Surfaces (`crates/gpui_telegram_desktop/src/views/{apple_sidebar.rs, main_menu_drawer.rs, chat_sidebar.rs, sidebar/{dialogs_renderer.rs, sidebar_main_render.rs}, conversation_stage.rs, stage/wallpaper.rs, settings/{settings_router.rs, settings_router_observers.rs, sections/settings_information.rs}}`)**:
+    - Added top-right `登录` / `Sign In` pill, bottom-left rail 1-click guest sign-in badge harmonizing with Muse matte-charcoal rail, guest `MainMenuDrawer` & Account Popover Sign-In CTAs, Settings Information Guest Account Card + unauthenticated Billing gating, and welcoming guest empty states for `ChatSidebar` and `ConversationStage`.
+- **Automated Verification (`--offline --locked`, `v2.32.0` atop `629b0485`)**:
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors, `0` new warnings in modified/new files).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test guest_entry_and_login_modal_tests -- --test-threads=2`: **1 / 1 PASS** (new headless GPUI E2E verifying cold guest entry, contextual modal gating + WebView occlusion, custom Server URL preservation, modal dismiss + QR poll cancellation, Billing gating, `apply_authenticated_session` 6-view sync, `begin_add_account`, and `logout`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test auth_wizard_tabs_tests -- --test-threads=2`: **6 / 6 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests -- --test-threads=2`: **5 / 5 PASS** (at `v2.32.0`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test account_isolation_e2e -- --test-threads=2`: **3 / 3 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_text_input_ime_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_views_tests -- --test-threads=2`: **18 / 18 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **9 / 9 PASS** (including `whats_new_releases.json` schema & `Fabushi` branding).
+  - `env -u DISPLAY -u WAYLAND_DISPLAY cargo test --offline --locked -p gpui_telegram_desktop --test openbot_avatar_theme_tests -- --test-threads=2`: **12 / 12 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests -- --test-threads=2`: **17 / 17 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test community_shell_feed_tests --test community_views_full_tests --test tier5_desktop_security_tests --test bluesky_desktop_ui_e2e -- --test-threads=2`: **23 / 23 PASS** (`5 + 4 + 9 + 5`).
+  - **Total Verified at `v2.32.0`: 101 / 101 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.32.0` atop `v2.31.0` `629b0485` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.31.0 -> 2.32.0`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`135` entries, `2.32.0` at index `0`, `2.31.0` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -1081,13 +1081,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lang = self.active_lang_id().to_string();
-        if !self.is_authenticated || self.session_sync.session_token.is_none() {
-            self.enqueue_localized_non_chat_toast(
-                "请先登录发布士账号以启用官方云端服务",
-                "Sign in to your Fabushi account to activate Fabushi Cloud",
-                2600,
-                cx,
-            );
+        if !self.require_auth_or_prompt_login(
+            "登录后即可启用 Fabushi 云端模型服务",
+            "Sign in to activate Fabushi Cloud",
+            cx,
+        ) || self.session_sync.session_token.is_none()
+        {
             return;
         }
         self.magpie_local

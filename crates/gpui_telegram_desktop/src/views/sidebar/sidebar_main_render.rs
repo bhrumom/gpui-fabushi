@@ -14,8 +14,8 @@ use crate::views::sidebar::dialogs_overlays::{
 };
 use crate::views::sidebar::dialogs_renderer::{
     compute_sidebar_empty_state_layout, render_archived_header_row,
-    render_pinned_chats_grid_localized_with_drop, render_plus_dropdown,
-    render_stories_strip_interactive, render_suggestion_bar,
+    render_guest_sidebar_empty_state, render_pinned_chats_grid_localized_with_drop,
+    render_plus_dropdown, render_stories_strip_interactive, render_suggestion_bar,
 };
 use crate::views::sidebar::dialogs_row_view::{
     render_dialog_row_item_with_drop, SidebarDialogMeta,
@@ -959,6 +959,12 @@ impl Render for ChatSidebar {
                             }))
                             .into_any_element(),
                     );
+                } else if !self.is_authenticated {
+                    list.push(render_guest_sidebar_empty_state(
+                        &palette,
+                        &lang_id,
+                        self.on_login_requested.clone(),
+                    ));
                 } else {
                     let empty = compute_sidebar_empty_state_layout(0, &palette, &lang_id);
                     let ob = palette.openbot_palette();

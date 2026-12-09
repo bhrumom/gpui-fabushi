@@ -19,9 +19,9 @@ use crate::views::drawer::inspector_panels::{
     apple_switch_pill, muse_collapsible_header, muse_icon_row,
 };
 use crate::views::drawer::inspector_tabs::{
-    BotCompanionTab, BotConfigFocusField, InspectorAction, InspectorAiModelCatalog,
-    InspectorSubpage, OpenBotConfirmGuard, OpenBotInspectorAction, OpenBotInspectorTextField,
-    OpenBotSettingsSubpage,
+    BotCompanionTab, BotConfigFocusField, BotFusionStepItem, InspectorAction,
+    InspectorAiModelCatalog, InspectorSubpage, OpenBotConfirmGuard, OpenBotInspectorAction,
+    OpenBotInspectorTextField, OpenBotSettingsSubpage,
 };
 use crate::views::stage::openbot_stage_chrome::{
     OpenBotStageIcon, activity_str_to_openbot_mood, normalize_fabushi_plush_spec,
@@ -38,6 +38,269 @@ fn cua_ax_pill_label(os: &str) -> &'static str {
         "windows" => "UIA",
         "linux" => "AT-SPI",
         _ => "AX/UIA/AT-SPI",
+    }
+}
+
+fn rgba_with_alpha(c: Rgba, alpha: f32) -> Rgba {
+    Rgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: alpha,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutineStatusTone {
+    Muted,
+    Danger,
+    Warning,
+    Running,
+}
+
+fn format_routine_last_run_status(raw: &str, lang: &str) -> Option<(String, RoutineStatusTone)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "completed" | "done" | "ok" | "succeeded" | "success" => Some((
+            tr_str(lang, "已完成", "Completed").to_string(),
+            RoutineStatusTone::Muted,
+        )),
+        "failed" | "error" | "unavailable" | "rejected" | "timeout" | "timed_out" => Some((
+            tr_str(lang, "失败", "Failed").to_string(),
+            RoutineStatusTone::Danger,
+        )),
+        "paused" | "paused_for_approval" | "paused_for_takeover" | "approval" => Some((
+            tr_str(lang, "待审批", "Paused").to_string(),
+            RoutineStatusTone::Warning,
+        )),
+        "running" | "queued" | "in_progress" => Some((
+            tr_str(lang, "运行中", "Running").to_string(),
+            RoutineStatusTone::Running,
+        )),
+        "skipped" | "cancelled" | "canceled" => Some((
+            tr_str(lang, "已跳过", "Skipped").to_string(),
+            RoutineStatusTone::Muted,
+        )),
+        _ => {
+            let tone = if lower.contains("fail")
+                || lower.contains("err")
+                || lower.contains("reject")
+                || lower.contains("unavail")
+            {
+                RoutineStatusTone::Danger
+            } else if lower.contains("pause") || lower.contains("approv") {
+                RoutineStatusTone::Warning
+            } else if lower.contains("run") || lower.contains("queue") {
+                RoutineStatusTone::Running
+            } else {
+                RoutineStatusTone::Muted
+            };
+            Some((trimmed.to_string(), tone))
+        }
+    }
+}
+
+fn render_routine_schedule_subtitle(
+    schedule_label: &str,
+    last_run_status: Option<&str>,
+    ob: &OpenBotPalette,
+    lang: &str,
+    font_size: f32,
+) -> AnyElement {
+    let status_opt = last_run_status.and_then(|s| format_routine_last_run_status(s, lang));
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(font_size))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(ob.text_muted())
+                .child(schedule_label.to_string()),
+        )
+        .when_some(status_opt, |row, (status_label, tone)| {
+            let status_color = match tone {
+                RoutineStatusTone::Danger => ob.danger(),
+                RoutineStatusTone::Warning => ob.warning(),
+                RoutineStatusTone::Running => rgb(0x0A84FF),
+                RoutineStatusTone::Muted => ob.text_muted(),
+            };
+            row.child(div().flex_shrink_0().text_color(ob.text_dim()).child("·"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(status_color)
+                        .child(status_label),
+                )
+        })
+        .into_any_element()
+}
+
+fn format_activity_day_bucket(
+    created_at_ms: i64,
+    now_local: chrono::DateTime<chrono::Local>,
+    lang: &str,
+) -> String {
+    if created_at_ms <= 0 {
+        return tr_str(lang, "近期", "Recent").to_string();
+    }
+    let Some(dt_utc) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(created_at_ms)
+    else {
+        return tr_str(lang, "近期", "Recent").to_string();
+    };
+    let dt_local = dt_utc.with_timezone(&chrono::Local);
+    let dt_date = dt_local.date_naive();
+    let today = now_local.date_naive();
+    if dt_date == today {
+        tr_str(lang, "今天", "Today").to_string()
+    } else if today.pred_opt() == Some(dt_date) {
+        tr_str(lang, "昨天", "Yesterday").to_string()
+    } else {
+        dt_local.format("%m-%d").to_string()
+    }
+}
+
+fn format_activity_local_hhmm(created_at_ms: i64) -> Option<String> {
+    if created_at_ms <= 0 {
+        return None;
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(created_at_ms)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
+fn activity_icon_for_kind(
+    kind_lower: &str,
+    label_lower: &str,
+    fallback: OpenBotStageIcon,
+) -> OpenBotStageIcon {
+    match kind_lower {
+        "tool" => {
+            if label_lower.contains("browser")
+                || label_lower.contains("web")
+                || label_lower.contains("http")
+                || label_lower.contains("fetch")
+                || label_lower.contains("url")
+                || label_lower.contains("search")
+                || label_lower.contains("navigate")
+                || label_lower.contains("page")
+                || label_lower.contains("chrome")
+            {
+                OpenBotStageIcon::Globe
+            } else if label_lower.contains("bash")
+                || label_lower.contains("shell")
+                || label_lower.contains("exec")
+                || label_lower.contains("terminal")
+                || label_lower.contains("cmd")
+                || label_lower.contains("command")
+                || label_lower.contains("script")
+                || label_lower.contains("git")
+                || label_lower.contains("code")
+            {
+                OpenBotStageIcon::Terminal
+            } else {
+                OpenBotStageIcon::Sparkles
+            }
+        }
+        "workflow" => OpenBotStageIcon::Workflow,
+        "routine" => OpenBotStageIcon::CalendarClock,
+        "memory" => OpenBotStageIcon::Brain,
+        "skill" => OpenBotStageIcon::Puzzle,
+        "checkpoint" => OpenBotStageIcon::ShieldCheck,
+        "chat" => OpenBotStageIcon::MessageCircle,
+        _ => fallback,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActivityStepVisual {
+    icon: OpenBotStageIcon,
+    icon_fg: Rgba,
+    chip_bg: Rgba,
+    detail_fg: Rgba,
+}
+
+fn classify_activity_step_visual(
+    step: &BotFusionStepItem,
+    ob: &OpenBotPalette,
+    dot_chip_bg: Rgba,
+) -> ActivityStepVisual {
+    let status = step.status.trim().to_ascii_lowercase();
+    let kind = step.kind.trim().to_ascii_lowercase();
+    let label_lower = step.label.trim().to_ascii_lowercase();
+
+    if matches!(
+        status.as_str(),
+        "failed" | "error" | "unavailable" | "rejected" | "timeout" | "timed_out"
+    ) || status.contains("fail")
+        || status.contains("error")
+        || status.contains("unavailable")
+        || status.contains("reject")
+    {
+        let danger = ob.danger();
+        return ActivityStepVisual {
+            icon: OpenBotStageIcon::TriangleAlert,
+            icon_fg: danger,
+            chip_bg: rgba_with_alpha(danger, 0.14),
+            detail_fg: rgba_with_alpha(danger, 0.90),
+        };
+    }
+
+    if matches!(
+        status.as_str(),
+        "paused" | "paused_for_approval" | "paused_for_takeover" | "approval"
+    ) || status.contains("paused")
+        || status.contains("approval")
+        || status.contains("takeover")
+    {
+        let warning = ob.warning();
+        let icon = if status.contains("approval") || kind == "checkpoint" {
+            OpenBotStageIcon::ShieldCheck
+        } else {
+            OpenBotStageIcon::Pause
+        };
+        return ActivityStepVisual {
+            icon,
+            icon_fg: warning,
+            chip_bg: rgba_with_alpha(warning, 0.14),
+            detail_fg: warning,
+        };
+    }
+
+    if matches!(
+        status.as_str(),
+        "running" | "queued" | "in_progress" | "pending"
+    ) || status.contains("running")
+        || status.contains("queued")
+    {
+        let running_blue = rgb(0x0A84FF);
+        return ActivityStepVisual {
+            icon: activity_icon_for_kind(&kind, &label_lower, OpenBotStageIcon::Sparkles),
+            icon_fg: running_blue,
+            chip_bg: rgba_with_alpha(running_blue, 0.14),
+            detail_fg: ob.text_muted(),
+        };
+    }
+
+    let icon = activity_icon_for_kind(&kind, &label_lower, OpenBotStageIcon::Check);
+    let (icon_fg, chip_bg) = if icon == OpenBotStageIcon::Check {
+        let ok = ob.success();
+        (ok, rgba_with_alpha(ok, 0.12))
+    } else {
+        (ob.text_secondary(), dot_chip_bg)
+    };
+    ActivityStepVisual {
+        icon,
+        icon_fg,
+        chip_bg,
+        detail_fg: ob.text_muted(),
     }
 }
 
@@ -2532,13 +2795,46 @@ fn render_bot_fusion_inspector_sections(
                                     .truncate()
                                     .child(rt.name.clone()),
                             )
-                            .child(
+                            .child({
+                                let status_opt = rt
+                                    .last_run_status
+                                    .as_deref()
+                                    .and_then(|s| format_routine_last_run_status(s, lang));
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .text_size(px(10.5))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .truncate()
-                                    .child(rt.schedule_label.clone()),
-                            ),
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(rt.schedule_label.clone()),
+                                    )
+                                    .when_some(status_opt, |row, (status_label, tone)| {
+                                        let status_color = match tone {
+                                            RoutineStatusTone::Danger => rgb(pal.danger),
+                                            RoutineStatusTone::Warning => rgb(0xFF9F0A),
+                                            RoutineStatusTone::Running => rgb(0x0A84FF),
+                                            RoutineStatusTone::Muted => rgb(pal.text_secondary),
+                                        };
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(pal.text_secondary))
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(status_color)
+                                                .child(status_label),
+                                        )
+                                    })
+                            }),
                     )
                     .child(
                         div()
@@ -5890,13 +6186,13 @@ pub fn render_openbot_bot_settings_root(
                                                 .truncate()
                                                 .child(r.name.clone()),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(ob.text_muted())
-                                                .truncate()
-                                                .child(r.schedule_label.clone()),
-                                        ),
+                                        .child(render_routine_schedule_subtitle(
+                                            &r.schedule_label,
+                                            r.last_run_status.as_deref(),
+                                            &ob,
+                                            lang,
+                                            11.0,
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -5971,8 +6267,48 @@ pub fn render_openbot_bot_settings_root(
                         activity_collapsed,
                     ));
             if !activity_collapsed {
-                if !snap.recent_steps.is_empty() {
-                    for (idx, step) in snap.recent_steps.iter().rev().take(3).enumerate() {
+                if snap.recent_steps.is_empty() {
+                    activity_sec = activity_sec.child(
+                        div()
+                            .id("muse-recent-steps-empty")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(dot_surface)
+                            .border_1()
+                            .border_color(dot_border)
+                            .text_size(px(12.0))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                lang,
+                                "暂无近期活动，对话调用工具或运行自动化任务后将实时记录在此",
+                                "No recent activity yet. Tool calls and scheduled runs will appear here.",
+                            )),
+                    );
+                } else {
+                    let now_local = chrono::Local::now();
+                    let mut last_day_bucket: Option<String> = None;
+                    for (idx, step) in snap.recent_steps.iter().take(6).enumerate() {
+                        let day_bucket =
+                            format_activity_day_bucket(step.created_at_ms, now_local, lang);
+                        if last_day_bucket.as_deref() != Some(day_bucket.as_str()) {
+                            activity_sec = activity_sec.child(
+                                div()
+                                    .id(SharedString::from(format!("muse-recent-day-{idx}")))
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .pt(px(if idx == 0 { 2.0 } else { 6.0 }))
+                                    .pb(px(1.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_muted())
+                                    .child(day_bucket.clone()),
+                            );
+                            last_day_bucket = Some(day_bucket);
+                        }
+                        let visual = classify_activity_step_visual(step, &ob, dot_chip_bg);
+                        let time_label = format_activity_local_hhmm(step.created_at_ms);
                         activity_sec = activity_sec.child(
                             div()
                                 .id(SharedString::from(format!("muse-recent-step-{idx}")))
@@ -5980,23 +6316,25 @@ pub fn render_openbot_bot_settings_root(
                                 .px(px(10.0))
                                 .py(px(7.0))
                                 .rounded(px(10.0))
+                                .hover(move |s| s.bg(dot_surface_hover))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(px(10.0))
                                 .child(
                                     div()
+                                        .mt(px(1.0))
                                         .w(px(28.0))
                                         .h(px(28.0))
                                         .rounded_full()
-                                        .bg(dot_chip_bg)
+                                        .bg(visual.chip_bg)
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .child(openbot_stage_icon(
-                                            OpenBotStageIcon::Check,
+                                            visual.icon,
                                             13.0,
-                                            ob.text_secondary(),
+                                            visual.icon_fg,
                                         )),
                                 )
                                 .child(
@@ -6005,7 +6343,7 @@ pub fn render_openbot_bot_settings_root(
                                         .min_w(px(0.0))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(1.0))
+                                        .gap(px(1.5))
                                         .child(
                                             div()
                                                 .text_size(px(12.5))
@@ -6018,9 +6356,17 @@ pub fn render_openbot_bot_settings_root(
                                             c.child(
                                                 div()
                                                     .text_size(px(11.0))
-                                                    .text_color(ob.text_muted())
+                                                    .text_color(visual.detail_fg)
                                                     .truncate()
                                                     .child(step.detail.clone()),
+                                            )
+                                        })
+                                        .when_some(time_label, |c, hhmm| {
+                                            c.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(ob.text_muted())
+                                                    .child(hhmm),
                                             )
                                         }),
                                 ),
@@ -7848,7 +8194,9 @@ pub fn render_openbot_bot_subpage(
                 .map(|(idx, r)| {
                     let rid_run = r.id.clone();
                     let rid_tgl = r.id.clone();
+                    let rid_del = r.id.clone();
                     let next_active = !r.active;
+                    let del_hover_bg = rgba_with_alpha(ob.danger(), 0.14);
                     div()
                         .id(SharedString::from(format!("openbot-bot-routine-row-{idx}")))
                         .w_full()
@@ -7872,15 +8220,17 @@ pub fn render_openbot_bot_subpage(
                                         .truncate()
                                         .child(r.name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(ob.text_muted())
-                                        .child(r.schedule_label.clone()),
-                                ),
+                                .child(render_routine_schedule_subtitle(
+                                    &r.schedule_label,
+                                    r.last_run_status.as_deref(),
+                                    &ob,
+                                    lang,
+                                    11.5,
+                                )),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -7926,6 +8276,37 @@ pub fn render_openbot_bot_subpage(
                                             }),
                                         )
                                         .child(ob_switch_pill(r.active, &ob)),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "bot-fusion-routine-del-{idx}"
+                                        )))
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(move |s| s.bg(del_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_action = Some(
+                                                    InspectorAction::DeleteBotRoutine {
+                                                        routine_id: rid_del.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::Trash,
+                                            12.5,
+                                            ob.text_muted(),
+                                        )),
                                 ),
                         )
                         .into_any_element()
@@ -8954,3 +9335,210 @@ pub fn render_openbot_bot_subpage(
         _ => render_openbot_bot_settings_root(inspector, pal, lang, cx),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[std::prelude::v1::test]
+    fn activity_day_bucket_and_local_hhmm_formatting() {
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2026, 12, 9, 16, 30, 0)
+            .single()
+            .expect("valid local datetime");
+
+        let today_dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 9, 7, 30, 0)
+            .single()
+            .unwrap();
+        let yest_dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 8, 22, 15, 0)
+            .single()
+            .unwrap();
+        let earlier_dt = chrono::Local
+            .with_ymd_and_hms(2026, 11, 25, 9, 5, 0)
+            .single()
+            .unwrap();
+
+        assert_eq!(
+            format_activity_day_bucket(today_dt.timestamp_millis(), now_local, "zh-CN"),
+            "今天"
+        );
+        assert_eq!(
+            format_activity_day_bucket(today_dt.timestamp_millis(), now_local, "en"),
+            "Today"
+        );
+        assert_eq!(
+            format_activity_day_bucket(yest_dt.timestamp_millis(), now_local, "zh-CN"),
+            "昨天"
+        );
+        assert_eq!(
+            format_activity_day_bucket(yest_dt.timestamp_millis(), now_local, "en"),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_activity_day_bucket(earlier_dt.timestamp_millis(), now_local, "zh-CN"),
+            "11-25"
+        );
+        assert_eq!(format_activity_day_bucket(0, now_local, "zh-CN"), "近期");
+        assert_eq!(format_activity_day_bucket(-1, now_local, "en"), "Recent");
+
+        assert_eq!(
+            format_activity_local_hhmm(today_dt.timestamp_millis()).as_deref(),
+            Some("07:30")
+        );
+        assert_eq!(format_activity_local_hhmm(0), None);
+    }
+
+    #[std::prelude::v1::test]
+    fn activity_step_visual_is_truthful_for_statuses_and_kinds() {
+        let ob = OpenBotPalette::dark();
+        let chip_bg = Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.07,
+        };
+
+        let make_step = |label: &str, status: &str, kind: &str| BotFusionStepItem {
+            label: label.to_string(),
+            status: status.to_string(),
+            detail: "detail".to_string(),
+            kind: kind.to_string(),
+            created_at_ms: 1_700_000_000_000,
+        };
+
+        for bad_status in ["failed", "error", "unavailable", "rejected"] {
+            let v = classify_activity_step_visual(
+                &make_step("Run routine", bad_status, "routine"),
+                &ob,
+                chip_bg,
+            );
+            assert_eq!(v.icon, OpenBotStageIcon::TriangleAlert);
+            assert_eq!(v.icon_fg, ob.danger());
+            assert_ne!(v.icon, OpenBotStageIcon::Check);
+        }
+
+        let paused_approval = classify_activity_step_visual(
+            &make_step("Approve deploy", "paused_for_approval", "workflow"),
+            &ob,
+            chip_bg,
+        );
+        assert_eq!(paused_approval.icon, OpenBotStageIcon::ShieldCheck);
+        assert_eq!(paused_approval.icon_fg, ob.warning());
+
+        let paused_takeover = classify_activity_step_visual(
+            &make_step("Browser captcha", "paused_for_takeover", "tool"),
+            &ob,
+            chip_bg,
+        );
+        assert_eq!(paused_takeover.icon, OpenBotStageIcon::Pause);
+        assert_eq!(paused_takeover.icon_fg, ob.warning());
+
+        let running = classify_activity_step_visual(
+            &make_step("bash_exec", "running", "tool"),
+            &ob,
+            chip_bg,
+        );
+        assert_eq!(running.icon, OpenBotStageIcon::Terminal);
+        assert_eq!(running.icon_fg, rgb(0x0A84FF));
+
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("browser_navigate", "completed", "tool"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Globe
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("run_command", "completed", "tool"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Terminal
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("read_file", "completed", "tool"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Sparkles
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("Daily brief", "completed", "routine"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::CalendarClock
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("Deploy pipeline", "completed", "workflow"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Workflow
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("Remember preference", "completed", "memory"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Brain
+        );
+        assert_eq!(
+            classify_activity_step_visual(
+                &make_step("Install skill", "completed", "skill"),
+                &ob,
+                chip_bg,
+            )
+            .icon,
+            OpenBotStageIcon::Puzzle
+        );
+        let fallback = classify_activity_step_visual(
+            &make_step("Legacy event", "done", ""),
+            &ob,
+            chip_bg,
+        );
+        assert_eq!(fallback.icon, OpenBotStageIcon::Check);
+        assert_eq!(fallback.icon_fg, ob.success());
+    }
+
+    #[std::prelude::v1::test]
+    fn routine_last_run_status_formatting_and_tones() {
+        assert_eq!(
+            format_routine_last_run_status("completed", "zh-CN"),
+            Some(("已完成".to_string(), RoutineStatusTone::Muted))
+        );
+        assert_eq!(
+            format_routine_last_run_status("failed", "zh-CN"),
+            Some(("失败".to_string(), RoutineStatusTone::Danger))
+        );
+        assert_eq!(
+            format_routine_last_run_status("failed", "en"),
+            Some(("Failed".to_string(), RoutineStatusTone::Danger))
+        );
+        assert_eq!(
+            format_routine_last_run_status("paused_for_approval", "en"),
+            Some(("Paused".to_string(), RoutineStatusTone::Warning))
+        );
+        assert_eq!(
+            format_routine_last_run_status("running", "zh-CN"),
+            Some(("运行中".to_string(), RoutineStatusTone::Running))
+        );
+        assert_eq!(format_routine_last_run_status("   ", "zh-CN"), None);
+    }
+}
+

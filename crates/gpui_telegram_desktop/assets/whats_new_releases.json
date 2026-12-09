@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.34.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.34.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "重做助手右侧卡片「近期活动」并落地 SQLite v9 持久化存储（`BotActivityStore`）：按当前助手严格隔离、跨重启保留、自动按「今天 / 昨天 / 日期 + 本地时间」分组，真实记录对话中的工具调用（读邮件、浏览网页、终端命令、文件与记忆技能操作）以及定时任务与工作流执行结果，并按成功、失败、待审批与工具类别展示真实状态图标。",
+            "打通生产级 AI 工作流执行引擎（`FabushiHostWorkflowAiDriver`）：将本地助手真实模型与权限策略（`BotPolicyStore`）接入 Layer-1 `FabushiWorkflowService`，彻底解决定时 AI 任务报 `no WorkflowAiDriver configured for AiStep` 的问题；同时消除自然语言定时任务空转，手动「运行」与后台调度均以异步方式真实执行并回报结果摘要。",
+            "统一助手自动化任务、工作流、记忆与技能数据源：右侧卡片的「自动化任务」直接读写 Layer-1 `FabushiWorkflowService`（支持暂停/恢复/删除与异步运行），与对话内助手查/建定时任务完全同步；工作流列表按当前助手过滤避免跨助手串台；Tab 3「记忆」与「技能」双向打通对话引擎的真实 `MEMORY.md` / `USER.md` 与 `SkillsManager`。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Rebuilt the Bot Inspector's Recent Activity timeline on a durable per-bot SQLite v9 store (`BotActivityStore`): strictly isolated per bot, persisted across restarts, grouped by local day (`Today` / `Yesterday` / date + `HH:MM` timestamps), recording live chat tool calls and scheduled workflow/routine runs with truthful status and kind icons.",
+            "Wired a production `WorkflowAiDriver` (`FabushiHostWorkflowAiDriver`) backed by each bot's live `HermesEngine` and `BotPolicyStore` into Layer-1 `FabushiWorkflowService`, eliminating `no WorkflowAiDriver configured for AiStep` failures and replacing no-op natural-language routine execution with real async AI execution and fail-closed policy/provider guards.",
+            "Unified Bot Inspector Routines, Workflows, Memories, and Skills with live chat engines: Inspector Routines now read, create, toggle, delete, and async-run directly against Layer-1 `FabushiWorkflowService` in full parity with in-chat cron/workflow tools, Workflows filter strictly per bot, and Tab 3 Memories & Skills sync bidirectionally with `HermesEngine`'s `MEMORY.md` / `USER.md` and `SkillsManager`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.33.2",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.2",

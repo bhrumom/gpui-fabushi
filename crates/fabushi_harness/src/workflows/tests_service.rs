@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::engine::runner::ToolExecutor;
-use crate::scheduler::{MisfirePolicy, ScheduleSpec};
+use crate::scheduler::{JobExecutionContext, JobExecutor, MisfirePolicy, ScheduleSpec};
 use crate::storage::FabushiStateDb;
 use crate::workflows::backends::SafeWorkflowHttpClient;
 use crate::workflows::browser_bridge::{
@@ -20,10 +20,11 @@ use crate::workflows::browser_bridge::{
 };
 use crate::workflows::model::{
     DurableWorkflow, FABUSHI_INTERNAL_RUNTIME, FlowNode, FlowNodeKind, NodeErrorPolicy,
-    ResumeDecision, RunOp, SelfHealPolicy, TakeoverRequest, WorkflowExecutionMode,
-    WorkflowRunState, WorkflowRunStatus,
+    ResumeDecision, RunOp, SelfHealPatchProposal, SelfHealPolicy, TakeoverRequest,
+    WorkflowExecutionMode, WorkflowRunState, WorkflowRunStatus,
 };
-use crate::workflows::runtime::WorkflowHttpClient;
+use crate::workflows::runtime::{AiStepOutcome, WorkflowAiDriver, WorkflowHttpClient};
+use crate::workflows::scheduler_bridge::WorkflowSchedulerAdapter;
 use crate::workflows::service::{
     CreateWorkflowInput, FabushiWorkflowService, QuickBrowserWorkflowRequest,
     QuickScriptWorkflowRequest, UpdateWorkflowInput, WorkflowEventSink, WorkflowRuntimeEvent,
@@ -539,3 +540,173 @@ async fn retry_error_policy_boot_recovery_and_ssrf_http_backend_are_enforced() {
         .expect_err("must block IMDS SSRF");
     assert!(ssrf_err.contains("SafeWorkflowHttpClient"));
 }
+
+#[tokio::test]
+async fn owner_bot_id_flows_into_ai_step_context_and_runtime_events() {
+    struct ContextCapturingAiDriver {
+        seen_calls: Mutex<Vec<(Option<String>, String, String)>>,
+    }
+
+    #[async_trait]
+    impl WorkflowAiDriver for ContextCapturingAiDriver {
+        async fn run_ai_step(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+        ) -> Result<AiStepOutcome, String> {
+            Ok(AiStepOutcome {
+                output: json!({ "fallback_prompt": prompt }),
+                tokens_used: 10,
+            })
+        }
+
+        async fn run_ai_step_with_context(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+            owner_bot_id: Option<&str>,
+            workflow_id: &str,
+        ) -> Result<AiStepOutcome, String> {
+            self.seen_calls.lock().push((
+                owner_bot_id.map(ToString::to_string),
+                workflow_id.to_string(),
+                prompt.to_string(),
+            ));
+            Ok(AiStepOutcome {
+                output: json!({
+                    "owner_bot_id": owner_bot_id,
+                    "workflow_id": workflow_id,
+                    "summary": format!("summary:{prompt}"),
+                }),
+                tokens_used: 32,
+            })
+        }
+
+        async fn propose_self_heal_patch(
+            &self,
+            _workflow: &DurableWorkflow,
+            _failed_node: &FlowNode,
+            _error_summary: &str,
+        ) -> Result<SelfHealPatchProposal, String> {
+            Err("unused".to_string())
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let db = Arc::new(FabushiStateDb::open(dir.path().join("owner_bot_flow.db")).expect("db"));
+    let ai_driver = Arc::new(ContextCapturingAiDriver {
+        seen_calls: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(RecordingSink::new());
+    let svc = FabushiWorkflowService::new(db, dir.path().join("workflows"))
+        .with_ai_driver(ai_driver.clone())
+        .with_event_sink(sink.clone());
+
+    let wf = DurableWorkflow {
+        workflow_id: "wf_bot_ai_brief".to_string(),
+        name: "Bot Daily AI Brief".to_string(),
+        version: 1,
+        description: "Summarizes bot-scoped updates".to_string(),
+        nodes: vec![
+            FlowNode::new(
+                "trig",
+                "Trigger",
+                FlowNodeKind::Trigger {
+                    source: "manual".to_string(),
+                },
+            ),
+            FlowNode::new(
+                "ai_summarize",
+                "AI Summarize",
+                FlowNodeKind::AiStep {
+                    prompt_template: "Topic={{ $trigger.topic }} Bot={{ $trigger.owner_bot_id }}"
+                        .to_string(),
+                    model: Some("gpt-test".to_string()),
+                    max_tokens: Some(256),
+                },
+            ),
+        ],
+        self_heal: SelfHealPolicy::default(),
+    };
+    svc.create_workflow(CreateWorkflowInput {
+        owner_bot_id: Some("bot_research_42".to_string()),
+        owner_user_id: Some("user_1".to_string()),
+        mode: WorkflowExecutionMode::HybridWorkflow,
+        workflow: wf,
+        schedule: Some(ScheduleSpec::Cron {
+            expression: "0 9 * * *".to_string(),
+            timezone: Some("UTC".to_string()),
+        }),
+        misfire_policy: MisfirePolicy::default(),
+        enabled: true,
+    })
+    .expect("create hybrid workflow");
+
+    // 1. Direct manual run preserves existing input fields and injects owner_bot_id.
+    let report = svc
+        .run_workflow_now("wf_bot_ai_brief", false, json!({ "topic": "rust" }))
+        .await
+        .expect("run_workflow_now");
+    assert_eq!(report.status, WorkflowRunStatus::Completed);
+    assert_eq!(report.llm_tokens_used, 32);
+
+    // 2. Scheduled dispatch also injects owner_bot_id and emits owner_bot_id on RunCompleted.
+    let job = svc
+        .scheduler()
+        .get_job("wfjob_wf_bot_ai_brief")
+        .expect("get_job")
+        .expect("scheduled job exists");
+    let adapter = WorkflowSchedulerAdapter::new(Arc::clone(svc.engine()))
+        .with_registry(Arc::clone(svc.registry()))
+        .with_event_sink(sink.clone());
+    adapter
+        .execute_with_context(
+            &job,
+            &JobExecutionContext {
+                run_id: "sched_run_1".to_string(),
+                dry_run: false,
+                trigger_source: "schedule".to_string(),
+                inputs: json!({ "topic": "scheduled" }),
+            },
+        )
+        .await
+        .expect("scheduled dispatch");
+
+    let calls = ai_driver.seen_calls.lock().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        (
+            Some("bot_research_42".to_string()),
+            "wf_bot_ai_brief".to_string(),
+            "Topic=rust Bot=bot_research_42".to_string(),
+        )
+    );
+    assert_eq!(
+        calls[1],
+        (
+            Some("bot_research_42".to_string()),
+            "wf_bot_ai_brief".to_string(),
+            "Topic=scheduled Bot=bot_research_42".to_string(),
+        )
+    );
+
+    let events = sink.events.lock().clone();
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        match event {
+            WorkflowRuntimeEvent::RunCompleted {
+                workflow_id,
+                owner_bot_id,
+                ..
+            } => {
+                assert_eq!(workflow_id, "wf_bot_ai_brief");
+                assert_eq!(owner_bot_id.as_deref(), Some("bot_research_42"));
+            }
+            other => panic!("expected RunCompleted event, got {other:?}"),
+        }
+    }
+}
+

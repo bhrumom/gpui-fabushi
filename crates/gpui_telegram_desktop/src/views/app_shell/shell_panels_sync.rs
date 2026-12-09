@@ -1158,6 +1158,7 @@ impl AppShell {
             | InspectorAction::CreatePresetRoutine { .. }
             | InspectorAction::ToggleBotRoutine { .. }
             | InspectorAction::RunBotRoutineNow { .. }
+            | InspectorAction::DeleteBotRoutine { .. }
             | InspectorAction::CreateStarterWorkflow
             | InspectorAction::RunBotWorkflow { .. }
             | InspectorAction::DecideBotWorkflowApproval { .. }

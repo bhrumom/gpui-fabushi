@@ -82,9 +82,9 @@ fn v7_database_migrates_cleanly_and_idempotently_to_v8_preserving_v7_posts() {
         .expect("insert legacy v7 post");
     }
 
-    let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade v7 -> v8"));
-    assert_eq!(db.schema_version().expect("schema_version"), 8);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade v7 -> v9"));
+    assert_eq!(db.schema_version().expect("schema_version"), CURRENT_SCHEMA_VERSION);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
 
     // Calling migrate_v8 a second time must be strictly idempotent.
     db.with_conn_mut(|conn| {
@@ -111,9 +111,9 @@ fn v7_database_migrates_cleanly_and_idempotently_to_v8_preserving_v7_posts() {
     assert_eq!(legacy.moment_origin, FeedPostOrigin::EditorialCurated);
     assert!(legacy.likes.is_empty() && legacy.comments.is_empty());
 
-    // Fresh database opens directly at schema v8 with 44 columns on feed_posts.
+    // Fresh database opens directly at latest schema with 44 columns on feed_posts.
     let (_fresh_dir, fresh_db, _fresh_svc) = open_test_moments_service();
-    assert_eq!(fresh_db.schema_version().expect("fresh v8"), 8);
+    assert_eq!(fresh_db.schema_version().expect("fresh"), CURRENT_SCHEMA_VERSION);
 }
 
 #[test]

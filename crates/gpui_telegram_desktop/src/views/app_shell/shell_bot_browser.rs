@@ -33,9 +33,11 @@ use bot_browser::{
     BrowserControlMode, BrowserSessionBackend, CredentialMeta, ReusePolicy,
 };
 use fabushi_harness::gateway::ClientSubscriptionSyncItem;
+use fabushi_harness::{BotActivityKind, BotActivityStatus, RecordBotActivityInput};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, WeakEntity};
 use gpui_telegram_agent::fabushi_bot::{
-    FabushiBotHost, FabushiBotProvisionSpec, OFFICIAL_DEFAULT_BOT_USER_ID,
+    FabushiBotHost, FabushiBotProvisionSpec, OFFICIAL_DEFAULT_AGENT_ID,
+    OFFICIAL_DEFAULT_BOT_USER_ID,
 };
 use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
 use gpui_telegram_agent::hermes::progress::{
@@ -54,7 +56,7 @@ use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID;
 use gpui_telegram_proto::miniapp_contracts::{
-    BOTFATHER_USER_ID, PublicBotRuntimeBundleDto, derive_safe_agent_id,
+    BOTFATHER_USER_ID, FabushiBotSummaryDto, PublicBotRuntimeBundleDto, derive_safe_agent_id,
 };
 use gpui_telegram_proto::user_vault::{
     ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest, Argon2KdfParamsDto,
@@ -222,6 +224,221 @@ pub fn format_attachment_size_human(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+fn collapse_and_truncate_single_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn extract_workflow_run_summary(report: &fabushi_harness::workflows::WorkflowRunReport) -> String {
+    for trace in report.traces.iter().rev() {
+        if let Some(resp) = trace
+            .output
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get("response"))
+            .and_then(|v| v.as_str())
+        {
+            let compact = collapse_and_truncate_single_line(resp, 160);
+            if !compact.is_empty() {
+                return compact;
+            }
+        }
+        if let Some(stdout) = trace.stdout_preview.as_deref() {
+            let compact = collapse_and_truncate_single_line(stdout, 160);
+            if !compact.is_empty() {
+                return compact;
+            }
+        }
+    }
+    format!(
+        "{} · {} Token · {}ms",
+        report.runtime, report.llm_tokens_used, report.duration_ms
+    )
+}
+
+fn resolve_canonical_activity_bot_id(
+    shell: &AppShell,
+    active_bot: Option<&FabushiBotSummaryDto>,
+    raw_bot_id: &str,
+) -> String {
+    let trimmed = raw_bot_id.trim();
+    if trimmed.parse::<i64>().is_ok_and(|id| id > 0) {
+        return trimmed.to_string();
+    }
+    if let Some(uid) = trimmed
+        .strip_prefix("bot-")
+        .or_else(|| trimmed.strip_prefix("bot_"))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    {
+        return uid.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(OFFICIAL_DEFAULT_AGENT_ID) {
+        return OFFICIAL_DEFAULT_BOT_USER_ID.to_string();
+    }
+    let effective_agent_id = shell
+        .bot_fusion
+        .agent_map
+        .iter()
+        .find(|(_, openbot_id)| openbot_id.as_str() == trimmed)
+        .map(|(fab_key, _)| fab_key.as_str())
+        .unwrap_or(trimmed);
+    if effective_agent_id.eq_ignore_ascii_case(OFFICIAL_DEFAULT_AGENT_ID) {
+        return OFFICIAL_DEFAULT_BOT_USER_ID.to_string();
+    }
+    if let Some(fab) = active_bot {
+        if fab.bot_user_id > 0 && fab.agent_id.trim().eq_ignore_ascii_case(effective_agent_id) {
+            return fab.bot_user_id.to_string();
+        }
+    }
+    if let Some(fab) = shell
+        .miniapps
+        .fabushi_bots
+        .iter()
+        .find(|b| b.bot_user_id > 0 && b.agent_id.trim().eq_ignore_ascii_case(effective_agent_id))
+    {
+        return fab.bot_user_id.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn resolve_workflow_target_bot_id(
+    shell: &mut AppShell,
+    active_bot: Option<&FabushiBotSummaryDto>,
+    workflow_id: &str,
+    owner_bot_id: Option<String>,
+) -> Option<String> {
+    let raw = owner_bot_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            shell
+                .ensure_fabushi_harness()
+                .workflow_service()
+                .get_workflow(workflow_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.owner_bot_id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+    Some(resolve_canonical_activity_bot_id(shell, active_bot, &raw))
+}
+
+fn active_bot_matches_target(fab: &FabushiBotSummaryDto, target_bot_id: &str) -> bool {
+    let target = target_bot_id.trim();
+    if target.is_empty() {
+        return true;
+    }
+    if fab.bot_user_id > 0 {
+        let uid_str = fab.bot_user_id.to_string();
+        if target == uid_str {
+            return true;
+        }
+        let stripped = target
+            .strip_prefix("bot-")
+            .or_else(|| target.strip_prefix("bot_"))
+            .unwrap_or(target)
+            .trim();
+        if stripped == uid_str {
+            return true;
+        }
+    }
+    !fab.agent_id.trim().is_empty() && target.eq_ignore_ascii_case(fab.agent_id.trim())
+}
+
+fn classify_tool_activity_kind(tool_name: &str) -> BotActivityKind {
+    let lower = tool_name.to_ascii_lowercase();
+    if lower.contains("memory") || lower.contains("honcho") {
+        BotActivityKind::Memory
+    } else if lower.contains("skill") {
+        BotActivityKind::Skill
+    } else if lower.contains("workflow") {
+        BotActivityKind::Workflow
+    } else if lower.contains("cron") || lower.contains("routine") {
+        BotActivityKind::Routine
+    } else {
+        BotActivityKind::Tool
+    }
+}
+
+fn format_completed_tool_activity_title(step_label: Option<&str>, tool_name: &str) -> String {
+    if let Some(raw) = step_label.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = raw
+            .strip_prefix("正在")
+            .or_else(|| raw.strip_prefix("Running "))
+            .unwrap_or(raw)
+            .trim();
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    tool_name.trim().to_string()
+}
+
+fn extract_tool_output_activity_snippet(output: &str, max_chars: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for key in ["summary", "message", "result", "title", "name", "url", "path"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                    let compact = collapse_and_truncate_single_line(s, max_chars);
+                    if !compact.is_empty() {
+                        return compact;
+                    }
+                }
+            }
+        }
+        return String::new();
+    }
+    if trimmed.starts_with('[') {
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+            || trimmed.starts_with("[{")
+            || trimmed.starts_with("[\"")
+            || trimmed.starts_with("[ {")
+        {
+            return String::new();
+        }
+    }
+    collapse_and_truncate_single_line(trimmed, max_chars)
 }
 
 /// Copies user attachments into `<workspace_root>/attachments/chat_<chat_id>/turn_<turn_seq>_<idx>/<safe_name>`
@@ -2327,6 +2544,7 @@ impl AppShell {
     /// for Fabushi Community + IM tools composed with `LocalDesktopMiniAppBridge` for FAMAP v1 WebMCP
     /// tools), and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
+        let user_id_opt = self.session_sync.user_id.map(|u| u.to_string());
         let harness = self.ensure_fabushi_harness();
         if host.tool_approval_gate().is_none() {
             host.set_tool_approval_gate(Some(Arc::new(
@@ -2410,8 +2628,15 @@ impl AppShell {
         host.attach_feed_service(Arc::clone(&feed_service));
         let moment_cb = self.build_bot_moment_published_callback(Arc::clone(&feed_service));
         host.set_moment_published_callback(Some(moment_cb));
-        self.bot_browser.local_fabushi = Some(host);
+        self.bot_browser.local_fabushi = Some(Arc::clone(&host));
         self.sync_local_fabushi_provider_preferences();
+        let ai_driver = super::workflow_ai_driver::FabushiHostWorkflowAiDriver::new(
+            host,
+            harness.bot_policies(),
+            harness.activity_store(),
+        )
+        .with_user_id(user_id_opt);
+        harness.set_workflow_ai_driver(Arc::new(ai_driver));
     }
 
     /// Resolves the effective persisted [`fabushi_harness::security::BotRuntimePolicy`] for `bot_user_id`.
@@ -3162,14 +3387,12 @@ impl AppShell {
                                 fabushi_harness::WorkflowRuntimeEvent::RunCompleted {
                                     workflow_id,
                                     workflow_name,
+                                    owner_bot_id,
                                     report,
                                 } => {
-                                    let summary = format!(
-                                        "{} · {} Token · {}ms",
-                                        report.runtime,
-                                        report.llm_tokens_used,
-                                        report.duration_ms
-                                    );
+                                    let summary = extract_workflow_run_summary(&report);
+                                    let ran_at_ms =
+                                        report.finished_at_ms.unwrap_or(report.started_at_ms);
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
@@ -3177,19 +3400,40 @@ impl AppShell {
                                                 job_name: workflow_name.clone(),
                                                 status: "completed".to_string(),
                                                 summary: summary.clone(),
-                                                ran_at_ms: report
-                                                    .finished_at_ms
-                                                    .unwrap_or(report.started_at_ms),
+                                                ran_at_ms,
                                             },
                                         );
                                         w_cx.notify();
                                     });
-                                    shell.push_bot_fusion_step(
-                                        format!("Workflow · {workflow_name}"),
-                                        "completed",
-                                        summary,
+                                    let active_bot = shell.active_fabushi_bot_for_fusion(cx);
+                                    let target_bot_id = resolve_workflow_target_bot_id(
+                                        shell,
+                                        active_bot.as_ref(),
+                                        &workflow_id,
+                                        owner_bot_id,
                                     );
+                                    if let Some(ref bid) = target_bot_id {
+                                        let _ = shell
+                                            .ensure_fabushi_harness()
+                                            .activity_store()
+                                            .record(RecordBotActivityInput {
+                                                bot_id: bid.clone(),
+                                                kind: BotActivityKind::Workflow,
+                                                title: workflow_name.clone(),
+                                                detail: summary.clone(),
+                                                status: BotActivityStatus::Completed,
+                                                source_ref: Some(workflow_id.clone()),
+                                                created_at_ms: Some(ran_at_ms),
+                                            });
+                                    }
                                     shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    if active_bot.as_ref().is_some_and(|fab| {
+                                        target_bot_id
+                                            .as_deref()
+                                            .is_none_or(|bid| active_bot_matches_target(fab, bid))
+                                    }) {
+                                        shell.refresh_active_bot_fusion_snapshot(cx);
+                                    }
                                     let toast = if shell.active_lang_id().starts_with("zh") {
                                         format!("定时工作流已完成：{workflow_name}")
                                     } else {
@@ -3200,12 +3444,15 @@ impl AppShell {
                                 fabushi_harness::WorkflowRuntimeEvent::RunFailed {
                                     workflow_id,
                                     workflow_name,
+                                    owner_bot_id,
                                     report,
                                 } => {
                                     let err_txt = report
                                         .error
                                         .clone()
                                         .unwrap_or_else(|| "Execution failed".to_string());
+                                    let ran_at_ms =
+                                        report.finished_at_ms.unwrap_or(report.started_at_ms);
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
@@ -3213,19 +3460,40 @@ impl AppShell {
                                                 job_name: workflow_name.clone(),
                                                 status: "failed".to_string(),
                                                 summary: err_txt.clone(),
-                                                ran_at_ms: report
-                                                    .finished_at_ms
-                                                    .unwrap_or(report.started_at_ms),
+                                                ran_at_ms,
                                             },
                                         );
                                         w_cx.notify();
                                     });
-                                    shell.push_bot_fusion_step(
-                                        format!("Workflow · {workflow_name}"),
-                                        "failed",
-                                        err_txt.clone(),
+                                    let active_bot = shell.active_fabushi_bot_for_fusion(cx);
+                                    let target_bot_id = resolve_workflow_target_bot_id(
+                                        shell,
+                                        active_bot.as_ref(),
+                                        &workflow_id,
+                                        owner_bot_id,
                                     );
+                                    if let Some(ref bid) = target_bot_id {
+                                        let _ = shell
+                                            .ensure_fabushi_harness()
+                                            .activity_store()
+                                            .record(RecordBotActivityInput {
+                                                bot_id: bid.clone(),
+                                                kind: BotActivityKind::Workflow,
+                                                title: workflow_name.clone(),
+                                                detail: err_txt.clone(),
+                                                status: BotActivityStatus::Failed,
+                                                source_ref: Some(workflow_id.clone()),
+                                                created_at_ms: Some(ran_at_ms),
+                                            });
+                                    }
                                     shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    if active_bot.as_ref().is_some_and(|fab| {
+                                        target_bot_id
+                                            .as_deref()
+                                            .is_none_or(|bid| active_bot_matches_target(fab, bid))
+                                    }) {
+                                        shell.refresh_active_bot_fusion_snapshot(cx);
+                                    }
                                     let toast = if shell.active_lang_id().starts_with("zh") {
                                         format!("工作流执行失败 ({workflow_name})：{err_txt}")
                                     } else {
@@ -3236,6 +3504,7 @@ impl AppShell {
                                 fabushi_harness::WorkflowRuntimeEvent::CheckpointRequired {
                                     workflow_id,
                                     workflow_name,
+                                    owner_bot_id,
                                     run_id,
                                     status,
                                     reason,
@@ -3248,6 +3517,7 @@ impl AppShell {
                                         }
                                         _ => format!("{reason} [run={run_id}]"),
                                     };
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
@@ -3255,17 +3525,40 @@ impl AppShell {
                                                 job_name: workflow_name.clone(),
                                                 status: status.as_str().to_string(),
                                                 summary: detail.clone(),
-                                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                                                ran_at_ms: now_ms,
                                             },
                                         );
                                         w_cx.notify();
                                     });
-                                    shell.push_bot_fusion_step(
-                                        format!("Checkpoint · {workflow_name}"),
-                                        status.as_str(),
-                                        detail.clone(),
+                                    let active_bot = shell.active_fabushi_bot_for_fusion(cx);
+                                    let target_bot_id = resolve_workflow_target_bot_id(
+                                        shell,
+                                        active_bot.as_ref(),
+                                        &workflow_id,
+                                        owner_bot_id,
                                     );
+                                    if let Some(ref bid) = target_bot_id {
+                                        let _ = shell
+                                            .ensure_fabushi_harness()
+                                            .activity_store()
+                                            .record(RecordBotActivityInput {
+                                                bot_id: bid.clone(),
+                                                kind: BotActivityKind::Checkpoint,
+                                                title: workflow_name.clone(),
+                                                detail: detail.clone(),
+                                                status: BotActivityStatus::Paused,
+                                                source_ref: Some(workflow_id.clone()),
+                                                created_at_ms: Some(now_ms),
+                                            });
+                                    }
                                     shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    if active_bot.as_ref().is_some_and(|fab| {
+                                        target_bot_id
+                                            .as_deref()
+                                            .is_none_or(|bid| active_bot_matches_target(fab, bid))
+                                    }) {
+                                        shell.refresh_active_bot_fusion_snapshot(cx);
+                                    }
                                     let toast = if shell.active_lang_id().starts_with("zh") {
                                         format!("工作流需要人工接管 ({workflow_name})：{reason}")
                                     } else {
@@ -8805,19 +9098,23 @@ impl AppShell {
                         ..
                     }) => {
                         let stderr_opt = (!success).then(|| truncate_stderr_snippet(&output));
+                        let mut activity_step_label: Option<String> = None;
+                        let mut activity_step_detail: Option<String> = None;
                         if let Some((step_idx, sp_idx, start_ms)) = open_tools.remove(&tool_call_id)
                         {
                             if let Some(step) = live_steps.get_mut(step_idx) {
                                 step.duration_ms = Some(duration_ms);
                                 step.failed = !success;
                                 step.stderr = stderr_opt.clone();
+                                activity_step_label = Some(step.label.clone());
+                                activity_step_detail = step.detail.clone();
                             }
                             if let Some(sp) = trace_spans.get_mut(sp_idx) {
                                 sp.end_ms = now_ms
                                     .max(start_ms.saturating_add(duration_ms.max(1)));
                                 sp.failed = !success;
                                 if stderr_opt.is_some() {
-                                    sp.detail = stderr_opt;
+                                    sp.detail = stderr_opt.clone();
                                 }
                             }
                         }
@@ -8837,6 +9134,31 @@ impl AppShell {
                             } else {
                                 tool_review_label(&tool_name, is_zh)
                             };
+                        let activity_kind = classify_tool_activity_kind(&tool_name);
+                        let activity_title = format_completed_tool_activity_title(
+                            activity_step_label.as_deref(),
+                            &tool_name,
+                        );
+                        let activity_detail = if !success {
+                            stderr_opt.unwrap_or_else(|| truncate_stderr_snippet(&output))
+                        } else {
+                            activity_step_detail
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|d| !d.is_empty())
+                                .map(|d| collapse_and_truncate_single_line(d, 140))
+                                .filter(|d| !d.is_empty())
+                                .unwrap_or_else(|| {
+                                    extract_tool_output_activity_snippet(&output, 140)
+                                })
+                        };
+                        let should_sync_workflows = success
+                            && matches!(
+                                tool_name.as_str(),
+                                "workflow_manage" | "cronjob_manage"
+                            );
+                        let activity_source_ref = Some(tool_name);
+                        let activity_ts_ms = chrono::Utc::now().timestamp_millis();
                         let steps_snap = live_steps.clone();
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) || !is_current_turn() {
@@ -8855,6 +9177,34 @@ impl AppShell {
                                     st_cx.notify();
                                 }
                             });
+                            if bot_user_id > 0 {
+                                let _ = shell
+                                    .ensure_fabushi_harness()
+                                    .activity_store()
+                                    .record(RecordBotActivityInput {
+                                        bot_id: bot_user_id.to_string(),
+                                        kind: activity_kind,
+                                        title: activity_title,
+                                        detail: activity_detail,
+                                        status: if success {
+                                            BotActivityStatus::Completed
+                                        } else {
+                                            BotActivityStatus::Failed
+                                        },
+                                        source_ref: activity_source_ref,
+                                        created_at_ms: Some(activity_ts_ms),
+                                    });
+                            }
+                            if should_sync_workflows {
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                            }
+                            if bot_user_id > 0
+                                && shell
+                                    .active_fabushi_bot_for_fusion(cx)
+                                    .is_some_and(|fab| fab.bot_user_id == bot_user_id)
+                            {
+                                shell.refresh_active_bot_fusion_snapshot(cx);
+                            }
                         });
                     }
                     Ok(HermesEvent::TextDelta { accumulated, .. }) => {
@@ -15265,5 +15615,167 @@ mod local_routing_tests {
                 .iter()
                 .any(|d| d.frontmatter.name == "dharma_guide")
         );
+    }
+
+    #[test]
+    fn workflow_run_summary_prefers_latest_ai_response_then_stdout_then_metrics() {
+        let make_trace = |node_id: &str,
+                          output: Option<serde_json::Value>,
+                          stdout_preview: Option<&str>| {
+            fabushi_harness::workflows::NodeExecutionTrace {
+                node_id: node_id.to_string(),
+                node_kind: "ai_step".to_string(),
+                status: "completed".to_string(),
+                started_at_ms: 1000,
+                finished_at_ms: 1200,
+                duration_ms: 200,
+                attempts: 1,
+                exit_code: None,
+                stdout_preview: stdout_preview.map(str::to_string),
+                stderr_preview: None,
+                output,
+                screenshot_path: None,
+                checkpoint_reason: None,
+                error: None,
+                llm_tokens_used: 42,
+            }
+        };
+        let make_report = |traces: Vec<fabushi_harness::workflows::NodeExecutionTrace>| {
+            fabushi_harness::workflows::WorkflowRunReport {
+                run_id: "run_1".to_string(),
+                workflow_id: "wf_1".to_string(),
+                runtime: "fabushi_internal".to_string(),
+                status: fabushi_harness::workflows::WorkflowRunStatus::Completed,
+                dry_run: false,
+                trigger_source: "schedule".to_string(),
+                llm_tokens_used: 88,
+                steps_executed: traces.len(),
+                steps_skipped: 0,
+                steps_replayed_from_checkpoint: 0,
+                started_at_ms: 1000,
+                finished_at_ms: Some(1500),
+                duration_ms: 500,
+                step_outputs: BTreeMap::new(),
+                traces,
+                pending_takeover: None,
+                pending_approval_reason: None,
+                pending_event_key: None,
+                resume_after_ms: None,
+                next_run_at_ms: None,
+                error: None,
+                self_heal_proposal: None,
+            }
+        };
+
+        let report_ai = make_report(vec![
+            make_trace("n1", None, Some("earlier stdout")),
+            make_trace(
+                "n2",
+                Some(serde_json::json!({ "response": "  今日简报：\n\t共发现 3 条重要邮件  " })),
+                Some("ignored stdout"),
+            ),
+        ]);
+        assert_eq!(
+            extract_workflow_run_summary(&report_ai),
+            "今日简报： 共发现 3 条重要邮件"
+        );
+
+        let report_stdout = make_report(vec![make_trace(
+            "n1",
+            Some(serde_json::json!({ "ok": true })),
+            Some("  synced 12 items\n  cleanly  "),
+        )]);
+        assert_eq!(
+            extract_workflow_run_summary(&report_stdout),
+            "synced 12 items cleanly"
+        );
+
+        let report_fallback = make_report(Vec::new());
+        assert_eq!(
+            extract_workflow_run_summary(&report_fallback),
+            "fabushi_internal · 88 Token · 500ms"
+        );
+
+        let long_text = "a".repeat(200);
+        let report_long = make_report(vec![make_trace(
+            "n1",
+            Some(serde_json::json!({ "response": long_text })),
+            None,
+        )]);
+        let truncated = extract_workflow_run_summary(&report_long);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 161);
+    }
+
+    #[test]
+    fn tool_activity_helpers_classify_format_and_match_active_bot() {
+        assert_eq!(
+            classify_tool_activity_kind("memory_add"),
+            BotActivityKind::Memory
+        );
+        assert_eq!(
+            classify_tool_activity_kind("honcho_recall"),
+            BotActivityKind::Memory
+        );
+        assert_eq!(
+            classify_tool_activity_kind("skill_create"),
+            BotActivityKind::Skill
+        );
+        assert_eq!(
+            classify_tool_activity_kind("workflow_manage"),
+            BotActivityKind::Workflow
+        );
+        assert_eq!(
+            classify_tool_activity_kind("cronjob_manage"),
+            BotActivityKind::Routine
+        );
+        assert_eq!(
+            classify_tool_activity_kind("routine_run"),
+            BotActivityKind::Routine
+        );
+        assert_eq!(
+            classify_tool_activity_kind("terminal"),
+            BotActivityKind::Tool
+        );
+
+        assert_eq!(
+            format_completed_tool_activity_title(Some("正在读取 Gmail 邮件"), "gmail_read"),
+            "读取 Gmail 邮件"
+        );
+        assert_eq!(
+            format_completed_tool_activity_title(Some("Running browser navigation"), "browser_go"),
+            "browser navigation"
+        );
+        assert_eq!(
+            format_completed_tool_activity_title(None, "web_search"),
+            "web_search"
+        );
+
+        assert_eq!(
+            extract_tool_output_activity_snippet(
+                r#"{"ok": true, "summary": "Created daily brief workflow"}"#,
+                140
+            ),
+            "Created daily brief workflow"
+        );
+        assert_eq!(
+            extract_tool_output_activity_snippet(r#"{"ok": true, "items": [1, 2, 3]}"#, 140),
+            ""
+        );
+        assert_eq!(
+            extract_tool_output_activity_snippet("[INFO] Build passed\nwith 0 warnings", 140),
+            "[INFO] Build passed with 0 warnings"
+        );
+
+        let fab = FabushiBotSummaryDto {
+            bot_user_id: 777_000,
+            agent_id: "fabushi-ai-bot".to_string(),
+            ..Default::default()
+        };
+        assert!(active_bot_matches_target(&fab, "777000"));
+        assert!(active_bot_matches_target(&fab, "bot-777000"));
+        assert!(active_bot_matches_target(&fab, "bot_777000"));
+        assert!(active_bot_matches_target(&fab, "fabushi-ai-bot"));
+        assert!(!active_bot_matches_target(&fab, "999001"));
     }
 }

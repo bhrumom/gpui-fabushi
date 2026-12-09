@@ -117,7 +117,7 @@ impl WorkflowSchedulerAdapter {
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
-                    let trigger_inputs = if ctx.inputs.is_null() {
+                    let mut trigger_inputs = if ctx.inputs.is_null() {
                         json!({
                             "scheduled_job_id": job.job_id,
                             "scheduled_job_name": job.name,
@@ -128,6 +128,13 @@ impl WorkflowSchedulerAdapter {
                     } else {
                         ctx.inputs.clone()
                     };
+                    if let (Some(bot_id), Some(obj)) = (
+                        record.owner_bot_id.as_deref(),
+                        trigger_inputs.as_object_mut(),
+                    ) {
+                        obj.entry("owner_bot_id".to_string())
+                            .or_insert_with(|| Value::String(bot_id.to_string()));
+                    }
                     self.engine
                         .run_with_options(
                             &record.workflow,
@@ -177,7 +184,12 @@ impl WorkflowSchedulerAdapter {
                     }
                 }
                 if let Some(ref sink) = self.event_sink {
-                    emit_report_event(sink.as_ref(), &record.name, &report);
+                    emit_report_event(
+                        sink.as_ref(),
+                        &record.name,
+                        record.owner_bot_id.as_deref(),
+                        &report,
+                    );
                 }
                 return finalize_report_value(report);
             }
@@ -198,6 +210,10 @@ impl WorkflowSchedulerAdapter {
         } else {
             std::mem::take(&mut payload.trigger_payload)
         };
+        let inline_owner_bot_id = trigger_payload
+            .get("owner_bot_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
 
         let report = self
             .engine
@@ -215,7 +231,12 @@ impl WorkflowSchedulerAdapter {
             .map_err(|e| e.to_string())?;
 
         if let Some(ref sink) = self.event_sink {
-            emit_report_event(sink.as_ref(), &payload.workflow.name, &report);
+            emit_report_event(
+                sink.as_ref(),
+                &payload.workflow.name,
+                inline_owner_bot_id.as_deref(),
+                &report,
+            );
         }
         finalize_report_value(report)
     }

@@ -4636,3 +4636,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### Release v2.34.0: Real Per-Bot SQLite Activity Feed, Live `WorkflowAiDriver`, Unified Routines/Workflows & Bidirectional Memory/Skills Wiring (2026-12-09)
+- **Scope**:
+  - **Layer-1 Per-Bot Durable Activity Store & Workflow Bot Context (`crates/fabushi_harness/src/{activity.rs, storage.rs, storage_pool.rs, lib.rs, workflows/{runtime.rs, service_types.rs, service.rs, scheduler_bridge.rs, tests_service.rs}}`)**:
+    - Added SQLite schema migration `v9` (`bot_activity_events` + `idx_bot_activity_bot_time`) and `BotActivityStore` (`BotActivityKind`, `BotActivityStatus`, `BotActivityRecord`, `RecordBotActivityInput`) with strict per-bot isolation, 200-char title / 512-char detail bounds, atomic 200-row per-bot retention cap, and newest-first ordering (`created_at_ms DESC, rowid DESC`).
+    - Extended `WorkflowAiDriver` with default `run_ai_step_with_context(..., owner_bot_id, workflow_id)`, propagated `record.owner_bot_id` into manual (`run_workflow_now`) and scheduled (`WorkflowSchedulerAdapter::dispatch`) trigger payloads, and added `owner_bot_id: Option<String>` to `WorkflowRuntimeEvent::{RunCompleted, RunFailed, CheckpointRequired}`.
+  - **Production `FabushiHostWorkflowAiDriver` & Fail-Closed Natural-Language Routine Execution (`crates/gpui_telegram_desktop/src/views/app_shell/{workflow_ai_driver.rs, fabushi_local_harness.rs, workflow_executors.rs}`)**:
+    - Implemented `FabushiHostWorkflowAiDriver` bridging `FabushiWorkflowService` `AiStep` nodes to each bot's live `HermesEngine` via `FabushiBotHost`, enforcing `BotPolicyStore::allow_local_scripts`, rejecting unconfigured/offline stub providers fail-closed, recording autonomous turn tool calls into `BotActivityStore`, and returning real token telemetry.
+    - Attached `DynamicDesktopWorkflowAiDriver` and `BotActivityStore` on `FabushiLocalHarness` and bound `FabushiHostWorkflowAiDriver` during `attach_local_fabushi_host`.
+    - Eliminated no-op `RunOp::Transform` JSON echo for natural-language routines in `HarnessRoutineStepExecutor` and unconditional errors on canvas `Llm` / `Agent` nodes in `HarnessWorkflowStepExecutor`, routing both through real `FlowNodeKind::AiStep` execution.
+  - **Unified Bot Inspector Routines, Workflows, Memories, Skills & Muse-Parity Recent Activity (`crates/gpui_telegram_desktop/src/views/{drawer/{inspector_tabs.rs, bot_computer_inspector.rs}, app_shell/{shell_bot_fusion.rs, shell_bot_browser.rs, shell_panels_sync.rs}}`)**:
+    - Unified Inspector Routines (`create`, `toggle`, `delete`, async `run_now`) directly onto Layer-1 `FabushiWorkflowService` (`owner_bot_id` scoped) in full parity with in-chat `cronjob_manage`/`workflow_manage`; scoped Inspector Workflows per bot without cross-bot leakage.
+    - Wired Tab 3 Memories (`MEMORY.md` / `USER.md`) and Skills (`SkillsManager`) bidirectionally to each bot's live `HermesEngine` with non-destructive legacy fallback.
+    - Wired live chat `HermesEvent::ToolResult` executions and `WorkflowRuntimeEvent` outcomes into per-bot `BotActivityStore` with live inspector refresh, and upgraded Tab 0 "近期活动与工作流" to group entries by local calendar day (`今天` / `昨天` / `MM-DD`), show `HH:MM` timestamps, and render truthful failure/pause/running/tool-kind icons.
+- **Automated Verification (`--locked`, `v2.34.0` atop `v2.33.2` `93db579a`)**:
+  - `CARGO_BUILD_JOBS=2 cargo test --locked -p fabushi_harness --lib -- --test-threads=2`: **303 / 303 PASS** (incl. `activity::tests::*`, `storage::tests::*`, `workflows::tests_service::owner_bot_id_flows_into_ai_step_context_and_runtime_events`).
+  - `CARGO_BUILD_JOBS=2 cargo test --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests -- --test-threads=2`: **5 / 5 PASS** (at `v2.34.0`, 140-entry `whats_new_releases.json`).
+  - `CARGO_BUILD_JOBS=2 cargo test --locked -p gpui_telegram_desktop --lib -- workflow_ai_driver fabushi_local_harness workflow_executors bot_computer_inspector::tests bot_fusion_helpers local_routing_tests --test-threads=2`: **17 / 17 PASS**.
+  - `CARGO_BUILD_JOBS=2 cargo check --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (`0` errors, `0` new warnings).
+  - **Total Verified at `v2.34.0`: 325 / 325 Rust tests PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Lockstep bumped `2.33.2 -> 2.34.0` across `Cargo.toml`, `Cargo.lock` (28 workspace crates, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`140` entries, `2.34.0` at index `0`, `2.33.2` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7; all `crates/fabushi_harness/src/**/*.rs` <= 800 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

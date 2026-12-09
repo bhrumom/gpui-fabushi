@@ -447,7 +447,7 @@ impl FabushiWorkflowService {
             .ok_or_else(|| WorkflowServiceError::NotFound(workflow_id.to_string()))?;
 
         let trigger_source = if dry_run { "dry_run" } else { "manual" }.to_string();
-        let effective_inputs = if inputs.is_null() {
+        let mut effective_inputs = if inputs.is_null() {
             json!({
                 "workflow_id": record.workflow_id,
                 "workflow_name": record.name,
@@ -457,6 +457,13 @@ impl FabushiWorkflowService {
         } else {
             inputs
         };
+        if let (Some(bot_id), Some(obj)) = (
+            record.owner_bot_id.as_deref(),
+            effective_inputs.as_object_mut(),
+        ) {
+            obj.entry("owner_bot_id".to_string())
+                .or_insert_with(|| Value::String(bot_id.to_string()));
+        }
 
         let mut report = self
             .engine
@@ -568,7 +575,12 @@ impl FabushiWorkflowService {
             .and_then(|j| j.next_run_at_ms);
 
         if let Some(ref sink) = self.event_sink {
-            emit_report_event(sink.as_ref(), &record.name, report);
+            emit_report_event(
+                sink.as_ref(),
+                &record.name,
+                record.owner_bot_id.as_deref(),
+                report,
+            );
         }
         Ok(())
     }

@@ -113,6 +113,11 @@ fn format_report_preview(report: &WorkflowRunReport) -> String {
         } else if let Some(ref out) = trace.output {
             let rendered = match out {
                 Value::String(s) => s.clone(),
+                Value::Object(map) if map.get("response").and_then(Value::as_str).is_some() => map
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
                 other => other.to_string(),
             };
             let trimmed = rendered.trim();
@@ -553,7 +558,141 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                 };
                 Ok(if matched { "true" } else { "false" }.to_string())
             }
-            WorkflowNodeKind::Llm | WorkflowNodeKind::Agent | WorkflowNodeKind::Image => {
+            WorkflowNodeKind::Llm | WorkflowNodeKind::Agent => {
+                let prompt = node_field_str(node, "prompt")
+                    .or_else(|| node_field_str(node, "instructions"))
+                    .unwrap_or("");
+                if dry_run {
+                    return Ok(format!(
+                        "[{FABUSHI_INTERNAL_RUNTIME} · Dry-Run] {} node '{}' validated (prompt len={})",
+                        node.kind.as_str(),
+                        node.id,
+                        prompt.chars().count()
+                    ));
+                }
+                if prompt.trim().is_empty() {
+                    return Err(format!(
+                        "{} node '{}' requires a non-empty prompt or instructions",
+                        node.kind.as_str(),
+                        node.id
+                    ));
+                }
+
+                let effective_prompt = match upstream_output.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(upstream) => format!("{prompt}\n\n[Upstream Output]\n{upstream}"),
+                    None => prompt.to_string(),
+                };
+                let model = node_field_str(node, "model").map(str::to_string);
+                let max_tokens =
+                    node_field_str(node, "max_tokens").and_then(|raw| raw.parse::<u32>().ok());
+                let owner_bot_id = node_field_str(node, "owner_bot_id")
+                    .or_else(|| node_field_str(node, "bot_id"))
+                    .map(str::to_string);
+                let safe_node_id = sanitize_workflow_segment(&node.id, "ai_step");
+                let wf_id = format!("studio_ai_{}_{}", safe_node_id, Uuid::new_v4().simple());
+                let title = node_field_str(node, "title")
+                    .unwrap_or(&node.id)
+                    .to_string();
+                let wf = DurableWorkflow {
+                    workflow_id: wf_id,
+                    name: if title.trim().is_empty() {
+                        format!("AI Step {}", node.id)
+                    } else {
+                        title.clone()
+                    },
+                    version: 1,
+                    description: format!(
+                        "Desktop Workflows Studio {} node {}",
+                        node.kind.as_str(),
+                        node.id
+                    ),
+                    nodes: vec![
+                        FlowNode::new(
+                            "trigger",
+                            "Trigger",
+                            FlowNodeKind::Trigger {
+                                source: "manual".to_string(),
+                            },
+                        ),
+                        FlowNode::new(
+                            safe_node_id,
+                            title,
+                            FlowNodeKind::AiStep {
+                                prompt_template: effective_prompt,
+                                model,
+                                max_tokens,
+                            },
+                        ),
+                    ],
+                    self_heal: SelfHealPolicy::default(),
+                };
+
+                self.workflow_service
+                    .validate_workflow(&wf, WorkflowExecutionMode::AiPrompt, None)
+                    .into_result()
+                    .map_err(|e| format!("workflow validation failed: {e}"))?;
+
+                let mut inputs_map = serde_json::Map::new();
+                if let Some(up) = upstream_output {
+                    inputs_map.insert("upstream".to_string(), Value::String(up.to_string()));
+                }
+                if let Some(pl) = payload {
+                    inputs_map.insert("payload".to_string(), Value::String(pl.to_string()));
+                }
+                inputs_map.insert("dry_run".to_string(), Value::Bool(false));
+                if let Some(bid) = owner_bot_id {
+                    inputs_map.insert("owner_bot_id".to_string(), Value::String(bid));
+                }
+                let inputs = Value::Object(inputs_map);
+
+                let svc = Arc::clone(&self.workflow_service);
+                let report = block_on_workflow_future(&self.tokio_handle, async move {
+                    svc.engine()
+                        .run_with_options(
+                            &wf,
+                            WorkflowRunOptions {
+                                dry_run: false,
+                                trigger_source: "manual".to_string(),
+                                inputs,
+                                surface: ExecutionSurface::Desktop,
+                                strict_zero_token: false,
+                            },
+                        )
+                        .await
+                })
+                .map_err(|e| format!("Fabushi workflow engine error: {e}"))?;
+
+                match report.status {
+                    WorkflowRunStatus::Completed => Ok(format_report_preview(&report)),
+                    WorkflowRunStatus::PausedForTakeover => {
+                        let reason = report
+                            .pending_takeover
+                            .as_ref()
+                            .map(|t| t.reason.clone())
+                            .unwrap_or_else(|| "Human browser takeover required".to_string());
+                        Err(format!(
+                            "{CHECKPOINT_MARKER_PREFIX}{}|{reason}",
+                            report.run_id
+                        ))
+                    }
+                    WorkflowRunStatus::PausedForApproval => {
+                        let reason = report
+                            .pending_approval_reason
+                            .clone()
+                            .unwrap_or_else(|| "Approval required".to_string());
+                        Err(format!(
+                            "{CHECKPOINT_MARKER_PREFIX}{}|{reason}",
+                            report.run_id
+                        ))
+                    }
+                    _ => Err(report
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format_report_preview(&report))),
+                }
+            }
+            WorkflowNodeKind::Image => {
                 let prompt = node_field_str(node, "prompt")
                     .or_else(|| node_field_str(node, "instructions"))
                     .unwrap_or("");
@@ -566,7 +705,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                     ));
                 }
                 Err(format!(
-                    "no_llm_provider_configured: '{}' node '{}' requires an active AI provider (or use a 0-Token Run Script/Browser block)",
+                    "no_llm_provider_configured: '{}' node '{}' requires an active AI image provider (or use a 0-Token Run Script/Browser block)",
                     node.kind.as_str(),
                     node.id
                 ))
@@ -616,6 +755,7 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
             let inputs = json!({
                 "routine_id": routine.id,
                 "owner_id": routine.owner_id,
+                "owner_bot_id": routine.owner_id,
                 "payload": req.payload,
             });
             let report = block_on_workflow_future(&self.tokio_handle, async move {
@@ -628,13 +768,22 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
             });
         }
 
+        let safe_routine_id = sanitize_workflow_segment(&routine.id, "routine");
+        let wf_name = if routine.name.trim().is_empty() {
+            format!("Routine {}", routine.id)
+        } else {
+            routine.name.clone()
+        };
+
         // 2. If the routine instruction specifies an inline script (`sh:`, `bash:`, `python3:`, `node:`),
         //    execute it deterministically at 0 LLM tokens inside Fabushi's DurableWorkflowEngine!
+        // 3. Otherwise, natural-language routines execute via a real `FlowNodeKind::AiStep`
+        //    (`WorkflowExecutionMode::AiPrompt`), failing closed if no real AI provider is ready.
         let (wf, mode) = if let Some((interp, code)) = parse_prefixed_script(instr) {
             (
                 DurableWorkflow::inline_script(
-                    format!("routine_{}", routine.id),
-                    routine.name.clone(),
+                    format!("routine_{safe_routine_id}"),
+                    wf_name,
                     "routine",
                     interp,
                     code,
@@ -645,12 +794,15 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
                 WorkflowExecutionMode::ZeroTokenScript,
             )
         } else {
+            if instr.is_empty() {
+                return Err("routine instruction cannot be empty".to_string());
+            }
             (
                 DurableWorkflow {
-                    workflow_id: format!("routine_{}", routine.id),
-                    name: routine.name.clone(),
+                    workflow_id: format!("routine_{safe_routine_id}"),
+                    name: wf_name.clone(),
                     version: 1,
-                    description: format!("Routine {}", routine.name),
+                    description: format!("Routine {wf_name}"),
                     nodes: vec![
                         FlowNode::new(
                             "trigger",
@@ -660,27 +812,18 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
                             },
                         ),
                         FlowNode::new(
-                            "record",
-                            routine.name.clone(),
-                            FlowNodeKind::Run {
-                                ops: vec![RunOp::Transform {
-                                    value: json!({
-                                        "runtime": FABUSHI_INTERNAL_RUNTIME,
-                                        "routine_id": routine.id,
-                                        "name": routine.name,
-                                        "instruction": instr,
-                                        "timezone": routine.timezone,
-                                        "dry_run": dry_run,
-                                    }),
-                                    output_key: Some("routine".to_string()),
-                                }],
-                                max_loop_items: 16,
+                            "ai_step",
+                            wf_name,
+                            FlowNodeKind::AiStep {
+                                prompt_template: instr.to_string(),
+                                model: None,
+                                max_tokens: None,
                             },
                         ),
                     ],
                     self_heal: SelfHealPolicy::default(),
                 },
-                WorkflowExecutionMode::ZeroTokenWorkflow,
+                WorkflowExecutionMode::AiPrompt,
             )
         };
 
@@ -689,9 +832,20 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
             .into_result()
             .map_err(|e| format!("routine validation failed: {e}"))?;
 
+        if dry_run && mode == WorkflowExecutionMode::AiPrompt {
+            return Ok(RoutineRunOutcome {
+                run_id: format!("dry_run_{}", Uuid::new_v4().simple()),
+                status: format!(
+                    "dry_run_preview (ai_prompt, prompt_len={})",
+                    instr.chars().count()
+                ),
+            });
+        }
+
         let svc = Arc::clone(&self.workflow_service);
         let inputs = json!({
             "routine_id": routine.id,
+            "owner_bot_id": routine.owner_id,
             "payload": req.payload,
             "report_text": req.report_text,
         });
@@ -721,6 +875,27 @@ impl RoutineStepExecutor for HarnessRoutineStepExecutor {
             run_id: report.run_id,
             status: report.status.as_str().to_string(),
         })
+    }
+}
+
+fn sanitize_workflow_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1115,5 +1290,292 @@ mod tests {
             })
             .expect("routine must execute without routine_executor_unavailable");
         assert_eq!(outcome.status, "completed");
+    }
+
+    #[derive(Default)]
+    struct CapturingTestAiDriver {
+        calls: parking_lot::Mutex<Vec<(String, Option<String>, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl fabushi_harness::workflows::WorkflowAiDriver for CapturingTestAiDriver {
+        async fn run_ai_step(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+        ) -> Result<fabushi_harness::workflows::AiStepOutcome, String> {
+            self.run_ai_step_with_context(prompt, None, None, None, "adhoc")
+                .await
+        }
+
+        async fn run_ai_step_with_context(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+            owner_bot_id: Option<&str>,
+            workflow_id: &str,
+        ) -> Result<fabushi_harness::workflows::AiStepOutcome, String> {
+            self.calls.lock().push((
+                prompt.to_string(),
+                owner_bot_id.map(str::to_string),
+                workflow_id.to_string(),
+            ));
+            Ok(fabushi_harness::workflows::AiStepOutcome {
+                output: json!({
+                    "response": format!("ai_done:{prompt}"),
+                    "model": "test-model",
+                    "provider": "test-provider",
+                    "tool_calls": 0,
+                }),
+                tokens_used: 42,
+            })
+        }
+
+        async fn propose_self_heal_patch(
+            &self,
+            _workflow: &DurableWorkflow,
+            _failed_node: &FlowNode,
+            _error_summary: &str,
+        ) -> Result<fabushi_harness::workflows::SelfHealPatchProposal, String> {
+            Err("self_heal_patch_proposal_requires_explicit_approval".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn natural_language_routine_and_llm_node_fail_closed_without_ai_driver_and_run_when_attached()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open harness");
+        let wf_service = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+
+        let rt = FabushiBotFusionRuntime::open(&tmp.path().join("fusion"))
+            .expect("open fusion runtime")
+            .with_workflow_service(Arc::clone(&wf_service))
+            .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle.clone(),
+            )))
+            .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle,
+            )));
+
+        // 1. Natural-language routine MUST fail closed when no AI driver is attached (never fake completed!).
+        let nl_routine = rt
+            .routines()
+            .save_routine(RoutineSaveRequest {
+                owner_id: "bot-42".to_string(),
+                routine_id: None,
+                is_channel: false,
+                name: "Morning Briefing".to_string(),
+                instruction: "Summarize unread updates and list top 3 priorities.".to_string(),
+                timezone: "Asia/Shanghai".to_string(),
+                active: true,
+                schedule: None,
+                webhook_event_type: None,
+                webhook_filters: Vec::new(),
+                webhook_secret: None,
+                limit_policy: RoutineLimitPolicy::Wait,
+                missed_policy: RoutineMissedPolicy::Skip,
+                run_in: RoutineRunPlace::Chat,
+            })
+            .expect("save natural-language routine");
+
+        let no_driver_err = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "bot-42".to_string(),
+                routine_id: nl_routine.id.clone(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect_err("natural-language routine must fail closed when no AI driver is attached");
+        assert!(
+            no_driver_err.contains("no WorkflowAiDriver configured"),
+            "unexpected error without AI driver: {no_driver_err}"
+        );
+
+        // Dry-run returns a preview without invoking AI.
+        let dry_routine = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "bot-42".to_string(),
+                routine_id: nl_routine.id.clone(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: Some("[dry_run]".to_string()),
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect("dry-run natural-language routine returns preview");
+        assert!(
+            dry_routine.status.contains("dry_run"),
+            "expected dry-run preview status, got: {}",
+            dry_routine.status
+        );
+
+        // 2. Canvas LLM node fails closed without AI driver, validates on dry-run, and runs once attached.
+        let llm_graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "trig_1".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([(
+                        "trigger".to_string(),
+                        WorkflowFieldValue::Text("manual".to_string()),
+                    )]),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "llm_1".to_string(),
+                    kind: WorkflowNodeKind::Llm,
+                    at: WorkflowPoint { x: 260.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([
+                        (
+                            "prompt".to_string(),
+                            WorkflowFieldValue::Text("Draft concise summary".to_string()),
+                        ),
+                        (
+                            "owner_bot_id".to_string(),
+                            WorkflowFieldValue::Text("bot-42".to_string()),
+                        ),
+                    ]),
+                    schedule: None,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                id: "e1".to_string(),
+                from: "trig_1".to_string(),
+                to: "llm_1".to_string(),
+                port_type: WorkflowPortType::Json,
+                branch: None,
+            }],
+            strokes: Vec::new(),
+        };
+
+        let saved_llm = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "LLM Summary Flow".to_string(),
+                graph: llm_graph,
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save llm workflow");
+
+        let llm_dry = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved_llm.workflow_id.clone(),
+                run_id: None,
+                payload: Some("[dry_run] preview".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("llm dry-run validates without calling AI");
+        assert_eq!(llm_dry.status, "completed");
+
+        let llm_live_unconfigured = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved_llm.workflow_id.clone(),
+                run_id: None,
+                payload: Some("live payload".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("workflow run returns failed status");
+        assert_eq!(llm_live_unconfigured.status, "failed");
+        let failed_step = llm_live_unconfigured
+            .steps
+            .iter()
+            .find(|s| s.node_id == "llm_1")
+            .expect("llm_1 step present");
+        assert!(
+            failed_step
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no WorkflowAiDriver configured"),
+            "expected fail-closed error on llm_1, got {:?}",
+            failed_step.error
+        );
+
+        // 3. Attach real AI driver via FabushiLocalHarness -> both natural-language routine & LLM node execute!
+        let driver = Arc::new(CapturingTestAiDriver::default());
+        harness.set_workflow_ai_driver(Arc::clone(&driver) as Arc<dyn fabushi_harness::workflows::WorkflowAiDriver>);
+
+        let nl_ok = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "bot-42".to_string(),
+                routine_id: nl_routine.id.clone(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect("natural-language routine succeeds with attached AI driver");
+        assert_eq!(nl_ok.status, "completed");
+
+        let llm_live_ok = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved_llm.workflow_id.clone(),
+                run_id: None,
+                payload: Some("live payload".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("llm workflow succeeds with attached AI driver");
+        assert_eq!(llm_live_ok.status, "completed");
+        let llm_step = llm_live_ok
+            .steps
+            .iter()
+            .find(|s| s.node_id == "llm_1")
+            .expect("llm_1 completed step");
+        assert!(
+            llm_step
+                .output
+                .as_deref()
+                .unwrap_or("")
+                .contains("ai_done:Draft concise summary"),
+            "expected AI response in llm_1 output, got {:?}",
+            llm_step.output
+        );
+
+        let calls = driver.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "Summarize unread updates and list top 3 priorities.");
+        assert_eq!(calls[0].1.as_deref(), Some("bot-42"));
+        assert!(calls[1].0.contains("Draft concise summary"));
+        assert_eq!(calls[1].1.as_deref(), Some("bot-42"));
     }
 }

@@ -1492,6 +1492,7 @@ impl Drop for LocalSideTerminalHandle {
 pub struct ShellBotFusionState {
     pub runtime: Option<Arc<FabushiBotFusionRuntime>>,
     pub agent_map: HashMap<String, String>,
+    pub active_bot_user_id: Option<i64>,
     pub snapshot: BotFusionSnapshot,
     pub companion_open: bool,
     pub companion_tab: BotCompanionTab,
@@ -2078,6 +2079,7 @@ impl ShellBotFusionState {
 
     pub fn reset_ui(&mut self) {
         self.kill_all_side_terminals();
+        self.active_bot_user_id = None;
         self.snapshot = BotFusionSnapshot::default();
         self.companion_open = false;
         self.selected_workflow_id = None;
@@ -2108,6 +2110,164 @@ impl ShellBotFusionState {
         self.workflow_canvas = None;
         self.companion_tab = BotCompanionTab::default();
         self.reset_ui();
+    }
+}
+
+/// Returns the canonical per-bot storage key (`bot_user_id` when positive, else `agent_id`).
+fn canonical_bot_key(fab: &FabushiBotSummaryDto) -> String {
+    if fab.bot_user_id > 0 {
+        fab.bot_user_id.to_string()
+    } else {
+        fab.agent_id.clone()
+    }
+}
+
+fn infer_bot_activity_kind(label: &str) -> fabushi_harness::BotActivityKind {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.starts_with("memory") {
+        fabushi_harness::BotActivityKind::Memory
+    } else if lower.starts_with("skill") {
+        fabushi_harness::BotActivityKind::Skill
+    } else if lower.starts_with("routine") {
+        fabushi_harness::BotActivityKind::Routine
+    } else if lower.starts_with("workflow")
+        || lower.starts_with("step")
+        || lower.starts_with("approval")
+    {
+        fabushi_harness::BotActivityKind::Workflow
+    } else if lower.starts_with("checkpoint") {
+        fabushi_harness::BotActivityKind::Checkpoint
+    } else {
+        fabushi_harness::BotActivityKind::Tool
+    }
+}
+
+fn infer_bot_activity_status(status: &str) -> fabushi_harness::BotActivityStatus {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("unavailable")
+        || lower.contains("rejected")
+        || lower.contains("refused")
+    {
+        fabushi_harness::BotActivityStatus::Failed
+    } else if lower.contains("paused") || lower.contains("approval") || lower.contains("awaiting") {
+        fabushi_harness::BotActivityStatus::Paused
+    } else if lower.contains("running") || lower.contains("queued") || lower.contains("starting") {
+        fabushi_harness::BotActivityStatus::Running
+    } else {
+        fabushi_harness::BotActivityStatus::Completed
+    }
+}
+
+fn normalize_memory_dedup_key(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Formats a Layer-1 `fabushi_harness::ScheduleSpec` into a concise human-readable label.
+fn format_harness_schedule_label(spec: &fabushi_harness::ScheduleSpec, is_zh: bool) -> String {
+    match spec {
+        fabushi_harness::ScheduleSpec::Cron {
+            expression,
+            timezone,
+        } => {
+            let expr = expression.trim();
+            if expr == "0 * * * *" || expr.eq_ignore_ascii_case("@hourly") {
+                return if is_zh {
+                    "每小时 :00".to_string()
+                } else {
+                    "Hourly :00".to_string()
+                };
+            }
+            if expr == "0 9 * * *" {
+                return if is_zh {
+                    "每天 09:00".to_string()
+                } else {
+                    "Daily 09:00".to_string()
+                };
+            }
+            if expr.eq_ignore_ascii_case("@daily") {
+                return if is_zh {
+                    "每天 00:00".to_string()
+                } else {
+                    "Daily 00:00".to_string()
+                };
+            }
+            let parts: Vec<&str> = expr.split_whitespace().collect();
+            if parts.len() == 5 {
+                if let (Ok(min), Ok(hour)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                    if min <= 59
+                        && hour <= 23
+                        && parts[2] == "*"
+                        && parts[3] == "*"
+                        && parts[4] == "*"
+                    {
+                        return if is_zh {
+                            format!("每天 {hour:02}:{min:02}")
+                        } else {
+                            format!("Daily {hour:02}:{min:02}")
+                        };
+                    }
+                }
+                if let Ok(min) = parts[0].parse::<u32>() {
+                    if min <= 59
+                        && parts[1] == "*"
+                        && parts[2] == "*"
+                        && parts[3] == "*"
+                        && parts[4] == "*"
+                    {
+                        return if is_zh {
+                            format!("每小时 :{min:02}")
+                        } else {
+                            format!("Hourly :{min:02}")
+                        };
+                    }
+                }
+            }
+            match timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(tz) => format!("{expr} ({tz})"),
+                None => expr.to_string(),
+            }
+        }
+        fabushi_harness::ScheduleSpec::Interval { every_ms, .. } => {
+            let secs = (*every_ms / 1000).max(1);
+            if is_zh {
+                format!("每 {secs}s")
+            } else {
+                format!("Every {secs}s")
+            }
+        }
+        fabushi_harness::ScheduleSpec::OnceAt { run_at_ms } => {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*run_at_ms)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| format!("at {run_at_ms}ms"))
+        }
+    }
+}
+
+fn extract_workflow_instruction(rec: &fabushi_harness::WorkflowRecord) -> String {
+    for node in &rec.workflow.nodes {
+        if let fabushi_harness::FlowNodeKind::AiStep {
+            prompt_template, ..
+        } = &node.kind
+        {
+            let trimmed = prompt_template.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if !rec.description.trim().is_empty() {
+        rec.description.trim().to_string()
+    } else {
+        rec.workflow.description.trim().to_string()
     }
 }
 
@@ -2506,28 +2666,89 @@ impl AppShell {
             .or_else(|| self.inspector.read(cx).active_fabushi_bot.clone())
     }
 
+    fn active_bot_hermes_engine(
+        &self,
+        fab: &FabushiBotSummaryDto,
+    ) -> Option<Arc<gpui_telegram_agent::hermes::HermesEngine>> {
+        let host = self.bot_browser.local_fabushi.as_ref()?;
+        if fab.bot_user_id == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID {
+            Some(host.core_engine())
+        } else {
+            Some(host.engine_for_bot(Some(fab.bot_user_id)))
+        }
+    }
+
+    pub(crate) fn record_bot_activity(
+        &mut self,
+        bot_id: &str,
+        kind: fabushi_harness::BotActivityKind,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        status: fabushi_harness::BotActivityStatus,
+        source_ref: Option<String>,
+    ) {
+        let trimmed_bot_id = bot_id.trim();
+        if trimmed_bot_id.is_empty() {
+            return;
+        }
+        if let Err(err) = self.ensure_fabushi_harness().activity_store().record(
+            fabushi_harness::RecordBotActivityInput {
+                bot_id: trimmed_bot_id.to_string(),
+                kind,
+                title: title.into(),
+                detail: detail.into(),
+                status,
+                source_ref,
+                created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+            },
+        ) {
+            eprintln!(
+                "[FabushiDesktop][WARN][shell_bot_fusion] failed to record bot activity bot_id={trimmed_bot_id} error={err}"
+            );
+        }
+    }
+
     pub(super) fn push_bot_fusion_step(
         &mut self,
         label: impl Into<String>,
         status: &str,
         detail: impl Into<String>,
     ) {
+        let label_str = label.into();
+        let detail_str = detail.into();
+        let kind = infer_bot_activity_kind(&label_str);
+        let mapped_status = infer_bot_activity_status(status);
+        if let Some(bid) = self.bot_fusion.active_bot_user_id.filter(|&id| id > 0) {
+            self.record_bot_activity(
+                &bid.to_string(),
+                kind,
+                label_str,
+                detail_str,
+                mapped_status,
+                None,
+            );
+            return;
+        }
         self.bot_fusion.recent_steps.insert(
             0,
             BotFusionStepItem {
-                label: label.into(),
+                label: label_str,
                 status: status.to_string(),
-                detail: detail.into(),
+                detail: detail_str,
+                kind: kind.as_str().to_string(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
             },
         );
         self.bot_fusion.recent_steps.truncate(16);
     }
 
-    /// Rebuilds `BotFusionSnapshot` from live `FabushiBotFusionRuntime` state for the active Bot
-    /// and pushes it into `ContextInspector`, `CanonicalComposer` (`$` picker), and `ConversationStage`.
+    /// Rebuilds `BotFusionSnapshot` from live `FabushiBotFusionRuntime`, Layer-1 `FabushiLocalHarness`,
+    /// and `HermesEngine` state strictly scoped to the active Bot, and pushes it into
+    /// `ContextInspector`, `CanonicalComposer` (`$` picker), and `ConversationStage`.
     pub fn refresh_active_bot_fusion_snapshot(&mut self, cx: &mut Context<Self>) {
         let is_zh = self.active_lang_id().starts_with("zh");
         let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
+            self.bot_fusion.active_bot_user_id = None;
             self.bot_fusion.snapshot = BotFusionSnapshot::default();
             self.inspector.update(cx, |insp, icx| {
                 insp.set_bot_fusion_snapshot(BotFusionSnapshot::default());
@@ -2546,12 +2767,40 @@ impl AppShell {
             return;
         };
 
+        self.bot_fusion.active_bot_user_id = (fab.bot_user_id > 0).then_some(fab.bot_user_id);
+        let bid_str = canonical_bot_key(&fab);
+        let bot_display_name = if fab.display_name.trim().is_empty() {
+            fab.agent_id.clone()
+        } else {
+            fab.display_name.clone()
+        };
+
         let Some(openbot_id) = self.provision_openbot_agent_for_fabushi(&fab, &[]) else {
             return;
         };
         let Some(rt) = self.ensure_native_openbot_runtime() else {
             return;
         };
+
+        let hermes_engine = self.active_bot_hermes_engine(&fab);
+        let harness = self.ensure_fabushi_harness();
+        let harness_wfs = harness
+            .workflow_service()
+            .list_workflows(Some(&bid_str), None, false)
+            .unwrap_or_default();
+        let recent_steps: Vec<BotFusionStepItem> = harness
+            .activity_store()
+            .list_for_bot(&bid_str, 30)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rec| BotFusionStepItem {
+                label: rec.title,
+                status: rec.status.as_str().to_string(),
+                detail: rec.detail,
+                kind: rec.kind.as_str().to_string(),
+                created_at_ms: rec.created_at_ms,
+            })
+            .collect();
 
         let mut first_read_err: Option<String> = None;
         let mut record_read_err = |domain: &str, err: String| {
@@ -2563,39 +2812,104 @@ impl AppShell {
             }
         };
 
+        let mut memories: Vec<BotFusionMemoryItem> = Vec::new();
+        let mut seen_mem_keys: HashSet<String> = HashSet::new();
+        if let Some(ref engine) = hermes_engine {
+            for (target, id_prefix, origin_label) in [
+                (
+                    gpui_telegram_agent::hermes::memory::MemoryTarget::Memory,
+                    "hermes:memory:",
+                    "MEMORY.md",
+                ),
+                (
+                    gpui_telegram_agent::hermes::memory::MemoryTarget::User,
+                    "hermes:user:",
+                    "USER.md",
+                ),
+            ] {
+                match engine.memory().read(target) {
+                    Ok(res) => {
+                        for (idx, entry) in res.entries.into_iter().enumerate() {
+                            let norm = normalize_memory_dedup_key(&entry);
+                            if !norm.is_empty() {
+                                seen_mem_keys.insert(norm);
+                            }
+                            memories.push(BotFusionMemoryItem {
+                                id: format!("{id_prefix}{idx}"),
+                                content: entry,
+                                origin: origin_label.to_string(),
+                                updated_at: String::new(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        record_read_err(origin_label, err.to_string());
+                    }
+                }
+            }
+        }
         let mem_store = AgentMemoryStore::new(rt.database().clone());
-        let memories: Vec<BotFusionMemoryItem> = match mem_store.list(&openbot_id) {
-            Ok(list) => list
-                .into_iter()
-                .map(|m| BotFusionMemoryItem {
-                    id: m.entry.id,
-                    content: m.entry.text,
-                    origin: format!("{:?}", m.entry.origin),
-                    updated_at: m.entry.updated_at,
-                })
-                .collect(),
+        match mem_store.list(&openbot_id) {
+            Ok(list) => {
+                for m in list {
+                    let norm = normalize_memory_dedup_key(&m.entry.text);
+                    if norm.is_empty() || seen_mem_keys.insert(norm) {
+                        memories.push(BotFusionMemoryItem {
+                            id: m.entry.id,
+                            content: m.entry.text,
+                            origin: format!("{:?}", m.entry.origin),
+                            updated_at: m.entry.updated_at,
+                        });
+                    }
+                }
+            }
             Err(err) => {
                 record_read_err("memories", err);
-                Vec::new()
             }
-        };
+        }
 
-        let skills: Vec<BotFusionSkillItem> = match rt.skills().list_skills(&openbot_id) {
-            Ok(list) => list
-                .into_iter()
-                .map(|s| BotFusionSkillItem {
-                    skill_id: s.skill_id,
-                    slug: s.slug,
-                    name: s.name,
-                    description: s.description,
-                    enabled: s.enabled,
-                })
-                .collect(),
+        let mut skills: Vec<BotFusionSkillItem> = Vec::new();
+        let mut seen_skill_keys: HashSet<String> = HashSet::new();
+        if let Some(ref engine) = hermes_engine {
+            for doc in engine.skills().skills_list(None) {
+                let skill_name = doc.frontmatter.name;
+                let key = skill_name.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    seen_skill_keys.insert(key);
+                }
+                skills.push(BotFusionSkillItem {
+                    skill_id: format!("hermes:{skill_name}"),
+                    slug: skill_name.clone(),
+                    name: skill_name,
+                    description: doc.frontmatter.description,
+                    enabled: true,
+                });
+            }
+        }
+        match rt.skills().list_skills(&openbot_id) {
+            Ok(list) => {
+                for s in list {
+                    let slug_key = s.slug.trim().to_ascii_lowercase();
+                    let name_key = s.name.trim().to_ascii_lowercase();
+                    if seen_skill_keys.contains(&slug_key) || seen_skill_keys.contains(&name_key) {
+                        continue;
+                    }
+                    if !slug_key.is_empty() {
+                        seen_skill_keys.insert(slug_key);
+                    }
+                    skills.push(BotFusionSkillItem {
+                        skill_id: s.skill_id,
+                        slug: s.slug,
+                        name: s.name,
+                        description: s.description,
+                        enabled: s.enabled,
+                    });
+                }
+            }
             Err(err) => {
                 record_read_err("skills", err);
-                Vec::new()
             }
-        };
+        }
 
         let mcp_servers: Vec<BotFusionMcpItem> = match rt.mcp().list_servers() {
             Ok(list) => list
@@ -2613,24 +2927,74 @@ impl AppShell {
             }
         };
 
-        let routines: Vec<BotFusionRoutineItem> = match rt.routines().list_routines(&openbot_id, false) {
-            Ok(list) => list
-                .into_iter()
-                .map(|r| BotFusionRoutineItem {
-                    id: r.id,
-                    name: r.name,
-                    schedule_label: format_routine_schedule_label(&r.trigger.schedule, is_zh),
-                    active: r.active,
-                    instruction: r.instruction,
-                })
-                .collect(),
+        let mut routines: Vec<BotFusionRoutineItem> = Vec::new();
+        let mut seen_routine_ids: HashSet<String> = HashSet::new();
+        for rec in &harness_wfs {
+            if let Some(ref sched) = rec.schedule {
+                seen_routine_ids.insert(rec.workflow_id.clone());
+                routines.push(BotFusionRoutineItem {
+                    id: rec.workflow_id.clone(),
+                    name: rec.name.clone(),
+                    schedule_label: format_harness_schedule_label(sched, is_zh),
+                    active: rec.enabled,
+                    instruction: extract_workflow_instruction(rec),
+                    last_run_status: rec.last_run_status.map(|s| s.as_str().to_string()),
+                });
+            }
+        }
+        match rt.routines().list_routines(&openbot_id, false) {
+            Ok(list) => {
+                for r in list {
+                    if seen_routine_ids.insert(r.id.clone()) {
+                        routines.push(BotFusionRoutineItem {
+                            id: r.id,
+                            name: r.name,
+                            schedule_label: format_routine_schedule_label(
+                                &r.trigger.schedule,
+                                is_zh,
+                            ),
+                            active: r.active,
+                            instruction: r.instruction,
+                            last_run_status: None,
+                        });
+                    }
+                }
+            }
             Err(err) => {
                 record_read_err("routines", err);
-                Vec::new()
             }
-        };
+        }
 
-        // Single-pass workflow detail fetch + O(1) pending ask-card lookup (eliminates N+1 & O(W*C)).
+        // Start with this bot's real SQLite workflows from Layer-1 FabushiWorkflowService,
+        // then append ONLY legacy canvas workflows explicitly associated with THIS bot.
+        let mut workflows: Vec<BotFusionWorkflowItem> = Vec::with_capacity(harness_wfs.len());
+        let mut harness_wf_ids: HashSet<String> = HashSet::with_capacity(harness_wfs.len());
+        for rec in &harness_wfs {
+            harness_wf_ids.insert(rec.workflow_id.clone());
+            let node_labels: Vec<String> = rec
+                .workflow
+                .nodes
+                .iter()
+                .map(|n| {
+                    let t = n.title.trim();
+                    if !t.is_empty() {
+                        t.to_string()
+                    } else {
+                        n.kind.kind_name().to_string()
+                    }
+                })
+                .collect();
+            workflows.push(BotFusionWorkflowItem {
+                id: rec.workflow_id.clone(),
+                title: rec.name.clone(),
+                step_count: rec.workflow.nodes.len(),
+                last_run_status: rec.last_run_status.map(|s| s.as_str().to_string()),
+                last_run_id: rec.last_run_id.clone(),
+                pending_approval_node: None,
+                node_labels,
+            });
+        }
+
         let pending_by_wf: HashMap<&str, &BotFusionAskCard> = self
             .bot_fusion
             .pending_ask_cards
@@ -2644,9 +3008,26 @@ impl AppShell {
                 Vec::new()
             }
         };
-        let mut workflows: Vec<BotFusionWorkflowItem> = Vec::with_capacity(workflow_details.len());
         for detail in workflow_details {
             let wf_sum = detail.summary;
+            let studio_id = format!("studio_{}", wf_sum.id);
+            if harness_wf_ids.contains(&wf_sum.id) || harness_wf_ids.contains(&studio_id) {
+                continue;
+            }
+            let node_mentions_bot = detail.graph.nodes.iter().any(|node| {
+                node.fields.values().any(|val| match val {
+                    WorkflowFieldValue::Text(txt) => {
+                        (!openbot_id.is_empty() && txt.contains(&openbot_id))
+                            || (!bid_str.is_empty() && txt.contains(&bid_str))
+                    }
+                    _ => false,
+                })
+            });
+            let title_mentions_bot = !bot_display_name.trim().is_empty()
+                && wf_sum.title.contains(bot_display_name.trim());
+            if !node_mentions_bot && !title_mentions_bot {
+                continue;
+            }
             let node_labels: Vec<String> = detail
                 .graph
                 .nodes
@@ -2676,7 +3057,13 @@ impl AppShell {
             self.bot_fusion.last_runtime_error = first_read_err;
         }
 
-        if self.bot_fusion.selected_workflow_id.is_none() {
+        if self.bot_fusion.selected_workflow_id.is_none()
+            || self
+                .bot_fusion
+                .selected_workflow_id
+                .as_deref()
+                .is_some_and(|sel| !workflows.iter().any(|w| w.id == sel))
+        {
             self.bot_fusion.selected_workflow_id = workflows.first().map(|w| w.id.clone());
         }
 
@@ -2831,29 +3218,9 @@ impl AppShell {
             badge: if is_zh { "工作台" } else { "Canvas" }.to_string(),
         });
 
-        let bot_display_name = if fab.display_name.trim().is_empty() {
-            fab.agent_id.clone()
-        } else {
-            fab.display_name.clone()
-        };
-
         let bot_policy = self.resolve_effective_bot_runtime_policy(fab.bot_user_id);
-        let bid_str = fab.bot_user_id.to_string();
-        let local_workflows_count = self
-            .ensure_fabushi_harness()
-            .workflow_service()
-            .list_workflows(Some(&bid_str), None, false)
-            .map(|list| list.len())
-            .unwrap_or(0);
-        let usage = if let Some(host) = self.bot_browser.local_fabushi.as_ref() {
-            let engine = if fab.bot_user_id
-                == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID
-            {
-                host.core_engine()
-            } else {
-                host.engine_for_bot(Some(fab.bot_user_id))
-            };
-            let bid_str = fab.bot_user_id.to_string();
+        let local_workflows_count = harness_wfs.len();
+        let usage = if let Some(ref engine) = hermes_engine {
             let tel = engine.usage_telemetry_summary(Some(&bid_str));
             crate::views::drawer::inspector_tabs::BotUsageTelemetry {
                 total_sessions: tel.total_sessions,
@@ -2891,7 +3258,7 @@ impl AppShell {
             queue_paused,
             active_turn_id,
             ask_cards: self.bot_fusion.pending_ask_cards.clone(),
-            recent_steps: self.bot_fusion.recent_steps.clone(),
+            recent_steps,
             side_question_last: self.bot_fusion.side_question_last.clone(),
             dollar_candidates: dollar_candidates.clone(),
             companion_open: self.bot_fusion.companion_open,
@@ -3016,6 +3383,10 @@ impl AppShell {
                 self.bot_fusion_run_routine_now(routine_id, cx);
                 true
             }
+            InspectorAction::DeleteBotRoutine { routine_id } => {
+                self.bot_fusion_delete_routine(routine_id, cx);
+                true
+            }
             InspectorAction::CreateStarterWorkflow => {
                 self.bot_fusion_create_starter_workflow(cx);
                 true
@@ -3065,19 +3436,176 @@ impl AppShell {
         if trimmed.is_empty() {
             return;
         }
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
+            return;
+        };
+        let bid_str = canonical_bot_key(&fab);
+        if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+            match engine.memory().add(
+                gpui_telegram_agent::hermes::memory::MemoryTarget::Memory,
+                &trimmed,
+            ) {
+                Ok(res) => {
+                    self.record_bot_activity(
+                        &bid_str,
+                        fabushi_harness::BotActivityKind::Memory,
+                        "Memory",
+                        trimmed.clone(),
+                        fabushi_harness::BotActivityStatus::Completed,
+                        Some("MEMORY.md".to_string()),
+                    );
+                    if res.changed {
+                        self.enqueue_localized_toast(
+                            "已写入 Bot 专属记忆 (MEMORY.md)",
+                            "Saved to Bot Memory (MEMORY.md)",
+                            1800,
+                            cx,
+                        );
+                    } else {
+                        self.enqueue_localized_toast(
+                            "该记忆条目已存在",
+                            "Memory entry already exists",
+                            1800,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] failed to add MEMORY.md entry bot_id={bid_str} error={err_str}"
+                    );
+                    self.bot_fusion.last_runtime_error = Some(err_str.clone());
+                    self.record_bot_activity(
+                        &bid_str,
+                        fabushi_harness::BotActivityKind::Memory,
+                        "Memory",
+                        err_str.clone(),
+                        fabushi_harness::BotActivityStatus::Failed,
+                        Some("MEMORY.md".to_string()),
+                    );
+                    let is_zh = self.active_lang_id().starts_with("zh");
+                    let msg = if is_zh {
+                        format!("写入记忆失败：{err_str}")
+                    } else {
+                        format!("Failed to save memory: {err_str}")
+                    };
+                    self.show_non_chat_toast(msg, 2800, cx);
+                }
+            }
+            self.refresh_active_bot_fusion_snapshot(cx);
+            cx.notify();
+            return;
+        }
+
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
         let store = AgentMemoryStore::new(rt.database().clone());
-        if store.create_manual(&ob_id, &trimmed).is_ok() {
-            self.push_bot_fusion_step("Memory", "saved", trimmed.clone());
-            self.enqueue_localized_toast("已写入 Bot 专属记忆", "Saved to Bot Memory", 1800, cx);
+        match store.create_manual(&ob_id, &trimmed) {
+            Ok(_) => {
+                self.record_bot_activity(
+                    &bid_str,
+                    fabushi_harness::BotActivityKind::Memory,
+                    "Memory",
+                    trimmed,
+                    fabushi_harness::BotActivityStatus::Completed,
+                    None,
+                );
+                self.enqueue_localized_toast("已写入 Bot 专属记忆", "Saved to Bot Memory", 1800, cx);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][WARN][shell_bot_fusion] failed to save legacy memory agent_id={ob_id} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err);
+                self.enqueue_localized_toast("写入记忆失败", "Failed to save memory", 2200, cx);
+            }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
     }
 
     pub fn bot_fusion_delete_memory(&mut self, mem_id: String, cx: &mut Context<Self>) {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
+            return;
+        };
+        let bid_str = canonical_bot_key(&fab);
+        let hermes_target_idx = mem_id
+            .strip_prefix("hermes:memory:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|idx| {
+                (
+                    gpui_telegram_agent::hermes::memory::MemoryTarget::Memory,
+                    idx,
+                )
+            })
+            .or_else(|| {
+                mem_id
+                    .strip_prefix("hermes:user:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|idx| (gpui_telegram_agent::hermes::memory::MemoryTarget::User, idx))
+            });
+
+        if let Some((target, idx)) = hermes_target_idx {
+            if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+                match engine.memory().read(target) {
+                    Ok(read_res) => {
+                        let mut entries = read_res.entries;
+                        if idx < entries.len() {
+                            let removed = entries.remove(idx);
+                            let write_res = if entries.is_empty() {
+                                engine.memory().clear(target)
+                            } else {
+                                let joined = entries
+                                    .join(gpui_telegram_agent::hermes::memory::MEMORY_DELIMITER);
+                                engine.memory().set_raw(target, &joined)
+                            };
+                            match write_res {
+                                Ok(_) => {
+                                    self.record_bot_activity(
+                                        &bid_str,
+                                        fabushi_harness::BotActivityKind::Memory,
+                                        "Memory Deleted",
+                                        removed,
+                                        fabushi_harness::BotActivityStatus::Completed,
+                                        Some(target.file_name().to_string()),
+                                    );
+                                    self.enqueue_localized_toast(
+                                        "已删除记忆条目",
+                                        "Deleted memory entry",
+                                        1600,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[FabushiDesktop][WARN][shell_bot_fusion] failed to persist memory delete bot_id={bid_str} error={err}"
+                                    );
+                                    self.bot_fusion.last_runtime_error = Some(err.to_string());
+                                    self.enqueue_localized_toast(
+                                        "删除记忆失败",
+                                        "Failed to delete memory entry",
+                                        2200,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][shell_bot_fusion] failed to read memory before delete bot_id={bid_str} error={err}"
+                        );
+                        self.bot_fusion.last_runtime_error = Some(err.to_string());
+                    }
+                }
+            }
+            self.refresh_active_bot_fusion_snapshot(cx);
+            cx.notify();
+            return;
+        }
+
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -3090,29 +3618,73 @@ impl AppShell {
     }
 
     pub fn bot_fusion_tidy_memories(&mut self, cx: &mut Context<Self>) {
-        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
             return;
         };
-        let store = AgentMemoryStore::new(rt.database().clone());
-        let list = store.list(&ob_id).unwrap_or_default();
+        let bid_str = canonical_bot_key(&fab);
         let mut seen: HashSet<String> = HashSet::new();
         let mut removed = 0usize;
-        for mem in list {
-            let norm = mem
-                .entry
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-            if !seen.insert(norm) && store.delete(&ob_id, &mem.entry.id).unwrap_or(false) {
-                removed += 1;
+
+        if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+            if let Ok(read_res) = engine
+                .memory()
+                .read(gpui_telegram_agent::hermes::memory::MemoryTarget::Memory)
+            {
+                let original_len = read_res.entries.len();
+                let mut deduped: Vec<String> = Vec::with_capacity(original_len);
+                for entry in read_res.entries {
+                    let norm = normalize_memory_dedup_key(&entry);
+                    if norm.is_empty() {
+                        removed += 1;
+                        continue;
+                    }
+                    if seen.insert(norm) {
+                        deduped.push(entry);
+                    } else {
+                        removed += 1;
+                    }
+                }
+                if deduped.len() != original_len {
+                    let write_res = if deduped.is_empty() {
+                        engine
+                            .memory()
+                            .clear(gpui_telegram_agent::hermes::memory::MemoryTarget::Memory)
+                    } else {
+                        let joined =
+                            deduped.join(gpui_telegram_agent::hermes::memory::MEMORY_DELIMITER);
+                        engine.memory().set_raw(
+                            gpui_telegram_agent::hermes::memory::MemoryTarget::Memory,
+                            &joined,
+                        )
+                    };
+                    if let Err(err) = write_res {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][shell_bot_fusion] failed to write tidied MEMORY.md bot_id={bid_str} error={err}"
+                        );
+                        self.bot_fusion.last_runtime_error = Some(err.to_string());
+                    }
+                }
             }
         }
-        self.push_bot_fusion_step(
+
+        if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+            let store = AgentMemoryStore::new(rt.database().clone());
+            let list = store.list(&ob_id).unwrap_or_default();
+            for mem in list {
+                let norm = normalize_memory_dedup_key(&mem.entry.text);
+                if !seen.insert(norm) && store.delete(&ob_id, &mem.entry.id).unwrap_or(false) {
+                    removed += 1;
+                }
+            }
+        }
+
+        self.record_bot_activity(
+            &bid_str,
+            fabushi_harness::BotActivityKind::Memory,
             "Memory Tidy",
-            "done",
             format!("deduplicated {removed} duplicate entries"),
+            fabushi_harness::BotActivityStatus::Completed,
+            Some("MEMORY.md".to_string()),
         );
         let lang = self.active_lang_id();
         let msg = if lang.starts_with("zh") {
@@ -3132,24 +3704,114 @@ impl AppShell {
         description: String,
         cx: &mut Context<Self>,
     ) {
-        let Some((rt, ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
             return;
         };
+        let bid_str = canonical_bot_key(&fab);
+        let bot_name = if fab.display_name.trim().is_empty() {
+            fab.agent_id.clone()
+        } else {
+            fab.display_name.clone()
+        };
         let clean_slug = sanitize_openbot_skill_slug(&slug);
-        let res = rt.skills().save_skill(SaveSkillInput {
-            agent_id: ob_id,
-            slug: clean_slug.clone(),
-            name: name.clone(),
-            description: description.clone(),
-            instructions: format!("# {name}\n{description}\nBound to {bot_name}."),
-            triggers: vec![format!("${clean_slug}")],
-            tools: Vec::new(),
-            origin: Some("manual".to_string()),
-            enabled: Some(true),
-        });
-        if res.is_ok() {
-            self.push_bot_fusion_step("Skill", "installed", format!("${clean_slug} · {name}"));
+        let effective_desc = if description.trim().is_empty() {
+            name.clone()
+        } else {
+            description.trim().to_string()
+        };
+        let instructions = format!("# {name}\n{effective_desc}\nBound to {bot_name}.");
+
+        let mut hermes_saved = false;
+        let mut hermes_err: Option<String> = None;
+        if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+            let create_req = gpui_telegram_agent::hermes::skills::CreateSkillRequest {
+                name: clean_slug.clone(),
+                description: effective_desc.clone(),
+                body: instructions.clone(),
+                platforms: None,
+                toolsets: None,
+                tags: None,
+                version: None,
+                origin: Some(gpui_telegram_agent::hermes::skills::SkillOrigin::User),
+                trusted: Some(true),
+            };
+            match engine.skills().skill_create(create_req) {
+                Ok(_) => {
+                    hermes_saved = true;
+                }
+                Err(create_err) => {
+                    let escaped_desc = effective_desc.replace('"', "\\\"");
+                    let fallback_md = format!(
+                        "---\nname: {clean_slug}\ndescription: \"{escaped_desc}\"\norigin: user\n---\n\n{instructions}\n"
+                    );
+                    match engine.skills().skill_upsert_markdown(
+                        &fallback_md,
+                        Some(gpui_telegram_agent::hermes::skills::SkillOrigin::User),
+                        true,
+                    ) {
+                        Ok(_) => {
+                            hermes_saved = true;
+                        }
+                        Err(upsert_err) => {
+                            let err_str = upsert_err.to_string();
+                            eprintln!(
+                                "[FabushiDesktop][WARN][shell_bot_fusion] failed to persist hermes skill slug={clean_slug} create_err={create_err} upsert_err={err_str}"
+                            );
+                            hermes_err = Some(err_str);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut legacy_saved = false;
+        if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+            match rt.skills().save_skill(SaveSkillInput {
+                agent_id: ob_id,
+                slug: clean_slug.clone(),
+                name: name.clone(),
+                description: effective_desc,
+                instructions,
+                triggers: vec![format!("${clean_slug}")],
+                tools: Vec::new(),
+                origin: Some("manual".to_string()),
+                enabled: Some(true),
+            }) {
+                Ok(_) => {
+                    legacy_saved = true;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] failed to persist fusion skill slug={clean_slug} error={err}"
+                    );
+                    if hermes_err.is_none() {
+                        hermes_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if hermes_saved || legacy_saved {
+            self.record_bot_activity(
+                &bid_str,
+                fabushi_harness::BotActivityKind::Skill,
+                "Skill Installed",
+                format!("${clean_slug} · {name}"),
+                fabushi_harness::BotActivityStatus::Completed,
+                Some(clean_slug),
+            );
             self.enqueue_localized_toast("已为该 Bot 安装技能", "Installed Bot skill", 1800, cx);
+        } else if let Some(err) = hermes_err {
+            self.bot_fusion.last_runtime_error = Some(err.clone());
+            self.record_bot_activity(
+                &bid_str,
+                fabushi_harness::BotActivityKind::Skill,
+                "Skill Install Failed",
+                err,
+                fabushi_harness::BotActivityStatus::Failed,
+                Some(clean_slug),
+            );
+            self.enqueue_localized_toast("技能安装失败", "Failed to install skill", 2200, cx);
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
@@ -3161,10 +3823,77 @@ impl AppShell {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
             return;
         };
-        let _ = rt.skills().set_skill_enabled(&ob_id, &skill_id, enabled);
+        let bid_str = canonical_bot_key(&fab);
+        if let Some(slug) = skill_id.strip_prefix("hermes:") {
+            if !enabled {
+                if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+                    match engine.skills().skill_delete(slug) {
+                        Ok(_) => {
+                            self.record_bot_activity(
+                                &bid_str,
+                                fabushi_harness::BotActivityKind::Skill,
+                                "Skill Disabled",
+                                format!("${slug}"),
+                                fabushi_harness::BotActivityStatus::Completed,
+                                Some(slug.to_string()),
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[FabushiDesktop][WARN][shell_bot_fusion] failed to remove hermes skill slug={slug} error={err}"
+                            );
+                            self.bot_fusion.last_runtime_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+                    let _ = rt.skills().set_skill_enabled(&ob_id, slug, false);
+                }
+            } else if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+                let _ = rt.skills().set_skill_enabled(&ob_id, slug, true);
+            }
+            self.refresh_active_bot_fusion_snapshot(cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+            let _ = rt.skills().set_skill_enabled(&ob_id, &skill_id, enabled);
+            if enabled {
+                if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+                    if let Ok(list) = rt.skills().list_skills(&ob_id) {
+                        if let Some(sk) = list
+                            .into_iter()
+                            .find(|s| s.skill_id == skill_id || s.slug == skill_id)
+                        {
+                            let effective_desc = if sk.description.trim().is_empty() {
+                                sk.name.clone()
+                            } else {
+                                sk.description.clone()
+                            };
+                            let _ = engine.skills().skill_create(
+                                gpui_telegram_agent::hermes::skills::CreateSkillRequest {
+                                    name: sk.slug,
+                                    description: effective_desc,
+                                    body: sk.instructions,
+                                    platforms: None,
+                                    toolsets: None,
+                                    tags: None,
+                                    version: None,
+                                    origin: Some(
+                                        gpui_telegram_agent::hermes::skills::SkillOrigin::User,
+                                    ),
+                                    trusted: Some(true),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
     }
@@ -3187,11 +3916,18 @@ impl AppShell {
             );
             return;
         }
-        let Some((rt, ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
             return;
         };
+        let bid_str = canonical_bot_key(&fab);
+        let bot_name = if fab.display_name.trim().is_empty() {
+            fab.agent_id.clone()
+        } else {
+            fab.display_name.clone()
+        };
+        let owner_user_id = self.session_sync.user_id.map(|u| u.to_string());
         let is_zh = self.active_lang_id().starts_with("zh");
-        let (name, instruction, schedule) = match preset {
+        let (name, instruction, cron_expr) = match preset {
             "hourly" => (
                 if is_zh {
                     "每小时状态巡检".to_string()
@@ -3199,7 +3935,7 @@ impl AppShell {
                     "Hourly Health Check".to_string()
                 },
                 format!("由 {bot_name} 每小时检查待办事项、异常告警并输出简短状态摘要。"),
-                RoutineSchedule::Hourly { minute: 0 },
+                "0 * * * *",
             ),
             _ => (
                 if is_zh {
@@ -3208,30 +3944,91 @@ impl AppShell {
                     "Daily Morning Digest".to_string()
                 },
                 format!("由 {bot_name} 在每天 09:00 汇总重点记忆、待审批项与当日行动清单。"),
-                RoutineSchedule::Daily {
-                    time: "09:00".to_string(),
-                },
+                "0 9 * * *",
             ),
         };
-        let res = rt.routines().save_routine(RoutineSaveRequest {
-            owner_id: ob_id,
-            routine_id: None,
-            is_channel: false,
+        let workflow_id = format!(
+            "routine_{}_{}",
+            fab.bot_user_id,
+            uuid::Uuid::new_v4().simple()
+        );
+        let workflow = fabushi_harness::DurableWorkflow {
+            workflow_id: workflow_id.clone(),
             name: name.clone(),
-            instruction,
-            timezone: "UTC".to_string(),
-            active: true,
-            schedule: Some(schedule),
-            webhook_event_type: None,
-            webhook_filters: Vec::new(),
-            webhook_secret: None,
-            limit_policy: RoutineLimitPolicy::Skip,
-            missed_policy: RoutineMissedPolicy::Skip,
-            run_in: RoutineRunPlace::Chat,
-        });
-        if res.is_ok() {
-            self.push_bot_fusion_step("Routine", "created", name);
-            self.enqueue_localized_toast("已创建定时任务", "Created Bot Routine", 1800, cx);
+            version: 1,
+            description: instruction.clone(),
+            nodes: vec![
+                fabushi_harness::FlowNode::new(
+                    "trigger",
+                    "Schedule Trigger",
+                    fabushi_harness::FlowNodeKind::Trigger {
+                        source: "schedule".to_string(),
+                    },
+                ),
+                fabushi_harness::FlowNode::new(
+                    "ai_step",
+                    name.clone(),
+                    fabushi_harness::FlowNodeKind::AiStep {
+                        prompt_template: instruction.clone(),
+                        model: None,
+                        max_tokens: None,
+                    },
+                ),
+            ],
+            self_heal: fabushi_harness::SelfHealPolicy::default(),
+        };
+        let input = fabushi_harness::CreateWorkflowInput {
+            owner_bot_id: Some(bid_str.clone()),
+            owner_user_id,
+            mode: fabushi_harness::WorkflowExecutionMode::AiPrompt,
+            workflow,
+            schedule: Some(fabushi_harness::ScheduleSpec::Cron {
+                expression: cron_expr.to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            }),
+            misfire_policy: fabushi_harness::MisfirePolicy::RunOnceOnWake {
+                misfire_grace_secs: Some(3600),
+            },
+            enabled: true,
+        };
+        match self
+            .ensure_fabushi_harness()
+            .workflow_service()
+            .create_workflow(input)
+        {
+            Ok(rec) => {
+                self.record_bot_activity(
+                    &bid_str,
+                    fabushi_harness::BotActivityKind::Routine,
+                    name,
+                    instruction,
+                    fabushi_harness::BotActivityStatus::Completed,
+                    Some(rec.workflow_id),
+                );
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                self.enqueue_localized_toast("已创建定时任务", "Created Bot Routine", 1800, cx);
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to create scheduled routine workflow_id={workflow_id} error={err_str}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err_str.clone());
+                self.record_bot_activity(
+                    &bid_str,
+                    fabushi_harness::BotActivityKind::Routine,
+                    name,
+                    err_str,
+                    fabushi_harness::BotActivityStatus::Failed,
+                    Some(workflow_id),
+                );
+                self.enqueue_localized_toast(
+                    "创建定时任务失败",
+                    "Failed to create Bot Routine",
+                    2200,
+                    cx,
+                );
+            }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
@@ -3243,6 +4040,53 @@ impl AppShell {
         active: bool,
         cx: &mut Context<Self>,
     ) {
+        let wf_svc = self.ensure_fabushi_harness().workflow_service();
+        if matches!(wf_svc.get_workflow(&routine_id), Ok(Some(_))) {
+            let res = if active {
+                wf_svc.resume_workflow(&routine_id)
+            } else {
+                wf_svc.pause_workflow(&routine_id)
+            };
+            match res {
+                Ok(rec) => {
+                    if let Some(bid) = rec
+                        .owner_bot_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.record_bot_activity(
+                            bid,
+                            fabushi_harness::BotActivityKind::Routine,
+                            rec.name,
+                            if active { "resumed" } else { "paused" },
+                            if active {
+                                fabushi_harness::BotActivityStatus::Completed
+                            } else {
+                                fabushi_harness::BotActivityStatus::Paused
+                            },
+                            Some(routine_id),
+                        );
+                    }
+                    self.sync_local_workflows_to_tasks_workspace(cx);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] failed to toggle harness routine routine_id={routine_id} active={active} error={err}"
+                    );
+                    self.bot_fusion.last_runtime_error = Some(err.to_string());
+                    self.enqueue_localized_toast(
+                        "更新自动化任务状态失败",
+                        "Failed to update routine state",
+                        2200,
+                        cx,
+                    );
+                }
+            }
+            self.refresh_active_bot_fusion_snapshot(cx);
+            cx.notify();
+            return;
+        }
+
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -3274,6 +4118,239 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn bot_fusion_delete_routine(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let wf_svc = self.ensure_fabushi_harness().workflow_service();
+        let existing_harness = wf_svc.get_workflow(&routine_id).ok().flatten();
+        match wf_svc.delete_workflow(&routine_id) {
+            Ok(true) => {
+                if let Some(rec) = existing_harness {
+                    if let Some(bid) = rec
+                        .owner_bot_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.record_bot_activity(
+                            bid,
+                            fabushi_harness::BotActivityKind::Routine,
+                            rec.name,
+                            "deleted",
+                            fabushi_harness::BotActivityStatus::Completed,
+                            Some(routine_id),
+                        );
+                    }
+                }
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                self.enqueue_localized_toast("已删除自动化任务", "Deleted routine", 1800, cx);
+                self.refresh_active_bot_fusion_snapshot(cx);
+                cx.notify();
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][WARN][shell_bot_fusion] failed to delete harness routine routine_id={routine_id} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err.to_string());
+                self.enqueue_localized_toast(
+                    "删除自动化任务失败",
+                    "Failed to delete routine",
+                    2200,
+                    cx,
+                );
+                self.refresh_active_bot_fusion_snapshot(cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        // Legacy routines in `bot_fusion_runtime` have no hard-delete API; disable cleanly.
+        if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+            if let Some(existing) = rt
+                .routines()
+                .list_routines(&ob_id, false)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.id == routine_id)
+            {
+                let _ = rt.routines().save_routine(RoutineSaveRequest {
+                    owner_id: ob_id,
+                    routine_id: Some(existing.id),
+                    is_channel: false,
+                    name: existing.name,
+                    instruction: existing.instruction,
+                    timezone: existing.timezone,
+                    active: false,
+                    schedule: Some(existing.trigger.schedule),
+                    webhook_event_type: None,
+                    webhook_filters: Vec::new(),
+                    webhook_secret: None,
+                    limit_policy: existing.limit_policy.unwrap_or(RoutineLimitPolicy::Skip),
+                    missed_policy: existing.missed_policy.unwrap_or(RoutineMissedPolicy::Skip),
+                    run_in: existing.run_in.unwrap_or(RoutineRunPlace::Chat),
+                });
+                self.enqueue_localized_toast(
+                    "已停用旧版定时任务",
+                    "Disabled legacy routine",
+                    2000,
+                    cx,
+                );
+            }
+        }
+        self.refresh_active_bot_fusion_snapshot(cx);
+        cx.notify();
+    }
+
+    fn spawn_harness_workflow_run(
+        &mut self,
+        wf_svc: Arc<fabushi_harness::FabushiWorkflowService>,
+        workflow_id: String,
+        workflow_name: String,
+        owner_bot_id: Option<String>,
+        is_routine: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_routine {
+            self.enqueue_localized_toast("正在执行自动化任务…", "Running routine…", 1800, cx);
+        } else {
+            self.enqueue_localized_toast("正在执行工作流…", "Running workflow…", 1800, cx);
+        }
+        let inputs = match owner_bot_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(bid) => serde_json::json!({
+                "owner_bot_id": bid,
+                "trigger_source": "manual",
+            }),
+            None => serde_json::json!({
+                "trigger_source": "manual",
+            }),
+        };
+        let tokio_handle = self.client.runtime().handle().clone();
+        let wf_id_bg = workflow_id.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            tokio_handle.spawn(async move {
+                let res = wf_svc
+                    .run_workflow_now(&wf_id_bg, false, inputs)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            if let Ok(res) = rx.await {
+                let _ = weak.update(app, |shell, cx| {
+                    let is_zh = shell.active_lang_id().starts_with("zh");
+                    match res {
+                        Ok(report) => {
+                            use fabushi_harness::WorkflowRunStatus;
+                            match report.status {
+                                WorkflowRunStatus::Completed => {
+                                    let msg = if is_routine {
+                                        if is_zh {
+                                            format!("自动化任务已完成：{workflow_name}")
+                                        } else {
+                                            format!("Routine completed: {workflow_name}")
+                                        }
+                                    } else if is_zh {
+                                        format!("工作流执行完成：{workflow_name}")
+                                    } else {
+                                        format!("Workflow completed: {workflow_name}")
+                                    };
+                                    shell.show_non_chat_toast(msg, 2200, cx);
+                                }
+                                WorkflowRunStatus::PausedForApproval
+                                | WorkflowRunStatus::PausedForTakeover
+                                | WorkflowRunStatus::PausedForSleep
+                                | WorkflowRunStatus::PausedForEvent => {
+                                    let reason = report
+                                        .pending_approval_reason
+                                        .as_deref()
+                                        .or_else(|| {
+                                            report
+                                                .pending_takeover
+                                                .as_ref()
+                                                .map(|t| t.reason.as_str())
+                                        })
+                                        .unwrap_or(report.status.as_str());
+                                    let msg = if is_zh {
+                                        format!("任务已暂停：{workflow_name}（{reason}）")
+                                    } else {
+                                        format!("Run paused: {workflow_name} ({reason})")
+                                    };
+                                    shell.show_non_chat_toast(msg, 2800, cx);
+                                }
+                                WorkflowRunStatus::Running => {
+                                    shell.enqueue_localized_toast(
+                                        "任务正在后台执行",
+                                        "Run in progress",
+                                        1800,
+                                        cx,
+                                    );
+                                }
+                                WorkflowRunStatus::Failed
+                                | WorkflowRunStatus::Cancelled
+                                | WorkflowRunStatus::InterruptedRecovered => {
+                                    let err_txt = report
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| report.status.as_str().to_string());
+                                    eprintln!(
+                                        "[FabushiDesktop][WARN][shell_bot_fusion] harness workflow run ended with status={} workflow_id={workflow_id} error={err_txt}",
+                                        report.status.as_str()
+                                    );
+                                    shell.bot_fusion.last_runtime_error = Some(err_txt.clone());
+                                    let msg = if err_txt.contains("no_llm_provider_configured")
+                                        || err_txt.contains("no WorkflowAiDriver")
+                                    {
+                                        if is_zh {
+                                            format!("执行失败：{workflow_name}（未配置可用模型）")
+                                        } else {
+                                            format!(
+                                                "Run failed: {workflow_name} (no LLM provider configured)"
+                                            )
+                                        }
+                                    } else if is_zh {
+                                        format!("执行失败：{workflow_name}（{err_txt}）")
+                                    } else {
+                                        format!("Run failed: {workflow_name} ({err_txt})")
+                                    };
+                                    shell.show_non_chat_toast(msg, 3000, cx);
+                                }
+                            }
+                            shell.sync_local_workflows_to_tasks_workspace(cx);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[FabushiDesktop][ERROR][shell_bot_fusion] harness workflow run error workflow_id={workflow_id} error={err}"
+                            );
+                            shell.bot_fusion.last_runtime_error = Some(err.clone());
+                            if let Some(ref bid) = owner_bot_id {
+                                shell.record_bot_activity(
+                                    bid,
+                                    if is_routine {
+                                        fabushi_harness::BotActivityKind::Routine
+                                    } else {
+                                        fabushi_harness::BotActivityKind::Workflow
+                                    },
+                                    workflow_name.clone(),
+                                    err.clone(),
+                                    fabushi_harness::BotActivityStatus::Failed,
+                                    Some(workflow_id.clone()),
+                                );
+                            }
+                            let msg = if is_zh {
+                                format!("无法启动任务：{workflow_name}（{err}）")
+                            } else {
+                                format!("Failed to start run: {workflow_name} ({err})")
+                            };
+                            shell.show_non_chat_toast(msg, 3000, cx);
+                        }
+                    }
+                    shell.refresh_active_bot_fusion_snapshot(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn bot_fusion_run_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
         if !self.active_bot_allows_local_scripts(cx) {
             self.enqueue_localized_toast(
@@ -3284,51 +4361,104 @@ impl AppShell {
             );
             return;
         }
+        let bid_str = self
+            .active_fabushi_bot_for_fusion(cx)
+            .map(|fab| canonical_bot_key(&fab));
+        let wf_svc = self.ensure_fabushi_harness().workflow_service();
+        if let Ok(Some(rec)) = wf_svc.get_workflow(&routine_id) {
+            let owner_bot_id = rec.owner_bot_id.or(bid_str);
+            self.spawn_harness_workflow_run(wf_svc, routine_id, rec.name, owner_bot_id, true, cx);
+            return;
+        }
+
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
-        let res = rt.routines().run_routine(RoutineRunRequest {
-            owner_id: ob_id,
-            routine_id: routine_id.clone(),
-            is_channel: false,
-            kind: RoutineRunKind::Manual,
-            source: None,
-            payload: None,
-            wait_id: None,
-            quiet_no_update: false,
-            report_text: Some("Manual routine trigger from Fabushi Bot Inspector".to_string()),
-            await_events: Vec::new(),
-        });
-        match res {
-            Ok(outcome) => {
-                self.push_bot_fusion_step(
-                    "Routine Run",
-                    &outcome.status,
-                    format!("run {}", outcome.run_id),
-                );
-                self.enqueue_localized_toast("已立即执行定时任务", "Routine executed", 1800, cx);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let routine_id_bg = routine_id.clone();
+        self.enqueue_localized_toast("正在执行自动化任务…", "Running routine…", 1800, cx);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            tokio_handle.spawn_blocking(move || {
+                let res = rt.routines().run_routine(RoutineRunRequest {
+                    owner_id: ob_id,
+                    routine_id: routine_id_bg,
+                    is_channel: false,
+                    kind: RoutineRunKind::Manual,
+                    source: None,
+                    payload: None,
+                    wait_id: None,
+                    quiet_no_update: false,
+                    report_text: Some(
+                        "Manual routine trigger from Fabushi Bot Inspector".to_string(),
+                    ),
+                    await_events: Vec::new(),
+                });
+                let _ = tx.send(res);
+            });
+            if let Ok(res) = rx.await {
+                let _ = weak.update(app, |shell, cx| {
+                    match res {
+                        Ok(outcome) => {
+                            if let Some(ref bid) = bid_str {
+                                shell.record_bot_activity(
+                                    bid,
+                                    fabushi_harness::BotActivityKind::Routine,
+                                    "Routine Run",
+                                    format!("run {}", outcome.run_id),
+                                    infer_bot_activity_status(&outcome.status),
+                                    Some(routine_id.clone()),
+                                );
+                            } else {
+                                shell.push_bot_fusion_step(
+                                    "Routine Run",
+                                    &outcome.status,
+                                    format!("run {}", outcome.run_id),
+                                );
+                            }
+                            shell.enqueue_localized_toast(
+                                "已立即执行定时任务",
+                                "Routine executed",
+                                1800,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let status = if err.contains("unavailable") {
+                                "unavailable"
+                            } else {
+                                "error"
+                            };
+                            eprintln!(
+                                "[FabushiDesktop][WARN][shell_bot_fusion] routine run did not execute routine_id={routine_id} status={status} error={err}"
+                            );
+                            shell.bot_fusion.last_runtime_error = Some(err.clone());
+                            if let Some(ref bid) = bid_str {
+                                shell.record_bot_activity(
+                                    bid,
+                                    fabushi_harness::BotActivityKind::Routine,
+                                    "Routine Run",
+                                    err.clone(),
+                                    fabushi_harness::BotActivityStatus::Failed,
+                                    Some(routine_id.clone()),
+                                );
+                            } else {
+                                shell.push_bot_fusion_step("Routine Run", status, err);
+                            }
+                            shell.enqueue_localized_toast(
+                                "定时任务未执行：当前未配置可用的执行引擎",
+                                "Routine unavailable: no execution backend configured",
+                                2600,
+                                cx,
+                            );
+                        }
+                    }
+                    shell.refresh_active_bot_fusion_snapshot(cx);
+                    cx.notify();
+                });
             }
-            Err(err) => {
-                let status = if err.contains("unavailable") {
-                    "unavailable"
-                } else {
-                    "error"
-                };
-                eprintln!(
-                    "[FabushiDesktop][WARN][shell_bot_fusion] routine run did not execute routine_id={routine_id} status={status} error={err}"
-                );
-                self.bot_fusion.last_runtime_error = Some(err.clone());
-                self.push_bot_fusion_step("Routine Run", status, err);
-                self.enqueue_localized_toast(
-                    "定时任务未执行：当前未配置可用的执行引擎",
-                    "Routine unavailable: no execution backend configured",
-                    2600,
-                    cx,
-                );
-            }
-        }
-        self.refresh_active_bot_fusion_snapshot(cx);
-        cx.notify();
+        })
+        .detach();
     }
 
     pub fn bot_fusion_create_starter_workflow(&mut self, cx: &mut Context<Self>) {
@@ -3397,10 +4527,20 @@ impl AppShell {
             );
             return;
         }
+        self.bot_fusion.selected_workflow_id = Some(workflow_id.clone());
+        let bid_str = self
+            .active_fabushi_bot_for_fusion(cx)
+            .map(|fab| canonical_bot_key(&fab));
+        let wf_svc = self.ensure_fabushi_harness().workflow_service();
+        if let Ok(Some(rec)) = wf_svc.get_workflow(&workflow_id) {
+            let owner_bot_id = rec.owner_bot_id.or(bid_str);
+            self.spawn_harness_workflow_run(wf_svc, workflow_id, rec.name, owner_bot_id, false, cx);
+            return;
+        }
+
         let Some((rt, _ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
-        self.bot_fusion.selected_workflow_id = Some(workflow_id.clone());
         let res = rt.workflows().run_workflow(WorkflowRunRequest {
             workflow_id: workflow_id.clone(),
             run_id: None,
@@ -18671,6 +19811,100 @@ mod tests {
         assert_eq!(
             classify_side_panel_new_tab_query("   ", SearchEngine::Google, &shared),
             None
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn bot_fusion_helpers_canonicalize_keys_classify_activity_and_format_schedules() {
+        let with_uid = FabushiBotSummaryDto {
+            bot_user_id: 9001,
+            agent_id: "bot-alpha".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(canonical_bot_key(&with_uid), "9001");
+
+        let fallback = FabushiBotSummaryDto {
+            bot_user_id: 0,
+            agent_id: "bot-draft".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(canonical_bot_key(&fallback), "bot-draft");
+
+        assert_eq!(
+            infer_bot_activity_kind("Memory Tidy"),
+            fabushi_harness::BotActivityKind::Memory
+        );
+        assert_eq!(
+            infer_bot_activity_kind("Skill"),
+            fabushi_harness::BotActivityKind::Skill
+        );
+        assert_eq!(
+            infer_bot_activity_kind("Routine Run"),
+            fabushi_harness::BotActivityKind::Routine
+        );
+        assert_eq!(
+            infer_bot_activity_kind("Approval · n-1"),
+            fabushi_harness::BotActivityKind::Workflow
+        );
+        assert_eq!(
+            infer_bot_activity_kind("Checkpoint"),
+            fabushi_harness::BotActivityKind::Checkpoint
+        );
+        assert_eq!(
+            infer_bot_activity_kind("Queue"),
+            fabushi_harness::BotActivityKind::Tool
+        );
+
+        assert_eq!(
+            infer_bot_activity_status("unavailable"),
+            fabushi_harness::BotActivityStatus::Failed
+        );
+        assert_eq!(
+            infer_bot_activity_status("approval"),
+            fabushi_harness::BotActivityStatus::Paused
+        );
+        assert_eq!(
+            infer_bot_activity_status("queued"),
+            fabushi_harness::BotActivityStatus::Running
+        );
+        assert_eq!(
+            infer_bot_activity_status("saved"),
+            fabushi_harness::BotActivityStatus::Completed
+        );
+
+        assert_eq!(
+            format_harness_schedule_label(
+                &fabushi_harness::ScheduleSpec::Cron {
+                    expression: "0 * * * *".to_string(),
+                    timezone: Some("Asia/Shanghai".to_string()),
+                },
+                true,
+            ),
+            "每小时 :00"
+        );
+        assert_eq!(
+            format_harness_schedule_label(
+                &fabushi_harness::ScheduleSpec::Cron {
+                    expression: "0 9 * * *".to_string(),
+                    timezone: Some("Asia/Shanghai".to_string()),
+                },
+                false,
+            ),
+            "Daily 09:00"
+        );
+        assert_eq!(
+            format_harness_schedule_label(
+                &fabushi_harness::ScheduleSpec::Interval {
+                    every_ms: 45_000,
+                    first_run_at_ms: 0,
+                },
+                true,
+            ),
+            "每 45s"
+        );
+        assert_eq!(
+            normalize_memory_dedup_key("  Prefers   Rust\tAnd\nGPUI  "),
+            "prefers rust and gpui"
         );
     }
 }

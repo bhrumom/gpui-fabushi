@@ -102,6 +102,17 @@ pub trait WorkflowAiDriver: Send + Sync {
         max_tokens: Option<u32>,
     ) -> Result<AiStepOutcome, String>;
 
+    async fn run_ai_step_with_context(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        max_tokens: Option<u32>,
+        _owner_bot_id: Option<&str>,
+        _workflow_id: &str,
+    ) -> Result<AiStepOutcome, String> {
+        self.run_ai_step(prompt, model, max_tokens).await
+    }
+
     async fn propose_self_heal_patch(
         &self,
         workflow: &DurableWorkflow,
@@ -686,8 +697,9 @@ impl DurableWorkflowEngine {
                     touched_secrets.extend(secrets);
                     prompt
                 };
+                let owner_bot_id = state.trigger_payload.get("owner_bot_id").and_then(Value::as_str);
                 let outcome = ai
-                    .run_ai_step(&prompt, model.as_deref(), *max_tokens)
+                    .run_ai_step_with_context(&prompt, model.as_deref(), *max_tokens, owner_bot_id, &workflow.workflow_id)
                     .await?;
                 Ok(NodeOutcome::Completed {
                     output: outcome.output,

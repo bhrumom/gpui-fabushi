@@ -182,6 +182,7 @@ pub struct BotFusionRoutineItem {
     pub schedule_label: String,
     pub active: bool,
     pub instruction: String,
+    pub last_run_status: Option<String>,
 }
 
 /// Workflow summary associated with the active Bot workspace.
@@ -235,6 +236,8 @@ pub struct BotFusionStepItem {
     pub label: String,
     pub status: String,
     pub detail: String,
+    pub kind: String,
+    pub created_at_ms: i64,
 }
 
 /// `$` composer trigger candidate exposing THIS Bot's Skills, Routines, Workflows & quick actions.
@@ -348,6 +351,9 @@ pub enum InspectorAction {
         active: bool,
     },
     RunBotRoutineNow {
+        routine_id: String,
+    },
+    DeleteBotRoutine {
         routine_id: String,
     },
     CreateStarterWorkflow,

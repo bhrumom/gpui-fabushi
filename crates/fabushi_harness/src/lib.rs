@@ -7,6 +7,7 @@
 //! isolated git worktree leases, and foundational `opencode_core` / `browser_policy` /
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
+pub mod activity;
 pub mod apps;
 pub mod atomic_io;
 pub mod brand;
@@ -135,6 +136,10 @@ pub mod runtime_core {
     }
 }
 
+pub use activity::{
+    BotActivityKind, BotActivityRecord, BotActivityStatus, BotActivityStore,
+    RecordBotActivityInput,
+};
 pub use apps::{
     CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,
     miniapp_category_display_label, miniapp_category_matches_filter, normalize_miniapp_category,

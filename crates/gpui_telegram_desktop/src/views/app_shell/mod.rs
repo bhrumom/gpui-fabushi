@@ -109,6 +109,7 @@ pub mod window_filters_favorite;
 pub mod window_filters_menu;
 pub mod window_history_hider;
 pub mod window_lock_widgets;
+pub mod workflow_ai_driver;
 pub mod workflow_executors;
 pub mod window_main_menu;
 pub mod window_main_menu_helpers;

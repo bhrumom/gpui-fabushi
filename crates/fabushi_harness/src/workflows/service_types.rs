@@ -45,16 +45,22 @@ pub enum WorkflowRuntimeEvent {
     RunCompleted {
         workflow_id: String,
         workflow_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_bot_id: Option<String>,
         report: WorkflowRunReport,
     },
     RunFailed {
         workflow_id: String,
         workflow_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_bot_id: Option<String>,
         report: WorkflowRunReport,
     },
     CheckpointRequired {
         workflow_id: String,
         workflow_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_bot_id: Option<String>,
         run_id: String,
         status: WorkflowRunStatus,
         reason: String,
@@ -170,23 +176,28 @@ pub(crate) fn scheduler_job_id(workflow_id: &str) -> String {
 pub(crate) fn emit_report_event(
     sink: &dyn WorkflowEventSink,
     workflow_name: &str,
+    owner_bot_id: Option<&str>,
     report: &WorkflowRunReport,
 ) {
+    let owner_bot_id = owner_bot_id.map(ToString::to_string);
     match report.status {
         WorkflowRunStatus::Completed => sink.on_event(WorkflowRuntimeEvent::RunCompleted {
             workflow_id: report.workflow_id.clone(),
             workflow_name: workflow_name.to_string(),
+            owner_bot_id,
             report: report.clone(),
         }),
         WorkflowRunStatus::Failed => sink.on_event(WorkflowRuntimeEvent::RunFailed {
             workflow_id: report.workflow_id.clone(),
             workflow_name: workflow_name.to_string(),
+            owner_bot_id,
             report: report.clone(),
         }),
         WorkflowRunStatus::PausedForApproval => {
             sink.on_event(WorkflowRuntimeEvent::CheckpointRequired {
                 workflow_id: report.workflow_id.clone(),
                 workflow_name: workflow_name.to_string(),
+                owner_bot_id,
                 run_id: report.run_id.clone(),
                 status: report.status,
                 reason: report
@@ -202,6 +213,7 @@ pub(crate) fn emit_report_event(
             sink.on_event(WorkflowRuntimeEvent::CheckpointRequired {
                 workflow_id: report.workflow_id.clone(),
                 workflow_name: workflow_name.to_string(),
+                owner_bot_id,
                 run_id: report.run_id.clone(),
                 status: report.status,
                 reason: req

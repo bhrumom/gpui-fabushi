@@ -353,6 +353,47 @@ fn validate_ctx_path(raw: &str, ctx: &HermesToolContext) -> Result<PathBuf, Stri
     sec.validate_path(Path::new(raw))
 }
 
+fn validate_ctx_read_path(raw: &str, ctx: &HermesToolContext) -> Result<PathBuf, String> {
+    let sec = ctx
+        .security
+        .read()
+        .map_err(|_| "SecurityEngine lock poisoned".to_string())?;
+    sec.validate_read_path(Path::new(raw))
+}
+
+async fn check_external_write_approval(
+    tool_name: &str,
+    resolved: &Path,
+    ctx: &HermesToolContext,
+) -> Result<Option<HermesToolResult>, String> {
+    let needs_approval = ctx
+        .security
+        .read()
+        .map(|sec| sec.requires_approval_for_write_path(resolved))
+        .unwrap_or(false);
+    if !needs_approval {
+        return Ok(None);
+    }
+    let path_str = resolved.display().to_string();
+    let detailed = super::security::DetailedRiskAssessment {
+        assessment: super::security::RiskAssessment::Caution,
+        rule_id: Some("caution_external_file_write".to_string()),
+        category: Some("filesystem".to_string()),
+        reason: Some(format!(
+            "Write outside workspace roots requires user approval: {path_str}"
+        )),
+    };
+    let parent_dir = resolved.parent().map(|p| p.display().to_string());
+    super::approval_gate::require_live_tool_approval(
+        tool_name,
+        &path_str,
+        &detailed,
+        parent_dir.as_deref(),
+        ctx,
+    )
+    .await
+}
+
 fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample_len = bytes.len().min(8192);
     let sample = &bytes[..sample_len];
@@ -366,7 +407,7 @@ fn tool_read_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("read_file", "Missing required 'path' parameter");
     };
-    let resolved = match validate_ctx_path(raw_path, ctx) {
+    let resolved = match validate_ctx_read_path(raw_path, ctx) {
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("read_file", e),
     };
@@ -510,6 +551,11 @@ async fn tool_write_file(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("write_file", e),
     };
+    match check_external_write_approval("write_file", &resolved, ctx).await {
+        Ok(Some(prompt_res)) => return prompt_res,
+        Ok(None) => {}
+        Err(denied) => return HermesToolResult::err("write_file", denied),
+    }
 
     if let Err(e) = snapshot_and_record(&resolved, ctx).await {
         return HermesToolResult::err("write_file", e);
@@ -759,6 +805,11 @@ async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("patch", e),
     };
+    match check_external_write_approval("patch", &resolved, ctx).await {
+        Ok(Some(prompt_res)) => return prompt_res,
+        Ok(None) => {}
+        Err(denied) => return HermesToolResult::err("patch", denied),
+    }
     let original = match fs::read_to_string(&resolved) {
         Ok(s) => s,
         Err(e) => {
@@ -1439,7 +1490,7 @@ pub fn apply_v4a_or_unified_patch(
 
 fn tool_search_files(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let raw_dir = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let root = match validate_ctx_path(raw_dir, ctx) {
+    let root = match validate_ctx_read_path(raw_dir, ctx) {
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("search_files", e),
     };
@@ -2039,7 +2090,7 @@ fn match_atoms_at(
 
 fn tool_list_dir(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let raw_dir = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let resolved = match validate_ctx_path(raw_dir, ctx) {
+    let resolved = match validate_ctx_read_path(raw_dir, ctx) {
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("list_dir", e),
     };

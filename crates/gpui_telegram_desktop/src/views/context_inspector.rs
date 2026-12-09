@@ -1290,6 +1290,28 @@ impl ContextInspector {
         true
     }
 
+    /// Hydrates all bot runtime permissions, backup models, folders, busy mode, and persona
+    /// override from durable [`fabushi_harness::security::BotRuntimePolicy`] into the inspector UI.
+    pub fn apply_bot_runtime_policy(
+        &mut self,
+        policy: &fabushi_harness::security::BotRuntimePolicy,
+    ) {
+        self.bot_access_level = policy.access_level.as_ui_code().to_string();
+        self.bot_computer_use = policy.computer_use;
+        self.bot_allow_automation = policy.allow_local_scripts;
+        self.bot_backup_models_auto = policy.backup_models_auto;
+        self.bot_backup_models = policy.backup_models.clone();
+        self.bot_additional_folders = policy.additional_folders.clone();
+        self.bot_excluded_folders = policy.excluded_folders.clone();
+        self.bot_busy_mode = policy.busy_mode.clone();
+        if let Some(ref persona) = policy.persona_override {
+            let trimmed = persona.trim();
+            if !trimmed.is_empty() && self.subpage != InspectorSubpage::BotConfigEditor {
+                self.bot_draft_persona = trimmed.to_string();
+            }
+        }
+    }
+
     pub fn add_bot_backup_model_from_draft(&mut self) -> bool {
         let model = self.bot_backup_model_draft.trim().to_string();
         if model.is_empty() || self.bot_backup_models.len() >= 8 {
@@ -1304,6 +1326,10 @@ impl ContextInspector {
         }
         self.bot_backup_model_draft.clear();
         self.openbot_text_focus = None;
+        self.pending_openbot_action = Some(OpenBotInspectorAction::SetBotBackupModels {
+            auto_failover: self.bot_backup_models_auto,
+            models: self.bot_backup_models.clone(),
+        });
         true
     }
 
@@ -1325,6 +1351,10 @@ impl ContextInspector {
         }
         self.bot_folder_draft.clear();
         self.openbot_text_focus = None;
+        self.pending_openbot_action = Some(OpenBotInspectorAction::SetBotFolders {
+            additional_folders: self.bot_additional_folders.clone(),
+            excluded_folders: self.bot_excluded_folders.clone(),
+        });
         true
     }
 
@@ -1949,6 +1979,8 @@ impl ContextInspector {
                 self.bot_draft_persona = p.persona_prompt;
                 self.bot_draft_model = self.effective_bot_preferred_model().unwrap_or_default();
                 self.bot_draft_approval_mode = p.approval_mode;
+                self.bot_computer_use =
+                    p.approval_mode != gpui_telegram_proto::ComputerRunPolicy::Disabled;
                 self.bot_draft_allow_cross_device = p.allow_cross_device_control;
                 self.bot_draft_allow_cloud_self_config = p.allow_cloud_self_config;
             } else {

@@ -4267,3 +4267,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-09 — Fabushi v2.28.5: Live Interactive Tool Approval Gate, In-Chat Approval Replies & Real Persistent Bot Profile Controls (Append-Only)
+
+- **Root Cause & Scope (`crates/fabushi_harness/src/security/{bot_policy.rs, mod.rs}`, `crates/gpui_telegram_agent/src/{fabushi_bot/mod.rs, hermes/{approval_gate.rs, browser_subagent.rs, mod.rs, providers.rs, security.rs, state_db.rs, tools_agentic.rs, tools_file.rs, tools_terminal.rs, toolsets.rs}}`, `crates/gpui_telegram_desktop/src/views/{context_inspector.rs, app_shell/{desktop_computer_provider.rs, fabushi_local_harness.rs, shell_bot_browser.rs, shell_bot_fusion.rs, shell_composer_actions.rs, shell_computers_sync.rs, shell_hermes_studio_sync.rs, shell_panels_sync.rs, shell_stage_actions.rs}, drawer/{bot_computer_inspector.rs, inspector_tabs.rs}, openbot/tool_permission_dock.rs}`, `crates/gpui_telegram_desktop/tests/hermes_desktop_bugfix_tests.rs`)**:
+  - **Live Interactive Tool Approval Cards & Chat-Reply Resolution**:
+    - Added Layer-2 `LiveToolApprovalGate` (`approval_gate.rs`) using `std::sync::Mutex` + `tokio::sync::Notify` + RAII cleanup guard + cancellation awareness, and routed `tools_terminal::check_danger_gate`, `tools_file` external writes, `tools_agentic` mutating `computer_use`/`computer_exec`/`computer_file` writes, and Ask-tier `mcp_call` through `require_live_tool_approval`.
+    - Hardened `can_save_approval_permanently` and `UpgradedToolPermissionRequest::from_pending_inferred` (`tool_permission_dock.rs`) so `sudo`/`pkexec`/`doas`/`with administrator privileges`, dangerous commands, `no_save` items, and bare shell/interpreter prefixes forbid permanent/session saving and cannot be auto-accepted via `⇧⌘A`; `ApproveOnce` consumes exact-bound single-use grants atomically.
+    - Wired `HermesEvent::ApprovalRequired` handling in `shell_bot_browser.rs` (defaulting local bot host to `ApprovalMode::Prompt` with `LiveToolApprovalGate` attached), merged local + remote pending approvals in `shell_stage_actions.rs`, routed `StageAction::DecideToolApproval`, inline callback buttons, and `TasksWorkspaceAction::DecideHermesApproval` to `decide_local_tool_approval` first, and intercepted explicit human chat approval/denial replies (`"批准"`, `"同意"`, `"拒绝"`, `"approve"`, `"deny"`, etc.) in `shell_composer_actions.rs` via `try_resolve_pending_tool_approval_from_chat_text` without aborting the suspended local turn.
+  - **Elimination of Fake/UI-Only Bot Profile Card Controls (`BotPolicyStore`)**:
+    - Added Layer-1 SQLite-backed `BotPolicyStore` (`bot_policy.rs`, `279` lines `<= 800`) persisting `BotAccessLevel` (`Workspace` / `Ask` / `Full`), `computer_use`, `allow_local_scripts`, `backup_models`, `backup_models_auto`, `additional_folders`, `excluded_folders`, `busy_mode`, and `persona_override` for every bot including official `@fabushi_bot` (`777_000`).
+    - Enforced every setting end-to-end: `SecurityEngine::apply_bot_runtime_policy` (writes confined to workspace + `additional_folders` in `Workspace` mode; `excluded_folders` always blocked for reads & writes), `HermesToolContext` fail-closed guards for `computer_use` and `allow_local_scripts`, `DesktopComputerCloudProvider` fail-closed local policy checks (`403 local_bot_computer_disabled` / `403 local_bot_excluded_folder`), `ProviderRouter` priority failover for `bot_backup_models` + fail-closed `bot_backup_models_auto = false`, real SQLite `EngineUsageTelemetry` on the Usage subpage, real `HermesEngine::compact_session_async` for `CompactChannelContext`, and removal of the dead `数据表` placeholder row from Tab 3 while preserving ledger symbol parity.
+- **Automated Verification (`--offline` / `--locked`)**:
+  - `cargo test --offline -p fabushi_harness --lib bot_policy`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib approval_gate`: **4 / 4 PASS** (live emit/unblock/atomic single-use consumption, deny+guidance, `Workspace`/`Ask`/`Full`+folders, `computer_use`+`allow_local_scripts`).
+  - `cargo test --offline -p gpui_telegram_agent --lib bot_backup_models_priority_and_auto_toggle_are_enforced`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib hermes::security::`: **4 / 4 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib hermes::tools_terminal::`: **3 / 3 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib hermes::tools_file::`: **2 / 2 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test hermes_desktop_bugfix_tests`: **14 / 14 PASS** (incl. 3 new tests for human chat approval parser, `sudo`/`no_save` dock hardening, and Bot Profile Inspector policy hydration & actions).
+  - `cargo test --offline -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **17 / 17 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test remote_control_ui_tests`: **17 / 17 PASS**.
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli -p fabushi_remote_daemon`: **PASS** (at `v2.28.5` atop `v2.28.4` `860c1825`, `0` warnings in modified files).
+  - **Total Verified: 63 / 63 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.5` atop `v2.28.4` (`860c1825`) across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.4 -> 2.28.5`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (128 entries, `2.28.5` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

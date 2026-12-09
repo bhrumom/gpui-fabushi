@@ -1256,6 +1256,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             browser_subagent_runtime: Some(runtime_binding),
             parent_cancel_flags: vec![Arc::clone(&parent_ctx.cancellation)],
             external_cancel_flag: Some(Arc::clone(&child_cancel_flag)),
+            ..Default::default()
         };
 
         let parent_tx_opt = parent_ctx.parent_event_tx.clone();

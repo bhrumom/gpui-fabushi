@@ -451,6 +451,7 @@ pub struct FabushiBotHost {
     agentic_backend: RwLock<Option<Arc<dyn AgenticStateBackend>>>,
     group_workspace_bridge: RwLock<Option<Arc<dyn GroupWorkspaceBridge>>>,
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
+    tool_approval_gate: RwLock<Option<Arc<crate::hermes::LiveToolApprovalGate>>>,
     shared_mcp_registry: RwLock<Option<Arc<RwLock<McpRegistry>>>>,
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
@@ -514,6 +515,7 @@ impl FabushiBotHost {
             agentic_backend: RwLock::new(None),
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
+            tool_approval_gate: RwLock::new(None),
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
@@ -568,6 +570,7 @@ impl FabushiBotHost {
             agentic_backend: RwLock::new(None),
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
+            tool_approval_gate: RwLock::new(None),
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
@@ -593,6 +596,7 @@ impl FabushiBotHost {
         let default_model = core_engine.providers().active_info().1;
         let browser_registry = core_engine.browser_registry();
         let watch_runtime = core_engine.watch_runtime();
+        let tool_approval_gate = core_engine.tool_approval_gate();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
         Ok(Self {
@@ -609,6 +613,7 @@ impl FabushiBotHost {
             agentic_backend: RwLock::new(None),
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
+            tool_approval_gate: RwLock::new(tool_approval_gate),
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
@@ -751,6 +756,15 @@ impl FabushiBotHost {
             .or_else(|| self.core_engine.permission_dock())
         {
             engine.set_permission_dock(dock);
+        }
+        if let Some(gate) = self
+            .tool_approval_gate
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.tool_approval_gate())
+        {
+            engine.set_tool_approval_gate(Some(gate));
         }
         if let Some(reg) = self
             .shared_mcp_registry
@@ -1404,6 +1418,24 @@ impl FabushiBotHost {
         self.for_each_non_core_engine(|engine| {
             engine.set_permission_dock(Arc::clone(&dock));
         });
+    }
+
+    pub fn set_tool_approval_gate(&self, gate: Option<Arc<crate::hermes::LiveToolApprovalGate>>) {
+        if let Ok(mut guard) = self.tool_approval_gate.write() {
+            *guard = gate.clone();
+        }
+        self.core_engine.set_tool_approval_gate(gate.clone());
+        self.for_each_non_core_engine(|engine| {
+            engine.set_tool_approval_gate(gate.clone());
+        });
+    }
+
+    pub fn tool_approval_gate(&self) -> Option<Arc<crate::hermes::LiveToolApprovalGate>> {
+        self.tool_approval_gate
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.tool_approval_gate())
     }
 
     pub fn set_mcp_registry(&self, registry: Arc<RwLock<McpRegistry>>) {

@@ -2345,6 +2345,19 @@ impl AppShell {
                 self.apply_fabushi_bot_identity_to_views(bot, cx);
             }
         }
+        if bot_id > 0 {
+            if let Some(ref raw_mode) = req.approval_mode {
+                let mut policy = self.resolve_effective_bot_runtime_policy(bot_id as i64);
+                policy.access_level = fabushi_harness::security::BotAccessLevel::parse(raw_mode);
+                if let Ok(saved) = self
+                    .ensure_fabushi_harness()
+                    .bot_policies()
+                    .save(bot_id, policy)
+                {
+                    self.apply_bot_runtime_policy_to_local_host(bot_id as i64, &saved, true);
+                }
+            }
+        }
 
         let Some(fence) = self.capture_client_fence() else {
             if let Some(gen_id) = patch_gen {

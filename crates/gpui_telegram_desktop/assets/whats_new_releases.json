@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.28.5",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "打通本机助手实时工具授权卡片与聊天回复审批全链路，彻底解决「本机执行敏感命令时不弹出授权卡片、且聊天回复“批准”仍无权限继续执行」的问题：在本地运行时引擎接入交互式实时审批挂起门控（覆盖终端危险/提权命令、工作区外写文件、本机桌面操控及 Ask 级 MCP 调用），桌面端流式监听审批事件并即时在聊天输入框上方弹出授权卡片（对 `sudo`/提权及高危命令强制仅限单次授权，禁止永久保存与一键自动放行）；点击卡片按钮或在聊天中直接回复「批准 / 同意 / 拒绝」均会原子解锁挂起工具并继续执行，不再误中断当前回复。",
+            "全面移除助手资料卡中的假数据与空壳开关，所有配置项均已接入本地 SQLite 持久化并真实参与运行时执行策略：三档访问权限（「仅工作区 / 先询问 / 完全访问」）、「Computer Use」开关、「本地脚本」开关、「额外/排除文件夹」边界、「备用模型及自动切换」与「忙碌时新消息策略」现在对官方 `@fabushi_bot` 及所有本地助手即时保存并跨重启生效；「用量」改由本地状态库真实统计累计 Token、会话/消息数、估算费用及记忆/技能/工作流数量；「压缩上下文」现真实执行会话压缩；移除无后端数据源的空壳「数据表」入口。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Wired live interactive tool authorization cards and in-chat approval replies end-to-end for local bots, fixing the issue where sensitive commands neither popped up an approval card nor resumed after replying 'approve' in chat: local tool execution now suspends on an interactive approval gate across terminal danger/privilege commands, external file writes, mutating computer control, and Ask-tier MCP calls, surfacing the inline permission dock card immediately (enforcing single-use only with no permanent save or auto-accept bypass on `sudo`/privileged/dangerous commands); clicking card actions or replying explicitly ('批准'/'approve'/'deny') in chat atomically unblocks the waiting tool without aborting the active turn.",
+            "Eliminated all placeholder/UI-only controls in the Bot Profile Card and wired every setting to persistent local SQLite policy enforcement across official `@fabushi_bot` and custom local bots: 3-tier access permissions (Workspace / Ask / Full), Computer Use toggle, Local Scripts toggle, Additional & Excluded Folder boundaries, Backup Models & auto-failover toggle, and Busy-mode strategy now persist across restarts and actively govern tool execution and model failover; Usage now displays real SQLite token, session, message, cost, memory, skill, and workflow telemetry; Compact Context executes real session compaction; and the dead Data Tables placeholder row has been removed."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.4",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.4",

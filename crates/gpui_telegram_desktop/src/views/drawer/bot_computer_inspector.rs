@@ -5849,7 +5849,21 @@ pub fn render_openbot_bot_settings_root(
                         OpenBotStageIcon::Gauge,
                         tr_str(lang, "用量", "Usage").to_string(),
                         None,
-                        Some(format!("{} steps", snap.recent_steps.len())),
+                        Some(if snap.usage.total_tokens >= 1_000_000 {
+                            format!("{:.1}M tok", snap.usage.total_tokens as f64 / 1_000_000.0)
+                        } else if snap.usage.total_tokens >= 1_000 {
+                            format!("{:.1}K tok", snap.usage.total_tokens as f64 / 1_000.0)
+                        } else if snap.usage.total_tokens > 0 {
+                            format!("{} tok", snap.usage.total_tokens)
+                        } else if snap.usage.total_messages > 0 {
+                            if is_zh {
+                                format!("{} 条消息", snap.usage.total_messages)
+                            } else {
+                                format!("{} msgs", snap.usage.total_messages)
+                            }
+                        } else {
+                            tr_str(lang, "0 tok", "0 tok").to_string()
+                        }),
                         true,
                         Box::new(|this, _| {
                             let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Usage);
@@ -6243,27 +6257,16 @@ pub fn render_openbot_bot_settings_root(
                 );
 
             // OpenBot Core / Brain + Folders + Advanced
-            let active_model = inspector
-                .active_fabushi_bot
-                .as_ref()
-                .map(|b| b.preferred_model.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if !inspector.bot_draft_model.trim().is_empty() {
-                        inspector.bot_draft_model.trim()
-                    } else {
-                        tr_str(lang, "默认模型", "Default")
-                    }
-                })
-                .to_string();
-            let backup_summary = if inspector.bot_backup_models.is_empty() {
-                tr_str(lang, "未配置", "None").to_string()
+            let active_model = format_bot_effective_model_label(inspector, lang);
+            let can_edit_model = is_owner_fabushi
+                || inspector.active_fabushi_bot.is_some()
+                || inspector.bot_computer_profile.is_some();
+            let backup_summary = if !inspector.bot_backup_models_auto {
+                tr_str(lang, "已关闭", "Off").to_string()
+            } else if inspector.bot_backup_models.is_empty() {
+                tr_str(lang, "默认自动", "Auto").to_string()
             } else {
-                let mode = if inspector.bot_backup_models_auto {
-                    tr_str(lang, "自动", "Auto")
-                } else {
-                    tr_str(lang, "先询问", "Ask")
-                };
+                let mode = tr_str(lang, "自动", "Auto");
                 format!("{mode} · {}/8", inspector.bot_backup_models.len())
             };
 
@@ -6285,10 +6288,10 @@ pub fn render_openbot_bot_settings_root(
                     tr_str(lang, "助手模型", "Agent Model").to_string(),
                     None,
                     Some(active_model),
-                    is_owner_fabushi,
-                    Box::new(move |this, _| {
-                        if is_owner_fabushi {
-                            this.subpage = InspectorSubpage::BotConfigEditor;
+                    can_edit_model,
+                    Box::new(move |this, cx| {
+                        if can_edit_model {
+                            this.open_bot_config_editor(cx);
                         }
                     }),
                 ))
@@ -6646,7 +6649,7 @@ pub fn render_openbot_bot_settings_root(
                         ),
                 );
 
-            // Remaining OpenBot "Knows" rows: Skills, Data Tables, Files & Shared Media
+            // Remaining OpenBot "Knows" rows: Skills & MCP, Files & Shared Media
             let knows_card = div()
                 .w_full()
                 .min_w(px(0.0))
@@ -6672,22 +6675,6 @@ pub fn render_openbot_bot_settings_root(
                     true,
                     Box::new(|this, _| {
                         let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Skills);
-                    }),
-                ))
-                .child(dot_row(
-                    cx,
-                    "openbot-bot-tables-row".into(),
-                    OpenBotStageIcon::Table,
-                    tr_str(lang, "数据表", "Tables").to_string(),
-                    None,
-                    Some(if is_zh {
-                        format!("{} 个表", inspector.bot_data_tables.len())
-                    } else {
-                        format!("{} tables", inspector.bot_data_tables.len())
-                    }),
-                    true,
-                    Box::new(|this, _| {
-                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::DataTables);
                     }),
                 ))
                 .child(dot_row(
@@ -7020,6 +7007,11 @@ pub fn render_openbot_bot_subpage(
                                     cx.listener(move |this, _, _, cx| {
                                         if idx < this.bot_backup_models.len() {
                                             this.bot_backup_models.remove(idx);
+                                            this.pending_openbot_action =
+                                                Some(OpenBotInspectorAction::SetBotBackupModels {
+                                                    auto_failover: this.bot_backup_models_auto,
+                                                    models: this.bot_backup_models.clone(),
+                                                });
                                             cx.notify();
                                         }
                                     }),
@@ -7052,6 +7044,11 @@ pub fn render_openbot_bot_subpage(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.bot_backup_models_auto = !this.bot_backup_models_auto;
+                                    this.pending_openbot_action =
+                                        Some(OpenBotInspectorAction::SetBotBackupModels {
+                                            auto_failover: this.bot_backup_models_auto,
+                                            models: this.bot_backup_models.clone(),
+                                        });
                                     cx.notify();
                                 }),
                             )
@@ -7150,7 +7147,9 @@ pub fn render_openbot_bot_subpage(
                     inspector.openbot_text_focus
                         == Some(OpenBotInspectorTextField::BotInstructions),
                     160.0,
-                    !is_owner_fabushi,
+                    !(is_owner_fabushi
+                        || inspector.active_fabushi_bot.is_some()
+                        || inspector.bot_computer_profile.is_some()),
                     OpenBotInspectorTextField::BotInstructions,
                     pal,
                     cx,
@@ -7894,59 +7893,97 @@ pub fn render_openbot_bot_subpage(
                 )
                 .into_any_element()
         }
-        OpenBotSettingsSubpage::Usage => ob_inset_group(
-            tr_str(lang, "实时用量统计", "Usage Overview"),
-            &ob,
-            vec![
-                ob_inset_row(
-                    "openbot-usage-memories",
-                    IconName::FolderAll,
-                    tr_str(lang, "记忆条目", "Stored Memories"),
-                    Some(format!("{}", snap.memories.len())),
-                    false,
-                    false,
-                    &ob,
-                    |_, _| {},
-                    cx,
-                ),
-                ob_inset_row(
-                    "openbot-usage-skills",
-                    IconName::TerminalMcp,
-                    tr_str(lang, "启用技能", "Active Skills"),
-                    Some(format!(
-                        "{}",
-                        snap.skills.iter().filter(|s| s.enabled).count()
-                    )),
-                    false,
-                    false,
-                    &ob,
-                    |_, _| {},
-                    cx,
-                ),
-                ob_inset_row(
-                    "openbot-usage-steps",
-                    IconName::Play,
-                    tr_str(lang, "近期执行步骤", "Recent Steps"),
-                    Some(format!("{}", snap.recent_steps.len())),
-                    false,
-                    false,
-                    &ob,
-                    |_, _| {},
-                    cx,
-                ),
-                ob_inset_row(
-                    "openbot-usage-queue",
-                    IconName::Forward,
-                    tr_str(lang, "队列消息", "Queued Messages"),
-                    Some(format!("{}", snap.queue_items.len())),
-                    false,
-                    false,
-                    &ob,
-                    |_, _| {},
-                    cx,
-                ),
-            ],
-        ),
+        OpenBotSettingsSubpage::Usage => {
+            let cost_usd = snap.usage.total_cost_micros_usd as f64 / 1_000_000.0;
+            let mem_total = snap.memories.len().max(snap.usage.local_memory_entries);
+            let skills_total = snap
+                .skills
+                .iter()
+                .filter(|s| s.enabled)
+                .count()
+                .max(snap.usage.local_skills_count);
+            let workflows_total = snap.workflows.len().max(snap.usage.local_workflows_count);
+            ob_inset_group(
+                tr_str(lang, "实时用量统计", "Usage Overview"),
+                &ob,
+                vec![
+                    ob_inset_row(
+                        "openbot-usage-tokens",
+                        IconName::TerminalMcp,
+                        tr_str(lang, "累计 Token（输入 / 输出）", "Total Tokens (In / Out)"),
+                        Some(format!(
+                            "{} ({} / {})",
+                            snap.usage.total_tokens,
+                            snap.usage.input_tokens,
+                            snap.usage.output_tokens
+                        )),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                    ob_inset_row(
+                        "openbot-usage-sessions",
+                        IconName::Play,
+                        tr_str(lang, "会话 / 消息数", "Sessions / Messages"),
+                        Some(format!(
+                            "{} / {}",
+                            snap.usage.total_sessions, snap.usage.total_messages
+                        )),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                    ob_inset_row(
+                        "openbot-usage-cost",
+                        IconName::Forward,
+                        tr_str(lang, "估算费用", "Estimated Cost"),
+                        Some(format!("${cost_usd:.4}")),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                    ob_inset_row(
+                        "openbot-usage-memories",
+                        IconName::FolderAll,
+                        tr_str(lang, "记忆条目", "Stored Memories"),
+                        Some(format!("{mem_total}")),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                    ob_inset_row(
+                        "openbot-usage-skills",
+                        IconName::TerminalMcp,
+                        tr_str(lang, "可用技能 / 工作流", "Skills / Workflows"),
+                        Some(format!("{skills_total} / {workflows_total}")),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                    ob_inset_row(
+                        "openbot-usage-queue",
+                        IconName::Forward,
+                        tr_str(lang, "队列消息", "Queued Messages"),
+                        Some(format!("{}", snap.queue_items.len())),
+                        false,
+                        false,
+                        &ob,
+                        |_, _| {},
+                        cx,
+                    ),
+                ],
+            )
+        }
         OpenBotSettingsSubpage::Permissions => {
             let cur = inspector.bot_access_level.as_str();
             let show_widen_guard =
@@ -8138,6 +8175,15 @@ pub fn render_openbot_bot_subpage(
                                     cx.listener(move |this, _, _, cx| {
                                         if idx < this.bot_additional_folders.len() {
                                             this.bot_additional_folders.remove(idx);
+                                            this.pending_openbot_action =
+                                                Some(OpenBotInspectorAction::SetBotFolders {
+                                                    additional_folders: this
+                                                        .bot_additional_folders
+                                                        .clone(),
+                                                    excluded_folders: this
+                                                        .bot_excluded_folders
+                                                        .clone(),
+                                                });
                                             cx.notify();
                                         }
                                     }),
@@ -8188,6 +8234,15 @@ pub fn render_openbot_bot_subpage(
                                     cx.listener(move |this, _, _, cx| {
                                         if idx < this.bot_excluded_folders.len() {
                                             this.bot_excluded_folders.remove(idx);
+                                            this.pending_openbot_action =
+                                                Some(OpenBotInspectorAction::SetBotFolders {
+                                                    additional_folders: this
+                                                        .bot_additional_folders
+                                                        .clone(),
+                                                    excluded_folders: this
+                                                        .bot_excluded_folders
+                                                        .clone(),
+                                                });
                                             cx.notify();
                                         }
                                     }),

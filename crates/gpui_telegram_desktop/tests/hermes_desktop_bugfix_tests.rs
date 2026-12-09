@@ -999,4 +999,156 @@ fn test_miniapp_dark_underpage_banner_cleanup_and_flagship_autoinstall_invariant
     assert!(catalog_src.contains("if ps.mode == MiniAppControlMode::AiControlling"));
 }
 
+#[test]
+fn test_human_chat_approval_reply_parser_handles_explicit_replies_and_ignores_prose() {
+    use gpui_telegram_desktop::components::tool_permission_dock::ToolApprovalDecision;
+    use gpui_telegram_desktop::views::app_shell::shell_bot_browser::parse_human_chat_approval_reply;
+
+    for approve_text in [
+        "批准",
+        "批准。",
+        "同意！",
+        "允许",
+        "允许一次",
+        "确认执行",
+        "approve",
+        "Allow Once",
+        "/approve",
+        "/approve apr_123",
+    ] {
+        assert_eq!(
+            parse_human_chat_approval_reply(approve_text),
+            Some((ToolApprovalDecision::AllowOnce, None)),
+            "expected AllowOnce for {approve_text:?}"
+        );
+    }
+
+    assert_eq!(
+        parse_human_chat_approval_reply("始终允许"),
+        Some((ToolApprovalDecision::AllowAlways, None))
+    );
+    assert_eq!(
+        parse_human_chat_approval_reply("/approve permanent apr_1"),
+        Some((ToolApprovalDecision::AllowAlways, None))
+    );
+
+    assert_eq!(
+        parse_human_chat_approval_reply("拒绝"),
+        Some((ToolApprovalDecision::Deny, None))
+    );
+    assert_eq!(
+        parse_human_chat_approval_reply("拒绝：改用非 root 方式排查"),
+        Some((
+            ToolApprovalDecision::Deny,
+            Some("改用非 root 方式排查".to_string())
+        ))
+    );
+    assert_eq!(
+        parse_human_chat_approval_reply("/deny do not run tcpdump"),
+        Some((
+            ToolApprovalDecision::Deny,
+            Some("do not run tcpdump".to_string())
+        ))
+    );
+
+    // Normal conversational prose must never be hijacked as an approval decision.
+    for prose in [
+        "帮我抓一下 en0 的 UDP 包看看出口流向",
+        "请先解释一下为什么要执行 sudo tcpdump",
+        "为什么没有弹出授权卡片？",
+        "Can you check why approval did not show up?",
+    ] {
+        assert_eq!(
+            parse_human_chat_approval_reply(prose),
+            None,
+            "prose must not be misparsed as approval: {prose:?}"
+        );
+    }
+}
+
+#[test]
+fn test_tool_permission_dock_forbids_saving_and_auto_accept_for_sudo_and_no_save() {
+    use gpui_telegram_desktop::components::tool_permission_dock::{
+        PendingToolApproval, ToolApprovalPolicyTier,
+    };
+    use gpui_telegram_desktop::views::openbot::tool_permission_dock::UpgradedToolPermissionRequest;
+
+    let sudo_req = PendingToolApproval {
+        id: "apr_sudo_1".to_string(),
+        tool_name: "terminal".to_string(),
+        summary: "Elevated privilege command".to_string(),
+        arguments_preview: "sudo tcpdump -i en0 -c 5 udp".to_string(),
+        risk_level: "caution:no_save".to_string(),
+        created_at: "12:00".to_string(),
+        target: "sudo tcpdump -i en0 -c 5 udp".to_string(),
+        cwd: String::new(),
+        policy_tier: ToolApprovalPolicyTier::Ask,
+    };
+    let upgraded = UpgradedToolPermissionRequest::from_pending_inferred(sudo_req, "sess-1");
+    assert!(!upgraded.can_save, "sudo/no_save must forbid Always Allow");
+    assert!(upgraded.required, "sudo/no_save must be non-bypassable");
+    assert!(
+        !upgraded.should_auto_accept(true),
+        "Shift+Cmd+A auto-accept must never bypass sudo approval"
+    );
+}
+
+#[test]
+fn test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_actions() {
+    use fabushi_harness::security::{BotAccessLevel, BotRuntimePolicy};
+    use gpui_telegram_desktop::views::context_inspector::ContextInspector;
+    use gpui_telegram_desktop::views::drawer::inspector_tabs::OpenBotInspectorAction;
+
+    let mut insp = ContextInspector::new();
+    let policy = BotRuntimePolicy {
+        access_level: BotAccessLevel::Workspace,
+        computer_use: false,
+        allow_local_scripts: false,
+        backup_models_auto: false,
+        backup_models: vec!["claude-sonnet-4".to_string()],
+        additional_folders: vec!["/tmp/shared-docs".to_string()],
+        excluded_folders: vec!["/tmp/secrets".to_string()],
+        busy_mode: "queue".to_string(),
+        persona_override: Some("Always verify locally.".to_string()),
+        updated_at_ms: 12345,
+    };
+    insp.apply_bot_runtime_policy(&policy);
+    assert_eq!(insp.bot_access_level, "workspace");
+    assert!(!insp.bot_computer_use);
+    assert!(!insp.bot_allow_automation);
+    assert!(!insp.bot_backup_models_auto);
+    assert_eq!(insp.bot_backup_models, vec!["claude-sonnet-4"]);
+    assert_eq!(insp.bot_additional_folders, vec!["/tmp/shared-docs"]);
+    assert_eq!(insp.bot_excluded_folders, vec!["/tmp/secrets"]);
+    assert_eq!(insp.bot_busy_mode, "queue");
+
+    insp.bot_backup_model_draft = "gemini-2.5-pro".to_string();
+    assert!(insp.add_bot_backup_model_from_draft());
+    assert_eq!(
+        insp.pending_openbot_action,
+        Some(OpenBotInspectorAction::SetBotBackupModels {
+            auto_failover: false,
+            models: vec![
+                "claude-sonnet-4".to_string(),
+                "gemini-2.5-pro".to_string()
+            ],
+        })
+    );
+
+    insp.bot_folder_draft = "/tmp/no-access".to_string();
+    insp.bot_folder_draft_excluded = true;
+    assert!(insp.add_bot_folder_from_draft());
+    assert_eq!(
+        insp.pending_openbot_action,
+        Some(OpenBotInspectorAction::SetBotFolders {
+            additional_folders: vec!["/tmp/shared-docs".to_string()],
+            excluded_folders: vec![
+                "/tmp/secrets".to_string(),
+                "/tmp/no-access".to_string()
+            ],
+        })
+    );
+}
+
+
 

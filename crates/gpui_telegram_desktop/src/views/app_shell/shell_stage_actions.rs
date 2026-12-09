@@ -2651,37 +2651,41 @@ impl AppShell {
                         shell.sync_composer_mention_candidates(chat_id, members.as_deref(), cx);
                     }
                     shell.sync_active_bot_computer_to_inspector(cx);
+                    let mut merged: Vec<PendingToolApproval> =
+                        shell.collect_local_pending_tool_approvals_for_chat(chat_id);
                     if let Some(approvals) = pending_approvals {
-                        let mapped: Vec<PendingToolApproval> = approvals
+                        for a in approvals
                             .into_iter()
                             .filter(|a| a.status.eq_ignore_ascii_case("pending"))
-                            .map(|a| {
-                                let tier = ToolApprovalPolicyTier::from_policy_str(&a.risk_level);
-                                let summary = if a.reason.trim().is_empty() {
-                                    a.command_preview.clone()
-                                } else {
-                                    a.reason.clone()
-                                };
-                                PendingToolApproval {
-                                    id: a.approval_id,
-                                    tool_name: a.tool_name,
-                                    summary,
-                                    arguments_preview: a.command_preview.clone(),
-                                    risk_level: a.risk_level,
-                                    created_at: String::new(),
-                                    target: a.command_preview,
-                                    cwd: String::new(),
-                                    policy_tier: tier,
-                                }
-                            })
-                            .collect();
-                        shell.stage.update(cx, |st, st_cx| {
-                            if st.active_chat_id == Some(chat_id) {
-                                st.sync_pending_tool_approvals(mapped);
-                                st_cx.notify();
+                        {
+                            if merged.iter().any(|existing| existing.id == a.approval_id) {
+                                continue;
                             }
-                        });
+                            let tier = ToolApprovalPolicyTier::from_policy_str(&a.risk_level);
+                            let summary = if a.reason.trim().is_empty() {
+                                a.command_preview.clone()
+                            } else {
+                                a.reason.clone()
+                            };
+                            merged.push(PendingToolApproval {
+                                id: a.approval_id,
+                                tool_name: a.tool_name,
+                                summary,
+                                arguments_preview: a.command_preview.clone(),
+                                risk_level: a.risk_level,
+                                created_at: String::new(),
+                                target: a.command_preview,
+                                cwd: String::new(),
+                                policy_tier: tier,
+                            });
+                        }
                     }
+                    shell.stage.update(cx, |st, st_cx| {
+                        if st.active_chat_id == Some(chat_id) {
+                            st.sync_pending_tool_approvals(merged);
+                            st_cx.notify();
+                        }
+                    });
                 }
                 shell.sync_fabushi_bots_to_views(cx);
                 shell.sync_bot_published_creations_to_inspector(cx);
@@ -2927,6 +2931,49 @@ impl AppShell {
         let session_id = self.rtc_talk.active_talk_session_id.clone();
 
         if is_privileged_rpc {
+            if lower.starts_with("approval:")
+                || lower.starts_with("/approve")
+                || lower.starts_with("/deny")
+            {
+                let (parsed_id, parsed_dec) = if lower.starts_with("approval:") {
+                    let parts: Vec<&str> = trimmed.split(':').collect();
+                    let aid = parts.get(1).copied().unwrap_or("").trim();
+                    let dec = match parts.get(2).copied().unwrap_or("approve_once") {
+                        "deny" | "denied" | "reject" => ToolApprovalDecision::Deny,
+                        "approve_permanent" | "always" | "permanent" => {
+                            ToolApprovalDecision::AllowAlways
+                        }
+                        _ => ToolApprovalDecision::AllowOnce,
+                    };
+                    (aid.to_string(), dec)
+                } else {
+                    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                    if lower.starts_with("/deny") {
+                        (
+                            tokens.get(1).copied().unwrap_or("").to_string(),
+                            ToolApprovalDecision::Deny,
+                        )
+                    } else if tokens
+                        .get(1)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("permanent") || t.eq_ignore_ascii_case("always"))
+                    {
+                        (
+                            tokens.get(2).copied().unwrap_or("").to_string(),
+                            ToolApprovalDecision::AllowAlways,
+                        )
+                    } else {
+                        (
+                            tokens.get(1).copied().unwrap_or("").to_string(),
+                            ToolApprovalDecision::AllowOnce,
+                        )
+                    }
+                };
+                if !parsed_id.is_empty()
+                    && self.decide_local_tool_approval(&parsed_id, parsed_dec, None, cx)
+                {
+                    return;
+                }
+            }
             let Some(call_fence) = self.capture_client_fence() else {
                 return;
             };
@@ -4988,6 +5035,9 @@ impl AppShell {
                     approval_id,
                     decision,
                 } => {
+                    if self.decide_local_tool_approval(&approval_id, decision, None, cx) {
+                        return true;
+                    }
                     let dec_str = match decision {
                         ToolApprovalDecision::AllowOnce => "approve_once",
                         ToolApprovalDecision::AllowAlways => "approve_permanent",

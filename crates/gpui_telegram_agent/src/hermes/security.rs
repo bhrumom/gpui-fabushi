@@ -496,8 +496,9 @@ fn match_danger_rule_id(cmd: &str) -> Option<&'static str> {
     }
     if tokens.iter().any(|t| {
         let b = t.rsplit('/').next().unwrap_or(t);
-        matches!(b, "sudo" | "chmod" | "chown")
-    }) {
+        matches!(b, "sudo" | "pkexec" | "doas" | "chmod" | "chown")
+    }) || lower.contains("with administrator privileges")
+    {
         return Some("caution_privilege_escalation");
     }
     if tokens.iter().any(|t| {
@@ -885,6 +886,17 @@ impl ApprovalQueue {
         consumed
     }
 
+    /// Atomically consumes one value-bound single-use grant for `(session_id, tool_name, command)`.
+    pub fn consume_single_use_grant_for_exact_command(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        command: &str,
+    ) -> bool {
+        let exact_key = format!("{tool_name}:exact:{}", command.trim());
+        self.consume_single_use_approval(session_id, &exact_key)
+    }
+
     pub fn enqueue(
         &mut self,
         session_id: impl Into<String>,
@@ -1229,6 +1241,15 @@ pub fn redact_secrets(input: &str) -> (String, usize) {
 pub struct TirPolicy {
     pub workspace_roots: Vec<PathBuf>,
     pub allow_external_paths: bool,
+    /// When `true` (e.g. `BotAccessLevel::Workspace`), read-only file inspection is allowed
+    /// outside `workspace_roots` (still enforcing `blocked_system_paths` and `denied_paths`),
+    /// while writes remain confined to `workspace_roots`.
+    #[serde(default)]
+    pub read_allows_external_paths: bool,
+    /// When `true` (e.g. `BotAccessLevel::Ask`), writes to paths outside `workspace_roots`
+    /// require explicit human approval via `LiveToolApprovalGate`.
+    #[serde(default)]
+    pub require_approval_for_external_writes: bool,
     pub blocked_system_paths: Vec<PathBuf>,
     #[serde(default)]
     pub denied_paths: Vec<PathBuf>,
@@ -1240,6 +1261,8 @@ impl TirPolicy {
         Self {
             workspace_roots: vec![root.into()],
             allow_external_paths: false,
+            read_allows_external_paths: false,
+            require_approval_for_external_writes: false,
             blocked_system_paths: vec![
                 PathBuf::from("/etc/shadow"),
                 PathBuf::from("/etc/sudoers"),
@@ -1379,13 +1402,7 @@ pub fn validate_path_within_workspace(
         return Ok(resolved);
     }
 
-    let in_allowed_root = policy.workspace_roots.iter().any(|root| {
-        let canon_root =
-            std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
-        resolved == canon_root || resolved.starts_with(&canon_root)
-    });
-
-    if !in_allowed_root {
+    if !is_resolved_path_in_workspace_roots(&resolved, policy) {
         return Err(format!(
             "TIR path traversal violation: '{}' escapes allowed workspace root(s)",
             raw_path.display()
@@ -1393,6 +1410,30 @@ pub fn validate_path_within_workspace(
     }
 
     Ok(resolved)
+}
+
+/// Returns `true` if `resolved` is equal to or nested beneath any configured `workspace_roots`.
+pub fn is_resolved_path_in_workspace_roots(resolved: &Path, policy: &TirPolicy) -> bool {
+    policy.workspace_roots.iter().any(|root| {
+        let canon_root =
+            std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
+        resolved == canon_root || resolved.starts_with(&canon_root)
+    })
+}
+
+/// Read-only path validator honoring `policy.read_allows_external_paths` (for `Workspace` mode
+/// where reads stay available outside workspace while `blocked_system_paths` & `denied_paths`
+/// remain unconditionally enforced).
+pub fn validate_read_path_within_workspace(
+    raw_path: &Path,
+    policy: &TirPolicy,
+) -> Result<PathBuf, String> {
+    if policy.allow_external_paths || !policy.read_allows_external_paths {
+        return validate_path_within_workspace(raw_path, policy);
+    }
+    let mut read_policy = policy.clone();
+    read_policy.allow_external_paths = true;
+    validate_path_within_workspace(raw_path, &read_policy)
 }
 
 /// Pre-execution Tool-Invocation Reasonableness (TIR) hook checking argument sizes,
@@ -1427,13 +1468,22 @@ pub fn check_tool_invocation_reasonableness(
         "source",
         "destination",
     ];
+    let is_read_only_fs_tool = matches!(
+        tool_name,
+        "read_file" | "list_dir" | "search_files" | "vision_analyze" | "speech_to_text"
+    );
 
     if let Some(obj) = args.as_object() {
         for key in PATH_KEYS {
             if let Some(val) = obj.get(*key).and_then(|v| v.as_str()) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    if let Err(err) = validate_path_within_workspace(Path::new(trimmed), policy) {
+                    let check = if is_read_only_fs_tool {
+                        validate_read_path_within_workspace(Path::new(trimmed), policy)
+                    } else {
+                        validate_path_within_workspace(Path::new(trimmed), policy)
+                    };
+                    if let Err(err) = check {
                         return TirVerdict::Block { reason: err };
                     }
                 }
@@ -2187,6 +2237,77 @@ impl SecurityEngine {
 
     pub fn validate_path(&self, raw: &Path) -> Result<PathBuf, String> {
         validate_path_within_workspace(raw, &self.tir_policy)
+    }
+
+    pub fn validate_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        validate_read_path_within_workspace(raw, &self.tir_policy)
+    }
+
+    /// Returns `true` when `resolved` is outside configured `workspace_roots` and active policy
+    /// requires explicit human approval before writing external files (`BotAccessLevel::Ask`).
+    pub fn requires_approval_for_write_path(&self, resolved: &Path) -> bool {
+        self.tir_policy.require_approval_for_external_writes
+            && !is_resolved_path_in_workspace_roots(resolved, &self.tir_policy)
+    }
+
+    /// Applies a persisted Layer-1 [`fabushi_harness::security::BotRuntimePolicy`] directly onto
+    /// `self.approvals` and `self.tir_policy` (`仅工作区` / `先询问` / `完全访问` + folder rules).
+    pub fn apply_bot_runtime_policy(
+        &mut self,
+        base_workspace: &Path,
+        policy: &fabushi_harness::security::BotRuntimePolicy,
+        reset_session_modes: bool,
+    ) {
+        use fabushi_harness::security::BotAccessLevel;
+
+        let mut roots = vec![base_workspace.to_path_buf()];
+        for extra in &policy.additional_folders {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(trimmed);
+            if !roots.iter().any(|r| r == &expanded) {
+                roots.push(expanded);
+            }
+        }
+        let mut denied = Vec::new();
+        for excl in &policy.excluded_folders {
+            let trimmed = excl.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(trimmed);
+            if !denied.iter().any(|d| d == &expanded) {
+                denied.push(expanded);
+            }
+        }
+        self.tir_policy.workspace_roots = roots;
+        self.tir_policy.denied_paths = denied;
+
+        match policy.access_level {
+            BotAccessLevel::Workspace => {
+                self.approvals.default_mode = ApprovalMode::Prompt;
+                self.tir_policy.allow_external_paths = false;
+                self.tir_policy.read_allows_external_paths = true;
+                self.tir_policy.require_approval_for_external_writes = false;
+            }
+            BotAccessLevel::Ask => {
+                self.approvals.default_mode = ApprovalMode::Prompt;
+                self.tir_policy.allow_external_paths = true;
+                self.tir_policy.read_allows_external_paths = true;
+                self.tir_policy.require_approval_for_external_writes = true;
+            }
+            BotAccessLevel::Full => {
+                self.approvals.default_mode = ApprovalMode::Yolo;
+                self.tir_policy.allow_external_paths = true;
+                self.tir_policy.read_allows_external_paths = true;
+                self.tir_policy.require_approval_for_external_writes = false;
+            }
+        }
+        if reset_session_modes {
+            self.approvals.session_modes.clear();
+        }
     }
 
     pub fn pre_execute_check(&self, tool_name: &str, args: &Value) -> TirVerdict {

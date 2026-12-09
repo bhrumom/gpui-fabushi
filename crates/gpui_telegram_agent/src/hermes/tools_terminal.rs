@@ -104,9 +104,7 @@ fn kill_process_group_unix(pid: Option<u32>) {
 }
 
 use super::security::{evaluate_command_risk_detailed, scan_content_for_injection};
-use super::toolsets::{
-    BoxFuture, HermesInlineButton, HermesToolContext, HermesToolExecutor, HermesToolResult,
-};
+use super::toolsets::{BoxFuture, HermesToolContext, HermesToolExecutor, HermesToolResult};
 use super::watch_runtime::{RegisterBackgroundProcessRequest, TurnSuspendSpec};
 
 /// All 6 supported Hermes terminal execution backends.
@@ -1363,69 +1361,8 @@ async fn check_danger_gate(
     ctx: &HermesToolContext,
 ) -> Result<Option<HermesToolResult>, String> {
     let detailed = evaluate_command_risk_detailed(command_text);
-    let check_res = {
-        let mut sec = ctx
-            .security
-            .write()
-            .map_err(|_| "SecurityEngine lock poisoned".to_string())?;
-        match sec
-            .approvals
-            .check_execution(&ctx.session_id, tool_name, command_text, &detailed)
-        {
-            Ok(true) => Ok(None),
-            Ok(false) => {
-                let pending =
-                    sec.approvals
-                        .enqueue(&ctx.session_id, tool_name, command_text, &detailed);
-                if let Some(cb) = &ctx.approval_callback {
-                    if let Some(action) = cb(&pending) {
-                        let decided = sec.approvals.decide(&pending.id, action, "callback")?;
-                        if !matches!(decided.status, super::security::ApprovalStatus::Denied) {
-                            return Ok(None);
-                        }
-                        return Err(format!(
-                            "Command denied by approval callback: {}",
-                            pending.reason
-                        ));
-                    }
-                }
-                Ok(Some(pending))
-            }
-            Err(denied) => Err(denied),
-        }
-    }?;
-
-    if let Some(pending) = check_res {
-        if let Some(bridge) = &ctx.state_bridge {
-            let _ = bridge.record_approval(pending.clone()).await;
-        }
-        let buttons = vec![
-            HermesInlineButton {
-                label: "Approve Once".into(),
-                callback_data: format!("/approve {}", pending.id),
-            },
-            HermesInlineButton {
-                label: "Deny".into(),
-                callback_data: format!("/deny {}", pending.id),
-            },
-            HermesInlineButton {
-                label: "YOLO Session".into(),
-                callback_data: "/yolo".into(),
-            },
-        ];
-        return Ok(Some(
-            HermesToolResult::err(
-                tool_name,
-                format!(
-                    "Approval required ({}) [{}]: {}",
-                    pending.risk_level, pending.id, pending.reason
-                ),
-            )
-            .with_inline_buttons(buttons),
-        ));
-    }
-
-    Ok(None)
+    super::approval_gate::require_live_tool_approval(tool_name, command_text, &detailed, None, ctx)
+        .await
 }
 
 async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -1591,6 +1528,7 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         .unwrap_or(1_048_576)
         .clamp(4_096, 4 * 1_048_576) as usize;
 
+    let is_local_desktop_mode = backend_cfg.local_desktop_mode;
     let backend = ConfiguredTerminalBackend::new(backend_cfg);
     match backend
         .execute(cmd, &cwd, timeout_ms, max_output_bytes, true)
@@ -1616,6 +1554,17 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                 summary.push_str("\n[stderr]\n");
                 summary.push_str(&clean_stderr);
             }
+            let stderr_lower = clean_stderr.to_ascii_lowercase();
+            let sudo_needs_tty = out.exit_code != 0
+                && is_local_desktop_mode
+                && (stderr_lower.contains("a terminal is required to read the password")
+                    || stderr_lower.contains("a password is required")
+                    || stderr_lower.contains("no tty present"));
+            if sudo_needs_tty {
+                summary.push_str(
+                    "\n[note] Fabushi authorized and executed this command, but OS `sudo` failed because non-interactive subprocesses have no TTY to prompt for an administrator password. On macOS/Unix, configure `NOPASSWD` / `ChmodBPF` (for packet capture) or run an explicit GUI administrator prompt (`osascript -e 'do shell script \"...\" with administrator privileges'`) if appropriate.",
+                );
+            }
 
             let structured = json!({
                 "backend": out.backend.as_str(),
@@ -1625,6 +1574,7 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                 "truncated": out.truncated,
                 "timed_out": out.timed_out,
                 "duration_ms": out.duration_ms,
+                "sudo_requires_tty": sudo_needs_tty,
             });
             let mut res = HermesToolResult::ok("terminal", summary, Some(structured));
             if out.exit_code != 0 {

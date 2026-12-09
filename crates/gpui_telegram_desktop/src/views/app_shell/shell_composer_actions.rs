@@ -1802,15 +1802,37 @@ impl AppShell {
                         None
                     }
                 };
-                let should_queue_while_busy = active_chat.is_some_and(|cid| {
-                    self.has_running_local_turn_in_thread(cid, active_thread_id.as_deref())
-                        && self.inspector.read(cx).bot_busy_mode == "queue"
-                        && self.active_fabushi_bot_for_fusion(cx).is_some()
+                let resolved_approval = active_chat.is_some_and(|cid| {
+                    self.try_resolve_pending_tool_approval_from_chat_text(
+                        cid,
+                        active_thread_id.as_deref(),
+                        &text,
+                        cx,
+                    )
                 });
-                if should_queue_while_busy {
-                    self.bot_fusion_queue_add(text, cx);
-                } else {
-                    self.append_outgoing_text(text, cx);
+                if !resolved_approval {
+                    let should_queue_while_busy = active_chat.is_some_and(|cid| {
+                        let running =
+                            self.has_running_local_turn_in_thread(cid, active_thread_id.as_deref());
+                        if !running {
+                            return false;
+                        }
+                        let Some(active_bot) = self.active_fabushi_bot_for_fusion(cx) else {
+                            return false;
+                        };
+                        let busy_mode = self
+                            .ensure_fabushi_harness()
+                            .bot_policies()
+                            .get_persisted(active_bot.bot_user_id.max(0) as u64)
+                            .map(|p| p.busy_mode)
+                            .unwrap_or_else(|| self.inspector.read(cx).bot_busy_mode.clone());
+                        busy_mode.eq_ignore_ascii_case("queue")
+                    });
+                    if should_queue_while_busy {
+                        self.bot_fusion_queue_add(text, cx);
+                    } else {
+                        self.append_outgoing_text(text, cx);
+                    }
                 }
             }
         }

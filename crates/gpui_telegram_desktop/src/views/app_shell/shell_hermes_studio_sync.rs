@@ -940,6 +940,16 @@ impl AppShell {
                 approval_id,
                 decision,
             } => {
+                let local_dec = match decision.trim().to_ascii_lowercase().as_str() {
+                    "deny" | "denied" | "reject" => ToolApprovalDecision::Deny,
+                    "approve_permanent" | "always" | "permanent" => {
+                        ToolApprovalDecision::AllowAlways
+                    }
+                    _ => ToolApprovalDecision::AllowOnce,
+                };
+                if self.decide_local_tool_approval(&approval_id, local_dec, None, cx) {
+                    return;
+                }
                 spawn_and_refresh!(cx, fence, |f| f.client.hermes.decide_approval(
                     &f.token,
                     &approval_id,

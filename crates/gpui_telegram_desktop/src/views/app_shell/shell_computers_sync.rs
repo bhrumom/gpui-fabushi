@@ -468,7 +468,7 @@ impl AppShell {
         by_id.into_iter().collect()
     }
 
-    fn effective_inspector_bot_id(&self, cx: &App) -> Option<u64> {
+    pub(crate) fn effective_inspector_bot_id(&self, cx: &App) -> Option<u64> {
         let insp = self.inspector.read(cx);
         if !insp.profile.is_bot {
             return None;
@@ -1695,6 +1695,11 @@ impl AppShell {
         let Some(bot_id) = self.effective_inspector_bot_id(cx) else {
             return;
         };
+        let local_policy = self.resolve_effective_bot_runtime_policy(bot_id as i64);
+        self.inspector.update(cx, |insp, icx| {
+            insp.apply_bot_runtime_policy(&local_policy);
+            icx.notify();
+        });
         let Some(fence) = self.computer_fence() else {
             return;
         };
@@ -1722,8 +1727,11 @@ impl AppShell {
                 if let Ok(profile) = res {
                     shell.computers.bot_profiles.insert(bot_id, profile.clone());
                     if shell.effective_inspector_bot_id(cx) == Some(bot_id) {
+                        let effective_policy =
+                            shell.resolve_effective_bot_runtime_policy(bot_id as i64);
                         shell.inspector.update(cx, |insp, icx| {
                             insp.sync_bot_computer_profile(Some(profile));
+                            insp.apply_bot_runtime_policy(&effective_policy);
                             icx.notify();
                         });
                     }
@@ -4273,6 +4281,24 @@ impl AppShell {
                 };
                 if let Some(bid) = resolved_bot {
                     let trimmed_model = preferred_model.trim().to_string();
+                    let persona_for_local = persona_prompt.trim().to_string();
+                    let cua_enabled =
+                        approval_mode != gpui_telegram_proto::ComputerRunPolicy::Disabled;
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid as i64);
+                    policy.computer_use = cua_enabled;
+                    policy.persona_override =
+                        (!persona_for_local.is_empty()).then_some(persona_for_local);
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid, policy)
+                    {
+                        self.apply_bot_runtime_policy_to_local_host(bid as i64, &saved, false);
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                    }
                     let req = UpdateBotComputerRequest {
                         persona_prompt: Some(persona_prompt),
                         preferred_model: Some(trimmed_model),

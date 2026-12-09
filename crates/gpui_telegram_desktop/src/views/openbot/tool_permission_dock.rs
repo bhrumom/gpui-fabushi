@@ -104,11 +104,24 @@ impl UpgradedToolPermissionRequest {
     /// from its `policy_tier` and `risk_level` so stage & studio callers share one policy floor.
     pub fn from_pending_inferred(base: PendingToolApproval, session_id: impl Into<String>) -> Self {
         let risk = base.risk_level.trim();
+        let risk_lower = risk.to_ascii_lowercase();
+        let cmd_lower = base.effective_target().trim().to_ascii_lowercase();
         let is_blocked = matches!(base.policy_tier, ToolApprovalPolicyTier::Blocked);
+        let is_dangerous_or_privileged = risk_lower.contains("no_save")
+            || risk_lower.contains("dangerous")
+            || risk_lower.contains("critical")
+            || risk_lower.contains("privilege")
+            || cmd_lower.contains("sudo ")
+            || cmd_lower.starts_with("sudo")
+            || cmd_lower.contains("pkexec")
+            || cmd_lower.contains("doas ")
+            || cmd_lower.contains("administrator privileges");
         let can_save = !is_blocked
+            && !is_dangerous_or_privileged
             && !risk.eq_ignore_ascii_case("ephemeral")
             && !risk.eq_ignore_ascii_case("no_save");
         let required = is_blocked
+            || is_dangerous_or_privileged
             || risk.eq_ignore_ascii_case("critical")
             || risk.eq_ignore_ascii_case("required");
         Self::from_pending(base, session_id, can_save, required)

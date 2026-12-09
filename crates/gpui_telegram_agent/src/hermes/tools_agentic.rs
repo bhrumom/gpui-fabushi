@@ -1902,6 +1902,37 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 return HermesToolResult::err("computer_use", err.to_string());
             }
 
+            if action_name != "screenshot"
+                && action_name != "wait"
+                && matches!(
+                    ctx.bot_access_level,
+                    Some(fabushi_harness::security::BotAccessLevel::Ask)
+                )
+            {
+                let summary = format!("computer_use({action_name}): {}", args);
+                let detailed = super::security::DetailedRiskAssessment {
+                    assessment: super::security::RiskAssessment::Caution,
+                    rule_id: Some("caution_computer_use_input".to_string()),
+                    category: Some("computer_use".to_string()),
+                    reason: Some(format!(
+                        "Desktop GUI input action '{action_name}' requires user approval in Ask mode"
+                    )),
+                };
+                match super::approval_gate::require_live_tool_approval(
+                    "computer_use",
+                    &summary,
+                    &detailed,
+                    None,
+                    ctx,
+                )
+                .await
+                {
+                    Ok(Some(prompt_res)) => return prompt_res,
+                    Ok(None) => {}
+                    Err(denied) => return HermesToolResult::err("computer_use", denied),
+                }
+            }
+
             if has_cua_v2_params {
                 let target = match parse_cua_target_arg(&args) {
                     Ok(t) => t,
@@ -2412,6 +2443,49 @@ async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_u64())
         .map(|ms| ms.clamp(1_000, 120_000));
 
+    let detailed = super::security::evaluate_command_risk_detailed(&command);
+    let effective_detailed = if matches!(detailed.assessment, super::security::RiskAssessment::Safe)
+        && matches!(
+            ctx.bot_access_level,
+            Some(fabushi_harness::security::BotAccessLevel::Ask)
+        ) {
+        let cmd_lower = command.trim().to_ascii_lowercase();
+        let is_read_only = matches!(
+            cmd_lower.split_whitespace().next().unwrap_or(""),
+            "ls" | "pwd" | "whoami" | "id" | "uname" | "date" | "ps" | "df" | "du" | "env"
+                | "ifconfig" | "ip" | "netstat" | "lsof" | "scutil" | "sw_vers" | "which"
+        ) && !cmd_lower.contains('>')
+            && !cmd_lower.contains('|');
+        if is_read_only {
+            detailed
+        } else {
+            super::security::DetailedRiskAssessment {
+                assessment: super::security::RiskAssessment::Caution,
+                rule_id: Some("caution_computer_exec".to_string()),
+                category: Some("computer_exec".to_string()),
+                reason: Some(format!(
+                    "Shell command on bound computer requires user approval in Ask mode: {}",
+                    command.chars().take(120).collect::<String>()
+                )),
+            }
+        }
+    } else {
+        detailed
+    };
+    match super::approval_gate::require_live_tool_approval(
+        "computer_exec",
+        &command,
+        &effective_detailed,
+        cwd.as_deref(),
+        ctx,
+    )
+    .await
+    {
+        Ok(Some(prompt_res)) => return prompt_res,
+        Ok(None) => {}
+        Err(denied) => return HermesToolResult::err("computer_exec", denied),
+    }
+
     let req = AgentComputerExecInput {
         node_id,
         caller_bot_id: bot_id,
@@ -2477,6 +2551,76 @@ async fn tool_computer_file(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let targets_local_computer = node_id
+        .as_deref()
+        .is_none_or(|nid| nid == "local" || nid == "local_desktop" || nid.starts_with("local-"));
+    if op == "write_file" {
+        if targets_local_computer {
+            let validation = ctx
+                .security
+                .read()
+                .map_err(|_| "SecurityEngine lock poisoned".to_string())
+                .and_then(|sec| {
+                    let resolved = sec.validate_path(std::path::Path::new(&path))?;
+                    let needs_approval = sec.requires_approval_for_write_path(&resolved);
+                    Ok((resolved, needs_approval))
+                });
+            match validation {
+                Ok((resolved, true)) => {
+                    let path_str = resolved.display().to_string();
+                    let detailed = super::security::DetailedRiskAssessment {
+                        assessment: super::security::RiskAssessment::Caution,
+                        rule_id: Some("caution_computer_file_write".to_string()),
+                        category: Some("filesystem".to_string()),
+                        reason: Some(format!(
+                            "Writing local computer file outside workspace requires approval: {path_str}"
+                        )),
+                    };
+                    match super::approval_gate::require_live_tool_approval(
+                        "computer_file",
+                        &path_str,
+                        &detailed,
+                        resolved.parent().and_then(|p| p.to_str()),
+                        ctx,
+                    )
+                    .await
+                    {
+                        Ok(Some(prompt_res)) => return prompt_res,
+                        Ok(None) => {}
+                        Err(denied) => return HermesToolResult::err("computer_file", denied),
+                    }
+                }
+                Ok((_, false)) => {}
+                Err(reason) => return HermesToolResult::err("computer_file", reason),
+            }
+        } else if matches!(
+            ctx.bot_access_level,
+            Some(fabushi_harness::security::BotAccessLevel::Ask)
+        ) {
+            let detailed = super::security::DetailedRiskAssessment {
+                assessment: super::security::RiskAssessment::Caution,
+                rule_id: Some("caution_computer_file_write".to_string()),
+                category: Some("filesystem".to_string()),
+                reason: Some(format!(
+                    "Writing file on bound computer requires user approval in Ask mode: {path}"
+                )),
+            };
+            match super::approval_gate::require_live_tool_approval(
+                "computer_file",
+                &path,
+                &detailed,
+                None,
+                ctx,
+            )
+            .await
+            {
+                Ok(Some(prompt_res)) => return prompt_res,
+                Ok(None) => {}
+                Err(denied) => return HermesToolResult::err("computer_file", denied),
+            }
+        }
+    }
 
     let req = AgentComputerExecInput {
         node_id,
@@ -3789,6 +3933,38 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                         json!({"approval_required": true, "request_id": req_id, "tool_name": tool_name, "risk_level": format!("{assessed:?}"), "proposed_allow_rule": proposed_allow_rule, }),
                     );
                     return res;
+                }
+            } else if ctx.live_approval_gate.is_some() {
+                let summary = format!("{tool_name}({})", call_args);
+                let detailed = super::security::DetailedRiskAssessment {
+                    assessment: if assessed == ToolRiskLevel::CriticalDestructive {
+                        super::security::RiskAssessment::Dangerous {
+                            rule_id: format!("mcp_ask_{tool_name}"),
+                            reason: format!(
+                                "MCP tool '{tool_name}' classified as CriticalDestructive (rule: {proposed_allow_rule})"
+                            ),
+                        }
+                    } else {
+                        super::security::RiskAssessment::Caution
+                    },
+                    rule_id: Some(format!("mcp_ask_{tool_name}")),
+                    category: Some("mcp".to_string()),
+                    reason: Some(format!(
+                        "MCP tool '{tool_name}' requires user approval ({assessed:?}, rule: {proposed_allow_rule})"
+                    )),
+                };
+                match super::approval_gate::require_live_tool_approval(
+                    "mcp_call",
+                    &summary,
+                    &detailed,
+                    None,
+                    ctx,
+                )
+                .await
+                {
+                    Ok(Some(prompt_res)) => return prompt_res,
+                    Ok(None) => {}
+                    Err(denied) => return HermesToolResult::err("mcp_call", denied),
                 }
             }
         }

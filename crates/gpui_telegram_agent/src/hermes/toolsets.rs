@@ -1424,6 +1424,17 @@ pub struct HermesToolContext {
     /// Host callback invoked whenever a Moment post is published during or after a turn.
     pub moment_published_callback: Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>,
     pub miniapp_studio_bridge: Option<Arc<dyn super::miniapp_studio_tools::MiniAppStudioHostBridge>>,
+    /// Shared live asynchronous approval gate allowing tools to suspend until the user clicks
+    /// Allow/Deny in Desktop's `ToolPermissionDock` or replies "批准"/"拒绝" in chat.
+    pub live_approval_gate: Option<Arc<super::approval_gate::LiveToolApprovalGate>>,
+    /// Live turn event channel used to push `HermesEvent::ApprovalRequired` immediately mid-turn.
+    pub event_tx: Option<tokio::sync::mpsc::Sender<super::HermesEvent>>,
+    /// Real per-bot Computer Use permission toggle from `BotRuntimePolicy`.
+    pub computer_use_enabled: bool,
+    /// Real per-bot Local Scripts & Automation toggle from `BotRuntimePolicy`.
+    pub allow_local_scripts: bool,
+    /// Active 3-tier access level (`Workspace` / `Ask` / `Full`) from `BotRuntimePolicy`.
+    pub bot_access_level: Option<fabushi_harness::security::BotAccessLevel>,
 }
 
 impl HermesToolContext {
@@ -1502,6 +1513,11 @@ impl HermesToolContext {
             feed_author_identity: None,
             moment_published_callback: None,
             miniapp_studio_bridge: None,
+            live_approval_gate: None,
+            event_tx: None,
+            computer_use_enabled: true,
+            allow_local_scripts: true,
+            bot_access_level: None,
         }
     }
 
@@ -3590,6 +3606,78 @@ impl HermesToolExecutor {
             "computer_window_state",
             "computer_verify_state",
         ];
+
+        if !ctx.computer_use_enabled && REMOTE_COMPUTER_TOOLS.contains(&effective_name) {
+            return HermesToolResult::err(
+                effective_name,
+                format!(
+                    "Tool '{effective_name}' is disabled because Computer Use is turned off for this bot in its profile permissions. Enable Computer Use in the bot profile card to use computer control."
+                ),
+            )
+            .with_duration(start.elapsed().as_millis() as u64);
+        }
+
+        if !ctx.allow_local_scripts {
+            let blocked_reason: Option<String> = match effective_name {
+                "replay_browser_script_app" => Some(
+                    "Browser script replay is disabled because Local Scripts (本地脚本) is turned off for this bot."
+                        .to_string(),
+                ),
+                "workflow_manage" => {
+                    let act = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(act.as_str(), "list" | "get" | "status" | "history" | "inspect") {
+                        None
+                    } else {
+                        Some(format!(
+                            "Workflow action '{act}' is disabled because Local Scripts (本地脚本) is turned off for this bot."
+                        ))
+                    }
+                }
+                "cronjob_manage" => {
+                    let act = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(act.as_str(), "list" | "get" | "status" | "history") {
+                        None
+                    } else {
+                        Some(format!(
+                            "Cronjob action '{act}' is disabled because Local Scripts (本地脚本) is turned off for this bot."
+                        ))
+                    }
+                }
+                "execute_code" => {
+                    let lang = args
+                        .get("language")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("expr")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(
+                        lang.as_str(),
+                        "python" | "python3" | "node" | "javascript" | "js" | "sh" | "bash"
+                    ) {
+                        Some(format!(
+                            "Subprocess script execution ('{lang}') is disabled because Local Scripts (本地脚本) is turned off for this bot."
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reason) = blocked_reason {
+                return HermesToolResult::err(effective_name, reason)
+                    .with_duration(start.elapsed().as_millis() as u64);
+            }
+        }
 
         // TIR pre-execution check (note: terminal & execute_code also run full ApprovalQueue inside tools_terminal;
         // remote/cloud computer tools bypass local workspace path containment so remote paths like `/srv/app` work;

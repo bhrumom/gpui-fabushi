@@ -168,6 +168,7 @@ pub struct FabushiLocalHarness {
     feed_service: Arc<FabushiFeedService>,
     feed_scheduler_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
+    bot_policies: Arc<fabushi_harness::security::BotPolicyStore>,
     stdio_mcp_pool: Arc<StdioMcpPool>,
     keyring_policy: KeyringServicePolicy,
     app_root_dir: PathBuf,
@@ -335,6 +336,10 @@ impl FabushiLocalHarness {
                 "com.gpui-telegram.orca",
             ],
         );
+        let approvals = Arc::new(ApprovalLedger::new());
+        let bot_policies = Arc::new(fabushi_harness::security::BotPolicyStore::new(Arc::clone(
+            &state_db,
+        )));
         let harness = Self {
             brand_paths,
             state_db,
@@ -347,7 +352,8 @@ impl FabushiLocalHarness {
             scheduler,
             feed_service,
             feed_scheduler_started: AtomicBool::new(false),
-            approvals: Arc::new(ApprovalLedger::new()),
+            approvals,
+            bot_policies,
             stdio_mcp_pool: Arc::new(StdioMcpPool::new()),
             keyring_policy,
             app_root_dir,
@@ -410,6 +416,11 @@ impl FabushiLocalHarness {
 
     pub fn state_db(&self) -> &Arc<FabushiStateDb> {
         &self.state_db
+    }
+
+    /// Returns the durable SQLite-backed per-bot runtime policy store (`BotPolicyStore`).
+    pub fn bot_policies(&self) -> Arc<fabushi_harness::security::BotPolicyStore> {
+        Arc::clone(&self.bot_policies)
     }
 
     /// Returns the single unified [`FabushiWorkflowService`] shared by Desktop UI, local AI tools,

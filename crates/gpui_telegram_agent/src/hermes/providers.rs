@@ -5030,104 +5030,194 @@ impl ProviderRouter {
                     primary_reason,
                 );
             }
-            let curated_active_fallbacks = active_cfg
-                .filter(|c| Self::is_provider_usable(&state, c))
-                .map(|cfg| select_execution_fallback_models(cfg, &resolved_primary_model))
+            let bot_backup_models_auto = request
+                .metadata
+                .get("bot_backup_models_auto")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let bot_backup_models: Vec<String> = request
+                .metadata
+                .get("bot_backup_models")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
-            // Push the top distinct-tier same-provider fallback first (e.g. Vertex GA `gemini-2.5-flash`),
-            // then try other external providers with independent quotas from `fallback_chain`,
-            // then remaining curated same-provider fallbacks (bounded to avoid 20-model 429 storms).
-            if let Some(first_fb) = curated_active_fallbacks.first() {
-                push_unique_target(
-                    state.active_provider_id.clone(),
-                    first_fb.clone(),
-                    "provider_fallback",
-                );
-            }
-            for target in &state.fallback_chain {
-                if let Some(p) = state
-                    .providers
-                    .get(&target.provider_id)
-                    .filter(|p| Self::is_provider_usable(&state, p))
-                {
-                    let req_trimmed = resolved_primary_model.trim();
-                    let req_l = req_trimmed.to_ascii_lowercase();
-                    let same_family = match p.api_mode {
-                        ApiMode::CodexResponses => {
-                            active_cfg.is_some_and(|ac| ac.api_mode == ApiMode::CodexResponses)
-                                || req_l.starts_with("gpt-")
-                                || req_l.starts_with("o1")
-                                || req_l.starts_with("o3")
-                                || req_l.starts_with("o4")
-                        }
-                        ApiMode::AnthropicMessages => req_l.starts_with("claude-"),
-                        ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent => {
-                            req_l.starts_with("gemini-")
-                        }
-                        ApiMode::ChatCompletions => active_cfg.is_some_and(|ac| {
-                            ac.api_mode == ApiMode::ChatCompletions
-                                && ac.preset_id.is_some()
-                                && ac.preset_id == p.preset_id
-                        }),
-                        ApiMode::LocalHermes => false,
-                    };
-                    if same_family
-                        && !req_trimmed.is_empty()
-                        && !is_legacy_placeholder_model(req_trimmed, &p.id, &p.base_url)
-                        && !(fabushi_harness::gateway::is_chatgpt_codex_base_url(&p.base_url)
-                            && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(
-                                req_trimmed,
-                            ))
+
+            let resolve_backup_model_target = |raw: &str| -> Option<(String, String)> {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if let Some((prefix, rest)) = trimmed.split_once('/') {
+                    let prefix_t = prefix.trim();
+                    let rest_t = rest.trim();
+                    if !rest_t.is_empty()
+                        && state
+                            .providers
+                            .get(prefix_t)
+                            .is_some_and(|p| Self::is_provider_usable(&state, p))
                     {
-                        push_unique_target(
-                            target.provider_id.clone(),
-                            req_trimmed.to_string(),
-                            "fallback_chain_same_model",
-                        );
+                        return Some((prefix_t.to_string(), rest_t.to_string()));
                     }
+                }
+                if let Some(p) = state.providers.values().find(|p| {
+                    Self::is_provider_usable(&state, p)
+                        && (p.default_model.eq_ignore_ascii_case(trimmed)
+                            || p.fallback_models
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(trimmed)))
+                }) {
+                    return Some((p.id.clone(), trimmed.to_string()));
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                let vendor_owner = state.providers.values().find(|p| {
+                    if !Self::is_provider_usable(&state, p) {
+                        return false;
+                    }
+                    match p.api_mode {
+                        ApiMode::AnthropicMessages => lower.starts_with("claude-"),
+                        ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent => {
+                            lower.starts_with("gemini-")
+                        }
+                        ApiMode::CodexResponses => {
+                            (lower.starts_with("gpt-")
+                                || lower.starts_with("o1")
+                                || lower.starts_with("o3")
+                                || lower.starts_with("o4")
+                                || lower.contains("codex"))
+                                && !(fabushi_harness::gateway::is_chatgpt_codex_base_url(
+                                    &p.base_url,
+                                ) && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(
+                                    trimmed,
+                                ))
+                        }
+                        ApiMode::ChatCompletions => true,
+                        ApiMode::LocalHermes => false,
+                    }
+                });
+                if let Some(p) = vendor_owner {
+                    return Some((p.id.clone(), trimmed.to_string()));
+                }
+                active_cfg
+                    .filter(|c| Self::is_provider_usable(&state, c))
+                    .map(|c| (c.id.clone(), trimmed.to_string()))
+            };
+
+            if bot_backup_models_auto {
+                for backup_raw in &bot_backup_models {
+                    if let Some((pid, model_name)) = resolve_backup_model_target(backup_raw) {
+                        push_unique_target(pid, model_name, "bot_backup_model");
+                    }
+                }
+                let curated_active_fallbacks = active_cfg
+                    .filter(|c| Self::is_provider_usable(&state, c))
+                    .map(|cfg| select_execution_fallback_models(cfg, &resolved_primary_model))
+                    .unwrap_or_default();
+                // Push the top distinct-tier same-provider fallback first (e.g. Vertex GA `gemini-2.5-flash`),
+                // then try other external providers with independent quotas from `fallback_chain`,
+                // then remaining curated same-provider fallbacks (bounded to avoid 20-model 429 storms).
+                if let Some(first_fb) = curated_active_fallbacks.first() {
                     push_unique_target(
-                        target.provider_id.clone(),
-                        target.model.clone(),
-                        "fallback_chain",
+                        state.active_provider_id.clone(),
+                        first_fb.clone(),
+                        "provider_fallback",
                     );
                 }
-            }
-            for fb_model in curated_active_fallbacks.iter().skip(1) {
-                push_unique_target(
-                    state.active_provider_id.clone(),
-                    fb_model.clone(),
-                    "provider_fallback",
-                );
-            }
-            if let Some(cfg) = active_cfg.filter(|c| Self::is_provider_usable(&state, c)) {
-                if cfg.id == "magpie_local"
-                    || (cfg.id == "codex_oauth" && is_local_magpie_url(&cfg.base_url))
-                {
-                    for m in ["auto/gemini-3.8-flash", "auto/gemini-3.1-pro-preview"] {
-                        push_unique_target(cfg.id.clone(), m.to_string(), "magpie_auto_fallback");
+                for target in &state.fallback_chain {
+                    if let Some(p) = state
+                        .providers
+                        .get(&target.provider_id)
+                        .filter(|p| Self::is_provider_usable(&state, p))
+                    {
+                        let req_trimmed = resolved_primary_model.trim();
+                        let req_l = req_trimmed.to_ascii_lowercase();
+                        let same_family = match p.api_mode {
+                            ApiMode::CodexResponses => {
+                                active_cfg.is_some_and(|ac| ac.api_mode == ApiMode::CodexResponses)
+                                    || req_l.starts_with("gpt-")
+                                    || req_l.starts_with("o1")
+                                    || req_l.starts_with("o3")
+                                    || req_l.starts_with("o4")
+                            }
+                            ApiMode::AnthropicMessages => req_l.starts_with("claude-"),
+                            ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent => {
+                                req_l.starts_with("gemini-")
+                            }
+                            ApiMode::ChatCompletions => active_cfg.is_some_and(|ac| {
+                                ac.api_mode == ApiMode::ChatCompletions
+                                    && ac.preset_id.is_some()
+                                    && ac.preset_id == p.preset_id
+                            }),
+                            ApiMode::LocalHermes => false,
+                        };
+                        if same_family
+                            && !req_trimmed.is_empty()
+                            && !is_legacy_placeholder_model(req_trimmed, &p.id, &p.base_url)
+                            && !(fabushi_harness::gateway::is_chatgpt_codex_base_url(&p.base_url)
+                                && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(
+                                    req_trimmed,
+                                ))
+                        {
+                            push_unique_target(
+                                target.provider_id.clone(),
+                                req_trimmed.to_string(),
+                                "fallback_chain_same_model",
+                            );
+                        }
+                        push_unique_target(
+                            target.provider_id.clone(),
+                            target.model.clone(),
+                            "fallback_chain",
+                        );
                     }
                 }
-            }
-            if state.active_provider_id == "magpie_local"
-                || state.active_provider_id == "codex_oauth"
-            {
-                let mut extra_providers: Vec<&ProviderConfig> = state
-                    .providers
-                    .values()
-                    .filter(|p| {
-                        p.id != state.active_provider_id && Self::is_provider_usable(&state, p)
-                    })
-                    .collect();
-                extra_providers.sort_by(|a, b| {
-                    let rank = |id: &str| match id {
-                        "magpie_local" => 0,
-                        "codex_oauth" => 1,
-                        _ => 2,
-                    };
-                    rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
-                });
-                for p in extra_providers {
-                    push_unique_target(p.id.clone(), p.default_model.clone(), "extra_provider");
+                for fb_model in curated_active_fallbacks.iter().skip(1) {
+                    push_unique_target(
+                        state.active_provider_id.clone(),
+                        fb_model.clone(),
+                        "provider_fallback",
+                    );
+                }
+                if let Some(cfg) = active_cfg.filter(|c| Self::is_provider_usable(&state, c)) {
+                    if cfg.id == "magpie_local"
+                        || (cfg.id == "codex_oauth" && is_local_magpie_url(&cfg.base_url))
+                    {
+                        for m in ["auto/gemini-3.8-flash", "auto/gemini-3.1-pro-preview"] {
+                            push_unique_target(
+                                cfg.id.clone(),
+                                m.to_string(),
+                                "magpie_auto_fallback",
+                            );
+                        }
+                    }
+                }
+                if state.active_provider_id == "magpie_local"
+                    || state.active_provider_id == "codex_oauth"
+                {
+                    let mut extra_providers: Vec<&ProviderConfig> = state
+                        .providers
+                        .values()
+                        .filter(|p| {
+                            p.id != state.active_provider_id && Self::is_provider_usable(&state, p)
+                        })
+                        .collect();
+                    extra_providers.sort_by(|a, b| {
+                        let rank = |id: &str| match id {
+                            "magpie_local" => 0,
+                            "codex_oauth" => 1,
+                            _ => 2,
+                        };
+                        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+                    });
+                    for p in extra_providers {
+                        push_unique_target(p.id.clone(), p.default_model.clone(), "extra_provider");
+                    }
                 }
             }
         }
@@ -13668,6 +13758,103 @@ mod tests {
             .expect("HTTP 400 thinkingBudget rejection must auto-retry with thinkingLevel");
         assert_eq!(resp.content, "Recovered via thinkingLevel");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bot_backup_models_priority_and_auto_toggle_are_enforced() {
+        let seen_models: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let base_url = spawn_mock_http_server(move |_path, body| {
+            let val: Value = serde_json::from_str(&body).expect("valid openai JSON");
+            let model = val["model"].as_str().unwrap_or("").to_string();
+            seen_srv.lock().unwrap().push(model.clone());
+            if model == "bot-backup-first" {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "id": "chatcmpl-backup",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "Backup succeeded" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8 }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    503,
+                    vec![],
+                    r#"{"error":{"message":"primary overloaded"}}"#.to_string(),
+                )
+            }
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::openai_compatible(
+            "custom_test_provider",
+            "Custom Test",
+            base_url,
+            "primary-model",
+            "sk-test",
+        );
+        cfg.fallback_models = vec!["provider-default-fallback".to_string()];
+        router.register_provider(cfg);
+        router
+            .set_active("custom_test_provider", Some("primary-model"))
+            .unwrap();
+
+        // 1) Auto-failover enabled: bot's configured backup model is tried BEFORE provider fallback.
+        let mut req_auto = ProviderRequest::new(
+            "primary-model",
+            vec![ProviderChatMessage::user("hello")],
+        );
+        req_auto.stream = false;
+        req_auto.metadata = serde_json::json!({
+            "bot_backup_models_auto": true,
+            "bot_backup_models": ["bot-backup-first"]
+        });
+        let resp = router
+            .complete(req_auto, None)
+            .await
+            .expect("configured bot backup model should succeed on failover");
+        assert_eq!(resp.content, "Backup succeeded");
+        let mut distinct_auto = seen_models.lock().unwrap().clone();
+        distinct_auto.dedup();
+        assert_eq!(
+            distinct_auto,
+            vec!["primary-model".to_string(), "bot-backup-first".to_string()]
+        );
+
+        // 2) Auto-failover disabled: must NOT fall over to bot backup or provider fallback models.
+        seen_models.lock().unwrap().clear();
+        let mut req_no_auto = ProviderRequest::new(
+            "primary-model",
+            vec![ProviderChatMessage::user("hello")],
+        );
+        req_no_auto.stream = false;
+        req_no_auto.metadata = serde_json::json!({
+            "bot_backup_models_auto": false,
+            "bot_backup_models": ["bot-backup-first"]
+        });
+        let err = router
+            .complete(req_no_auto, None)
+            .await
+            .expect_err("auto-failover disabled must fail on primary error");
+        let _ = err;
+        let mut distinct_no_auto = seen_models.lock().unwrap().clone();
+        distinct_no_auto.dedup();
+        assert_eq!(
+            distinct_no_auto,
+            vec!["primary-model".to_string()],
+            "when bot_backup_models_auto=false, no secondary models may be attempted"
+        );
     }
 }
 

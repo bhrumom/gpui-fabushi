@@ -425,7 +425,7 @@ pub struct ModelUsageBreakdown {
     pub total_cost_usd: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub total_sessions: i64,
     pub total_messages: i64,

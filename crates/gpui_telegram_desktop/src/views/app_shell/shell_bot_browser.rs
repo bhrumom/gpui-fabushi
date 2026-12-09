@@ -586,6 +586,12 @@ pub struct ShellBotBrowserState {
     /// Active in-chat MiniApp Official AI Review authorization cards keyed by `draft_id` -> `(chat_id, card)`.
     pub miniapp_review_cards:
         HashMap<String, (u64, crate::views::stage::cards::MiniAppReviewAuthCard)>,
+    /// Local in-process pending tool approval requests keyed by `chat_id` so `ToolPermissionDock`
+    /// renders immediately for local `FabushiBotHost` turns and survives chat switches.
+    pub pending_tool_approvals_by_chat:
+        HashMap<u64, Vec<crate::components::tool_permission_dock::PendingToolApproval>>,
+    /// Metadata for local pending tool approvals (`approval_id -> (chat_id, thread_id, bot_user_id, session_id)`).
+    pub pending_tool_approval_meta: HashMap<String, (u64, Option<String>, i64, String)>,
 }
 
 impl Default for ShellBotBrowserState {
@@ -668,6 +674,8 @@ impl ShellBotBrowserState {
             miniapp_studio_last_published: None,
             miniapp_studio_submissions_dirty: false,
             miniapp_review_cards: HashMap::new(),
+            pending_tool_approvals_by_chat: HashMap::new(),
+            pending_tool_approval_meta: HashMap::new(),
         }
     }
 
@@ -700,6 +708,8 @@ impl ShellBotBrowserState {
         self.miniapp_studio_last_published = None;
         self.miniapp_studio_submissions_dirty = false;
         self.miniapp_review_cards.clear();
+        self.pending_tool_approvals_by_chat.clear();
+        self.pending_tool_approval_meta.clear();
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -1322,7 +1332,7 @@ pub fn build_local_fabushi_host_with_miniapp_bridge(
         data_dir: None,
         default_model: "hermes-local-v1".to_string(),
         default_preset: ToolsetPreset::Full,
-        default_approval_mode: ApprovalMode::SmartApprove,
+        default_approval_mode: ApprovalMode::Prompt,
         terminal_backend,
         allow_external_paths: true,
         ..Default::default()
@@ -1331,10 +1341,89 @@ pub fn build_local_fabushi_host_with_miniapp_bridge(
         FabushiBotHost::new_unified(fabushi_dir, cfg, None)
             .map_err(|e| format!("Failed creating local FabushiBotHost: {e}"))?,
     );
+    host.set_tool_approval_gate(Some(Arc::new(
+        gpui_telegram_agent::hermes::LiveToolApprovalGate::new(),
+    )));
     host.set_bot_browser(orchestrator);
     let local_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(miniapp_bridge_state));
     host.set_platform_im_bridge(local_bridge);
     Ok(host)
+}
+
+/// Strictly parses short explicit human approval/denial replies typed in chat (e.g. `"批准"`,
+/// `"同意"`, `"允许"`, `"approve"`, `"拒绝"`, `"deny"`, `"/approve"`, `"/deny <reason>"`) without
+/// misclassifying normal prose sentences.
+pub fn parse_human_chat_approval_reply(
+    text: &str,
+) -> Option<(
+    crate::components::tool_permission_dock::ToolApprovalDecision,
+    Option<String>,
+)> {
+    use crate::components::tool_permission_dock::ToolApprovalDecision;
+
+    let raw = text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("/deny") {
+        let guidance = raw
+            .get(5..)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some((ToolApprovalDecision::Deny, guidance));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("/approve") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let arg = rest.trim();
+            if arg.starts_with("permanent") || arg.starts_with("always") {
+                return Some((ToolApprovalDecision::AllowAlways, None));
+            }
+            return Some((ToolApprovalDecision::AllowOnce, None));
+        }
+    }
+    if let Some(rest) = raw
+        .strip_prefix("拒绝：")
+        .or_else(|| raw.strip_prefix("拒绝:"))
+        .or_else(|| raw.strip_prefix("不同意："))
+        .or_else(|| raw.strip_prefix("不同意:"))
+    {
+        let guidance = rest.trim();
+        return Some((
+            ToolApprovalDecision::Deny,
+            (!guidance.is_empty()).then(|| guidance.to_string()),
+        ));
+    }
+
+    if raw.chars().count() > 40 {
+        return None;
+    }
+    let normalized = raw
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '。' | '.' | '！' | '!' | '？' | '?' | '，' | ',' | '；' | ';'
+            )
+        })
+        .trim();
+    let norm_lower = normalized.to_ascii_lowercase();
+    match norm_lower.as_str() {
+        "批准" | "同意" | "允许" | "允许一次" | "准许" | "放行" | "确认" | "确认允许"
+        | "确认执行" | "批准执行" | "同意执行" | "可以" | "好的" | "好" | "approve"
+        | "approve once" | "allow" | "allow once" | "yes" | "y" | "ok" | "okay" | "confirm" => {
+            Some((ToolApprovalDecision::AllowOnce, None))
+        }
+        "始终允许" | "总是允许" | "永久允许" | "always allow" | "allow always"
+        | "approve always" | "approve permanent" => {
+            Some((ToolApprovalDecision::AllowAlways, None))
+        }
+        "拒绝" | "不同意" | "不允许" | "否决" | "禁止" | "取消" | "不要执行" | "拒绝执行"
+        | "deny" | "reject" | "no" | "n" | "cancel" => Some((ToolApprovalDecision::Deny, None)),
+        _ => None,
+    }
 }
 
 fn dir_has_any_entry(dir: &Path) -> bool {
@@ -2239,13 +2328,19 @@ impl AppShell {
     /// tools), and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
         let harness = self.ensure_fabushi_harness();
+        if host.tool_approval_gate().is_none() {
+            host.set_tool_approval_gate(Some(Arc::new(
+                gpui_telegram_agent::hermes::LiveToolApprovalGate::new(),
+            )));
+        }
         host.set_workflow_service(harness.workflow_service());
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
         let computer_provider = Arc::new(
             super::desktop_computer_provider::DesktopComputerCloudProvider::new(Arc::clone(
                 &self.client,
-            )),
+            ))
+            .with_bot_policies(harness.bot_policies()),
         );
         host.set_computer_provider(computer_provider);
         let im_bridge = Arc::new(
@@ -2315,6 +2410,449 @@ impl AppShell {
         host.set_moment_published_callback(Some(moment_cb));
         self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
+    }
+
+    /// Resolves the effective persisted [`fabushi_harness::security::BotRuntimePolicy`] for `bot_user_id`.
+    /// Falls back to deriving initial defaults from cached bot summary / computer profile DTOs.
+    pub fn resolve_effective_bot_runtime_policy(
+        &mut self,
+        bot_user_id: i64,
+    ) -> fabushi_harness::security::BotRuntimePolicy {
+        if let Some(persisted) = self
+            .ensure_fabushi_harness()
+            .bot_policies()
+            .get_persisted(bot_user_id.max(0) as u64)
+        {
+            return persisted;
+        }
+        let mut policy = fabushi_harness::security::BotRuntimePolicy::default();
+        if let Some(summary) = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .find(|b| b.bot_user_id == bot_user_id)
+        {
+            policy.access_level =
+                fabushi_harness::security::BotAccessLevel::parse(&summary.approval_mode);
+        }
+        if let Some(profile) = self.computers.bot_profiles.get(&(bot_user_id as u64)) {
+            policy.computer_use = profile.approval_mode
+                != gpui_telegram_proto::computer_contracts::ComputerRunPolicy::Disabled;
+            let instr = profile.persona_prompt.trim();
+            if !instr.is_empty() {
+                policy.persona_override = Some(instr.to_string());
+            }
+        }
+        policy.normalize();
+        policy
+    }
+
+    /// Applies `policy` immediately to the local `FabushiBotHost` engine(s) serving `bot_user_id`
+    /// (including `core_engine` for `OFFICIAL_DEFAULT_BOT_USER_ID`).
+    pub fn apply_bot_runtime_policy_to_local_host(
+        &mut self,
+        bot_user_id: i64,
+        policy: &fabushi_harness::security::BotRuntimePolicy,
+        reset_session_modes: bool,
+    ) {
+        let Some(host) = self.bot_browser.local_fabushi.clone() else {
+            return;
+        };
+        let target_engine = if bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID {
+            host.core_engine()
+        } else {
+            host.engine_for_bot(Some(bot_user_id))
+        };
+        let base_ws = target_engine.config().workspace_root.clone();
+        if let Ok(mut sec) = target_engine.security().write() {
+            sec.apply_bot_runtime_policy(&base_ws, policy, reset_session_modes);
+        }
+        for (bid_opt, engine) in host.all_engines() {
+            let matches = bid_opt == Some(bot_user_id)
+                || (bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID
+                    && Arc::ptr_eq(&engine, &host.core_engine()));
+            if matches && !Arc::ptr_eq(&engine, &target_engine) {
+                let ws = engine.config().workspace_root.clone();
+                if let Ok(mut sec) = engine.security().write() {
+                    sec.apply_bot_runtime_policy(&ws, policy, reset_session_modes);
+                }
+            }
+        }
+    }
+
+    /// Collects all local pending tool approval cards for `chat_id` (combining in-flight
+    /// `LiveToolApprovalGate` entries with cached pending cards).
+    pub fn collect_local_pending_tool_approvals_for_chat(
+        &self,
+        chat_id: u64,
+    ) -> Vec<crate::components::tool_permission_dock::PendingToolApproval> {
+        let mut out = self
+            .bot_browser
+            .pending_tool_approvals_by_chat
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(host) = self.bot_browser.local_fabushi.as_ref() {
+            if let Some(gate) = host.tool_approval_gate() {
+                for live in gate.list_pending(None, Some(chat_id as i64)) {
+                    if out.iter().any(|existing| existing.id == live.approval_id) {
+                        continue;
+                    }
+                    let tier =
+                        crate::components::tool_permission_dock::ToolApprovalPolicyTier::from_policy_str(
+                            &live.risk_level,
+                        );
+                    let summary = if live.reason.trim().is_empty() {
+                        live.command.clone()
+                    } else {
+                        live.reason.clone()
+                    };
+                    out.push(
+                        crate::components::tool_permission_dock::PendingToolApproval {
+                            id: live.approval_id,
+                            tool_name: live.tool_name,
+                            summary,
+                            arguments_preview: live.command.clone(),
+                            risk_level: live.risk_level,
+                            created_at: format_authoritative_timestamp(Some(live.created_at_ms)),
+                            target: live.command,
+                            cwd: live.cwd.unwrap_or_default(),
+                            policy_tier: tier,
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Surfaces an interactive `ToolPermissionDock` card immediately when a local `FabushiBotHost`
+    /// tool call emits `HermesEvent::ApprovalRequired`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_local_tool_approval_required(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<String>,
+        bot_user_id: i64,
+        approval_id: String,
+        session_id: String,
+        tool_name: String,
+        command: String,
+        risk_level: String,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tier =
+            crate::components::tool_permission_dock::ToolApprovalPolicyTier::from_policy_str(
+                &risk_level,
+            );
+        let summary = if reason.trim().is_empty() {
+            command.clone()
+        } else {
+            reason
+        };
+        let pending = crate::components::tool_permission_dock::PendingToolApproval {
+            id: approval_id.clone(),
+            tool_name,
+            summary,
+            arguments_preview: command.clone(),
+            risk_level,
+            created_at: format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis())),
+            target: command,
+            cwd: String::new(),
+            policy_tier: tier,
+        };
+        let list = self
+            .bot_browser
+            .pending_tool_approvals_by_chat
+            .entry(chat_id)
+            .or_default();
+        if let Some(existing) = list.iter_mut().find(|item| item.id == approval_id) {
+            *existing = pending.clone();
+        } else {
+            list.push(pending.clone());
+        }
+        self.bot_browser.pending_tool_approval_meta.insert(
+            approval_id,
+            (chat_id, thread_id, bot_user_id, session_id),
+        );
+        self.sidebar.update(cx, |sb, sb_cx| {
+            sb.set_bot_execution_state(chat_id, "waiting");
+            sb_cx.notify();
+        });
+        let merged = self.collect_local_pending_tool_approvals_for_chat(chat_id);
+        self.stage.update(cx, |st, st_cx| {
+            if st.active_chat_id == Some(chat_id) {
+                st.sync_pending_tool_approvals(merged);
+                st_cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    /// Prunes already-resolved live approvals for `chat_id` so finished/cancelled approvals never linger.
+    pub fn prune_resolved_local_tool_approvals_for_chat(
+        &mut self,
+        chat_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.bot_browser.local_fabushi.as_ref() else {
+            return;
+        };
+        let live_gate = host.tool_approval_gate();
+        let all_engines = host.all_engines();
+        let mut removed_ids = Vec::new();
+        if let Some(list) = self.bot_browser.pending_tool_approvals_by_chat.get_mut(&chat_id) {
+            list.retain(|item| {
+                let in_live = live_gate
+                    .as_ref()
+                    .is_some_and(|g| g.contains_approval_id(&item.id));
+                let in_queue = all_engines.iter().any(|(_, eng)| {
+                    eng.security().read().ok().is_some_and(|sec| {
+                        sec.approvals.pending.iter().any(|p| {
+                            p.id == item.id
+                                && p.status
+                                    == gpui_telegram_agent::hermes::security::ApprovalStatus::Pending
+                        })
+                    })
+                });
+                let keep = in_live || in_queue;
+                if !keep {
+                    removed_ids.push(item.id.clone());
+                }
+                keep
+            });
+            if list.is_empty() {
+                self.bot_browser.pending_tool_approvals_by_chat.remove(&chat_id);
+            }
+        }
+        for rid in &removed_ids {
+            self.bot_browser.pending_tool_approval_meta.remove(rid);
+        }
+        if !removed_ids.is_empty() {
+            let remaining = self.collect_local_pending_tool_approvals_for_chat(chat_id);
+            self.stage.update(cx, |st, st_cx| {
+                if st.active_chat_id == Some(chat_id) {
+                    st.sync_pending_tool_approvals(remaining);
+                    st_cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Resolves a local `FabushiBotHost` tool approval (either in-flight in `LiveToolApprovalGate`
+    /// or post-turn in `SecurityEngine.approvals`). Returns `true` if handled locally.
+    pub fn decide_local_tool_approval(
+        &mut self,
+        approval_id: &str,
+        decision: crate::components::tool_permission_dock::ToolApprovalDecision,
+        guidance: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host) = self.bot_browser.local_fabushi.clone() else {
+            return false;
+        };
+        let action = match decision {
+            crate::components::tool_permission_dock::ToolApprovalDecision::AllowOnce => {
+                gpui_telegram_agent::hermes::security::ApprovalDecisionAction::ApproveOnce
+            }
+            crate::components::tool_permission_dock::ToolApprovalDecision::AllowAlways => {
+                gpui_telegram_agent::hermes::security::ApprovalDecisionAction::ApprovePermanent
+            }
+            crate::components::tool_permission_dock::ToolApprovalDecision::Deny => {
+                gpui_telegram_agent::hermes::security::ApprovalDecisionAction::Deny
+            }
+        };
+
+        let mut resolved_live = false;
+        let mut resolved_post_turn = false;
+        let mut meta = self
+            .bot_browser
+            .pending_tool_approval_meta
+            .remove(approval_id);
+
+        if let Some(gate) = host.tool_approval_gate() {
+            if let Ok(live_meta) = gate.resolve(approval_id, action, guidance.clone()) {
+                resolved_live = true;
+                if meta.is_none() {
+                    if let Some(cid) = live_meta.chat_id.filter(|&c| c > 0) {
+                        meta = Some((
+                            cid as u64,
+                            None,
+                            live_meta.bot_id.unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID),
+                            live_meta.session_id,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !resolved_live {
+            for (bid_opt, engine) in host.all_engines() {
+                if let Ok(mut sec) = engine.security().write() {
+                    if sec.approvals.pending.iter().any(|p| {
+                        p.id == approval_id
+                            && p.status
+                                == gpui_telegram_agent::hermes::security::ApprovalStatus::Pending
+                    }) {
+                        let _ = sec.approvals.decide(approval_id, action, "user");
+                        resolved_post_turn = true;
+                        if meta.is_none() {
+                            if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+                                meta = Some((
+                                    active_cid,
+                                    None,
+                                    bid_opt.unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID),
+                                    String::new(),
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !resolved_live && !resolved_post_turn {
+            return false;
+        }
+
+        let affected_chat_id = meta.as_ref().map(|(cid, _, _, _)| *cid).or_else(|| {
+            self.bot_browser
+                .pending_tool_approvals_by_chat
+                .iter()
+                .find_map(|(cid, list)| list.iter().any(|p| p.id == approval_id).then_some(*cid))
+        });
+
+        for list in self.bot_browser.pending_tool_approvals_by_chat.values_mut() {
+            list.retain(|p| p.id != approval_id);
+        }
+        self.bot_browser
+            .pending_tool_approvals_by_chat
+            .retain(|_, list| !list.is_empty());
+
+        let lang = self.active_lang_id().to_string();
+        let is_denied = matches!(
+            decision,
+            crate::components::tool_permission_dock::ToolApprovalDecision::Deny
+        );
+        let toast_msg = if is_denied {
+            tr_str(&lang, "已拒绝该工具执行请求", "Tool execution denied").to_string()
+        } else if resolved_live {
+            tr_str(&lang, "已批准，正在继续执行…", "Approved — continuing execution…").to_string()
+        } else {
+            tr_str(&lang, "已批准，正在触发继续执行…", "Approved — resuming tool action…").to_string()
+        };
+
+        if let Some(cid) = affected_chat_id {
+            let remaining = self.collect_local_pending_tool_approvals_for_chat(cid);
+            let next_sidebar_state = if !remaining.is_empty() {
+                "waiting"
+            } else if resolved_live {
+                "thinking"
+            } else {
+                "idle"
+            };
+            self.sidebar.update(cx, |sb, sb_cx| {
+                sb.set_bot_execution_state(cid, next_sidebar_state);
+                sb_cx.notify();
+            });
+            self.stage.update(cx, |st, st_cx| {
+                if st.active_chat_id == Some(cid) {
+                    st.sync_pending_tool_approvals(remaining);
+                    st_cx.notify();
+                }
+            });
+            self.show_chat_toast(cid, toast_msg, 2400, cx);
+
+            // If the approval was decided post-turn (after a fallback prompt), kick off an
+            // immediate continuation turn so the bot actually executes the newly authorized action.
+            if resolved_post_turn && !is_denied {
+                let (thread_opt, session_id_opt) = meta
+                    .as_ref()
+                    .map(|(_, tid, _, sid)| {
+                        (
+                            tid.clone(),
+                            (!sid.trim().is_empty()).then(|| sid.clone()),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                if !self.has_running_local_turn_in_thread(cid, thread_opt.as_deref()) {
+                    if let Some(target) = self.resolve_fabushi_bot_target(cid, cx) {
+                        let resume_prompt = if lang.starts_with("zh") {
+                            "用户已在桌面端批准刚才挂起的权限请求，请立即重试并完成该操作，返回真实结果。".to_string()
+                        } else {
+                            "The user approved the pending permission request in Desktop. Please retry and complete the action now, returning the real output.".to_string()
+                        };
+                        self.spawn_local_fabushi_turn(
+                            cid,
+                            target,
+                            session_id_opt,
+                            resume_prompt,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Intercepts explicit human chat approval/denial replies (e.g. `"批准"`, `"同意"`, `"拒绝"`)
+    /// when `chat_id` has a pending local tool approval or pending computer approval so replying
+    /// in chat resolves the authorization directly instead of aborting the waiting turn.
+    pub fn try_resolve_pending_tool_approval_from_chat_text(
+        &mut self,
+        chat_id: u64,
+        _thread_id: Option<&str>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((decision, guidance)) = parse_human_chat_approval_reply(text) else {
+            return false;
+        };
+
+        // 1) Resolve latest pending local Hermes tool approval on this chat.
+        let local_pending = self.collect_local_pending_tool_approvals_for_chat(chat_id);
+        if let Some(latest) = local_pending.last() {
+            let approval_id = latest.id.clone();
+            if self.decide_local_tool_approval(&approval_id, decision, guidance, cx) {
+                return true;
+            }
+        }
+
+        // 2) Resolve latest pending local computer command approval for this bot chat (e.g. computer_exec).
+        if !self.computers.pending_approvals.is_empty()
+            && self.resolve_fabushi_bot_target(chat_id, cx).is_some()
+        {
+            let latest_cmd = self.computers.pending_approvals.last().cloned();
+            if let Some(cmd) = latest_cmd {
+                let approved = !matches!(
+                    decision,
+                    crate::components::tool_permission_dock::ToolApprovalDecision::Deny
+                );
+                let lang = self.active_lang_id().to_string();
+                self.decide_pending_computer_approval(cmd.command_id, approved, cx);
+                let toast = if approved {
+                    tr_str(
+                        &lang,
+                        "已通过聊天批准本机执行请求，正在执行…",
+                        "Approved local computer request from chat…",
+                    )
+                } else {
+                    tr_str(
+                        &lang,
+                        "已通过聊天拒绝本机执行请求",
+                        "Denied local computer request from chat",
+                    )
+                };
+                self.show_chat_toast(chat_id, toast.to_string(), 2400, cx);
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Builds a host callback that mirrors autonomous/tool-published bot Moments to
@@ -7042,6 +7580,7 @@ impl AppShell {
                 };
             let feed_service_bg = Arc::clone(self.ensure_fabushi_harness().feed_service());
             let moment_cb_bg = self.build_bot_moment_published_callback(feed_service_bg);
+            let bot_runtime_policy_bg = self.resolve_effective_bot_runtime_policy(bot_user_id);
             let turn_key_bg = turn_key.clone();
             runtime_bg.spawn(async move {
                 let uid_str = user_id.to_string();
@@ -7237,6 +7776,10 @@ impl AppShell {
                     core
                 };
                 engine.set_moment_published_callback(Some(moment_cb_bg));
+                if let Ok(mut sec) = engine.security().write() {
+                    let base_ws = engine.config().workspace_root.clone();
+                    sec.apply_bot_runtime_policy(&base_ws, &bot_runtime_policy_bg, false);
+                }
 
                 let (bundle_prompt_override, bundle_structured_sections) =
                     if let Some(ref bundle) = fetched_bundle {
@@ -7267,7 +7810,13 @@ impl AppShell {
                         &floating_combined,
                     );
 
-                let base_sp = bundle_prompt_override.as_deref().unwrap_or("");
+                let base_sp = bot_runtime_policy_bg
+                    .persona_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| bundle_prompt_override.as_deref())
+                    .unwrap_or("");
                 let (mut system_prompt, profile_delta) =
                     host.build_turn_system_prompt(bot_user_id, chat_id as i64, base_sp, &[], &[]);
                 if let Some(fenced_tabs) = floating_fenced {
@@ -7312,6 +7861,9 @@ impl AppShell {
                 req.preset = Some(ToolsetPreset::Full);
                 req.bound_miniapps = bound_miniapps_mut;
                 req.structured_context_sections = bundle_structured_sections;
+                req.backup_models = bot_runtime_policy_bg.backup_models.clone();
+                req.backup_models_auto = Some(bot_runtime_policy_bg.backup_models_auto);
+                req.bot_runtime_policy = Some(bot_runtime_policy_bg.clone());
                 if let Some(model_override) = bot_preferred_model {
                     req.model = Some(model_override);
                 }
@@ -8660,6 +9212,7 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
+                            shell.prune_resolved_local_tool_approvals_for_chat(chat_id, cx);
                             if let Some(feed_turn) = feed_turn_payload {
                                 let feed_svc =
                                     shell.ensure_fabushi_harness().feed_service().clone();
@@ -8918,6 +9471,34 @@ impl AppShell {
                             );
                         });
                     }
+                    Ok(HermesEvent::ApprovalRequired {
+                        approval_id,
+                        session_id,
+                        tool_name,
+                        command,
+                        risk_level,
+                        reason,
+                        ..
+                    }) => {
+                        let thread_clone = target_thread_id.clone();
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) || !is_current_turn() {
+                                return;
+                            }
+                            shell.handle_local_tool_approval_required(
+                                chat_id,
+                                thread_clone,
+                                bot_user_id,
+                                approval_id,
+                                session_id,
+                                tool_name,
+                                command,
+                                risk_level,
+                                reason,
+                                cx,
+                            );
+                        });
+                    }
                     Ok(HermesEvent::Error { message, .. }) | Err(message) => {
                         turn_finished = true;
                         {
@@ -8945,6 +9526,7 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
+                            shell.prune_resolved_local_tool_approvals_for_chat(chat_id, cx);
                             let (collapsed_plan_ids, viewing_target) =
                                 shell.stage.update(cx, |st, st_cx| {
                                     let mut changed = false;

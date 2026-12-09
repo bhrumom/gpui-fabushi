@@ -246,6 +246,21 @@ pub struct BotFusionDollarCandidate {
     pub badge: String,
 }
 
+/// Real persisted usage & capability telemetry aggregated from local Hermes SQLite state,
+/// Memory/Skills managers, and `FabushiWorkflowService`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotUsageTelemetry {
+    pub total_sessions: u64,
+    pub total_messages: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub total_cost_micros_usd: u64,
+    pub local_memory_entries: usize,
+    pub local_skills_count: usize,
+    pub local_workflows_count: usize,
+}
+
 /// Authoritative snapshot of OpenBot/Orca native capabilities bound 1:1 to the active Fabushi Bot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotFusionSnapshot {
@@ -267,6 +282,7 @@ pub struct BotFusionSnapshot {
     pub companion_open: bool,
     pub companion_tab: BotCompanionTab,
     pub selected_workflow_id: Option<String>,
+    pub usage: BotUsageTelemetry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,6 +575,14 @@ pub enum OpenBotInspectorAction {
         access: String,
         computer_use: bool,
         allow_automation: bool,
+    },
+    SetBotBackupModels {
+        auto_failover: bool,
+        models: Vec<String>,
+    },
+    SetBotFolders {
+        additional_folders: Vec<String>,
+        excluded_folders: Vec<String>,
     },
     SetChannelBrowserPolicy(String),
     SetChannelContextIsolation(bool),

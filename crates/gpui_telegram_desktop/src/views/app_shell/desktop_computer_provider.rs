@@ -30,11 +30,61 @@ const MAX_READ_BYTES_CAP: usize = 128 * 1024;
 /// to both the current local host fast-path and remote computers managed via `TelegramClient`.
 pub struct DesktopComputerCloudProvider {
     client: Arc<TelegramClient>,
+    bot_policies: Option<Arc<fabushi_harness::security::BotPolicyStore>>,
 }
 
 impl DesktopComputerCloudProvider {
     pub fn new(client: Arc<TelegramClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            bot_policies: None,
+        }
+    }
+
+    pub fn with_bot_policies(
+        mut self,
+        bot_policies: Arc<fabushi_harness::security::BotPolicyStore>,
+    ) -> Self {
+        self.bot_policies = Some(bot_policies);
+        self
+    }
+
+    fn local_bot_policy_violation(
+        &self,
+        caller_bot_id: Option<u64>,
+        remote_op: &RemoteComputerOp,
+        is_local_target: bool,
+    ) -> Option<String> {
+        let store = self.bot_policies.as_ref()?;
+        let bid = caller_bot_id?;
+        let policy = store.get_persisted(bid)?;
+        if !policy.computer_use {
+            return Some(
+                "local_bot_computer_disabled: 此助手的 Computer Use 权限已在本地资料卡中关闭，请重新开启后再执行电脑控制操作"
+                    .to_string(),
+            );
+        }
+        if is_local_target {
+            if let RemoteComputerOp::WriteFile { path, .. }
+            | RemoteComputerOp::ReadFile { path, .. }
+            | RemoteComputerOp::ListDir { path } = remote_op
+            {
+                let p = std::path::Path::new(path);
+                let canon_or_raw = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                for excl in &policy.excluded_folders {
+                    let excl_p = std::path::Path::new(excl);
+                    let excl_canon =
+                        std::fs::canonicalize(excl_p).unwrap_or_else(|_| excl_p.to_path_buf());
+                    if canon_or_raw.starts_with(&excl_canon) || p.starts_with(excl_p) {
+                        return Some(format!(
+                            "local_bot_excluded_folder: 路径 '{}' 位于此助手禁止访问的目录 '{}' 中",
+                            path, excl
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn require_session_token(&self) -> CoreResult<String> {
@@ -554,6 +604,20 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
             // Fast-path when explicitly targeting local device even without a network round-trip.
             if let Some(ref target) = explicit_node {
                 if is_local_device_target(target, &local_dev_id, None) {
+                    if let Some(reason) =
+                        self.local_bot_policy_violation(req.caller_bot_id, &remote_op, true)
+                    {
+                        return Ok(AgentComputerExecOutput {
+                            node_id: target.clone(),
+                            ok: false,
+                            exit_code: 403,
+                            stdout: String::new(),
+                            stderr: reason,
+                            entries: Vec::new(),
+                            frame_data_url: None,
+                            executed_by: "local-policy".to_string(),
+                        });
+                    }
                     if let (Some(token), Some(bid)) = (token_opt.as_deref(), req.caller_bot_id) {
                         if let Ok(profile) = self
                             .client
@@ -663,7 +727,23 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
             let matched_dto = nodes
                 .iter()
                 .find(|n| n.node_id.eq_ignore_ascii_case(&resolved_node_id));
-            if is_local_device_target(&resolved_node_id, &local_dev_id, matched_dto) {
+            let is_local_resolved =
+                is_local_device_target(&resolved_node_id, &local_dev_id, matched_dto);
+            if let Some(reason) =
+                self.local_bot_policy_violation(req.caller_bot_id, &remote_op, is_local_resolved)
+            {
+                return Ok(AgentComputerExecOutput {
+                    node_id: resolved_node_id,
+                    ok: false,
+                    exit_code: 403,
+                    stdout: String::new(),
+                    stderr: reason,
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: "local-policy".to_string(),
+                });
+            }
+            if is_local_resolved {
                 if bot_profile
                     .as_ref()
                     .is_some_and(|p| p.approval_mode == ComputerRunPolicy::Disabled)

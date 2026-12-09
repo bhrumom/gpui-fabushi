@@ -2833,6 +2833,47 @@ impl AppShell {
             fab.display_name.clone()
         };
 
+        let bot_policy = self.resolve_effective_bot_runtime_policy(fab.bot_user_id);
+        let bid_str = fab.bot_user_id.to_string();
+        let local_workflows_count = self
+            .ensure_fabushi_harness()
+            .workflow_service()
+            .list_workflows(Some(&bid_str), None, false)
+            .map(|list| list.len())
+            .unwrap_or(0);
+        let usage = if let Some(host) = self.bot_browser.local_fabushi.as_ref() {
+            let engine = if fab.bot_user_id
+                == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID
+            {
+                host.core_engine()
+            } else {
+                host.engine_for_bot(Some(fab.bot_user_id))
+            };
+            let bid_str = fab.bot_user_id.to_string();
+            let tel = engine.usage_telemetry_summary(Some(&bid_str));
+            crate::views::drawer::inspector_tabs::BotUsageTelemetry {
+                total_sessions: tel.total_sessions,
+                total_messages: tel.total_messages,
+                input_tokens: tel.input_tokens,
+                output_tokens: tel.output_tokens,
+                total_tokens: tel.total_tokens,
+                total_cost_micros_usd: (tel.total_cost_usd.max(0.0) * 1_000_000.0).round() as u64,
+                local_memory_entries: tel.memory_entries,
+                local_skills_count: tel.skills_count,
+                local_workflows_count,
+            }
+        } else {
+            crate::views::drawer::inspector_tabs::BotUsageTelemetry {
+                local_workflows_count,
+                ..Default::default()
+            }
+        };
+
+        self.inspector.update(cx, |insp, icx| {
+            insp.apply_bot_runtime_policy(&bot_policy);
+            icx.notify();
+        });
+
         let snapshot = BotFusionSnapshot {
             fabushi_agent_id: fab.agent_id.clone(),
             openbot_agent_id: openbot_id,
@@ -2852,6 +2893,7 @@ impl AppShell {
             companion_open: self.bot_fusion.companion_open,
             companion_tab: self.bot_fusion.companion_tab,
             selected_workflow_id: self.bot_fusion.selected_workflow_id.clone(),
+            usage,
         };
 
         self.bot_fusion.snapshot = snapshot.clone();
@@ -3123,7 +3165,24 @@ impl AppShell {
         cx.notify();
     }
 
+    fn active_bot_allows_local_scripts(&mut self, cx: &App) -> bool {
+        let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
+            return true;
+        };
+        self.resolve_effective_bot_runtime_policy(fab.bot_user_id)
+            .allow_local_scripts
+    }
+
     pub fn bot_fusion_create_preset_routine(&mut self, preset: &str, cx: &mut Context<Self>) {
+        if !self.active_bot_allows_local_scripts(cx) {
+            self.enqueue_localized_toast(
+                "已关闭「本地脚本」，无法创建自动化定时任务",
+                "Local Scripts is disabled for this bot; cannot create automation routine",
+                2400,
+                cx,
+            );
+            return;
+        }
         let Some((rt, ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -3212,6 +3271,15 @@ impl AppShell {
     }
 
     pub fn bot_fusion_run_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        if !self.active_bot_allows_local_scripts(cx) {
+            self.enqueue_localized_toast(
+                "已关闭「本地脚本」，无法运行定时任务",
+                "Local Scripts is disabled for this bot; routine run blocked",
+                2400,
+                cx,
+            );
+            return;
+        }
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -3260,6 +3328,15 @@ impl AppShell {
     }
 
     pub fn bot_fusion_create_starter_workflow(&mut self, cx: &mut Context<Self>) {
+        if !self.active_bot_allows_local_scripts(cx) {
+            self.enqueue_localized_toast(
+                "已关闭「本地脚本」，无法创建自动化工作流",
+                "Local Scripts is disabled for this bot; workflow creation blocked",
+                2400,
+                cx,
+            );
+            return;
+        }
         let Some((rt, ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -3307,6 +3384,15 @@ impl AppShell {
     }
 
     pub fn bot_fusion_run_workflow(&mut self, workflow_id: String, cx: &mut Context<Self>) {
+        if !self.active_bot_allows_local_scripts(cx) {
+            self.enqueue_localized_toast(
+                "已关闭「本地脚本」，无法运行工作流",
+                "Local Scripts is disabled for this bot; workflow execution blocked",
+                2400,
+                cx,
+            );
+            return;
+        }
         let Some((rt, _ob_id, bot_name)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -9455,14 +9541,109 @@ impl AppShell {
             OpenBotInspectorAction::CompactChannelContext => {
                 self.bot_fusion.compacting_status =
                     Some(tr_str(&lang, "正在压缩对话上下文…", "Compacting context…").to_string());
-                self.push_bot_fusion_step("Context", "compacted", "Compacted channel conversation");
                 if let Some(cid) = active_chat {
-                    self.show_chat_toast(
-                        cid,
-                        tr_str(&lang, "已触发上下文压缩", "Context compaction started").to_string(),
-                        1800,
-                        cx,
-                    );
+                    let active_thread_id = {
+                        let st = self.stage.read(cx);
+                        if st.active_chat_id == Some(cid) && !st.draft_side_chat {
+                            st.active_thread_id.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let (Some(host), Some(target)) = (
+                        self.bot_browser.local_fabushi.clone(),
+                        self.resolve_fabushi_bot_target(cid, cx),
+                    ) {
+                        let engine = if target.bot_user_id
+                            == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID
+                        {
+                            host.core_engine()
+                        } else {
+                            host.engine_for_bot(Some(target.bot_user_id))
+                        };
+                        let session_id = crate::views::app_shell::shell_bot_browser::local_fabushi_session_id(
+                            cid,
+                            target.bot_user_id,
+                            active_thread_id.as_deref(),
+                        );
+                        let uid_str = self.session_sync.user_id.map(|u| u.to_string());
+                        let bot_id_str = target.bot_user_id.to_string();
+                        let bot_name = target.display_name.clone();
+                        let runtime = self.client.runtime().clone();
+                        let lang_owned = lang.clone();
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            let res = runtime
+                                .spawn(async move {
+                                    engine
+                                        .compact_session_async(
+                                            &session_id,
+                                            uid_str.as_deref(),
+                                            Some(cid as i64),
+                                            Some(&bot_id_str),
+                                            Some(&bot_name),
+                                            None,
+                                            None,
+                                            None,
+                                            gpui_telegram_agent::hermes::context::ContextCompactionReason::Manual,
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|inner| inner);
+                            let _ = weak.update(app, |shell, cx| {
+                                shell.bot_fusion.compacting_status = None;
+                                match res {
+                                    Ok(state) => {
+                                        shell.refresh_chat_context_usage(cid, cx);
+                                        let msg = if lang_owned.starts_with("zh") {
+                                            format!(
+                                                "上下文已压缩（当前约 {} tokens）",
+                                                state.usage.used_tokens
+                                            )
+                                        } else {
+                                            format!(
+                                                "Context compacted (~{} tokens)",
+                                                state.usage.used_tokens
+                                            )
+                                        };
+                                        shell.show_chat_toast(cid, msg, 2400, cx);
+                                    }
+                                    Err(err) => {
+                                        let msg = if lang_owned.starts_with("zh") {
+                                            format!("上下文压缩失败：{err}")
+                                        } else {
+                                            format!("Context compaction failed: {err}")
+                                        };
+                                        shell.show_chat_toast(cid, msg, 2800, cx);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                        self.show_chat_toast(
+                            cid,
+                            tr_str(&lang, "正在压缩当前会话上下文…", "Compacting conversation context…")
+                                .to_string(),
+                            1800,
+                            cx,
+                        );
+                    } else {
+                        self.bot_fusion.compacting_status = None;
+                        self.show_chat_toast(
+                            cid,
+                            tr_str(
+                                &lang,
+                                "当前对话没有活跃的本地会话可压缩",
+                                "No active local session to compact",
+                            )
+                            .to_string(),
+                            2200,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             }
@@ -9563,12 +9744,39 @@ impl AppShell {
                 }
             }
             OpenBotInspectorAction::SetBotBusyMode(mode) => {
-                self.push_bot_fusion_step("BusyMode", "updated", mode.clone());
+                let normalized = if mode.trim().eq_ignore_ascii_case("queue") {
+                    "queue".to_string()
+                } else {
+                    "steer".to_string()
+                };
+                let target_bot_id = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid);
+                    policy.busy_mode = normalized.clone();
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid as u64, policy)
+                    {
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                    }
+                }
                 if let Some(cid) = active_chat {
+                    let label = if normalized == "queue" {
+                        tr_str(&lang, "排队发送", "Queue while busy")
+                    } else {
+                        tr_str(&lang, "实时引导", "Steer live turn")
+                    };
                     self.show_chat_toast(
                         cid,
-                        format!("{}: {mode}", tr_str(&lang, "忙碌消息策略", "Busy mode")),
-                        1600,
+                        format!("{}: {label}", tr_str(&lang, "忙碌消息策略已保存", "Busy mode saved")),
+                        1800,
                         cx,
                     );
                 }
@@ -9578,14 +9786,41 @@ impl AppShell {
                 computer_use,
                 allow_automation,
             } => {
-                let approval_mode = match access.as_str() {
-                    "full" => "autonomous",
-                    "workspace" => "strict",
-                    _ => "prompt",
+                let access_level = fabushi_harness::security::BotAccessLevel::parse(&access);
+                let approval_mode = match access_level {
+                    fabushi_harness::security::BotAccessLevel::Full => "autonomous",
+                    fabushi_harness::security::BotAccessLevel::Workspace => "strict",
+                    fabushi_harness::security::BotAccessLevel::Ask => "prompt",
                 };
-                if let Some(fab) = self.active_fabushi_bot_for_fusion(cx) {
-                    let bot_id = fab.bot_user_id.max(0) as u64;
-                    if bot_id > 0 {
+                let active_fab = self.active_fabushi_bot_for_fusion(cx);
+                let target_bot_id = active_fab
+                    .as_ref()
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bot_uid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bot_uid);
+                    policy.access_level = access_level;
+                    policy.computer_use = computer_use;
+                    policy.allow_local_scripts = allow_automation;
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bot_uid as u64, policy)
+                    {
+                        self.apply_bot_runtime_policy_to_local_host(bot_uid, &saved, true);
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                    }
+
+                    let bot_id = bot_uid as u64;
+                    let viewer_owns_bot = active_fab.as_ref().is_some_and(|fab| {
+                        self.session_sync
+                            .user_id
+                            .is_some_and(|uid| fab.owner_user_id == uid as i64)
+                    });
+                    if viewer_owns_bot {
                         self.handle_inspector_action(
                             InspectorAction::PatchFabushiBot {
                                 bot_id,
@@ -9597,34 +9832,139 @@ impl AppShell {
                             },
                             cx,
                         );
-                        let current_cua_policy = self
-                            .computers
-                            .bot_profiles
-                            .get(&bot_id)
-                            .map(|p| p.approval_mode);
-                        let desired_policy = if !computer_use {
-                            Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
-                        } else if current_cua_policy
-                            == Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
-                        {
-                            Some(gpui_telegram_proto::ComputerRunPolicy::AskEveryTime)
-                        } else {
-                            None
+                    }
+                    let current_cua_policy = self
+                        .computers
+                        .bot_profiles
+                        .get(&bot_id)
+                        .map(|p| p.approval_mode);
+                    let desired_policy = if !computer_use {
+                        Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
+                    } else if current_cua_policy
+                        == Some(gpui_telegram_proto::ComputerRunPolicy::Disabled)
+                    {
+                        Some(gpui_telegram_proto::ComputerRunPolicy::AskEveryTime)
+                    } else {
+                        None
+                    };
+                    if let Some(policy) = desired_policy {
+                        let req = gpui_telegram_proto::UpdateBotComputerRequest {
+                            approval_mode: Some(policy),
+                            ..Default::default()
                         };
-                        if let Some(policy) = desired_policy {
-                            let req = gpui_telegram_proto::UpdateBotComputerRequest {
-                                approval_mode: Some(policy),
-                                ..Default::default()
+                        self.persist_bot_computer_profile(bot_id, req, false, cx);
+                    }
+                }
+                if let Some(cid) = active_chat {
+                    let level_label = match access_level {
+                        fabushi_harness::security::BotAccessLevel::Workspace => {
+                            tr_str(&lang, "仅工作区", "Workspace only")
+                        }
+                        fabushi_harness::security::BotAccessLevel::Ask => {
+                            tr_str(&lang, "先询问", "Ask first")
+                        }
+                        fabushi_harness::security::BotAccessLevel::Full => {
+                            tr_str(&lang, "完全访问", "Full access")
+                        }
+                    };
+                    let msg = if lang.starts_with("zh") {
+                        format!(
+                            "权限已保存并生效：{} · Computer Use {} · 本地脚本 {}",
+                            level_label,
+                            if computer_use { "开" } else { "关" },
+                            if allow_automation { "开" } else { "关" }
+                        )
+                    } else {
+                        format!(
+                            "Permissions saved & active: {} · Computer Use {} · Scripts {}",
+                            level_label,
+                            if computer_use { "On" } else { "Off" },
+                            if allow_automation { "On" } else { "Off" }
+                        )
+                    };
+                    self.show_chat_toast(cid, msg, 2200, cx);
+                }
+            }
+            OpenBotInspectorAction::SetBotBackupModels {
+                auto_failover,
+                models,
+            } => {
+                let target_bot_id = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid);
+                    policy.backup_models_auto = auto_failover;
+                    policy.backup_models = models;
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid as u64, policy)
+                    {
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                        if let Some(cid) = active_chat {
+                            let msg = if lang.starts_with("zh") {
+                                format!(
+                                    "备用模型已保存（自动切换：{}，已配 {} 个）",
+                                    if saved.backup_models_auto { "开" } else { "关" },
+                                    saved.backup_models.len()
+                                )
+                            } else {
+                                format!(
+                                    "Backup models saved (auto: {}, {} configured)",
+                                    if saved.backup_models_auto { "on" } else { "off" },
+                                    saved.backup_models.len()
+                                )
                             };
-                            self.persist_bot_computer_profile(bot_id, req, false, cx);
+                            self.show_chat_toast(cid, msg, 2000, cx);
                         }
                     }
                 }
-                self.push_bot_fusion_step(
-                    "Permissions",
-                    &access,
-                    format!("cua={computer_use}, auto={allow_automation}"),
-                );
+            }
+            OpenBotInspectorAction::SetBotFolders {
+                additional_folders,
+                excluded_folders,
+            } => {
+                let target_bot_id = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid);
+                    policy.additional_folders = additional_folders;
+                    policy.excluded_folders = excluded_folders;
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid as u64, policy)
+                    {
+                        self.apply_bot_runtime_policy_to_local_host(bid, &saved, false);
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                        if let Some(cid) = active_chat {
+                            let msg = if lang.starts_with("zh") {
+                                format!(
+                                    "目录权限已生效（额外目录 {} 个，排除目录 {} 个）",
+                                    saved.additional_folders.len(),
+                                    saved.excluded_folders.len()
+                                )
+                            } else {
+                                format!(
+                                    "Folder rules active ({} additional, {} excluded)",
+                                    saved.additional_folders.len(),
+                                    saved.excluded_folders.len()
+                                )
+                            };
+                            self.show_chat_toast(cid, msg, 2000, cx);
+                        }
+                    }
+                }
             }
             OpenBotInspectorAction::SetChannelBrowserPolicy(policy) => {
                 if let Some(cid) = active_chat {

@@ -6,6 +6,7 @@
 //! LLM routing (ChatCompletions, CodexResponses, AnthropicMessages, LocalHermes),
 //! `/moa`, all 61 slash commands, trajectory export/redaction, cron/heartbeat, and ACP.
 
+pub mod approval_gate;
 pub mod browser_session;
 pub mod browser_subagent;
 pub mod commands;
@@ -30,6 +31,10 @@ pub mod user_providers;
 pub mod watch_runtime;
 pub mod workflow_tools;
 
+pub use approval_gate::{
+    LiveApprovalOutcome, LiveToolApprovalGate, PendingLiveToolApproval,
+    can_save_approval_permanently,
+};
 pub use miniapp_repo_tools::{
     MINIAPP_REPO_TOOL_NAMES, execute_miniapp_repo_tool, is_miniapp_repo_tool,
     miniapp_repo_tool_specs,
@@ -257,6 +262,15 @@ pub struct HermesTurnRequest {
     /// without lossy SoulProfile::parse() flattening.
     #[serde(default)]
     pub structured_context_sections: Vec<String>,
+    /// Ordered per-bot backup model names used for automatic failover when primary fails.
+    #[serde(default)]
+    pub backup_models: Vec<String>,
+    /// Whether automatic failover to backup models / secondary providers is enabled (`None` = true).
+    #[serde(default)]
+    pub backup_models_auto: Option<bool>,
+    /// Host-only per-bot runtime policy (access level, Computer Use, local scripts, folder rules).
+    #[serde(skip)]
+    pub bot_runtime_policy: Option<fabushi_harness::security::BotRuntimePolicy>,
     /// Host-only per-turn isolated SecurityEngine override (never deserializable from external JSON).
     #[serde(skip)]
     pub scoped_security: Option<Arc<SecurityEngine>>,
@@ -272,6 +286,30 @@ pub struct HermesTurnRequest {
     /// Host-only external cancellation flag bound to this turn (e.g. subagent timeout guard).
     #[serde(skip)]
     pub external_cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+/// Per-model token/session usage breakdown read from persisted Hermes SQLite state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineModelUsageEntry {
+    pub model: String,
+    pub session_count: u64,
+    pub message_count: u64,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+}
+
+/// Real persisted usage telemetry for a local Hermes engine / bot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineUsageTelemetry {
+    pub total_sessions: u64,
+    pub total_messages: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+    pub memory_entries: usize,
+    pub skills_count: usize,
+    pub by_model: Vec<EngineModelUsageEntry>,
 }
 
 impl HermesTurnRequest {
@@ -3937,6 +3975,7 @@ pub(crate) struct HermesEngineInner {
     agentic_backend: RwLock<Option<Arc<dyn AgenticStateBackend>>>,
     group_workspace_bridge: RwLock<Option<Arc<dyn GroupWorkspaceBridge>>>,
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
+    tool_approval_gate: RwLock<Option<Arc<LiveToolApprovalGate>>>,
     bound_agent_id: RwLock<Option<String>>,
     session_context_guards: RwLock<HashMap<String, ContextCompactionGuardState>>,
     session_modes: RwLock<HashMap<String, SessionAgentModeState>>,
@@ -4367,6 +4406,7 @@ impl HermesEngine {
             agentic_backend: RwLock::new(None),
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
+            tool_approval_gate: RwLock::new(None),
             bound_agent_id: RwLock::new(None),
             session_context_guards: RwLock::new(HashMap::new()),
             session_modes: RwLock::new(HashMap::new()),
@@ -5447,6 +5487,65 @@ impl HermesEngine {
             .and_then(|g| g.clone())
     }
 
+    pub fn set_tool_approval_gate(&self, gate: Option<Arc<LiveToolApprovalGate>>) {
+        if let Ok(mut guard) = self.inner.tool_approval_gate.write() {
+            *guard = gate;
+        }
+    }
+
+    pub fn tool_approval_gate(&self) -> Option<Arc<LiveToolApprovalGate>> {
+        self.inner
+            .tool_approval_gate
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns real persisted SQLite token/session/cost usage plus real memory/skill counts
+    /// for this engine (scoped by optional `bot_id`).
+    pub fn usage_telemetry_summary(&self, bot_id: Option<&str>) -> EngineUsageTelemetry {
+        let usage = self
+            .inner
+            .store
+            .usage_summary(None, bot_id)
+            .or_else(|_| self.inner.store.usage_summary(None, None))
+            .unwrap_or_default();
+        let memory_entries = self
+            .inner
+            .memory
+            .read(MemoryTarget::Memory)
+            .map(|r| r.entries.len())
+            .unwrap_or(0)
+            + self
+                .inner
+                .memory
+                .read(MemoryTarget::User)
+                .map(|r| r.entries.len())
+                .unwrap_or(0);
+        let skills_count = self.inner.skills.skills_list_index().len();
+        EngineUsageTelemetry {
+            total_sessions: usage.total_sessions.max(0) as u64,
+            total_messages: usage.total_messages.max(0) as u64,
+            input_tokens: usage.total_input_tokens.max(0) as u64,
+            output_tokens: usage.total_output_tokens.max(0) as u64,
+            total_tokens: usage.total_tokens.max(0) as u64,
+            total_cost_usd: usage.total_cost_usd.max(0.0),
+            memory_entries,
+            skills_count,
+            by_model: usage
+                .by_model
+                .into_iter()
+                .map(|m| EngineModelUsageEntry {
+                    model: m.model,
+                    session_count: m.session_count.max(0) as u64,
+                    message_count: m.message_count.max(0) as u64,
+                    total_tokens: (m.input_tokens + m.output_tokens).max(0) as u64,
+                    total_cost_usd: m.total_cost_usd.max(0.0),
+                })
+                .collect(),
+        }
+    }
+
     pub fn agentic_store(&self) -> Arc<Mutex<LocalAgenticStore>> {
         Arc::clone(&self.inner.agentic_store)
     }
@@ -6423,6 +6522,7 @@ impl HermesEngine {
         ctx.moment_published_callback = self.moment_published_callback();
         ctx.group_workspace_bridge = self.group_workspace_bridge();
         ctx.permission_dock = self.permission_dock();
+        ctx.live_approval_gate = self.tool_approval_gate();
         ctx.bound_agent_id = self.bound_agent_id();
         ctx.agent_mode = self.session_agent_mode(session_id);
         ctx.plan_dir = self.inner.config.workspace_root.join(DEFAULT_PLAN_REL_DIR);
@@ -6448,6 +6548,11 @@ impl HermesEngine {
     ) {
         if let Some(ref scoped_sec) = req.scoped_security {
             ctx.security = Arc::new(RwLock::new((**scoped_sec).clone()));
+        }
+        if let Some(ref policy) = req.bot_runtime_policy {
+            ctx.computer_use_enabled = policy.computer_use;
+            ctx.allow_local_scripts = policy.allow_local_scripts;
+            ctx.bot_access_level = Some(policy.access_level);
         }
         if let Some(ref policy) = req.locked_tool_policy {
             if let Some(max_d) = policy.max_delegation_depth {
@@ -6485,8 +6590,10 @@ impl HermesEngine {
             ctx.browser_session_allowed_origins =
                 Some(Arc::clone(&binding.session_allowed_origins));
             ctx.browser_parent_event_tx = binding.parent_event_tx.clone();
+            ctx.event_tx = binding.parent_event_tx.clone().or(parent_event_tx);
         } else {
             ctx.browser_subagent_manager = Some(self.browser_subagent_manager());
+            ctx.event_tx = parent_event_tx.clone();
             ctx.browser_parent_event_tx = parent_event_tx;
             if !req.bound_miniapps.is_empty() {
                 ctx.projected_miniapp_tools =
@@ -7929,12 +8036,20 @@ impl HermesEngine {
             }
         }
 
-        let meta_json = self.build_provider_metadata(
+        let mut meta_json = self.build_provider_metadata(
             session_id,
             persona_override,
             req.bot_id.as_deref().or(sess.bot_id.as_deref()),
             req.bot_name.as_deref(),
         );
+        if let Some(obj) = meta_json.as_object_mut() {
+            if !req.backup_models.is_empty() {
+                obj.insert("bot_backup_models".to_string(), json!(req.backup_models));
+            }
+            if let Some(auto) = req.backup_models_auto {
+                obj.insert("bot_backup_models_auto".to_string(), json!(auto));
+            }
+        }
         let max_iters = req
             .max_iterations
             .unwrap_or(self.inner.config.max_iterations)

@@ -3,8 +3,8 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.6.1",
-  "description": "全球法布施与净心禅室 — 249 国家/地区直发（在线 HTTPS no-cors / 离线包 UDP IP:9999）、Fabushi 账号登录与云端功德同步、双轨支付会员、八大经典藏经阁与禅室共修",
+  "version": "1.6.2",
+  "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮（127.0.0.1 回环 / 浏览器字节流回环）、本地场能模式（局域网 UDP 广播 / 本地共振脉冲）、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
@@ -27,11 +27,11 @@
   "i18n": {
     "zh-CN": {
       "name": "全球法布施 / 禅房",
-      "description": "全球法布施与净心禅室 — 249 国直发（在线 HTTPS no-cors / 离线 UDP 直连 IP）、Fabushi 登录与支付、八部经典诵读、禅坐共修"
+      "description": "全球法布施与净心禅室 — 全球 250 国直发、本地转经轮与本地场能模式（单选或叠加）、Fabushi 登录与支付、八部经典诵读与禅坐共修"
     },
     "en": {
       "name": "Global Dharma & Zen Room",
-      "description": "Global Dharma direct broadcast across 249 countries (online HTTPS no-cors & offline native UDP IP:9999), Fabushi login & payments, 8 classical sutras, and Zen Room chant studio"
+      "description": "Global Dharma direct broadcast across 250 countries plus Local Prayer Wheel and Local Field Energy modes (standalone or stacked), 8 classical sutras, and Zen Room chant studio"
     }
   },
   "entry": {
@@ -224,11 +224,27 @@
             },
             "targetCountry": {
               "type": "string",
-              "description": "目标国家/地区 ISO 代码（如 CN、US、JP）或 ALL 表示全球 249+ 节点"
+              "description": "目标国家/地区 ISO 代码（如 CN、US、JP）、ALL 表示全球 250 国，或 NONE 仅跑本地模式"
             },
             "target_country": {
               "type": "string",
               "description": "目标国家/地区 ISO 代码或 ALL（snake_case 别名）"
+            },
+            "localLoopback": {
+              "type": "boolean",
+              "description": "是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环，可单选或与全球叠加）"
+            },
+            "local_loopback": {
+              "type": "boolean",
+              "description": "本地转经轮开关（snake_case 别名）"
+            },
+            "fieldEnergy": {
+              "type": "boolean",
+              "description": "是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振场能脉冲，可单选或与全球叠加）"
+            },
+            "field_energy": {
+              "type": "boolean",
+              "description": "本地场能模式开关（snake_case 别名）"
             },
             "looping": {
               "type": "boolean",
@@ -312,22 +328,22 @@
       },
       {
         "name": "select_country",
-        "description": "选择法布施目标国家/地区（ISO-2 代码）或全球 ALL（249 国家/地区直发）模式",
+        "description": "选择法布施目标国家/地区（ISO-2 代码、ALL 或 NONE），并独立开关本地转经轮与本地场能模式",
         "inputSchema": {
           "type": "object",
           "required": ["countryCode"],
           "properties": {
             "countryCode": {
               "type": "string",
-              "description": "目标国家 ISO-2 代码（如 CN、JP、IN、US）或 ALL"
+              "description": "目标国家 ISO-2 代码（如 CN、JP、IN、US）、ALL 或 NONE"
             },
             "fieldEnergy": {
               "type": "boolean",
-              "description": "保留兼容字段（已停用纯本地模拟场能，不计入传输字节）"
+              "description": "开关本地场能模式（离线局域网 UDP 广播 255.255.255.255:9999 / 在线浏览器本地共振场能）"
             },
             "localLoopback": {
               "type": "boolean",
-              "description": "保留兼容字段（已停用纯本地模拟回环，不计入传输字节）"
+              "description": "开关本地转经轮模式（离线原生 UDP 127.0.0.1 本机回环 / 在线浏览器 MessageChannel 字节流回环）"
             }
           },
           "additionalProperties": false

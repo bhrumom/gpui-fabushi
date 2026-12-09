@@ -1047,6 +1047,7 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
                         UiCommand::SetComposerText { .. }
                             | UiCommand::DragScene { .. }
                             | UiCommand::TransferChunkAcked { .. }
+                            | UiCommand::TransferLocalProgress { .. }
                     );
                     let res = rt.state.dispatch(cmd);
                     serialize_result(&mut rt, res, bump, None)

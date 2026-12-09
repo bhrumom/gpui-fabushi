@@ -1,6 +1,6 @@
 [package]
 name = "fabushi_miniapp"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust shared Mini App core, flagship .fapp builder, and standalone server for Global Dharma Offering & Zen Room"

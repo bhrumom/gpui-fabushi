@@ -6,39 +6,52 @@
   <title>全球法布施 / 禅房</title>
   <link rel="fabushi-manifest" href="/.well-known/fabushi-miniapp.json" />
   <style>
-    :root{--bg:#080C14;--bg2:#131C30;--text:#EEF2FF;--muted:rgba(226,232,240,.68);--purple:#7C3AED;--pink:#EC4899;--gold:#FFD76B;--gold-hi:#FFF0B5;--zen:#D4AF37;--glass:rgba(255,255,255,.08);--border:rgba(255,255,255,.14);--gold-border:rgba(255,215,107,.34)}
+    :root{--bg:#060A12;--bg2:#111B30;--text:#F1F5FF;--muted:rgba(226,232,240,.66);--purple:#7C3AED;--pink:#EC4899;--gold:#FFD970;--gold-hi:#FFF3C4;--zen:#D4AF37;--glass:rgba(16,22,38,.78);--border:rgba(255,240,200,.14);--gold-border:rgba(255,217,112,.36)}
     *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-    html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif}
-    #app{position:relative;width:100%;height:100%;display:flex;flex-direction:column;background:radial-gradient(circle at 50% 28%,#18264E 0%,var(--bg) 72%)}
+    html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif;-webkit-font-smoothing:antialiased}
+    #app{position:relative;width:100%;height:100%;display:flex;flex-direction:column;background:radial-gradient(circle at 50% 26%,#17264D 0%,#0A1122 52%,var(--bg) 100%)}
     #scene{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;contain:strict}
     #hud{position:relative;flex:1;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:10px 12px 10px;z-index:2;overflow-y:auto;contain:layout style}
     .pe{pointer-events:auto}.row{display:flex;align-items:center;gap:8px}.col{display:flex;flex-direction:column;gap:8px}.wrap{display:flex;flex-wrap:wrap;gap:6px}.sp{justify-content:space-between}.grow{flex:1;min-width:0}
-    .glass{background:linear-gradient(180deg,rgba(14,19,32,.84) 0%,rgba(9,13,22,.92) 100%);border:1px solid var(--border);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.07);contain:layout style paint}
-    .pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;background:rgba(10,14,24,.76);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;line-height:1.15;white-space:nowrap}
+    @keyframes pulseDot{0%,100%{opacity:1}50%{opacity:.42}}
+    .glass{background:linear-gradient(180deg,rgba(14,20,36,.88) 0%,rgba(8,12,22,.94) 100%);border:1px solid var(--border);border-radius:18px;box-shadow:0 10px 28px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,244,210,.09);contain:layout style paint}
+    .pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;background:rgba(9,14,26,.80);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;line-height:1.15;white-space:nowrap;transition:background .18s ease,border-color .18s ease,transform .12s ease}
+    .pill:active,.top-pill:active,.top-icon:active,.mode-chip:active,.chip:active,.chip-subtle:active,.btn:active,.icon-btn:active{transform:scale(.96)}
     .top-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}
-    .top-pill{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:999px;background:rgba(9,14,26,.76);border:1px solid var(--gold-border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;max-width:66%;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 14px rgba(0,0,0,.28)}
-    .top-pill .dot-gold{width:7px;height:7px;border-radius:50%;background:var(--gold);box-shadow:0 0 8px rgba(255,215,107,.85);flex-shrink:0}
-    .top-icon{width:32px;height:32px;border-radius:50%;border:1px solid var(--border);background:rgba(9,14,26,.76);color:var(--gold);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;flex-shrink:0;box-shadow:0 4px 14px rgba(0,0,0,.28)}
-    .seg{display:inline-flex;padding:2px;height:32px;align-items:center;border-radius:999px;background:rgba(9,14,26,.76);border:1px solid var(--border);box-shadow:0 4px 14px rgba(0,0,0,.24)}
-    .seg button{border:0;background:transparent;color:rgba(226,232,240,.68);padding:0 10px;height:26px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap}
-    .seg button.on{background:linear-gradient(135deg,#D4AF37,#A67C00);color:#111}.zen-seg button.on{background:var(--zen);color:#000}
-    .btn{border:1px solid var(--border);background:var(--glass);color:var(--text);padding:8px 13px;border-radius:12px;font-size:12.5px;font-weight:600;cursor:pointer}
-    .btn-gold{background:linear-gradient(135deg,#F5D061,#C8961E);color:#12100A;border:0;font-weight:700}
-    .btn-red{background:linear-gradient(135deg,#B91C1C,#7F1D1D);color:#fff;border:0;font-weight:700}
+    .top-pill{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 11px;border-radius:999px;background:linear-gradient(180deg,rgba(13,20,36,.86) 0%,rgba(8,13,24,.90) 100%);border:1px solid var(--gold-border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,240,196,.12);transition:border-color .18s ease,transform .12s ease}
+    .top-pill-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .top-pill-caret{flex-shrink:0;opacity:.82;font-size:10.5px}
+    .top-pill .dot-gold{width:7px;height:7px;border-radius:50%;background:var(--gold);box-shadow:0 0 8px rgba(255,217,112,.90);flex-shrink:0}
+    .top-icon{width:32px;height:32px;border-radius:50%;border:1px solid var(--border);background:linear-gradient(180deg,rgba(13,20,36,.86) 0%,rgba(8,13,24,.90) 100%);color:var(--gold);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;flex-shrink:0;box-shadow:0 4px 14px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,244,210,.08);transition:border-color .18s ease,transform .12s ease}
+    .mode-strip{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+    .mode-strip::-webkit-scrollbar{display:none}
+    .mode-chip{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 11px;border-radius:999px;background:rgba(8,13,24,.76);border:1px solid rgba(255,255,255,.14);color:rgba(226,232,240,.72);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0;box-shadow:0 3px 12px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.06);transition:background .18s ease,border-color .18s ease,color .18s ease,box-shadow .18s ease,transform .12s ease}
+    .mode-chip.on-global{background:linear-gradient(180deg,rgba(218,176,56,.26) 0%,rgba(168,128,24,.18) 100%);border-color:rgba(255,217,112,.68);color:var(--gold-hi);box-shadow:0 3px 14px rgba(212,175,55,.18),inset 0 1px 0 rgba(255,244,210,.16)}
+    .mode-chip.on-wheel{background:linear-gradient(180deg,rgba(245,158,11,.26) 0%,rgba(180,104,8,.18) 100%);border-color:rgba(251,191,36,.72);color:#FEF3C7;box-shadow:0 3px 14px rgba(245,158,11,.18),inset 0 1px 0 rgba(254,243,199,.16)}
+    .mode-chip.on-field{background:linear-gradient(180deg,rgba(16,185,129,.24) 0%,rgba(6,120,86,.18) 100%);border-color:rgba(52,211,153,.70);color:#A7F3D0;box-shadow:0 3px 14px rgba(16,185,129,.18),inset 0 1px 0 rgba(167,243,208,.16)}
+    .seg{display:inline-flex;padding:2px;height:32px;align-items:center;border-radius:999px;background:rgba(8,13,24,.84);border:1px solid var(--border);box-shadow:0 4px 14px rgba(0,0,0,.28)}
+    .seg button{border:0;background:transparent;color:rgba(226,232,240,.68);padding:0 10px;height:26px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;transition:background .18s ease,color .18s ease}
+    .seg button.on{background:linear-gradient(135deg,#F2CD60,#BA8916);color:#120E04;box-shadow:0 1px 6px rgba(242,205,96,.30)}.zen-seg button.on{background:linear-gradient(135deg,#F2CD60,#BA8916);color:#120E04}
+    .btn{border:1px solid var(--border);background:var(--glass);color:var(--text);padding:8px 13px;border-radius:12px;font-size:12.5px;font-weight:600;cursor:pointer;transition:background .16s ease,border-color .16s ease,transform .12s ease}
+    .btn-gold{background:linear-gradient(135deg,#F7D66E,#C8961E);color:#141007;border:0;font-weight:700;box-shadow:0 3px 12px rgba(245,208,97,.26)}
+    .btn-red{background:linear-gradient(135deg,#DC2626,#991B1B);color:#fff;border:0;font-weight:700;box-shadow:0 3px 12px rgba(220,38,38,.26)}
     .btn-purple{background:linear-gradient(135deg,var(--purple),var(--pink));color:#fff;border:0;font-weight:700}
-    .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:rgba(255,215,107,.12);border:1px solid var(--gold-border);color:var(--gold);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
-    .chip-subtle{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:rgba(238,242,255,.88);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
-    .chip-loop-on{background:rgba(212,175,55,.20);border-color:rgba(255,215,107,.65);color:var(--gold-hi)}
-    .tx-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:linear-gradient(180deg,rgba(10,15,28,.86) 0%,rgba(8,12,22,.92) 100%);border:1px solid var(--gold-border);box-shadow:0 8px 24px rgba(0,0,0,.42);display:flex;flex-direction:column;gap:6px}
+    .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid var(--gold-border);color:var(--gold);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .16s ease,transform .12s ease}
+    .chip-subtle{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:rgba(238,242,255,.88);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .16s ease,border-color .16s ease,color .16s ease,transform .12s ease}
+    .chip-loop-on{background:rgba(212,175,55,.22);border-color:rgba(255,217,112,.68);color:var(--gold-hi)}
+    .tx-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(11,17,32,.90) 0%,rgba(7,11,22,.95) 100%);border:1px solid var(--gold-border);box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,244,210,.12);display:flex;flex-direction:column;gap:7px}
     .tx-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .tx-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tx-title>span:first-child{animation:pulseDot 1.6s ease-in-out infinite}
     .tx-stat{font-size:12px;font-weight:700;color:var(--gold);white-space:nowrap;flex-shrink:0}
-    .tx-loc{font-size:12px;font-weight:600;color:var(--gold-hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .tx-loc{font-size:12px;font-weight:600;color:var(--gold-hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.01em}
     .tx-meta{font-size:11px;color:var(--muted);white-space:nowrap;flex-shrink:0}
     .tx-trail{display:flex;align-items:center;justify-content:flex-end;gap:4px;overflow:hidden;min-width:0;flex:1}
-    .tx-tag{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(255,215,107,.12);border:1px solid rgba(255,215,107,.24);color:rgba(255,240,181,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78px;flex-shrink:0}
-    .dock{align-self:center;width:min(100%,440px);background:linear-gradient(180deg,rgba(13,18,30,.86) 0%,rgba(8,12,21,.95) 100%);border:1px solid rgba(255,255,255,.14);border-radius:22px;padding:9px 10px 10px;box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.08);display:flex;flex-direction:column;gap:8px;contain:layout style paint}
-    .dock-attach{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:12px;background:rgba(255,215,107,.10);border:1px solid rgba(255,215,107,.28);color:var(--gold-hi);font-size:12px;font-weight:600}
+    .tx-tag{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid rgba(255,217,112,.26);color:rgba(255,243,196,.94);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78px;flex-shrink:0}
+    .tx-tag-wheel{background:rgba(245,158,11,.20);border-color:rgba(251,191,36,.50);color:#FEF3C7}
+    .tx-tag-field{background:rgba(16,185,129,.20);border-color:rgba(52,211,153,.50);color:#A7F3D0}
+    .dock{align-self:center;width:min(100%,440px);background:linear-gradient(180deg,rgba(12,18,32,.90) 0%,rgba(7,11,20,.96) 100%);border:1px solid rgba(255,240,200,.14);border-radius:22px;padding:9px 10px 10px;box-shadow:0 12px 32px rgba(0,0,0,.50),inset 0 1px 0 rgba(255,244,210,.10);display:flex;flex-direction:column;gap:8px;contain:layout style paint}
+    .dock-attach{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:12px;background:rgba(255,217,112,.10);border:1px solid rgba(255,217,112,.30);color:var(--gold-hi);font-size:12px;font-weight:600}
     .dock-attach-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
     .dock-attach-x{border:0;background:rgba(255,255,255,.10);color:#fff;width:20px;height:20px;border-radius:50%;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0}
     .dock-bar{display:flex;align-items:center;justify-content:space-between;gap:6px}
@@ -46,36 +59,36 @@
     .inp{width:100%;background:rgba(255,255,255,.08);border:1px solid var(--border);border-radius:12px;color:#fff;padding:9px 12px;font-size:14px;outline:none}
     .inp-bare{flex:1;background:transparent;border:0;color:#fff;font-size:13.5px;outline:none;padding:5px 2px;min-width:0}
     .inp-bare::placeholder{color:rgba(226,232,240,.46)}
-    .icon-btn{width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;flex-shrink:0}
-    .icon-btn.btn-gold{background:linear-gradient(135deg,#F5D061,#C8961E);color:#12100A;border:0;box-shadow:0 2px 10px rgba(245,208,97,.35)}
-    .icon-btn.btn-red{background:linear-gradient(135deg,#DC2626,#991B1B);color:#fff;border:0;box-shadow:0 2px 10px rgba(220,38,38,.35)}
+    .icon-btn{width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;flex-shrink:0;transition:background .16s ease,transform .12s ease,box-shadow .16s ease}
+    .icon-btn.btn-gold{background:linear-gradient(135deg,#F7D66E,#C8961E);color:#12100A;border:0;box-shadow:0 3px 12px rgba(245,208,97,.38)}
+    .icon-btn.btn-red{background:linear-gradient(135deg,#DC2626,#991B1B);color:#fff;border:0;box-shadow:0 3px 12px rgba(220,38,38,.38)}
     .icon-btn.btn-purple{background:linear-gradient(135deg,var(--purple),var(--pink));color:#fff;border:0}
     .chat-box{max-height:150px;overflow-y:auto;padding:8px;background:rgba(0,0,0,.28);border-radius:14px;border:1px solid rgba(255,255,255,.08)}
     .bub{max-width:86%;padding:7px 11px;border-radius:12px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
     .bub.u{align-self:flex-end;background:rgba(124,58,237,.35)}.bub.a{align-self:flex-start;background:rgba(255,255,255,.09)}
-    .menu{max-height:210px;overflow-y:auto;padding:10px;border-radius:14px;background:rgba(15,20,34,.96);border:1px solid rgba(255,215,107,.22);display:flex;flex-direction:column;gap:8px}
-    .zen-counter{align-self:center;text-align:center;padding:16px 28px;border-radius:26px;background:rgba(0,0,0,.48);border:1px solid rgba(212,175,55,.35)}
-    .zen-num{font-size:52px;font-weight:800;color:var(--zen);line-height:1}
-    .prog{height:4px;background:rgba(255,255,255,.14);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;background:linear-gradient(90deg,#F59E0B,var(--gold),#FFF5CC)}
-    .card{padding:14px;border-radius:16px;background:var(--glass);border:1px solid var(--border)}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-    #tabs{position:relative;z-index:3;display:flex;height:56px;background:rgba(9,13,22,.96);border-top:1px solid rgba(255,255,255,.10);contain:layout style paint}
-    #tabs button{flex:1;border:0;background:transparent;color:rgba(226,232,240,.58);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer}
-    #tabs button.on{color:var(--gold);box-shadow:inset 0 2px 0 var(--gold);background:rgba(255,215,107,.06)}
-    #sheet{position:fixed;inset:0;z-index:10;background:rgba(5,7,12,.76);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
-    .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:22px 22px 0 0;background:#131824;border-top:1px solid var(--border);overflow:hidden}
+    .menu{max-height:210px;overflow-y:auto;padding:10px;border-radius:14px;background:rgba(13,18,32,.96);border:1px solid rgba(255,217,112,.24);display:flex;flex-direction:column;gap:8px;box-shadow:0 8px 22px rgba(0,0,0,.38)}
+    .zen-counter{align-self:center;text-align:center;padding:18px 30px;border-radius:28px;background:linear-gradient(180deg,rgba(14,19,32,.78) 0%,rgba(8,11,20,.88) 100%);border:1px solid rgba(212,175,55,.42);box-shadow:0 12px 30px rgba(0,0,0,.44),inset 0 1px 0 rgba(255,240,196,.12)}
+    .zen-num{font-size:52px;font-weight:800;color:var(--gold);line-height:1;letter-spacing:-.02em}
+    .prog{height:4.5px;background:rgba(255,255,255,.12);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;transition:transform .24s cubic-bezier(.22,1,.36,1);background:linear-gradient(90deg,#F59E0B,var(--gold),#FFF8D6);box-shadow:0 0 8px rgba(255,217,112,.45)}
+    .card{padding:14px;border-radius:16px;background:linear-gradient(180deg,rgba(16,22,38,.86) 0%,rgba(11,16,28,.92) 100%);border:1px solid var(--border);box-shadow:0 4px 14px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,244,210,.06)}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+    #tabs{position:relative;z-index:3;display:flex;height:56px;background:linear-gradient(180deg,rgba(10,15,26,.96) 0%,rgba(6,10,18,.98) 100%);border-top:1px solid rgba(255,240,200,.10);contain:layout style paint}
+    #tabs button{flex:1;border:0;background:transparent;color:rgba(226,232,240,.56);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer;transition:color .16s ease,background .16s ease}
+    #tabs button.on{color:var(--gold);box-shadow:inset 0 2px 0 var(--gold);background:rgba(255,217,112,.06)}
+    #sheet{position:fixed;inset:0;z-index:10;background:rgba(4,7,14,.78);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
+    .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:24px 24px 0 0;background:linear-gradient(180deg,#141B2D 0%,#0E1422 100%);border-top:1px solid rgba(255,240,200,.16);box-shadow:0 -10px 34px rgba(0,0,0,.55);overflow:hidden}
     .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0}
-    #toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(12,16,28,.96);border:1px solid var(--gold);color:#fff;padding:8px 15px;border-radius:999px;font-size:12px;font-weight:600;display:none;max-width:90%;text-align:center}
-    .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px}
+    #toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(10,15,28,.96);border:1px solid var(--gold);color:#fff;padding:8px 15px;border-radius:999px;font-size:12px;font-weight:600;display:none;max-width:90%;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+    .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px;box-shadow:0 10px 26px rgba(0,0,0,.5)}
     .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
     .pill-warn{border-color:rgba(251,191,36,.5);color:#FDE68A}
     .pill-err{border-color:rgba(248,113,113,.5);color:#FECACA}
-    .pill-loop-on{border-color:rgba(255,215,107,.72);background:rgba(212,175,55,.22);color:var(--gold-hi)}
+    .pill-loop-on{border-color:rgba(255,217,112,.72);background:rgba(212,175,55,.22);color:var(--gold-hi)}
     .chip-off{background:rgba(255,255,255,.06);border-color:var(--border);color:rgba(226,232,240,.72)}
-    .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--border);flex-shrink:0}
-    .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer}
+    .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--gold-border);flex-shrink:0}
+    .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;transition:background .16s ease,border-color .16s ease}
     .rail-btn.on{background:rgba(212,175,55,.22);border-color:var(--gold);color:var(--gold)}
-    .receipt-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:rgba(12,28,24,.90);border:1px solid rgba(74,222,128,.38);color:#DCFCE7;font-size:12px;line-height:1.45;display:flex;flex-direction:column;gap:5px}
-    .err-card{align-self:center;width:min(100%,420px);padding:10px 13px;border-radius:16px;background:rgba(52,16,20,.92);border:1px solid rgba(248,113,113,.45);color:#FEE2E2;font-size:12px;line-height:1.45}
+    .receipt-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(12,30,26,.92) 0%,rgba(8,22,19,.95) 100%);border:1px solid rgba(74,222,128,.40);color:#DCFCE7;font-size:12px;line-height:1.45;display:flex;flex-direction:column;gap:5px;box-shadow:0 8px 24px rgba(0,0,0,.40)}
+    .err-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:rgba(52,16,20,.94);border:1px solid rgba(248,113,113,.45);color:#FEE2E2;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.40)}
   </style>
 </head>
 <body>
@@ -510,6 +523,10 @@
     return 'https_no_cors';
   }
 
+  function canUseNativeUdp() {
+    return resolveDirectBroadcastTransport() === 'udp_direct';
+  }
+
   function directTransportLabel(transport) {
     return transport === 'udp_direct' ? 'UDP 直发' : 'HTTPS 直发';
   }
@@ -544,6 +561,15 @@
     sessionId: '',
     abortController: null,
     transport: 'https_no_cors',
+    globalEnabled: true,
+    loopbackEnabled: false,
+    fieldEnabled: false,
+    loopbackRounds: 0,
+    loopbackBytes: 0,
+    loopbackEndpoint: '',
+    fieldPulses: 0,
+    fieldBytes: 0,
+    fieldEndpoint: '',
     title: '',
     contentKind: '',
     totalBytes: 0,
@@ -1382,7 +1408,22 @@
   function resolveDirectCountryList(targetCountries) {
     if (!globalCountryTargets.length) loadGlobalCountryTargetsFromWasm();
     const wantAll = !Array.isArray(targetCountries) || targetCountries.length === 0 || targetCountries.includes('ALL');
-    if (wantAll) return globalCountryTargets.slice();
+    if (wantAll) {
+      // Smooth continuous planetary sweep starting from China (108°E) -> East/SE Asia -> South Asia
+      // -> Middle East -> Europe -> Africa -> Americas -> Oceania so globe rotation glides gracefully.
+      const sweepRank = t => (((118 - (Number(t.lng) || 0)) % 360) + 360) % 360;
+      const priorityFirst = ['CN', 'TW', 'HK', 'JP', 'KR', 'SG', 'TH', 'IN'];
+      const prioSet = new Set(priorityFirst);
+      const head = [];
+      for (const code of priorityFirst) {
+        const found = globalTargetsByCode.get(code);
+        if (found) head.push(found);
+      }
+      const rest = globalCountryTargets
+        .filter(t => !prioSet.has(t.code))
+        .sort((a, b) => sweepRank(a) - sweepRank(b));
+      return head.concat(rest);
+    }
     const out = [];
     const seen = new Set();
     for (const raw of targetCountries) {
@@ -1453,6 +1494,160 @@
     };
   }
 
+  function sleepAbortable(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+        return;
+      }
+      const t = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async function runBrowserMessageChannelLoopback(payloadBytes, rounds, signal) {
+    const safeRounds = Math.max(1, Math.min(32, Number(rounds) || 1));
+    let bytesReceived = 0;
+    let roundsCompleted = 0;
+    if (typeof MessageChannel === 'function') {
+      const ch = new MessageChannel();
+      try {
+        for (let r = 0; r < safeRounds; r++) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          }
+          const copy = payloadBytes.slice();
+          const gotBytes = await new Promise((resolve, reject) => {
+            const onAbort = () => reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            ch.port2.onmessage = ev => {
+              if (signal) signal.removeEventListener('abort', onAbort);
+              const data = ev && ev.data;
+              const len = data && typeof data.byteLength === 'number' ? data.byteLength : 0;
+              resolve(len);
+            };
+            ch.port1.postMessage(copy.buffer, [copy.buffer]);
+          });
+          if (gotBytes > 0) {
+            bytesReceived += gotBytes;
+            roundsCompleted += 1;
+          }
+        }
+      } finally {
+        try { ch.port1.close(); } catch (_) {}
+        try { ch.port2.close(); } catch (_) {}
+      }
+    } else {
+      for (let r = 0; r < safeRounds; r++) {
+        if (signal && signal.aborted) {
+          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+        }
+        const copy = payloadBytes.slice();
+        const h = createSha256Stream();
+        h.update(copy);
+        h.hex();
+        bytesReceived += copy.byteLength;
+        roundsCompleted += 1;
+      }
+    }
+    return {
+      ok: bytesReceived > 0 && roundsCompleted > 0,
+      transport: 'web_loopback',
+      endpoint: '浏览器字节回环通道',
+      roundsCompleted,
+      bytesReceived,
+    };
+  }
+
+  async function sendLocalPrayerWheelBurst(payloadBytes, payloadB64, rounds, signal) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    if (canUseNativeUdp() && payloadB64) {
+      const res = await hostBridge.call('net.udp.loopback', {
+        payloadBase64: payloadB64,
+        rounds,
+      }, 15_000);
+      const bytesReceived = Number(res && (res.bytesReceived || res.bytesSent)) || 0;
+      const roundsCompleted = Number(res && res.roundsCompleted) || 0;
+      if (res && res.ok && bytesReceived > 0 && roundsCompleted > 0) {
+        return {
+          ok: true,
+          transport: String(res.transport || 'udp_loopback'),
+          endpoint: `${res.endpoint || '127.0.0.1'} (UDP 回环)`,
+          roundsCompleted,
+          bytesReceived,
+        };
+      }
+    }
+    return runBrowserMessageChannelLoopback(payloadBytes, rounds, signal);
+  }
+
+  async function runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    const h = createSha256Stream();
+    h.update(payloadBytes);
+    const digest = h.hex();
+    let bcUsed = false;
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        const bc = new BroadcastChannel('fabushi-local-dharma-field');
+        bc.postMessage({
+          app: APP_ID,
+          kind: 'local_field',
+          title,
+          pulse: pulseIndex,
+          bytes: payloadBytes.byteLength,
+          sha256: digest.slice(0, 16),
+          payload: payloadBytes.slice(),
+        });
+        bc.close();
+        bcUsed = true;
+      } catch (_) {}
+    }
+    return {
+      ok: payloadBytes.byteLength > 0,
+      transport: 'web_field',
+      target: bcUsed ? '本地共振场能 (BroadcastChannel)' : '本地共振场能 (SHA-256 校验)',
+      bytesSent: payloadBytes.byteLength,
+    };
+  }
+
+  async function sendLocalFieldEnergyPulse(payloadBytes, payloadB64, title, pulseIndex, signal) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    if (canUseNativeUdp() && payloadB64) {
+      try {
+        const res = await hostBridge.call('net.udp.fieldBroadcast', {
+          payloadBase64: payloadB64,
+        }, 10_000);
+        const bytesSent = Number(res && res.bytesSent) || 0;
+        if (res && res.ok && bytesSent > 0) {
+          const isMcast = res.transport === 'udp_multicast';
+          return {
+            ok: true,
+            transport: String(res.transport || 'udp_lan_broadcast'),
+            target: `${res.target || '255.255.255.255:9999'} (${isMcast ? '局域网组播' : '局域网广播'})`,
+            bytesSent,
+          };
+        }
+      } catch (err) {
+        if (signal && signal.aborted) throw err;
+      }
+    }
+    return runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal);
+  }
+
   async function computeSourceSha256Streaming(src, signal) {
     const hasher = createSha256Stream();
     const HASH_SLICE = 256 * 1024;
@@ -1476,7 +1671,7 @@
   async function startRealBroadcast(overrideSpec) {
     const isContinuation = !!(overrideSpec && overrideSpec._loopContinuation);
     if (activeBroadcast.running) {
-      return { ok: false, error: '已有正在进行的全球法布施传输任务，请等待完成或先停止' };
+      return { ok: false, error: '已有正在进行的法布施传输任务，请等待完成或先停止' };
     }
     if (!isContinuation && activeBroadcast.loopTimer) {
       clearBroadcastLoopTimer();
@@ -1504,11 +1699,33 @@
       return { ok: false, error: msg };
     }
 
-    const targetCountries = (overrideSpec && Array.isArray(overrideSpec.targetCountries) && overrideSpec.targetCountries.length)
+    const wantLoopback = (overrideSpec && typeof overrideSpec.localLoopback === 'boolean')
+      ? overrideSpec.localLoopback
+      : !!(lastVm && lastVm.is_local_loopback_enabled);
+    const wantField = (overrideSpec && typeof overrideSpec.fieldEnergy === 'boolean')
+      ? overrideSpec.fieldEnergy
+      : !!(lastVm && lastVm.is_field_energy_mode);
+    const explicitCountries = overrideSpec && Array.isArray(overrideSpec.targetCountries)
       ? overrideSpec.targetCountries.slice()
-      : ((lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
-    const targets = resolveDirectCountryList(targetCountries);
-    if (!targets.length) {
+      : null;
+    const vmGlobalOn = !!(lastVm && lastVm.is_global_send_enabled && Array.isArray(lastVm.country_list) && lastVm.country_list.length > 0);
+    const targetCountries = explicitCountries !== null
+      ? explicitCountries
+      : (vmGlobalOn ? lastVm.country_list.slice() : []);
+    const wantGlobal = targetCountries.length > 0;
+
+    if (!wantGlobal && !wantLoopback && !wantField) {
+      resetBroadcastLoopState();
+      const msg = '请先开启「全球直发」、「本地转经轮」或「本地场能」至少一种模式';
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = msg;
+      showDirectToast(msg);
+      forceHudRefresh();
+      return { ok: false, error: msg };
+    }
+
+    const targets = wantGlobal ? resolveDirectCountryList(targetCountries) : [];
+    if (wantGlobal && !targets.length) {
       resetBroadcastLoopState();
       const msg = '未加载全球国家目标列表，请刷新后重试';
       activeBroadcast.status = 'error';
@@ -1544,39 +1761,67 @@
       totalBytes: src.totalBytes,
       readSlice: src.readSlice,
       targetCountries: targetCountries.slice(),
+      fieldEnergy: wantField,
+      localLoopback: wantLoopback,
       looping: wantLoop,
       maxRounds: activeBroadcast.loopMaxRounds,
       intervalSecs: activeBroadcast.loopIntervalSecs,
     };
 
-    const sessionId = `gd_${transport === 'udp_direct' ? 'udp' : 'https'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const sessionTag = wantGlobal
+      ? (transport === 'udp_direct' ? 'udp' : 'https')
+      : (wantLoopback ? 'wheel' : 'field');
+    const sessionId = `gd_${sessionTag}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const ac = new AbortController();
     const SMALL_FULL_LIMIT = 256 * 1024;
     const HTTPS_SLICE_BYTES = 64 * 1024;
     const UDP_SLICE_BYTES = 256 * 1024;
+    const LOCAL_PULSE_LIMIT = 64 * 1024;
+    const STANDALONE_WHEEL_ROUNDS = 12;
+    const STANDALONE_FIELD_PULSES = 6;
     const isSmallFullPayload = src.totalBytes <= SMALL_FULL_LIMIT;
-    const expectedRoundBytes = isSmallFullPayload
-      ? src.totalBytes * targets.length
-      : (targets.length <= 5
+    const localUnitBytes = Math.min(src.totalBytes, LOCAL_PULSE_LIMIT);
+    const expectedGlobalBytes = wantGlobal
+      ? (isSmallFullPayload
           ? src.totalBytes * targets.length
-          : targets.length * HTTPS_SLICE_BYTES);
+          : (targets.length <= 5 ? src.totalBytes * targets.length : targets.length * HTTPS_SLICE_BYTES))
+      : 0;
+    const expectedLocalBytes =
+      (wantLoopback ? localUnitBytes * (wantGlobal ? 4 : STANDALONE_WHEEL_ROUNDS) : 0) +
+      (wantField ? localUnitBytes * (wantGlobal ? 2 : STANDALONE_FIELD_PULSES) : 0);
+    const expectedRoundBytes = Math.max(src.totalBytes, expectedGlobalBytes + expectedLocalBytes);
+    const initialTargetLabel = wantGlobal && targets[0]
+      ? formatTargetLocationLine(targets[0], transport)
+      : [
+          wantLoopback ? `☸️ 本地转经轮 · ${canUseNativeUdp() ? '127.0.0.1 UDP 回环' : '浏览器字节回环'}` : '',
+          wantField ? `📡 本地场能 · ${canUseNativeUdp() ? '255.255.255.255:9999' : '本地共振场能'}` : '',
+        ].filter(Boolean).join('  |  ');
 
     Object.assign(activeBroadcast, {
       running: true,
       sessionId,
       abortController: ac,
       transport,
+      globalEnabled: wantGlobal,
+      loopbackEnabled: wantLoopback,
+      fieldEnabled: wantField,
+      loopbackRounds: 0,
+      loopbackBytes: 0,
+      loopbackEndpoint: '',
+      fieldPulses: 0,
+      fieldBytes: 0,
+      fieldEndpoint: '',
       title: src.title,
       contentKind: src.contentKind,
       totalBytes: expectedRoundBytes,
       uploadedBytes: 0,
       chunksAcked: 0,
-      totalChunks: targets.length,
+      totalChunks: wantGlobal ? targets.length : ((wantLoopback ? STANDALONE_WHEEL_ROUNDS : 0) + (wantField ? STANDALONE_FIELD_PULSES : 0)),
       speedBps: 0,
       startedAtMs: Date.now(),
       nodeLabel: transportLbl,
-      currentTargetLabel: targets[0] ? formatTargetLocationLine(targets[0], transport) : '🌍 全球',
-      currentTarget: targets[0] || null,
+      currentTargetLabel: initialTargetLabel || '🌍 全球',
+      currentTarget: wantGlobal ? (targets[0] || null) : null,
       recentTargets: [],
       deliveredNodes: [],
       deliveredCodes: [],
@@ -1595,7 +1840,7 @@
         target_countries: targetCountries,
         total_bytes: expectedRoundBytes,
         chunk_size_bytes: isSmallFullPayload ? src.totalBytes : HTTPS_SLICE_BYTES,
-        total_chunks: targets.length,
+        total_chunks: activeBroadcast.totalChunks,
       });
     }
     forceHudRefresh();
@@ -1607,6 +1852,8 @@
       let cachedFullBytes = null;
       let cachedFullB64 = '';
       let cachedHttpsSlices = null;
+      let localSliceBytes = null;
+      let localSliceB64 = '';
 
       if (isSmallFullPayload) {
         cachedFullBytes = await src.readSlice(0, src.totalBytes);
@@ -1618,7 +1865,7 @@
         contentSha256 = h.hex();
         if (transport === 'udp_direct') {
           cachedFullB64 = bytesToBase64(cachedFullBytes);
-        } else {
+        } else if (wantGlobal) {
           cachedHttpsSlices = [];
           for (let off = 0; off < cachedFullBytes.byteLength; off += HTTPS_SLICE_BYTES) {
             cachedHttpsSlices.push(
@@ -1626,20 +1873,49 @@
             );
           }
         }
+        if (wantLoopback || wantField) {
+          localSliceBytes = cachedFullBytes.byteLength <= LOCAL_PULSE_LIMIT
+            ? cachedFullBytes
+            : cachedFullBytes.subarray(0, LOCAL_PULSE_LIMIT);
+          if (canUseNativeUdp()) {
+            localSliceB64 = localSliceBytes === cachedFullBytes && cachedFullB64
+              ? cachedFullB64
+              : bytesToBase64(localSliceBytes);
+          }
+        }
       } else {
         contentSha256 = await computeSourceSha256Streaming(src, ac.signal);
+        if (wantLoopback || wantField) {
+          localSliceBytes = await src.readSlice(0, Math.min(src.totalBytes, LOCAL_PULSE_LIMIT));
+          if (localSliceBytes && localSliceBytes.byteLength > 0 && canUseNativeUdp()) {
+            localSliceB64 = bytesToBase64(localSliceBytes);
+          }
+        }
       }
       activeBroadcast.sha256 = contentSha256;
 
       const deliveredCountries = [];
-      let totalDeliveredBytes = 0;
+      let totalGlobalBytes = 0;
+      let totalLoopbackBytes = 0;
+      let totalFieldBytes = 0;
+      let totalLoopbackRounds = 0;
+      let totalFieldPulses = 0;
+      let lastLoopbackTransport = canUseNativeUdp() ? 'udp_loopback' : 'web_loopback';
+      let lastFieldTransport = canUseNativeUdp() ? 'udp_lan_broadcast' : 'web_field';
       let completedTargets = 0;
+      let globalFinished = !wantGlobal;
+
+      const totalCombinedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
+      const computeThroughput = () => {
+        const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
+        return Math.round(totalCombinedBytes() / elapsedSec);
+      };
 
       const recordCountryDelivery = (target, countryBytes) => {
         completedTargets += 1;
         if (countryBytes > 0) {
           deliveredCountries.push(target.code);
-          totalDeliveredBytes += countryBytes;
+          totalGlobalBytes += countryBytes;
           activeBroadcast.deliveredCodes.push(target.code);
           activeBroadcast.recentTargets.push({
             code: target.code,
@@ -1655,9 +1931,9 @@
             activeBroadcast.recentTargets.shift();
           }
         }
-        const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
-        const throughputBps = Math.round(totalDeliveredBytes / elapsedSec);
-        activeBroadcast.uploadedBytes = totalDeliveredBytes;
+        const combined = totalCombinedBytes();
+        const throughputBps = computeThroughput();
+        activeBroadcast.uploadedBytes = combined;
         activeBroadcast.chunksAcked = deliveredCountries.length;
         activeBroadcast.speedBps = throughputBps;
         activeBroadcast.currentTarget = target;
@@ -1669,8 +1945,8 @@
             session_id: sessionId,
             chunk_index: Math.max(0, completedTargets - 1),
             chunk_bytes: countryBytes,
-            received_bytes: totalDeliveredBytes,
-            total_bytes: Math.max(expectedRoundBytes, totalDeliveredBytes),
+            received_bytes: combined,
+            total_bytes: Math.max(expectedRoundBytes, combined),
             throughput_bps: throughputBps,
             country_code: target.code,
           });
@@ -1678,99 +1954,237 @@
         syncLiveMetrics(lastVm, false);
       };
 
-      if (transport === 'udp_direct') {
-        for (let i = 0; i < targets.length; i++) {
-          if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-          const target = targets[i];
-          let countryBytes = 0;
-          if (isSmallFullPayload) {
-            try {
-              const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal);
-              countryBytes = res.bytesSent;
-            } catch (err) {
-              if (err && err.name === 'AbortError') throw err;
-            }
-          } else if (targets.length <= 5) {
-            for (let off = 0; off < src.totalBytes; off += UDP_SLICE_BYTES) {
-              if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-              const slice = await src.readSlice(off, Math.min(off + UDP_SLICE_BYTES, src.totalBytes));
-              if (!slice || !slice.byteLength) break;
-              try {
-                const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
-                countryBytes += res.bytesSent;
-              } catch (err) {
-                if (err && err.name === 'AbortError') throw err;
-                break;
-              }
-            }
-          } else {
-            const sliceStart = (i * HTTPS_SLICE_BYTES) % src.totalBytes;
-            const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
-            const slice = await src.readSlice(sliceStart, sliceEnd);
-            if (slice && slice.byteLength > 0) {
-              try {
-                const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
-                countryBytes = res.bytesSent;
-              } catch (err) {
-                if (err && err.name === 'AbortError') throw err;
-              }
-            }
+      const recordLocalTick = (roundsDelta, pulsesDelta, bytesDelta, endpointLabel) => {
+        const combined = totalCombinedBytes();
+        const throughputBps = computeThroughput();
+        activeBroadcast.uploadedBytes = combined;
+        activeBroadcast.speedBps = throughputBps;
+        if (!wantGlobal) {
+          const epParts = [];
+          if (wantLoopback) {
+            epParts.push(`☸️ 转经轮 · ${activeBroadcast.loopbackEndpoint || (canUseNativeUdp() ? '127.0.0.1 UDP 回环' : '浏览器字节回环')}`);
           }
-          recordCountryDelivery(target, countryBytes);
+          if (wantField) {
+            epParts.push(`📡 场能 · ${activeBroadcast.fieldEndpoint || (canUseNativeUdp() ? '255.255.255.255:9999' : '本地共振场能')}`);
+          }
+          activeBroadcast.currentTargetLabel = epParts.join('  |  ') || endpointLabel || '';
         }
-      } else {
-        // Direct browser `fetch(..., { mode: 'no-cors' })` across target countries (zero cloud server upload!)
-        const CONCURRENCY = Math.min(4, targets.length);
-        let cursor = 0;
-        const worker = async () => {
-          while (true) {
-            if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-            const idx = cursor;
-            cursor += 1;
-            if (idx >= targets.length) break;
-            const target = targets[idx];
-            let countryBytes = 0;
-            if (isSmallFullPayload && cachedHttpsSlices) {
-              for (const slice of cachedHttpsSlices) {
-                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                if (!res.delivered) break;
-                countryBytes += res.bytesSent;
-              }
-            } else if (targets.length <= 5) {
-              for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
-                const slice = await src.readSlice(off, Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes));
-                if (!slice || !slice.byteLength) break;
-                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                if (!res.delivered) break;
-                countryBytes += res.bytesSent;
+        if (wasm && lastVm) {
+          dispatch({
+            type: 'transfer_local_progress',
+            session_id: sessionId,
+            loopback_rounds: roundsDelta,
+            field_pulses: pulsesDelta,
+            bytes_delta: bytesDelta,
+            throughput_bps: throughputBps,
+            label: endpointLabel || null,
+          });
+        }
+        syncLiveMetrics(lastVm, false);
+      };
+
+      const channelTasks = [];
+
+      if (wantGlobal) {
+        channelTasks.push((async () => {
+          const COUNTRY_DWELL_MS = (overrideSpec && typeof overrideSpec.countryDwellMs === 'number' && overrideSpec.countryDwellMs >= 0)
+            ? overrideSpec.countryDwellMs
+            : 2200;
+          const SUSTAIN_INTERVAL_MS = 580;
+          const MAX_SUSTAIN_BURSTS = 3;
+
+          const sendOneBurstToCountry = async (target, idx) => {
+            let burstBytes = 0;
+            if (transport === 'udp_direct') {
+              if (isSmallFullPayload) {
+                try {
+                  const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal);
+                  burstBytes = res.bytesSent;
+                } catch (err) {
+                  if (err && err.name === 'AbortError') throw err;
+                }
+              } else if (targets.length <= 5) {
+                for (let off = 0; off < src.totalBytes; off += UDP_SLICE_BYTES) {
+                  if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+                  const slice = await src.readSlice(off, Math.min(off + UDP_SLICE_BYTES, src.totalBytes));
+                  if (!slice || !slice.byteLength) break;
+                  try {
+                    const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
+                    burstBytes += res.bytesSent;
+                  } catch (err) {
+                    if (err && err.name === 'AbortError') throw err;
+                    break;
+                  }
+                }
+              } else {
+                const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
+                const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
+                const slice = await src.readSlice(sliceStart, sliceEnd);
+                if (slice && slice.byteLength > 0) {
+                  try {
+                    const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
+                    burstBytes = res.bytesSent;
+                  } catch (err) {
+                    if (err && err.name === 'AbortError') throw err;
+                  }
+                }
               }
             } else {
-              const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
-              const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
-              const slice = await src.readSlice(sliceStart, sliceEnd);
-              if (slice && slice.byteLength > 0) {
-                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                countryBytes = res.bytesSent;
+              if (isSmallFullPayload && cachedHttpsSlices) {
+                for (const slice of cachedHttpsSlices) {
+                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                  if (!res.delivered) break;
+                  burstBytes += res.bytesSent;
+                }
+              } else if (targets.length <= 5) {
+                for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
+                  const slice = await src.readSlice(off, Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes));
+                  if (!slice || !slice.byteLength) break;
+                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                  if (!res.delivered) break;
+                  burstBytes += res.bytesSent;
+                }
+              } else {
+                const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
+                const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
+                const slice = await src.readSlice(sliceStart, sliceEnd);
+                if (slice && slice.byteLength > 0) {
+                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                  burstBytes = res.bytesSent;
+                }
               }
             }
-            recordCountryDelivery(target, countryBytes);
+            return burstBytes;
+          };
+
+          try {
+            // Sequential country-by-country graceful planetary sweep:
+            // each country receives real network transmission sustained over ~2.2s so the globe
+            // glides naturally to each nation and golden Dharma arcs flow smoothly without jumping.
+            for (let i = 0; i < targets.length; i++) {
+              if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+              const target = targets[i];
+              const countryStart = performance.now();
+              activeBroadcast.currentTarget = target;
+              activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
+              syncLiveMetrics(lastVm, false);
+
+              const firstBytes = await sendOneBurstToCountry(target, i);
+              recordCountryDelivery(target, firstBytes);
+
+              // If the country finished quickly, continue sustaining real sends across the dwell window
+              let sustainBursts = 0;
+              while (
+                !ac.signal.aborted &&
+                firstBytes > 0 &&
+                COUNTRY_DWELL_MS > 0 &&
+                (performance.now() - countryStart) < (COUNTRY_DWELL_MS - 260) &&
+                sustainBursts < MAX_SUSTAIN_BURSTS
+              ) {
+                const remainBeforeNext = Math.min(
+                  SUSTAIN_INTERVAL_MS,
+                  Math.max(120, COUNTRY_DWELL_MS - (performance.now() - countryStart) - 180),
+                );
+                await sleepAbortable(remainBeforeNext, ac.signal);
+                if (ac.signal.aborted) break;
+                const extraBytes = await sendOneBurstToCountry(target, i + sustainBursts + 1);
+                sustainBursts += 1;
+                if (extraBytes > 0) {
+                  totalGlobalBytes += extraBytes;
+                  const combined = totalCombinedBytes();
+                  const throughputBps = computeThroughput();
+                  activeBroadcast.uploadedBytes = combined;
+                  activeBroadcast.speedBps = throughputBps;
+                  if (activeBroadcast.recentTargets.length > 0) {
+                    activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
+                  }
+                  syncLiveMetrics(lastVm, false);
+                } else {
+                  break;
+                }
+              }
+
+              const remainingDwell = COUNTRY_DWELL_MS - (performance.now() - countryStart);
+              if (remainingDwell > 60 && !ac.signal.aborted) {
+                await sleepAbortable(remainingDwell, ac.signal);
+              }
+            }
+          } finally {
+            globalFinished = true;
           }
-        };
-        const workers = [];
-        for (let w = 0; w < CONCURRENCY; w++) workers.push(worker());
-        await Promise.all(workers);
+        })());
       }
 
-      if (deliveredCountries.length === 0 || totalDeliveredBytes === 0) {
+      if (wantLoopback && localSliceBytes && localSliceBytes.byteLength > 0) {
+        channelTasks.push((async () => {
+          const burstRounds = 4;
+          let bursts = 0;
+          const standaloneBursts = 4;
+          while (!ac.signal.aborted && (wantGlobal ? (!globalFinished || bursts === 0) : bursts < standaloneBursts)) {
+            const res = await sendLocalPrayerWheelBurst(localSliceBytes, localSliceB64, burstRounds, ac.signal);
+            bursts += 1;
+            if (res && res.ok && res.bytesReceived > 0) {
+              lastLoopbackTransport = res.transport || lastLoopbackTransport;
+              totalLoopbackRounds += res.roundsCompleted;
+              totalLoopbackBytes += res.bytesReceived;
+              activeBroadcast.loopbackRounds = totalLoopbackRounds;
+              activeBroadcast.loopbackBytes = totalLoopbackBytes;
+              activeBroadcast.loopbackEndpoint = res.endpoint || '127.0.0.1';
+              recordLocalTick(res.roundsCompleted, 0, res.bytesReceived, `本地转经轮 · ${activeBroadcast.loopbackEndpoint}`);
+            }
+            if (wantGlobal && globalFinished) break;
+            if (!wantGlobal && bursts >= standaloneBursts) break;
+            await sleepAbortable(wantGlobal ? 720 : 520, ac.signal);
+          }
+        })());
+      }
+
+      if (wantField && localSliceBytes && localSliceBytes.byteLength > 0) {
+        channelTasks.push((async () => {
+          let pulses = 0;
+          while (!ac.signal.aborted && (wantGlobal ? (!globalFinished || pulses === 0) : pulses < STANDALONE_FIELD_PULSES)) {
+            const res = await sendLocalFieldEnergyPulse(localSliceBytes, localSliceB64, src.title, pulses + 1, ac.signal);
+            pulses += 1;
+            if (res && res.ok && res.bytesSent > 0) {
+              lastFieldTransport = res.transport || lastFieldTransport;
+              totalFieldPulses += 1;
+              totalFieldBytes += res.bytesSent;
+              activeBroadcast.fieldPulses = totalFieldPulses;
+              activeBroadcast.fieldBytes = totalFieldBytes;
+              activeBroadcast.fieldEndpoint = res.target || '本地共振场能';
+              recordLocalTick(0, 1, res.bytesSent, `本地场能 · ${activeBroadcast.fieldEndpoint}`);
+            }
+            if (wantGlobal && globalFinished) break;
+            if (!wantGlobal && pulses >= STANDALONE_FIELD_PULSES) break;
+            await sleepAbortable(wantGlobal ? 1150 : 620, ac.signal);
+          }
+        })());
+      }
+
+      await Promise.all(channelTasks);
+
+      const verifiedBytes = totalCombinedBytes();
+      const deliveredCount = deliveredCountries.length;
+      const deliveredNodes = deliveredCountries.slice();
+      if (totalLoopbackRounds > 0) deliveredNodes.push('LOCAL_LOOPBACK');
+      if (totalFieldPulses > 0) deliveredNodes.push('LOCAL_FIELD');
+
+      if (verifiedBytes === 0 || deliveredNodes.length === 0) {
         throw new Error(
-          transport === 'udp_direct'
-            ? 'UDP 直发未能送达任何国家 IP，请检查本机网络'
-            : 'HTTPS (no-cors) 直发未能送达任何国家节点，请检查网络连接'
+          wantGlobal
+            ? (transport === 'udp_direct'
+                ? 'UDP 直发未能送达任何目标，请检查本机网络'
+                : 'HTTPS (no-cors) 直发未能送达任何目标，请检查网络连接')
+            : '本地转经轮/本地场能未能完成字节校验，请重试'
         );
       }
 
-      const verifiedBytes = totalDeliveredBytes;
-      const deliveredCount = deliveredCountries.length;
+      const receiptTransport = (wantGlobal && (totalLoopbackRounds > 0 || totalFieldPulses > 0))
+        ? 'hybrid_direct'
+        : (wantGlobal
+            ? transport
+            : (totalLoopbackRounds > 0 ? lastLoopbackTransport : lastFieldTransport));
+
       let totalTransferBytes = (Number(lastVm?.profile?.total_transfer_bytes) || Number(localStore.profile?.total_transfer_bytes) || 0) + verifiedBytes;
       let totalTransferCount = (Number(lastVm?.profile?.total_transfer_count) || Number(localStore.profile?.total_transfer_count) || 0) + 1;
       let nextLeaderboard = null;
@@ -1783,14 +2197,16 @@
           signal: ac.signal,
           body: JSON.stringify({
             receipt_id: sessionId,
-            transport,
+            transport: receiptTransport,
             content_title: src.title,
             content_kind: src.contentKind,
             content_sha256: contentSha256,
             content_bytes: src.totalBytes,
             delivered_bytes: verifiedBytes,
-            delivered_countries: deliveredCountries,
+            delivered_countries: deliveredNodes,
             target_countries: targetCountries,
+            loopback_rounds: totalLoopbackRounds,
+            field_pulses: totalFieldPulses,
           }),
         });
         if (syncRes.ok && syncRes.data) {
@@ -1816,13 +2232,15 @@
 
       const rcpt = {
         session_id: sessionId,
-        transport,
+        transport: receiptTransport,
         content_title: src.title,
         content_kind: src.contentKind,
         verified_bytes: verifiedBytes,
         sha256: contentSha256,
-        delivered_nodes: deliveredCountries,
+        delivered_nodes: deliveredNodes,
         target_countries: targetCountries,
+        loopback_rounds: totalLoopbackRounds,
+        field_pulses: totalFieldPulses,
         cloud_synced: cloudSynced,
         committed_at: new Date().toISOString(),
       };
@@ -1831,21 +2249,31 @@
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
       activeBroadcast.uploadedBytes = verifiedBytes;
-      activeBroadcast.deliveredNodes = deliveredCountries;
+      activeBroadcast.deliveredNodes = deliveredNodes;
       activeBroadcast.sha256 = contentSha256;
       activeBroadcast.loopRound = (activeBroadcast.loopRound || 0) + 1;
 
-      const modeShort = transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发';
+      const modeNames = [];
+      if (deliveredCount > 0) modeNames.push(transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发');
+      if (totalLoopbackRounds > 0) modeNames.push('本地转经轮');
+      if (totalFieldPulses > 0) modeNames.push('本地场能');
+      const modeShort = modeNames.join(' + ') || '法布施直发';
+      const detailParts = [];
+      if (deliveredCount > 0) detailParts.push(`送达 ${deliveredCount} 个国家/地区`);
+      if (totalLoopbackRounds > 0) detailParts.push(`转经轮 ${totalLoopbackRounds} 圈`);
+      if (totalFieldPulses > 0) detailParts.push(`场能 ${totalFieldPulses} 次`);
+      const detailText = detailParts.join(' · ');
+
       const shouldContinueLoop = !!(
         activeBroadcast.loopActive &&
         (activeBroadcast.loopMaxRounds === 0 || activeBroadcast.loopRound < activeBroadcast.loopMaxRounds)
       );
 
       if (shouldContinueLoop) {
-        const delayMs = activeBroadcast.loopIntervalSecs > 0 ? activeBroadcast.loopIntervalSecs * 1000 : 1500;
+        const delayMs = activeBroadcast.loopIntervalSecs > 0 ? activeBroadcast.loopIntervalSecs * 1000 : 1200;
         const roundCapText = activeBroadcast.loopMaxRounds > 0 ? `/${activeBroadcast.loopMaxRounds}` : '';
         activeBroadcast.status = 'loop_waiting';
-        activeBroadcast.receiptText = `已完成第 ${activeBroadcast.loopRound}${roundCapText} 轮 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区（循环中）`;
+        activeBroadcast.receiptText = `已完成第 ${activeBroadcast.loopRound}${roundCapText} 轮 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · ${detailText}（循环中）`;
         clearBroadcastLoopTimer();
         activeBroadcast.loopNextAtMs = Date.now() + delayMs;
         activeBroadcast.loopTimer = setTimeout(() => {
@@ -1867,8 +2295,8 @@
         resetBroadcastLoopState();
         activeBroadcast.status = 'completed';
         activeBroadcast.receiptText = totalRoundsDone > 1
-          ? `已完成全部 ${totalRoundsDone} 轮 ${modeShort}《${src.title}》 · 本轮 ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区`
-          : `已完成 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区`;
+          ? `已完成全部 ${totalRoundsDone} 轮 ${modeShort}《${src.title}》 · 本轮 ${formatBytesShort(verifiedBytes)} · ${detailText}`
+          : `已完成 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · ${detailText}`;
       }
 
       if (wasm && lastVm) {
@@ -1877,7 +2305,7 @@
           session_id: sessionId,
           verified_bytes: verifiedBytes,
           sha256: contentSha256,
-          delivered_nodes: deliveredCountries,
+          delivered_nodes: deliveredNodes,
           total_transfer_bytes: totalTransferBytes,
           total_transfer_count: totalTransferCount,
           leaderboard: nextLeaderboard,
@@ -1890,12 +2318,14 @@
       return {
         ok: true,
         verified: true,
-        transport,
+        transport: receiptTransport,
         session_id: sessionId,
         verified_bytes: verifiedBytes,
         sha256: contentSha256,
-        delivered_nodes: deliveredCountries,
+        delivered_nodes: deliveredNodes,
         delivered_countries_count: deliveredCount,
+        loopback_rounds: totalLoopbackRounds,
+        field_pulses: totalFieldPulses,
         cloud_synced: cloudSynced,
         receipt: rcpt,
         looping: activeBroadcast.loopActive,
@@ -1923,7 +2353,7 @@
       if (wasm && lastVm) {
         dispatch({ type: 'transfer_failed', session_id: sessionId, error: errMsg });
       }
-      showDirectToast(`全球发送失败: ${errMsg}`, 4000);
+      showDirectToast(`发送失败: ${errMsg}`, 4000);
       forceHudRefresh();
       return { ok: false, error: errMsg };
     }
@@ -2303,10 +2733,12 @@
   function persistLocalStore(immediate = false) {
     if (isReconcilingPersistedState) return;
     if (lastVm) {
-      if (Array.isArray(lastVm.country_list) && lastVm.country_list.length > 0) {
+      if (Array.isArray(lastVm.country_list)) {
         localStore.country_list = lastVm.country_list.slice();
       }
       localStore.is_looping = !!lastVm.is_looping;
+      localStore.is_field_energy_mode = !!lastVm.is_field_energy_mode;
+      localStore.is_local_loopback_enabled = !!lastVm.is_local_loopback_enabled;
       localStore.chant_count = Number(lastVm.chant_count) || 0;
       localStore.is_in_session = !!lastVm.is_in_session;
     }
@@ -2388,29 +2820,32 @@
   function makeLotusSprite(size) {
     const c = makeOffscreen(size, size), g = c.getContext('2d');
     if (!g) return c;
-    const mid = size / 2, r = size * 0.16;
+    const mid = size / 2, r = size * 0.24;
     const halo = g.createRadialGradient(mid, mid, 0, mid, mid, mid);
-    halo.addColorStop(0, 'rgba(255,215,107,.42)');
-    halo.addColorStop(0.55, 'rgba(255,215,107,.14)');
+    halo.addColorStop(0, 'rgba(255,236,178,.58)');
+    halo.addColorStop(0.45, 'rgba(255,212,112,.20)');
     halo.addColorStop(1, 'rgba(255,215,107,0)');
     g.fillStyle = halo;
     g.fillRect(0, 0, size, size);
-    for (const angle of [-0.75, -0.38, 0, 0.38, 0.75]) {
+    // Symmetrical 8-petal top-down celestial mandala blossom (never a shuttlecock cone)
+    for (let i = 0; i < 8; i++) {
       g.save();
       g.translate(mid, mid);
-      g.rotate(angle);
-      const lg = g.createLinearGradient(0, -r * 1.5, 0, r);
-      lg.addColorStop(0, '#FFFFFF');
-      lg.addColorStop(1, '#FFD43B');
-      g.fillStyle = lg;
+      g.rotate(i * (Math.PI / 4));
+      g.fillStyle = i % 2 === 0 ? 'rgba(255,238,195,.72)' : 'rgba(255,212,128,.55)';
       g.beginPath();
-      g.moveTo(0, r);
-      g.quadraticCurveTo(-r * 0.82, 0, 0, -r * 1.45);
-      g.quadraticCurveTo(r * 0.82, 0, 0, r);
-      g.closePath();
+      g.ellipse(0, -r * 0.62, r * 0.24, r * 0.56, 0, 0, 6.2831853);
       g.fill();
       g.restore();
     }
+    const core = g.createRadialGradient(mid, mid, 0, mid, mid, r * 0.45);
+    core.addColorStop(0, '#FFFDF5');
+    core.addColorStop(0.65, '#FFE08A');
+    core.addColorStop(1, 'rgba(255,215,107,0)');
+    g.fillStyle = core;
+    g.beginPath();
+    g.arc(mid, mid, r * 0.45, 0, 6.2831853);
+    g.fill();
     return c;
   }
   function makeGlobeShadeSprite(size, is3d) {
@@ -2421,17 +2856,24 @@
     g.beginPath();
     g.arc(mid, mid, rad, 0, 6.2831853);
     g.clip();
-    const sh = g.createRadialGradient(mid - rad * 0.28, mid - rad * 0.22, 0, mid, mid, rad * 1.18);
-    sh.addColorStop(0, 'rgba(255,255,255,.28)');
-    sh.addColorStop(0.38, 'rgba(63,231,224,.06)');
-    sh.addColorStop(1, 'rgba(4,10,24,.58)');
+    const sh = g.createRadialGradient(mid - rad * 0.30, mid - rad * 0.24, 0, mid, mid, rad * 1.16);
+    sh.addColorStop(0, 'rgba(255,252,240,.24)');
+    sh.addColorStop(0.36, 'rgba(86,214,255,.06)');
+    sh.addColorStop(0.76, 'rgba(10,20,44,.22)');
+    sh.addColorStop(1, 'rgba(3,8,20,.62)');
     g.fillStyle = sh;
+    g.fillRect(0, 0, size, size);
+    const rim = g.createRadialGradient(mid, mid, rad * 0.78, mid, mid, rad);
+    rim.addColorStop(0, 'rgba(120,210,255,0)');
+    rim.addColorStop(0.75, 'rgba(130,215,255,.16)');
+    rim.addColorStop(1, 'rgba(255,228,150,.36)');
+    g.fillStyle = rim;
     g.fillRect(0, 0, size, size);
     g.restore();
     g.beginPath();
     g.arc(mid, mid, rad, 0, 6.2831853);
-    g.strokeStyle = is3d ? 'rgba(255,215,0,.88)' : 'rgba(255,242,168,.80)';
-    g.lineWidth = is3d ? 1.8 : 1.3;
+    g.strokeStyle = is3d ? 'rgba(255,222,128,.78)' : 'rgba(255,235,172,.68)';
+    g.lineWidth = is3d ? 1.6 : 1.2;
     g.stroke();
     return c;
   }
@@ -2609,10 +3051,10 @@
     const sp = getSprites();
     const x = cx - radius, y = cy - radius, size = radius * 2;
     if (earthPixels) {
-      const diam = Math.min(220, Math.max(120, Math.round(size * Math.min(dpr, 1.25))));
+      const diam = Math.min(260, Math.max(140, Math.round(size * Math.min(dpr, 1.35))));
       const key = ensureGlobeLut(diam, is3d ? tiltLatDeg : 0);
       if (globeDst32 && globeLutCount > 0) {
-        if (key !== globeLastKey || isNaN(globeLastRot) || Math.abs(rotLonDeg - globeLastRot) >= 0.22) {
+        if (key !== globeLastKey || isNaN(globeLastRot) || Math.abs(rotLonDeg - globeLastRot) >= 0.06) {
           const shiftU = Math.round((rotLonDeg / 360) * EARTH_W) & (EARTH_W - 1);
           const dst = globeDst32, src = earthPixels, pix = globeLutPix, rows = globeLutRow, cols = globeLutCol, cnt = globeLutCount;
           for (let k = 0; k < cnt; k++) {
@@ -2622,7 +3064,12 @@
           globeLastRot = rotLonDeg;
           globeLastKey = key;
         }
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(1, radius - 0.5), 0, 6.2831853);
+        ctx.clip();
         ctx.drawImage(globeCanvas, x, y, size, size);
+        ctx.restore();
         perfStats.globeDrawImageCalls += 1;
       }
     } else {
@@ -2873,6 +3320,61 @@
 
     renderGlobeSphere(f.cx, f.cy, f.radius, f.rot_lon_deg, f.tilt_lat_deg, f.is_3d, dpr);
 
+    // Local Field Energy aura (concentric jade-gold resonance waves; pure vector stroke, zero software blur)
+    const fieldModeActive = !!(lastVm && lastVm.is_field_energy_mode) || !!(activeBroadcast.running && activeBroadcast.fieldEnabled);
+    if (fieldModeActive) {
+      const sendingField = !!(activeBroadcast.running && activeBroadcast.fieldEnabled);
+      ctx.save();
+      const waveCount = 3;
+      for (let i = 0; i < waveCount; i++) {
+        const phase = sendingField
+          ? (((f.time_s * 0.55 + i / waveCount) % 1) + 1) % 1
+          : (0.22 + i * 0.28);
+        const wr = f.radius * (1.03 + phase * 0.34);
+        const alpha = sendingField
+          ? ((1 - phase) * 0.56)
+          : (0.22 - i * 0.05);
+        ctx.strokeStyle = `rgba(52,211,153,${Math.max(0.04, alpha).toFixed(2)})`;
+        ctx.lineWidth = sendingField ? (1.8 - phase * 0.9) : 1.0;
+        ctx.beginPath();
+        ctx.arc(f.cx, f.cy, wr, 0, 6.2831853);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Local Prayer Wheel sacred 8-spoke golden orbit ring (spins continuously while active)
+    const wheelModeActive = !!(lastVm && lastVm.is_local_loopback_enabled) || !!(activeBroadcast.running && activeBroadcast.loopbackEnabled);
+    if (wheelModeActive) {
+      const spinning = !!(activeBroadcast.running && activeBroadcast.loopbackEnabled);
+      const wheelR = f.radius * 1.085;
+      const wheelAng = spinning ? (f.time_s * 1.65) : 0.39;
+      ctx.save();
+      ctx.strokeStyle = spinning ? 'rgba(255,215,107,.58)' : 'rgba(255,215,107,.28)';
+      ctx.lineWidth = spinning ? 1.5 : 1.0;
+      ctx.beginPath();
+      ctx.arc(f.cx, f.cy, wheelR, 0, 6.2831853);
+      ctx.stroke();
+      for (let s = 0; s < 8; s++) {
+        const a = wheelAng + s * (Math.PI / 4);
+        const x1 = f.cx + Math.cos(a) * (f.radius * 1.02);
+        const y1 = f.cy + Math.sin(a) * (f.radius * 1.02);
+        const x2 = f.cx + Math.cos(a) * (wheelR + 4.5);
+        const y2 = f.cy + Math.sin(a) * (wheelR + 4.5);
+        ctx.strokeStyle = spinning ? 'rgba(255,240,181,.68)' : 'rgba(255,215,107,.32)';
+        ctx.lineWidth = spinning ? 1.4 : 1.0;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.fillStyle = spinning ? '#FFF0B5' : 'rgba(255,215,107,.55)';
+        ctx.beginPath();
+        ctx.arc(x2, y2, spinning ? 2.2 : 1.6, 0, 6.2831853);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     // Illuminate reached countries on the globe so users see global coverage spreading across Earth
     const reachedList = (activeBroadcast.deliveredCodes && activeBroadcast.deliveredCodes.length > 0)
       ? activeBroadcast.deliveredCodes
@@ -2884,76 +3386,110 @@
         if (!t) continue;
         const p = projectLatLngOnGlobe(t.lat, t.lng, f);
         if (p.z < 0.04) continue;
-        const alpha = 0.35 + Math.min(0.6, p.z * 0.65);
-        ctx.fillStyle = `rgba(255,215,107,${alpha.toFixed(2)})`;
+        const alpha = 0.32 + Math.min(0.62, p.z * 0.66);
+        ctx.fillStyle = `rgba(255,222,128,${alpha.toFixed(2)})`;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.1, 0, 6.2831853);
+        ctx.arc(p.x, p.y, 2.0, 0, 6.2831853);
         ctx.fill();
       }
       ctx.restore();
     }
 
-    // Pre-baked sacred lotus sprites (1 drawImage each instead of 6 blurred path+gradient cmds)
-    const lotuses = f.lotuses || [];
-    for (let i = 0; i < lotuses.length; i++) {
-      const lt = lotuses[i], sz = lt.r * 4.4;
-      ctx.drawImage(sp.lotus, lt.x - sz * 0.5, lt.y - sz * 0.5, sz, sz);
+    // Subtle tilted celestial orbital hairline + 4 luminous stardust pearls (zero clunky shuttlecock shapes)
+    ctx.save();
+    ctx.translate(f.cx, f.cy);
+    ctx.rotate(-0.24);
+    ctx.strokeStyle = 'rgba(255,228,158,.15)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, f.radius * 1.19, f.radius * 0.34, 0, 0, 6.2831853);
+    ctx.stroke();
+    for (let i = 0; i < 4; i++) {
+      const a = f.time_s * 0.24 + i * (Math.PI * 0.5);
+      const ox = Math.cos(a) * f.radius * 1.19;
+      const oy = Math.sin(a) * f.radius * 0.34;
+      const depth = 0.5 + 0.5 * Math.sin(a);
+      const sz = 9 + depth * 7;
+      ctx.globalAlpha = 0.28 + depth * 0.48;
+      ctx.drawImage(sp.glowWarm, ox - sz * 0.5, oy - sz * 0.5, sz, sz);
+      ctx.fillStyle = '#FFF7D6';
+      ctx.beginPath();
+      ctx.arc(ox, oy, 1.2 + depth * 0.9, 0, 6.2831853);
+      ctx.fill();
     }
+    ctx.restore();
 
-    // Golden Dharma beams
+    // Dual-layer luminous golden Dharma arcs
     const beams = f.beams || [];
     if (beams.length > 0) {
       ctx.save();
       ctx.lineCap = 'round';
       for (let i = 0; i < beams.length; i++) {
         const b = beams[i];
-        ctx.strokeStyle = 'rgba(255,215,107,.32)';
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = 'rgba(255,215,107,.16)';
+        ctx.lineWidth = 4.2;
+        ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey); ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,230,150,.36)';
+        ctx.lineWidth = 1.1;
         ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey); ctx.stroke();
         const lg = ctx.createLinearGradient(b.tx, b.ty, b.hx, b.hy);
-        lg.addColorStop(0, 'rgba(255,215,107,0)'); lg.addColorStop(0.65, 'rgba(255,215,107,.90)'); lg.addColorStop(1, '#FFFFFF');
-        ctx.strokeStyle = lg; ctx.lineWidth = 3.0;
+        lg.addColorStop(0, 'rgba(255,215,107,0)');
+        lg.addColorStop(0.55, 'rgba(255,222,120,.88)');
+        lg.addColorStop(1, '#FFFDF5');
+        ctx.strokeStyle = lg;
+        ctx.lineWidth = 2.6;
         ctx.beginPath(); ctx.moveTo(b.tx, b.ty); ctx.lineTo(b.hx, b.hy); ctx.stroke();
-        ctx.drawImage(sp.glowWarm, b.hx - 10, b.hy - 10, 20, 20);
-        ctx.fillStyle = '#FFF8D4'; ctx.beginPath(); ctx.arc(b.hx, b.hy, 2.3, 0, 6.2831853); ctx.fill();
-        if (b.label) {
-          drawGlobePillTag(b.ex, b.ey, b.label, false);
-        }
+        ctx.drawImage(sp.glowWarm, b.hx - 13, b.hy - 13, 26, 26);
+        ctx.fillStyle = '#FFFDF5';
+        ctx.beginPath(); ctx.arc(b.hx, b.hy, 2.4, 0, 6.2831853); ctx.fill();
       }
       ctx.restore();
     }
 
-    // Live pulsing beacons + floating location pill for most recent delivered targets
+    // Serene active destination beacon + single clean clamped floating pill (no overlapping pill clutter)
     const recents = activeBroadcast.recentTargets || [];
     if (recents.length > 0 && (activeBroadcast.running || activeBroadcast.status === 'loop_waiting')) {
       const nowPerf = performance.now();
-      let labeledCount = 0;
+      let pillDrawn = false;
       ctx.save();
-      for (let i = recents.length - 1; i >= Math.max(0, recents.length - 6); i--) {
+      for (let i = recents.length - 1; i >= Math.max(0, recents.length - 5); i--) {
         const item = recents[i];
         const p = projectLatLngOnGlobe(item.lat, item.lng, f);
         if (p.z < 0.02) continue;
+        const isCurrent = (i === recents.length - 1);
         const ageSec = Math.max(0, (nowPerf - (item.ts || nowPerf)) / 1000);
-        const fade = Math.max(0.25, 1 - ageSec / 6);
-        const ringPhase = ((f.time_s * 1.4 + i * 0.27) % 1 + 1) % 1;
-        const ringR = 4 + ringPhase * 15;
-        ctx.strokeStyle = `rgba(255,215,107,${((1 - ringPhase) * 0.85 * fade).toFixed(2)})`;
-        ctx.lineWidth = 1.4;
+        const fade = isCurrent ? 1.0 : Math.max(0.18, 1 - ageSec / 5.5);
+        const ringPhase = ((f.time_s * 0.85 + i * 0.31) % 1 + 1) % 1;
+        const easedRing = 1 - (1 - ringPhase) * (1 - ringPhase);
+        const ringR = (isCurrent ? 5 : 3) + easedRing * (isCurrent ? 20 : 12);
+        const ringAlpha = (1 - ringPhase) * (1 - ringPhase) * (isCurrent ? 0.88 : 0.45) * fade;
+        ctx.strokeStyle = `rgba(255,222,128,${ringAlpha.toFixed(2)})`;
+        ctx.lineWidth = isCurrent ? 1.6 : 1.0;
         ctx.beginPath();
         ctx.arc(p.x, p.y, ringR, 0, 6.2831853);
         ctx.stroke();
-        ctx.drawImage(sp.glowWarm, p.x - 12, p.y - 12, 24, 24);
-        ctx.fillStyle = '#FFFDF0';
+        const glowSz = isCurrent ? 28 : 16;
+        ctx.globalAlpha = fade;
+        ctx.drawImage(sp.glowWarm, p.x - glowSz * 0.5, p.y - glowSz * 0.5, glowSz, glowSz);
+        ctx.fillStyle = isCurrent ? '#FFFDF5' : 'rgba(255,235,170,.85)';
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.8, 0, 6.2831853);
+        ctx.arc(p.x, p.y, isCurrent ? 3.1 : 2.1, 0, 6.2831853);
         ctx.fill();
-        if (labeledCount < 2) {
+        ctx.globalAlpha = 1;
+        if (!pillDrawn && isCurrent) {
           const cap = item.capital && item.capital !== item.name_zh ? ` · ${item.capital}` : '';
-          drawGlobePillTag(p.x, p.y, `📍 ${item.name_zh}${cap}`, labeledCount === 0);
-          labeledCount += 1;
+          drawGlobePillTag(p.x, p.y, `📍 ${item.name_zh}${cap}`, true);
+          pillDrawn = true;
         }
       }
       ctx.restore();
+    } else if (activeBroadcast.running && !activeBroadcast.globalEnabled) {
+      const tagParts = [];
+      if (activeBroadcast.loopbackEnabled) tagParts.push(`☸️ 转经轮 ${activeBroadcast.loopbackRounds || 0} 圈`);
+      if (activeBroadcast.fieldEnabled) tagParts.push(`📡 场能 ${activeBroadcast.fieldPulses || 0} 次`);
+      if (tagParts.length > 0) {
+        drawGlobePillTag(f.cx, f.cy - f.radius * 0.62, tagParts.join(' · '), true);
+      }
     }
   }
 
@@ -3479,10 +4015,12 @@
   }
 
   let liveEls = {};
-  let lastLiveRendered = { oh: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
+  let lastLiveRendered = { oh: null, wb: null, fb: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
   function resetLiveElCache() {
     liveEls = {
       oh: document.getElementById('online-home-pill-text'),
+      wb: document.getElementById('live-wheel-badge'),
+      fb: document.getElementById('live-field-badge'),
       xt: document.getElementById('xfer-title'),
       xs: document.getElementById('xfer-stat'),
       xl: document.getElementById('xfer-loc'),
@@ -3492,32 +4030,46 @@
       oz: document.getElementById('online-zen-pill'),
       zt: document.getElementById('zen-timer'),
     };
-    lastLiveRendered = { oh: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
+    lastLiveRendered = { oh: null, wb: null, fb: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
+  }
+
+  function formatGlobalCountryLabel(vm) {
+    const countryTotal = globalCountryTargets.length || 249;
+    const codes = Array.isArray(vm && vm.country_list) ? vm.country_list : [];
+    if (!(vm && vm.is_global_send_enabled) || codes.length === 0) return '';
+    if (codes.includes('ALL')) return `全球 ${countryTotal} 国`;
+    if (codes.length === 1) {
+      const t = globalTargetsByCode.get(String(codes[0]).toUpperCase());
+      return t ? t.name_zh : codes[0];
+    }
+    const first = globalTargetsByCode.get(String(codes[0]).toUpperCase());
+    return `${first ? first.name_zh : codes[0]}等${codes.length}国`;
   }
 
   function formatScopeLabel(vm) {
-    const countryTotal = globalCountryTargets.length || 249;
-    const codes = Array.isArray(vm && vm.country_list) ? vm.country_list : ['ALL'];
-    if (codes.length === 0 || codes.includes('ALL')) {
-      return `全球 ${countryTotal} 国`;
-    }
-    if (codes.length === 1) {
-      const t = globalTargetsByCode.get(String(codes[0]).toUpperCase());
-      return t ? t.name_zh : (vm.region_summary || codes[0]);
-    }
-    const first = globalTargetsByCode.get(String(codes[0]).toUpperCase());
-    return `${first ? first.name_zh : codes[0]} 等 ${codes.length} 国`;
+    const parts = [];
+    const g = formatGlobalCountryLabel(vm);
+    if (g) parts.push(g);
+    if (vm && vm.is_local_loopback_enabled) parts.push('转经轮');
+    if (vm && vm.is_field_energy_mode) parts.push('场能');
+    return parts.length > 0 ? parts.join(' + ') : '请选择发送模式';
   }
 
   function formatReachedPreview(codes, limit = 6) {
     if (!Array.isArray(codes) || codes.length === 0) return '';
     const names = [];
-    for (let i = 0; i < codes.length && names.length < limit; i++) {
+    let countryCount = 0;
+    for (let i = 0; i < codes.length; i++) {
       const c = String(codes[i] || '').toUpperCase();
-      const t = globalTargetsByCode.get(c);
-      names.push(t ? t.name_zh : c);
+      if (c === 'LOCAL_LOOPBACK' || c === 'LOCAL_FIELD') continue;
+      countryCount += 1;
+      if (names.length < limit) {
+        const t = globalTargetsByCode.get(c);
+        names.push(t ? t.name_zh : c);
+      }
     }
-    const suffix = codes.length > names.length ? ` 等 ${codes.length} 个国家/地区` : '';
+    if (!names.length) return '';
+    const suffix = countryCount > names.length ? ` 等 ${countryCount} 个国家/地区` : '';
     return names.join(' · ') + suffix;
   }
 
@@ -3531,6 +4083,10 @@
     lastVm.online_zen_room_count = live.online_zen_room_count;
     lastVm.is_transferring = live.is_transferring;
     lastVm.is_looping = live.is_looping;
+    lastVm.is_field_energy_mode = !!live.is_field_energy_mode;
+    lastVm.field_broadcast_count = Number(live.field_broadcast_count) || 0;
+    lastVm.is_local_loopback_enabled = !!live.is_local_loopback_enabled;
+    lastVm.loopback_count = Number(live.loopback_count) || 0;
     lastVm.current_sending_scripture = live.current_sending_scripture;
     lastVm.current_sending_country = live.current_sending_country;
     lastVm.current_country_progress = live.current_country_progress;
@@ -3565,16 +4121,27 @@
     const activeTransport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
     const countryTotal = globalCountryTargets.length || 249;
     const modeTag = directTransportLabel(activeTransport);
+    const lbRounds = activeBroadcast.running ? (activeBroadcast.loopbackRounds || 0) : (Number(vm.loopback_count) || 0);
+    const fldPulses = activeBroadcast.running ? (activeBroadcast.fieldPulses || 0) : (Number(vm.field_broadcast_count) || 0);
     if (liveEls.oh) {
-      const txt = `${formatScopeLabel(vm)} · ${modeTag} ▾`;
+      const txt = `${formatScopeLabel(vm)} · ${modeTag}`;
       if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; }
+    }
+    if (liveEls.wb) {
+      const wTxt = lbRounds > 0 ? ` · ${lbRounds}圈` : '';
+      if (wTxt !== lastLiveRendered.wb) { lastLiveRendered.wb = wTxt; liveEls.wb.textContent = wTxt; }
+    }
+    if (liveEls.fb) {
+      const fTxt = fldPulses > 0 ? ` · ${fldPulses}次` : '';
+      if (fTxt !== lastLiveRendered.fb) { lastLiveRendered.fb = fTxt; liveEls.fb.textContent = fTxt; }
     }
     const sent = activeBroadcast.running ? activeBroadcast.uploadedBytes : (vm.verified_bytes_sent || 0);
     const total = activeBroadcast.running ? activeBroadcast.totalBytes : (vm.total_bytes_to_send || 0);
     const chunksAcked = activeBroadcast.running ? activeBroadcast.chunksAcked : (vm.transfer_chunks_acked || 0);
     const totalChunks = activeBroadcast.running ? activeBroadcast.totalChunks : (vm.transfer_total_chunks || 0);
     const bps = activeBroadcast.running ? activeBroadcast.speedBps : (vm.transfer_throughput_bps || 0);
-    const ratio = totalChunks > 0
+    const hasGlobalRun = activeBroadcast.running ? !!activeBroadcast.globalEnabled : !!(vm.is_global_send_enabled && vm.country_list && vm.country_list.length);
+    const ratio = (hasGlobalRun && totalChunks > 0)
       ? Math.max(0, Math.min(1, chunksAcked / totalChunks))
       : (total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0);
     const pct = Math.round(ratio * 100);
@@ -3587,13 +4154,33 @@
       if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
     }
     if (liveEls.xs) {
-      const v = `${chunksAcked} / ${totalChunks || countryTotal} 国 (${pct}%)`;
+      let v;
+      if (hasGlobalRun) {
+        v = `${chunksAcked} / ${totalChunks || countryTotal} 国 (${pct}%)`;
+      } else {
+        const localStat = [];
+        if (activeBroadcast.loopbackEnabled || vm.is_local_loopback_enabled) localStat.push(`☸️ ${lbRounds} 圈`);
+        if (activeBroadcast.fieldEnabled || vm.is_field_energy_mode) localStat.push(`📡 ${fldPulses} 次`);
+        v = localStat.length > 0 ? `${localStat.join(' · ')} (${pct}%)` : `${pct}%`;
+      }
       if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; }
     }
     if (liveEls.xl) {
-      const locLine = activeBroadcast.currentTarget
-        ? formatTargetLocationLine(activeBroadcast.currentTarget, activeBroadcast.transport)
-        : (activeBroadcast.currentTargetLabel || (vm.current_sending_country ? `📍 ${vm.current_sending_country}` : '🌍 正在定位全球目标...'));
+      let locLine = '';
+      if (hasGlobalRun && activeBroadcast.currentTarget) {
+        locLine = formatTargetLocationLine(activeBroadcast.currentTarget, activeBroadcast.transport);
+      } else if (activeBroadcast.currentTargetLabel) {
+        locLine = activeBroadcast.currentTargetLabel;
+      } else {
+        const epParts = [];
+        if (activeBroadcast.loopbackEnabled || vm.is_local_loopback_enabled) {
+          epParts.push(`☸️ 转经轮 · ${activeBroadcast.loopbackEndpoint || (canUseNativeUdp() ? '127.0.0.1 UDP 回环' : '浏览器字节回环')}`);
+        }
+        if (activeBroadcast.fieldEnabled || vm.is_field_energy_mode) {
+          epParts.push(`📡 场能 · ${activeBroadcast.fieldEndpoint || (canUseNativeUdp() ? '255.255.255.255:9999' : '本地共振场能')}`);
+        }
+        locLine = epParts.join('  |  ') || (vm.current_sending_country ? `📍 ${vm.current_sending_country}` : '🌍 正在定位目标...');
+      }
       if (locLine !== lastLiveRendered.xl) { lastLiveRendered.xl = locLine; liveEls.xl.textContent = locLine; }
     }
     if (liveEls.xb) {
@@ -3602,13 +4189,24 @@
       if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; }
     }
     if (liveEls.xtr) {
-      const recent = (activeBroadcast.recentTargets || []).slice(-3);
-      const trailKey = recent.map(r => r.code).join(',');
+      const chips = [];
+      if ((activeBroadcast.loopbackEnabled || vm.is_local_loopback_enabled) && lbRounds > 0) {
+        chips.push({ cls: 'tx-tag tx-tag-wheel', text: `☸️ ${lbRounds}圈` });
+      }
+      if ((activeBroadcast.fieldEnabled || vm.is_field_energy_mode) && fldPulses > 0) {
+        chips.push({ cls: 'tx-tag tx-tag-field', text: `📡 ${fldPulses}次` });
+      }
+      const recentCap = Math.max(1, 3 - chips.length);
+      const recent = (activeBroadcast.recentTargets || []).slice(-recentCap);
+      for (let i = 0; i < recent.length; i++) {
+        chips.push({ cls: 'tx-tag', text: recent[i].name_zh || recent[i].code });
+      }
+      const trailKey = chips.map(c => c.text).join('|');
       if (trailKey !== lastLiveRendered.xtr) {
         lastLiveRendered.xtr = trailKey;
         liveEls.xtr.innerHTML = '';
-        for (let i = 0; i < recent.length; i++) {
-          liveEls.xtr.append(h('span', { class: 'tx-tag', text: recent[i].name_zh || recent[i].code }));
+        for (let i = 0; i < chips.length; i++) {
+          liveEls.xtr.append(h('span', { class: chips[i].cls, text: chips[i].text }));
         }
       }
     }
@@ -3665,19 +4263,66 @@
     if (vm.active_tab === 'home') {
       const scopeLabel = formatScopeLabel(vm);
       const activeTransport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
-      const top = h('div', { class: 'top-bar pe' },
-        h('button', {
-          id: 'online-home-pill',
-          class: 'top-pill',
-          title: '选择全球法布施目标国家/地区（直接发往全球，无需连接中转节点）',
-          onClick: () => dispatch({ type: 'open_region_selector', open: true }),
-        },
-          h('span', { class: 'dot-gold' }),
-          h('span', { id: 'online-home-pill-text', text: `${scopeLabel} · ${directTransportLabel(activeTransport)} ▾` })
+      const globalOn = !!(vm.is_global_send_enabled && Array.isArray(vm.country_list) && vm.country_list.length > 0);
+      const wheelOn = !!vm.is_local_loopback_enabled;
+      const fieldOn = !!vm.is_field_energy_mode;
+      const globalBtnText = globalOn ? `🌍 ${formatGlobalCountryLabel(vm)}` : '🌍 全球直发';
+      const top = h('div', { class: 'col pe', style: 'gap:7px' },
+        h('div', { class: 'top-bar' },
+          h('button', {
+            id: 'online-home-pill',
+            class: 'top-pill',
+            title: '选择全球目标地区、本地转经轮与本地场能模式',
+            onClick: () => dispatch({ type: 'open_region_selector', open: true }),
+          },
+            h('span', { class: 'dot-gold' }),
+            h('span', { id: 'online-home-pill-text', class: 'top-pill-txt', text: `${scopeLabel} · ${directTransportLabel(activeTransport)}` }),
+            h('span', { class: 'top-pill-caret', text: '▾' })
+          ),
+          h('div', { class: 'row', style: 'gap:6px;flex-shrink:0' },
+            segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false),
+            h('button', { class: 'top-icon', title: '全球功德排行榜', text: '🏆', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
+          )
         ),
-        h('div', { class: 'row', style: 'gap:6px;flex-shrink:0' },
-          segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false),
-          h('button', { class: 'top-icon', title: '全球功德排行榜', text: '🏆', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
+        h('div', { id: 'home-mode-strip', class: 'mode-strip' },
+          h('button', {
+            id: 'btn-mode-global',
+            class: 'mode-chip' + (globalOn ? ' on-global' : ''),
+            title: globalOn ? '点击关闭全球直发（也可点顶栏筛选具体国家）' : '点击开启全球 250 国直发',
+            text: globalBtnText,
+            onClick: () => {
+              if (globalOn) {
+                dispatch({ type: 'apply_region_selection', country_codes: [], field_energy: fieldOn, local_loopback: wheelOn });
+              } else {
+                dispatch({ type: 'toggle_region_all', selected: true });
+              }
+              persistLocalStore(false);
+            },
+          }),
+          h('button', {
+            id: 'btn-mode-loopback',
+            class: 'mode-chip' + (wheelOn ? ' on-wheel' : ''),
+            title: canUseNativeUdp() ? '本地转经轮：原生 UDP 127.0.0.1 本机回环实发实收（点击开关）' : '本地转经轮：浏览器真实字节流高速回环（点击开关）',
+            onClick: () => {
+              dispatch({ type: 'set_local_loopback_enabled', enabled: !wheelOn });
+              persistLocalStore(false);
+            },
+          },
+            h('span', { text: '☸️ 本地转经轮' }),
+            h('span', { id: 'live-wheel-badge', text: (Number(vm.loopback_count) > 0) ? ` · ${vm.loopback_count}圈` : '' })
+          ),
+          h('button', {
+            id: 'btn-mode-field',
+            class: 'mode-chip' + (fieldOn ? ' on-field' : ''),
+            title: canUseNativeUdp() ? '本地场能模式：原生局域网 / Wi-Fi UDP 广播（点击开关）' : '本地场能模式：浏览器本地共振场能与校验脉冲（点击开关）',
+            onClick: () => {
+              dispatch({ type: 'set_field_energy_mode', enabled: !fieldOn });
+              persistLocalStore(false);
+            },
+          },
+            h('span', { text: '📡 本地场能' }),
+            h('span', { id: 'live-field-badge', text: (Number(vm.field_broadcast_count) > 0) ? ` · ${vm.field_broadcast_count}次` : '' })
+          )
         )
       );
 
@@ -3707,15 +4352,15 @@
             h('strong', { style: 'font-size:12.5px', text: `🔁 持续循环 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
             h('button', { class: 'btn btn-red', style: 'padding:3px 9px;font-size:11px;border-radius:999px', text: '停止', onClick: () => cancelRealBroadcast() })
           ),
-          h('div', { style: 'font-size:12px', text: `《${activeBroadcast.title || '经文'}》 · ${formatBytesShort(activeBroadcast.uploadedBytes || 0)} · ${directTransportLabel(activeBroadcast.transport)}` }),
+          h('div', { style: 'font-size:12px', text: activeBroadcast.receiptText || `《${activeBroadcast.title || '经文'}》 · ${formatBytesShort(activeBroadcast.uploadedBytes || 0)}` }),
           reachedStr && h('div', { style: 'font-size:11px;color:#FFF0B5;opacity:.92', text: `📍 已送达：${reachedStr}` }),
-          h('div', { style: 'font-size:11px;opacity:.75', text: `约 ${waitSecs}s 后继续第 ${activeBroadcast.loopRound + 1} 轮全球直发` })
+          h('div', { style: 'font-size:11px;opacity:.75', text: `约 ${waitSecs}s 后继续第 ${activeBroadcast.loopRound + 1} 轮发送` })
         );
       } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
         const reachedStr = formatReachedPreview(activeBroadcast.deliveredNodes, 6);
         telemetry = h('div', { class: 'receipt-card pe' },
           h('div', { class: 'row sp' },
-            h('strong', { style: 'font-size:12.5px', text: '✅ 全球直发完成' }),
+            h('strong', { style: 'font-size:12.5px', text: '✅ 法布施完成' }),
             h('button', { class: 'dock-attach-x', title: '关闭', text: '×', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.receiptText = ''; forceHudRefresh(); } })
           ),
           h('div', { style: 'font-size:12px', text: activeBroadcast.receiptText }),
@@ -3764,7 +4409,7 @@
                 ? h('button', { class: 'btn', style: 'padding:7px 10px', text: '💬 佛学问答', onClick: () => { dispatch({ type: 'clear_dharma_mode' }); dispatch({ type: 'toggle_plus_menu', open: false }); } })
                 : h('button', { class: 'btn', style: 'padding:7px 10px', text: '🌍 回到法布施', onClick: () => { dispatch({ type: 'activate_dharma_mode' }); dispatch({ type: 'toggle_plus_menu', open: false }); } })
             ),
-            h('div', { style: 'font-size:11px;color:var(--muted)', text: '内置八大经典（点击即选，直接全球直发）' }),
+            h('div', { style: 'font-size:11px;color:var(--muted)', text: '内置八大经典（点击即选，支持全球直发 / 本地转经轮 / 本地场能）' }),
             h('div', { class: 'wrap' }, vm.sutras.map(su => h('button', {
               class: 'chip',
               text: su.title,
@@ -3789,7 +4434,7 @@
             h('div', { class: 'row', style: 'gap:6px;min-width:0' },
               h('button', {
                 class: 'chip-subtle',
-                title: '选择全球或指定国家/地区',
+                title: '选择目标国家或配置本地转经轮与本地场能',
                 text: `🌐 ${scopeLabel}`,
                 onClick: () => dispatch({ type: 'open_region_selector', open: true }),
               }),
@@ -3803,7 +4448,7 @@
             h('button', {
               id: 'btn-loop-toggle',
               class: 'chip-subtle' + (loopOn ? ' chip-loop-on' : ''),
-              title: loopOn ? '持续循环全球直发已开启（点击切回单轮）' : '单轮全球直发（点击开启持续循环）',
+              title: loopOn ? '持续循环模式已开启（点击切回单轮）' : '单轮发送（点击开启持续循环）',
               text: loopBtnLabel,
               onClick: () => toggleLoopMode(),
             })
@@ -3813,7 +4458,7 @@
             inp,
             (isBusyOrLooping || vm.is_ai_generating)
               ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', title: '停止传输', text: '■', onClick: () => isBusyOrLooping ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
-              : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', title: vm.is_dharma_composer_mode ? '发起全球法布施' : '发送', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
+              : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', title: vm.is_dharma_composer_mode ? '发起法布施' : '发送', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
           )
         )
       );
@@ -3917,16 +4562,16 @@
         const mode = resolveDirectBroadcastTransport();
         const cnt = globalCountryTargets.length || 249;
         const nodeSummary = mode === 'udp_direct'
-          ? `离线直发通道: 原生 UDP 直发全球 ${cnt} 国 IP (:9999) · 不占云服务器带宽`
-          : `在线直发通道: 前端 HTTPS (no-cors) 直发全球 ${cnt} 国 · 不占云服务器带宽`;
+          ? `离线直发通道: 全球 ${cnt} 国原生 UDP (:9999) · 本地转经轮 (127.0.0.1 回环) · 本地场能 (局域网 UDP 广播)`
+          : `在线直发通道: 全球 ${cnt} 国 HTTPS (no-cors) · 本地转经轮 (字节流回环) · 本地场能 (本地共振脉冲)`;
         sheetEl.append(h('div', { class: 'sheet-card' },
-          h('div', { class: 'row sp' }, h('strong', { text: `全球目标地区选择 (${cnt} 国)` }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
-          h('div', { style: 'font-size:11.5px;opacity:.75', text: nodeSummary }),
+          h('div', { class: 'row sp' }, h('strong', { text: `发送模式与目标地区 (${cnt} 国)` }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
+          h('div', { style: 'font-size:11.5px;opacity:.75;line-height:1.4', text: nodeSummary }),
           h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }),
           h('div', { id: 'reg-list', class: 'scroll' })
         ));
       }
-      const regKey = `${vm.region_search_query}|${(vm.country_list || []).join(',')}`;
+      const regKey = `${vm.region_search_query}|${(vm.country_list || []).join(',')}|${vm.is_field_energy_mode ? 1 : 0}|${vm.is_local_loopback_enabled ? 1 : 0}`;
       if (regKey === lastRegListKey) return;
       lastRegListKey = regKey;
       const list = document.getElementById('reg-list');
@@ -3934,14 +4579,36 @@
         const mode = resolveDirectBroadcastTransport();
         const cnt = globalCountryTargets.length || 249;
         const frag = document.createDocumentFragment();
-        const rowTile = (lbl, sub, on, fn) => h('div', { class: 'card row sp', style: on ? 'border-color:#FFD700;cursor:pointer' : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { text: lbl }), h('div', { style: 'font-size:11px;opacity:.65', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
-        frag.append(rowTile(`🌍 全球 (ALL · ${cnt} 国)`, mode === 'udp_direct' ? '通过原生 UDP 直接向全球 249 国公网 IP 发包' : '通过浏览器 HTTPS (no-cors) 直接向全球 249 国发包', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })));
+        const rowTile = (lbl, sub, on, fn, accentColor) => h('div', { class: 'card row sp', style: on ? `border-color:${accentColor || '#FFD700'};cursor:pointer` : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { style: 'font-weight:600', text: lbl }), h('div', { style: 'font-size:11px;opacity:.68;margin-top:2px', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
+        frag.append(
+          rowTile(
+            `🌍 全球直发 (ALL · ${cnt} 国)`,
+            mode === 'udp_direct' ? `通过原生 UDP 直接向全球 ${cnt} 国公网 IP (:9999) 发包` : `通过浏览器 HTTPS (no-cors) 直接向全球 ${cnt} 国发包`,
+            vm.country_list.includes('ALL'),
+            () => { dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') }); persistLocalStore(false); },
+            '#FFD76B',
+          ),
+          rowTile(
+            '☸️ 本地转经轮',
+            mode === 'udp_direct' ? '原生 UDP 127.0.0.1 本机回环实发实收（免费开放，可独立运行或与全球叠加）' : '浏览器 MessageChannel 真实字节流高速回环（免费开放，可独立运行或与全球叠加）',
+            !!vm.is_local_loopback_enabled,
+            () => { dispatch({ type: 'set_local_loopback_enabled', enabled: !vm.is_local_loopback_enabled }); persistLocalStore(false); },
+            '#FBBF24',
+          ),
+          rowTile(
+            '📡 本地场能模式',
+            mode === 'udp_direct' ? '原生局域网 / Wi-Fi UDP 广播 (255.255.255.255:9999 / 组播 TTL=1，可独立或叠加)' : '浏览器本地共振场能广播 + SHA-256 校验脉冲（免费开放，可独立运行或与全球叠加）',
+            !!vm.is_field_energy_mode,
+            () => { dispatch({ type: 'set_field_energy_mode', enabled: !vm.is_field_energy_mode }); persistLocalStore(false); },
+            '#34D399',
+          ),
+        );
         vm.region_countries.forEach(c => {
           const targetInfo = globalTargetsByCode.get(String(c.code || '').toUpperCase());
           const netSub = mode === 'udp_direct' && targetInfo?.udp_ip
             ? `UDP ${targetInfo.udp_ip}:${targetInfo.udp_port || 9999}`
             : 'HTTPS no-cors';
-          frag.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent} · ${netSub}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code })));
+          frag.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent} · ${netSub}`, c.selected, () => { dispatch({ type: 'toggle_region_country', code: c.code }); persistLocalStore(false); }));
         });
         list.innerHTML = '';
         list.append(frag);
@@ -4715,13 +5382,24 @@
       dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
     }
 
-    const targetCodes = targetRes.codes || ((lastVm.country_list && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+    const explicitField = typeof (rawArgs?.fieldEnergy ?? rawArgs?.field_energy) === 'boolean'
+      ? !!(rawArgs?.fieldEnergy ?? rawArgs?.field_energy)
+      : !!(lastVm && lastVm.is_field_energy_mode);
+    const explicitLoopback = typeof (rawArgs?.localLoopback ?? rawArgs?.local_loopback) === 'boolean'
+      ? !!(rawArgs?.localLoopback ?? rawArgs?.local_loopback)
+      : !!(lastVm && lastVm.is_local_loopback_enabled);
+    const targetCodes = targetRes.codes
+      ? targetRes.codes
+      : ((lastVm.country_list && lastVm.country_list.length)
+          ? lastVm.country_list.slice()
+          : ((!explicitField && !explicitLoopback) ? ['ALL'] : []));
     dispatch({
       type: 'apply_region_selection',
       country_codes: targetCodes,
-      field_energy: false,
-      local_loopback: false,
+      field_energy: explicitField,
+      local_loopback: explicitLoopback,
     });
+    persistLocalStore(false);
 
     const resolvedLooping = explicitLoop !== null ? explicitLoop : !!(lastVm && lastVm.is_looping);
     const result = await startRealBroadcast({
@@ -4730,6 +5408,8 @@
       contentKind,
       mimeType,
       targetCountries: targetCodes,
+      fieldEnergy: explicitField,
+      localLoopback: explicitLoopback,
       looping: resolvedLooping,
       intervalSecs: intervalArg != null ? Number(intervalArg) : undefined,
       maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : undefined,
@@ -4740,6 +5420,8 @@
       content_title: contentLabel,
       content_kind: contentKind,
       target_country: targetCodes.join(','),
+      field_energy: explicitField,
+      local_loopback: explicitLoopback,
       bytes_size: payloadBytes.byteLength,
       looping: resolvedLooping,
     }, result);
@@ -4762,8 +5444,8 @@
     const snap = snapshotSummary();
     const summary = wasRunning
       ? (wasLooping
-          ? `已停止《${prevTitle || '内容'}》的持续循环法布施（已完成 ${completedRounds} 轮全球直发）。`
-          : `已停止《${prevTitle || '内容'}》的全球直发法布施传输。`)
+          ? `已停止《${prevTitle || '内容'}》的持续循环法布施（已完成 ${completedRounds} 轮）。`
+          : `已停止《${prevTitle || '内容'}》的法布施传输。`)
       : '当前没有正在进行的法布施传输。';
     return Object.assign({
       ok: true,
@@ -4779,7 +5461,7 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不向云服务器上传正文），支持内置经典、自定义经文、本机/内联文件与 looping 持续循环',
+      description: '发起全球法布施（全球 250 国直发 + 本地转经轮 + 本地场能，支持单选或叠加；在线 Web 走 HTTPS no-cors / 浏览器字节回环与场能，离线 .fapp 走原生 UDP 直发 / 127.0.0.1 回环 / 局域网广播）',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4797,7 +5479,9 @@
           fileMimeType: { type: 'string', description: '可选文件 MIME 类型' },
           file_mime_type: { type: 'string', description: 'Optional file MIME type' },
           targetCountry: { type: 'string' },
-          looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
+          localLoopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
+          fieldEnergy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振场能）' },
+          looping: { type: 'boolean', description: '是否开启持续循环发送' },
           intervalSecs: { type: 'integer', description: '可选每轮间隔秒数（默认快速连续循环）' },
           interval_secs: { type: 'integer', description: 'Optional loop interval seconds' },
           maxRounds: { type: 'integer', description: '循环最大轮次（0 表示持续循环直至手动停止）' },
@@ -4809,20 +5493,42 @@
     },
     {
       name: 'stop_dharma',
-      description: '停止并取消当前正在进行的全球直发法布施传输或持续循环任务',
+      description: '停止并取消当前正在进行的全球直发、本地转经轮或本地场能法布施任务',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
     {
       name: 'select_country',
-      description: '选择全球法布施目标回向国家代码或 ALL',
-      inputSchema: { type: 'object', required: ['countryCode'], properties: { countryCode: { type: 'string' } } },
-      execute: async ({ countryCode = 'ALL' } = {}) => {
+      description: '选择全球法布施目标国家代码（或 ALL），并可独立开关本地转经轮与本地场能模式',
+      inputSchema: {
+        type: 'object',
+        required: ['countryCode'],
+        properties: {
+          countryCode: { type: 'string' },
+          fieldEnergy: { type: 'boolean' },
+          localLoopback: { type: 'boolean' },
+        },
+      },
+      execute: async ({ countryCode = 'ALL', fieldEnergy, localLoopback } = {}) => {
         await ensureReady();
         const code = String(countryCode).trim().toUpperCase();
-        if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
-        else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: false, local_loopback: false });
-        return { regionSummary: lastVm.region_summary, countryList: lastVm.country_list, status: snapshotSummary() };
+        const nextField = typeof fieldEnergy === 'boolean' ? fieldEnergy : !!(lastVm && lastVm.is_field_energy_mode);
+        const nextLoopback = typeof localLoopback === 'boolean' ? localLoopback : !!(lastVm && lastVm.is_local_loopback_enabled);
+        if (code === 'ALL') {
+          dispatch({ type: 'apply_region_selection', country_codes: ['ALL'], field_energy: nextField, local_loopback: nextLoopback });
+        } else if (code === 'NONE' || code === '') {
+          dispatch({ type: 'apply_region_selection', country_codes: [], field_energy: nextField, local_loopback: nextLoopback });
+        } else {
+          dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: nextField, local_loopback: nextLoopback });
+        }
+        persistLocalStore(false);
+        return {
+          regionSummary: lastVm.region_summary,
+          countryList: lastVm.country_list,
+          fieldEnergy: !!lastVm.is_field_energy_mode,
+          localLoopback: !!lastVm.is_local_loopback_enabled,
+          status: snapshotSummary(),
+        };
       },
     },
     {
@@ -5378,16 +6084,21 @@
       isReconcilingPersistedState = true;
       try {
         const stats = computePracticeStats(localStore.practice_records || []);
+        const savedField = !!localStore.is_field_energy_mode;
+        const savedLoopback = !!localStore.is_local_loopback_enabled;
+        const savedCountries = Array.isArray(localStore.country_list)
+          ? localStore.country_list.slice()
+          : ['ALL'];
         const snapPayload = {
           schema_version: 1,
           profile: authState.authenticated && authState.profile ? authState.profile : localStore.profile,
           locked_practice: localStore.locked_practice || null,
           practice_records: localStore.practice_records || [],
           practice_stats: stats,
-          country_list: Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list : ['ALL'],
+          country_list: (savedCountries.length === 0 && !savedField && !savedLoopback) ? ['ALL'] : savedCountries,
           is_looping: !!localStore.is_looping,
-          is_field_energy_mode: false,
-          is_local_loopback_enabled: false,
+          is_field_energy_mode: savedField,
+          is_local_loopback_enabled: savedLoopback,
           unlocked_achievement_ids: Array.isArray(localStore.unlocked_achievement_ids) ? localStore.unlocked_achievement_ids : [],
           next_record_id: Number(localStore.next_record_id) || 1,
           updated_at_ms: Number(localStore.updated_at_ms) || 0,
@@ -5559,14 +6270,14 @@
     if (activeMotion) {
       return isReducedMotion()
         ? { intervalMs: 500, wantScene: true, mode: 'focused_active_reduced_2fps' }
-        : { intervalMs: 66, wantScene: true, mode: 'focused_active_15fps' };
+        : { intervalMs: 33, wantScene: true, mode: 'focused_active_30fps' };
     }
     if (isReducedMotion()) {
       return { intervalMs: 0, wantScene: false, mode: 'reduced_motion_static' };
     }
     const idleMs = Math.max(0, nowMs - lastUserInteractAt);
-    if (idleMs < 12000) return { intervalMs: 100, wantScene: true, mode: 'focused_idle_10fps' };
-    if (idleMs < 45000) return { intervalMs: 250, wantScene: true, mode: 'focused_idle_4fps' };
+    if (idleMs < 10000) return { intervalMs: 42, wantScene: true, mode: 'focused_idle_24fps' };
+    if (idleMs < 35000) return { intervalMs: 160, wantScene: true, mode: 'focused_idle_6fps' };
     return { intervalMs: 0, wantScene: false, mode: 'focused_idle_sleep' };
   }
 

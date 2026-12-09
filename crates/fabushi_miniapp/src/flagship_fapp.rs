@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.1";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.2";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -654,6 +654,8 @@ mod tests {
             "fabushi_wasm_global_targets",
             "mode: 'no-cors'",
             "net.udp.send",
+            "net.udp.loopback",
+            "net.udp.fieldBroadcast",
             "resolveDirectBroadcastTransport",
             "broadcast/direct-receipt",
             "getGlobalTargetsCount",
@@ -662,10 +664,15 @@ mod tests {
             "xfer-trail",
             "projectLatLngOnGlobe",
             "drawGlobePillTag",
+            "home-mode-strip",
+            "btn-mode-loopback",
+            "btn-mode-field",
+            "本地转经轮",
+            "本地场能",
         ] {
             assert!(
                 app_js.contains(required),
-                "flagship ui/web/app.js missing global direct broadcast / location UI symbol `{required}`"
+                "flagship ui/web/app.js missing global/local broadcast UI symbol `{required}`"
             );
         }
         for forbidden in ["已连接 ·", "1 节点", "1 个节点"] {

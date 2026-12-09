@@ -1,15 +1,18 @@
-//! Controlled native OS UDP direct-to-IP transmission bridge (`net.udp.send` / `net.udp.sendBatch`)
-//! for offline/packaged `.fapp` MiniApps (such as flagship Global Fabushi).
+//! Controlled native OS UDP transmission bridge for offline/packaged `.fapp` MiniApps
+//! (`net.udp.send`, `net.udp.sendBatch`, `net.udp.loopback`, `net.udp.fieldBroadcast`).
 //!
 //! Security & honesty guarantees:
 //! - Enforces `net.udp` capability via attenuated `CapabilityToken` (caller in `runtime.rs`).
-//! - Accepts ONLY globally routable IP literals validated by `browser_policy::is_public_ip`
-//!   (rejects loopback, RFC1918 private LAN, CGNAT, link-local/IMDS, multicast, and DNS names).
+//! - `net.udp.send` / `sendBatch` accept ONLY globally routable IP literals validated by
+//!   `browser_policy::is_public_ip` (rejects loopback, RFC1918, CGNAT, IMDS, multicast, DNS).
+//! - `net.udp.loopback` (Local Prayer Wheel) binds its own ephemeral `127.0.0.1:0` sender/receiver
+//!   pair inside the host (caller cannot specify any IP/port -> zero local-service SSRF).
+//! - `net.udp.fieldBroadcast` (Local Field Energy) emits only to fixed non-privileged port `9999`
+//!   on `255.255.255.255` or link-local multicast `239.255.108.108` (`TTL=1`), zero arbitrary IP/port.
 //! - Rejects privileged ports (`< 1024`) and well-known UDP amplification ports (`1900`, `5353`, `11211`).
-//! - Fragments payloads into non-fragmented `<= 1400`-byte datagrams and reports strictly the
-//!   real byte counts returned by `tokio::net::UdpSocket::send_to` (zero byte fabrication).
+//! - Reports strictly real byte counts returned by OS `UdpSocket` calls (zero byte fabrication).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -436,6 +439,264 @@ impl HostBridgeDispatcher {
                 "results": results,
             }),
         )
+    }
+
+    /// Offline `.fapp` Local Prayer Wheel (`net.udp.loopback`): binds an ephemeral host-owned
+    /// `127.0.0.1:0` UDP receiver + sender pair (zero caller-supplied IP/port -> zero SSRF) and
+    /// verifies real kernel loopback datagrams received across `1..=32` revolutions.
+    pub(super) async fn handle_net_udp_loopback(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        const MAX_LOOPBACK_ROUNDS: usize = 32;
+        const MAX_LOOPBACK_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+        let payload = match extract_udp_payload(params) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
+            }
+        };
+        let rounds = params
+            .get("rounds")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(1);
+        if rounds == 0 || rounds > MAX_LOOPBACK_ROUNDS {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                format!("`rounds` must be between 1 and {MAX_LOOPBACK_ROUNDS}"),
+                None,
+            );
+        }
+        if payload.len().saturating_mul(rounds) > MAX_LOOPBACK_TOTAL_BYTES {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                format!(
+                    "loopback total bytes ({}) exceeds max {} bytes per RPC",
+                    payload.len().saturating_mul(rounds),
+                    MAX_LOOPBACK_TOTAL_BYTES
+                ),
+                None,
+            );
+        }
+
+        let receiver = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INTERNAL_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("failed to bind loopback receiver: {e}"),
+                    None,
+                );
+            }
+        };
+        let recv_addr = match receiver.local_addr() {
+            Ok(a) => a,
+            Err(e) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INTERNAL_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("failed reading loopback receiver addr: {e}"),
+                    None,
+                );
+            }
+        };
+        let sender = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INTERNAL_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("failed to bind loopback sender: {e}"),
+                    None,
+                );
+            }
+        };
+        let sender_addr = match sender.local_addr() {
+            Ok(a) => a,
+            Err(e) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INTERNAL_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("failed reading loopback sender addr: {e}"),
+                    None,
+                );
+            }
+        };
+
+        let expected_packets = payload.len().div_ceil(MAX_UDP_DATAGRAM_BYTES) * rounds;
+        let recv_task = tokio::spawn(async move {
+            let mut packets_received = 0usize;
+            let mut bytes_received = 0usize;
+            let mut buf = [0u8; MAX_UDP_DATAGRAM_BYTES + 64];
+            while packets_received < expected_packets {
+                match tokio::time::timeout(
+                    Duration::from_millis(450),
+                    receiver.recv_from(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok((n, from))) if from == sender_addr => {
+                        packets_received = packets_received.saturating_add(1);
+                        bytes_received = bytes_received.saturating_add(n);
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+            (packets_received, bytes_received)
+        });
+
+        let mut packets_sent = 0usize;
+        let mut bytes_sent = 0usize;
+        let mut failed_packets = 0usize;
+        let mut rounds_completed = 0usize;
+        for _ in 0..rounds {
+            match send_datagrams_with_socket(&sender, recv_addr, &payload).await {
+                Ok(stats) => {
+                    packets_sent = packets_sent.saturating_add(stats.packets_sent);
+                    bytes_sent = bytes_sent.saturating_add(stats.bytes_sent);
+                    failed_packets = failed_packets.saturating_add(stats.failed_packets);
+                    if stats.bytes_sent > 0 {
+                        rounds_completed += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let (packets_received, bytes_received) = recv_task.await.unwrap_or((0, 0));
+
+        HostBridgeResponse::ok(
+            &req.id,
+            json!({
+                "ok": bytes_received > 0 && rounds_completed > 0,
+                "transport": "udp_loopback",
+                "endpoint": recv_addr.to_string(),
+                "roundsCompleted": rounds_completed,
+                "packetsSent": packets_sent,
+                "packetsReceived": packets_received,
+                "bytesSent": bytes_sent,
+                "bytesReceived": bytes_received,
+                "failedPackets": failed_packets,
+            }),
+        )
+    }
+
+    /// Offline `.fapp` Local Field Energy (`net.udp.fieldBroadcast`): transmits real UDP frames
+    /// over local Wi-Fi/LAN broadcast (`255.255.255.255:9999`) or link-local multicast
+    /// (`239.255.108.108:9999`, `TTL=1`) with fixed non-privileged port and zero arbitrary targets.
+    pub(super) async fn handle_net_udp_field_broadcast(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        const MAX_FIELD_PAYLOAD_BYTES: usize = 64 * 1024;
+        let payload = match extract_udp_payload(params) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
+            }
+        };
+        if payload.len() > MAX_FIELD_PAYLOAD_BYTES {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                format!(
+                    "field broadcast payload ({}) exceeds max {} bytes per pulse",
+                    payload.len(),
+                    MAX_FIELD_PAYLOAD_BYTES
+                ),
+                None,
+            );
+        }
+
+        let socket = match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => s,
+            Err(e) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INTERNAL_ERROR,
+                    "INTERNAL_ERROR",
+                    format!("failed to bind field broadcast UDP socket: {e}"),
+                    None,
+                );
+            }
+        };
+        let _ = socket.set_broadcast(true);
+        let bcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_UDP_PORT);
+        if let Ok(stats) = send_datagrams_with_socket(&socket, bcast_target, &payload).await {
+            if stats.bytes_sent > 0 {
+                return HostBridgeResponse::ok(
+                    &req.id,
+                    json!({
+                        "ok": true,
+                        "transport": "udp_lan_broadcast",
+                        "target": bcast_target.to_string(),
+                        "packetsSent": stats.packets_sent,
+                        "bytesSent": stats.bytes_sent,
+                        "failedPackets": stats.failed_packets,
+                    }),
+                );
+            }
+        }
+
+        let _ = socket.set_multicast_ttl_v4(1);
+        let _ = socket.set_multicast_loop_v4(true);
+        let mcast_target = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(239, 255, 108, 108)),
+            DEFAULT_UDP_PORT,
+        );
+        match send_datagrams_with_socket(&socket, mcast_target, &payload).await {
+            Ok(stats) if stats.bytes_sent > 0 => HostBridgeResponse::ok(
+                &req.id,
+                json!({
+                    "ok": true,
+                    "transport": "udp_multicast",
+                    "target": mcast_target.to_string(),
+                    "packetsSent": stats.packets_sent,
+                    "bytesSent": stats.bytes_sent,
+                    "failedPackets": stats.failed_packets,
+                }),
+            ),
+            Ok(_) => HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_NETWORK_BLOCKED,
+                "NETWORK_BLOCKED",
+                "local LAN broadcast and link-local multicast both sent 0 bytes",
+                None,
+            ),
+            Err(msg) => HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_NETWORK_BLOCKED,
+                "NETWORK_BLOCKED",
+                format!("local LAN/multicast field broadcast unavailable: {msg}"),
+                None,
+            ),
+        }
     }
 }
 

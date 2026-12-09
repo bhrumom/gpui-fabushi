@@ -4233,3 +4233,37 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.28.4 Local Prayer Wheel, Local Field Energy, Graceful ~2.2s/Country Pacing & Refined Celestial Globe UI (`Flagship v1.6.2`, 2026-12-09) — Append-Only Validation Log
+
+- **Scope (`v2.28.4` / Flagship `.fapp` `v1.6.2` atop `v2.28.3` `a2e94469`)**:
+  - **Restored Local Prayer Wheel (`本地转经轮`) & Local Field Energy (`本地场能模式`) — Unlocked for All Users, Standalone or Stacked**:
+    - Added strictly scoped, SSRF-impossible native OS UDP RPCs in `crates/fabushi_harness/src/apps/runtime_udp.rs` (`net.udp.loopback` ephemeral host-bound `127.0.0.1:0` loopback round-trip, `1..=32` rounds, `<= 2 MiB`/RPC; `net.udp.fieldBroadcast` fixed `:9999` LAN `255.255.255.255` with `239.255.108.108` `TTL=1` multicast fallback, `<= 64 KiB`/pulse) gated by `net.udp` in `runtime.rs`, with real OS socket security tests in `tests_security.rs` (all files `<= 800` lines).
+    - Implemented real online Web fallbacks in `crates/fabushi_miniapp_wasm/host_shell.html` (`MessageChannel` byte-stream loopback for Local Prayer Wheel; `BroadcastChannel` + SHA-256 resonance pulse engine for Local Field Energy).
+    - Restored unlocked `SetFieldEnergyMode`, `SetLocalLoopbackEnabled`, `ApplyRegionSelection`, `region_summary()`, and `UiCommand::TransferLocalProgress` in `crates/fabushi_miniapp/src/state.rs` + `crates/fabushi_miniapp_wasm/src/{lib.rs, bridge_v1.rs}`, and extended `POST /api/v1/fabushi-miniapp/broadcast/direct-receipt` in `crates/fabushi_miniapp/src/web_server.rs` for local/hybrid transports & counters with strict anti-abuse caps.
+    - Added Home 3-pill quick mode strip (`#home-mode-strip`: `🌍 全球 250 国`, `☸️ 本地转经轮`, `📡 本地场能`) + unlocked dual entries inside Region & Modes modal.
+  - **Graceful Original Per-Country Pacing & High-Performance Celestial Globe UI (Zero Badminton Shuttlecocks)**:
+    - Restored sequential planetary longitude sweep starting from `CN` / East Asia with sustained real follow-up bursts over `COUNTRY_DWELL_MS = 2200` ms per country (`MAX_SUSTAIN_BURSTS = 3`, `beam.duration_ms = 1750.0` matching `FOCUS_DURATION_MS = 2000.0`).
+    - Removed orbiting badminton-shuttlecock lotus sprites from Earth (replaced with subtle tilted orbital hairline + 4 stardust pearls; rewrote Zen Room `makeLotusSprite` into a radially symmetric 8-petal mandala blossom).
+    - Upgraded `renderGlobeSphere` to HD `260px` LUT + `0.06°` rotation epsilon + anti-aliased circular silhouette clip + pixel-aligned Fresnel atmospheric rim, added rotating 8-spoke golden Dharma wheel ring & concentric jade-gold resonance field waves, silky `30fps` (`33ms`) active tick plan with `0ms` idle sleep and zero forbidden primitives (`backdrop-filter`, `ctx.filter`, `requestAnimationFrame`, `setInterval`), and separated the top-pill caret (`▾`) so it never clips on narrow mobile screens.
+- **Live Visual & Automated Verification (`--locked`)**:
+  - **Browser Visual & Pacing Verification (`http://127.0.0.1:18998/`, `420×780` viewport, host-verified `final_step_34.png`)**: **PASS** (`0` console errors) — verified razor-smooth anti-aliased Earth silhouette with zero badminton shuttlecocks, rotating golden Dharma wheel ring + concentric jade-gold field waves, 3 unlocked Home mode pills & unlocked Region modal cards, smooth ~2.2s/country sustained pacing (`t ≈ 1.5s`: `1 / 250 国 (0%)`, `中国 · Beijing`, `☸️ 12圈 📡 2次` → `t ≈ 4.0s`: `2 / 250 国 (1%)`, `台湾 · Taipei`, `☸️ 24圈 📡 4次`), clean single focus destination pill, and Zen Room cleanliness.
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,369,084` bytes, `27` exports verified); extracted JS `node --check` + zero forbidden primitives/tokens: **PASS**.
+  - `cargo test --offline --locked -p fabushi_harness --lib apps::`: **54 / 54 PASS** (incl. real OS `127.0.0.1` `net.udp.loopback` 3-round byte-integrity & `net.udp.fieldBroadcast` security tests).
+  - `cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`: **14 / 14 PASS**.
+  - `cargo test --offline --locked -p fabushi_miniapp --all-features`: **36 / 36 PASS** (`34` unit + `2` bin, incl. `local_prayer_wheel_and_field_energy_modes_work_standalone_and_stacked`, local/hybrid direct-receipt sync, and Flagship `v1.6.2` manifest/bundle assertions).
+  - `cargo test --offline --locked -p gpui_telegram_server --test fabushi_miniapp_mount_e2e_tests --test fapp_apps_routes_tests`: **7 / 7 PASS** (`1` + `6`).
+  - `cargo test --offline --locked -p gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.28.4`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --lib components::bots::fapp_host::tests::`: **34 / 34 PASS** (incl. SemVer auto-upgrade to `v1.6.2` & strict CSP).
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS**.
+  - **Total Verified: 165 / 165 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.4` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.28.3 -> 2.28.4` + `fabushi_miniapp` `1.6.1 -> 1.6.2`, 0 third-party drift), `crates/fabushi_miniapp_wasm/Cargo.toml` + `Cargo.lock`, `crates/fabushi_miniapp/{Cargo.toml, src/flagship_fapp.rs, fapp/manifest.json, fapp/skills/SKILL.md}`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (127 entries, `2.28.4` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

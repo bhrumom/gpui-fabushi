@@ -1250,6 +1250,10 @@ pub struct DirectBroadcastReceiptRequest {
     pub delivered_countries: Vec<String>,
     #[serde(default)]
     pub target_countries: Vec<String>,
+    #[serde(default)]
+    pub loopback_rounds: u64,
+    #[serde(default)]
+    pub field_pulses: u64,
 }
 
 async fn record_direct_broadcast_receipt_handler(
@@ -1271,11 +1275,21 @@ async fn record_direct_broadcast_receipt_handler(
         );
     }
     let transport = req.transport.trim().to_ascii_lowercase();
-    if !matches!(transport.as_str(), "https_no_cors" | "udp_direct") {
+    if !matches!(
+        transport.as_str(),
+        "https_no_cors"
+            | "udp_direct"
+            | "udp_loopback"
+            | "udp_lan_broadcast"
+            | "udp_multicast"
+            | "web_loopback"
+            | "web_field"
+            | "hybrid_direct"
+    ) {
         return err_response(
             StatusCode::BAD_REQUEST,
             "invalid_transport",
-            "transport must be `https_no_cors` or `udp_direct`",
+            "transport must be a valid direct global or local broadcast transport",
         );
     }
     let title = req.content_title.trim();
@@ -1306,24 +1320,35 @@ async fn record_direct_broadcast_receipt_handler(
     }
     let mut delivered_countries: Vec<String> = Vec::new();
     let mut seen_countries = std::collections::HashSet::new();
+    let mut iso_country_count: u64 = 0;
     for raw in &req.delivered_countries {
         let code = raw.trim().to_ascii_uppercase();
-        if crate::countries::country_name_zh_fast(&code).is_some()
-            && seen_countries.insert(code.clone())
-        {
+        let is_iso = crate::countries::country_name_zh_fast(&code).is_some();
+        let is_local_marker = matches!(code.as_str(), "LOCAL_LOOPBACK" | "LOCAL_FIELD");
+        if (is_iso || is_local_marker) && seen_countries.insert(code.clone()) {
+            if is_iso {
+                iso_country_count += 1;
+            }
             delivered_countries.push(code);
         }
     }
-    if delivered_countries.is_empty() || delivered_countries.len() > 260 {
+    if delivered_countries.is_empty() || delivered_countries.len() > 262 {
         return err_response(
             StatusCode::BAD_REQUEST,
             "invalid_delivered_countries",
-            "delivered_countries must contain 1..=260 valid ISO country codes",
+            "delivered_countries must contain 1..=262 valid ISO country codes or local channel markers",
         );
     }
+    let capped_local_units = req
+        .loopback_rounds
+        .min(256)
+        .saturating_add(req.field_pulses.min(256));
+    let effective_units = iso_country_count
+        .saturating_add(capped_local_units)
+        .max(delivered_countries.len() as u64);
     let max_allowed = req
         .content_bytes
-        .saturating_mul(delivered_countries.len() as u64)
+        .saturating_mul(effective_units)
         .min(DIRECT_RECEIPT_MAX_BYTES);
     if req.delivered_bytes == 0 || req.delivered_bytes > max_allowed {
         return err_response(
@@ -3719,6 +3744,31 @@ mod tests {
         let replay_body: Value = replay.json().await.unwrap();
         assert_eq!(replay_body["total_transfer_bytes"], 80_691 * 3);
         assert_eq!(replay_body["total_transfer_count"], 1);
+
+        // Local Prayer Wheel + Field Energy receipt (udp_loopback) -> 200 & credits exact rounds
+        let local_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "gd_local_1",
+                "transport": "udp_loopback",
+                "content_title": "心经",
+                "content_kind": "佛典经文",
+                "content_sha256": sha,
+                "content_bytes": 1_000,
+                "delivered_bytes": 12_000,
+                "delivered_countries": ["LOCAL_LOOPBACK", "LOCAL_FIELD"],
+                "loopback_rounds": 8,
+                "field_pulses": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status().as_u16(), 200);
+        let local_body: Value = local_resp.json().await.unwrap();
+        assert_eq!(local_body["transport"], "udp_loopback");
+        assert_eq!(local_body["total_transfer_bytes"], 80_691 * 3 + 12_000);
+        assert_eq!(local_body["total_transfer_count"], 2);
 
         server_task.abort();
     }

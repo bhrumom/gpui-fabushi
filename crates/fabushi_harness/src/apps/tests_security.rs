@@ -697,7 +697,54 @@ async fn net_udp_bridge_enforces_capability_and_blocks_ssrf_private_and_amplific
         );
     }
 
-    // 3. On Web platform, optional net.udp gracefully degrades and is NOT granted.
+    // 3. Dedicated local modes (`net.udp.loopback` & `net.udp.fieldBroadcast`) also enforce `net.udp`.
+    for (id, method) in [("u-no-lb", "net.udp.loopback"), ("u-no-fb", "net.udp.fieldBroadcast")] {
+        let resp = bridge
+            .dispatch(&HostBridgeRequest {
+                protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                id: id.to_string(),
+                app_id: "com.fabushi.noudp".to_string(),
+                method: method.to_string(),
+                params: json!({ "payloadText": "om mani padme hum" }),
+            })
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RPC_ERR_PERMISSION_DENIED);
+    }
+
+    // 4. App WITH `net.udp` executes real OS 127.0.0.1 loopback prayer wheel round-trip.
+    let mantra = "观自在菩萨行深般若波罗蜜多时";
+    let lb_resp = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "u-lb-ok".to_string(),
+            app_id: "com.fabushi.withudp".to_string(),
+            method: "net.udp.loopback".to_string(),
+            params: json!({ "payloadText": mantra, "rounds": 3 }),
+        })
+        .await;
+    assert!(lb_resp.ok, "net.udp.loopback failed: {:?}", lb_resp.error);
+    let lb_res = lb_resp.result.expect("loopback result");
+    assert_eq!(lb_res["transport"], "udp_loopback");
+    assert_eq!(lb_res["roundsCompleted"], 3);
+    assert_eq!(lb_res["bytesSent"], (mantra.len() * 3) as u64);
+    assert_eq!(lb_res["bytesReceived"], (mantra.len() * 3) as u64);
+    assert!(lb_res["endpoint"].as_str().unwrap().starts_with("127.0.0.1:"));
+
+    // 5. `net.udp.fieldBroadcast` enforces 64 KiB cap and succeeds or returns honest NETWORK_BLOCKED.
+    let fb_big = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "u-fb-big".to_string(),
+            app_id: "com.fabushi.withudp".to_string(),
+            method: "net.udp.fieldBroadcast".to_string(),
+            params: json!({ "payloadText": "a".repeat(65_537) }),
+        })
+        .await;
+    assert!(!fb_big.ok);
+    assert_eq!(fb_big.error.unwrap().code, RPC_ERR_INVALID_PARAMS);
+
+    // 6. On Web platform, optional net.udp gracefully degrades and is NOT granted.
     let web_host = default_host_capabilities(AppPlatform::Web);
     assert!(!web_host.contains("net.udp"));
     let mut grants: std::collections::BTreeSet<String> =
@@ -708,5 +755,3 @@ async fn net_udp_bridge_enforces_capability_and_blocks_ssrf_private_and_amplific
     assert!(!negotiated.granted.contains("net.udp"));
     assert!(negotiated.degraded_optional.contains("net.udp"));
 }
-
-

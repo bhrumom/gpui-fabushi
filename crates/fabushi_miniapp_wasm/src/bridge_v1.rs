@@ -2679,15 +2679,18 @@ pub fn hydrate_storage_state_logic_only(
     snap: OfflineStorageSnapshot,
 ) -> Vec<HttpActionEffect> {
     state.clear_transfer_session_counters();
-    state.country_list = if snap.country_list.is_empty() {
+    state.is_field_energy_mode = snap.is_field_energy_mode;
+    state.is_local_loopback_enabled = snap.is_local_loopback_enabled;
+    state.country_list = if snap.country_list.is_empty()
+        && !state.is_field_energy_mode
+        && !state.is_local_loopback_enabled
+    {
         vec!["ALL".to_string()]
     } else {
         snap.country_list
     };
     state.is_global_send_enabled = !state.country_list.is_empty();
     state.is_looping = snap.is_looping;
-    state.is_field_energy_mode = false;
-    state.is_local_loopback_enabled = false;
     state.chant_count = snap.chant_count;
     state.is_in_session = snap.is_in_session;
 

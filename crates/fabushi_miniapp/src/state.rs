@@ -587,6 +587,19 @@ pub enum UiCommand {
         #[serde(default)]
         country_code: Option<String>,
     },
+    TransferLocalProgress {
+        session_id: String,
+        #[serde(default)]
+        loopback_rounds: u64,
+        #[serde(default)]
+        field_pulses: u64,
+        #[serde(default)]
+        bytes_delta: u64,
+        #[serde(default)]
+        throughput_bps: u64,
+        #[serde(default)]
+        label: Option<String>,
+    },
     TransferCompleted {
         session_id: String,
         verified_bytes: u64,
@@ -1175,10 +1188,28 @@ impl FabushiClientState {
                 }
             }
         }
+        if self.is_local_loopback_enabled {
+            labels.push(if self.locale == LocaleCode::En {
+                "Prayer Wheel".to_string()
+            } else {
+                "本地转经轮".to_string()
+            });
+        }
+        if self.is_field_energy_mode {
+            labels.push(if self.locale == LocaleCode::En {
+                "Field Energy".to_string()
+            } else {
+                "本地场能".to_string()
+            });
+        }
         if labels.is_empty() {
-            "未选择".to_string()
+            if self.locale == LocaleCode::En {
+                "None".to_string()
+            } else {
+                "未选择".to_string()
+            }
         } else {
-            labels.join("、")
+            labels.join(if self.locale == LocaleCode::En { ", " } else { "、" })
         }
     }
 
@@ -1432,26 +1463,21 @@ impl FabushiClientState {
                 self.is_global_send_enabled = !self.country_list.is_empty();
             }
             UiCommand::SetFieldEnergyMode { enabled } => {
-                self.is_field_energy_mode = false;
-                if enabled {
-                    self.toast_message = Some(
-                        "纯本地模拟场能已移除，仅统计真实流式传输至节点的已校验字节。".to_string(),
-                    );
+                self.is_field_energy_mode = enabled;
+                if !enabled {
+                    self.field_broadcast_count = 0;
                 }
             }
             UiCommand::SetLocalLoopbackEnabled { enabled } => {
-                self.is_local_loopback_enabled = false;
-                self.loopback_count = 0;
-                if enabled {
-                    self.toast_message = Some(
-                        "纯本地模拟转经轮已移除，请使用真实流式传输发送经文或文件。".to_string(),
-                    );
+                self.is_local_loopback_enabled = enabled;
+                if !enabled {
+                    self.loopback_count = 0;
                 }
             }
             UiCommand::ApplyRegionSelection {
                 country_codes,
-                field_energy: _,
-                local_loopback: _,
+                field_energy,
+                local_loopback,
             } => {
                 let valid_codes: Vec<String> = if country_codes.iter().any(|c| c == "ALL") {
                     vec!["ALL".to_string()]
@@ -1464,8 +1490,14 @@ impl FabushiClientState {
                 };
                 self.country_list = valid_codes;
                 self.is_global_send_enabled = !self.country_list.is_empty();
-                self.is_field_energy_mode = false;
-                self.is_local_loopback_enabled = false;
+                self.is_field_energy_mode = field_energy;
+                self.is_local_loopback_enabled = local_loopback;
+                if !field_energy {
+                    self.field_broadcast_count = 0;
+                }
+                if !local_loopback {
+                    self.loopback_count = 0;
+                }
                 self.is_region_selector_open = false;
                 self.region_search_query.clear();
             }
@@ -1890,12 +1922,23 @@ impl FabushiClientState {
                 self.current_country_progress = 0.0;
                 self.current_sending_scripture = content_title.clone();
                 self.global_data_sent_bytes = 0;
-                self.transfer_targets = self.resolve_transfer_targets_for(&target_countries);
+                self.transfer_targets = if target_countries.is_empty() {
+                    Vec::new()
+                } else {
+                    self.resolve_transfer_targets_for(&target_countries)
+                };
                 self.current_sending_country = self
                     .transfer_targets
                     .first()
                     .map(|t| t.name_zh.clone())
-                    .unwrap_or_else(|| "主中继节点".to_string());
+                    .unwrap_or_else(|| {
+                        match (self.is_local_loopback_enabled, self.is_field_energy_mode) {
+                            (true, true) => "本地转经轮 · 本地场能".to_string(),
+                            (true, false) => "本地转经轮".to_string(),
+                            (false, true) => "本地场能".to_string(),
+                            (false, false) => "全球直发".to_string(),
+                        }
+                    });
                 self.transfer_session = Some(TransferSessionState {
                     session_id,
                     content_title,
@@ -1913,7 +1956,9 @@ impl FabushiClientState {
                     status: "uploading".to_string(),
                     error: None,
                 });
-                self.spawn_visual_beam_for_chunk(0);
+                if !self.transfer_targets.is_empty() {
+                    self.spawn_visual_beam_for_chunk(0);
+                }
             }
             UiCommand::TransferChunkAcked {
                 session_id,
@@ -1955,6 +2000,41 @@ impl FabushiClientState {
                     self.spawn_visual_beam_for_chunk(chunk_index as usize);
                 }
             }
+            UiCommand::TransferLocalProgress {
+                session_id,
+                loopback_rounds,
+                field_pulses,
+                bytes_delta,
+                throughput_bps,
+                label,
+            } => {
+                let Some(ref mut sess) = self.transfer_session else {
+                    return effects;
+                };
+                if sess.session_id != session_id {
+                    return effects;
+                }
+                self.loopback_count = self.loopback_count.saturating_add(loopback_rounds);
+                self.field_broadcast_count =
+                    self.field_broadcast_count.saturating_add(field_pulses);
+                if bytes_delta > 0 {
+                    sess.uploaded_bytes = sess.uploaded_bytes.saturating_add(bytes_delta);
+                    self.global_data_sent_bytes =
+                        self.global_data_sent_bytes.max(sess.uploaded_bytes);
+                }
+                if throughput_bps > 0 {
+                    sess.throughput_bps = throughput_bps;
+                }
+                if self.transfer_targets.is_empty() {
+                    let denom = sess.total_bytes.max(sess.uploaded_bytes).max(1);
+                    let progress = (sess.uploaded_bytes as f64 / denom as f64).clamp(0.0, 1.0);
+                    sess.progress = progress;
+                    self.current_country_progress = progress;
+                    if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        self.current_sending_country = lbl.to_string();
+                    }
+                }
+            }
             UiCommand::TransferCompleted {
                 session_id,
                 verified_bytes,
@@ -1984,7 +2064,11 @@ impl FabushiClientState {
                 self.is_current_material_completed = true;
                 self.current_country_progress = 1.0;
                 self.global_data_sent_bytes = verified_bytes;
-                self.global_sent_count = delivered_nodes.len().max(1) as u64;
+                let country_count = delivered_nodes
+                    .iter()
+                    .filter(|n| country_name_zh_fast(n).is_some())
+                    .count();
+                self.global_sent_count = country_count as u64;
                 self.last_verified_sha256 = Some(sha256.clone());
                 self.profile.total_transfer_bytes = total_transfer_bytes;
                 self.profile.total_transfer_count = total_transfer_count;
@@ -1993,18 +2077,24 @@ impl FabushiClientState {
                 }
                 self.globe_scene.clear_beams();
                 let short_sha: String = sha256.chars().take(12).collect();
-                let node_unit = if delivered_nodes
-                    .iter()
-                    .any(|n| country_name_zh_fast(n).is_some())
-                {
-                    "个国家/地区"
+                let mut parts: Vec<String> = Vec::new();
+                if country_count > 0 {
+                    parts.push(format!("送达 {country_count} 个国家/地区"));
+                }
+                if self.loopback_count > 0 {
+                    parts.push(format!("转经轮 {} 圈", self.loopback_count));
+                }
+                if self.field_broadcast_count > 0 {
+                    parts.push(format!("场能 {} 次", self.field_broadcast_count));
+                }
+                let detail = if parts.is_empty() {
+                    "已校验完成".to_string()
                 } else {
-                    "个节点"
+                    parts.join(" · ")
                 };
                 self.toast_message = Some(format!(
-                    "✅ 已完成全球法布施《{title}》 · {} · SHA-256 {short_sha}… · 送达 {} {node_unit}",
+                    "✅ 已完成法布施《{title}》 · {} · SHA-256 {short_sha}… · {detail}",
                     format_file_size(verified_bytes),
-                    delivered_nodes.len().max(1)
                 ));
                 self.sync_summary_effect(&mut effects);
             }
@@ -2514,12 +2604,16 @@ impl FabushiClientState {
             return;
         }
 
-        if !self.is_global_send_enabled || self.country_list.is_empty() {
-            self.toast_message = Some("请先在地区中选择全球或指定国家节点。".to_string());
+        let has_global = self.is_global_send_enabled && !self.country_list.is_empty();
+        if !has_global && !self.is_field_energy_mode && !self.is_local_loopback_enabled {
+            self.toast_message =
+                Some("请先选择全球/指定国家、本地转经轮或本地场能模式。".to_string());
             return;
         }
 
-        let target_countries: Vec<String> = if self.country_list.iter().any(|c| c == "ALL") {
+        let target_countries: Vec<String> = if !has_global {
+            Vec::new()
+        } else if self.country_list.iter().any(|c| c == "ALL") {
             vec!["ALL".to_string()]
         } else {
             self.country_list.clone()
@@ -2530,6 +2624,8 @@ impl FabushiClientState {
         self.current_sending_scripture = content.title.clone();
         self.current_country_progress = 0.0;
         self.is_current_material_completed = false;
+        self.loopback_count = 0;
+        self.field_broadcast_count = 0;
 
         effects.push(HttpActionEffect::StartRealBroadcast {
             content_title: content.title,
@@ -2588,7 +2684,7 @@ impl FabushiClientState {
                 c.longitude,
                 Some(c.name_zh.clone()),
                 self.now_ms,
-                1200.0,
+                1750.0,
             );
             return;
         }
@@ -2608,7 +2704,7 @@ impl FabushiClientState {
             target.lng,
             Some(target.name_zh.clone()),
             self.now_ms,
-            1200.0,
+            1750.0,
         );
     }
 
@@ -3065,5 +3161,71 @@ mod tests {
             live_json.len(),
             full_json.len()
         );
+    }
+
+    #[test]
+    fn local_prayer_wheel_and_field_energy_modes_work_standalone_and_stacked() {
+        let mut st = FabushiClientState::new(30_000.0);
+        st.dispatch(UiCommand::ActivateDharmaMode);
+        st.dispatch(UiCommand::SelectDharmaSutra {
+            title: "心经".into(),
+        });
+
+        // Both modes are directly toggleable without VIP lock and reflect in region_summary.
+        st.dispatch(UiCommand::SetLocalLoopbackEnabled { enabled: true });
+        st.dispatch(UiCommand::SetFieldEnergyMode { enabled: true });
+        assert!(st.is_local_loopback_enabled);
+        assert!(st.is_field_energy_mode);
+        assert_eq!(st.region_summary(), "全球、本地转经轮、本地场能");
+
+        // Local-only mode (global turned off) still emits StartRealBroadcast with empty targets.
+        st.dispatch(UiCommand::ToggleRegionAll { selected: false });
+        assert!(!st.is_global_send_enabled);
+        assert!(st.country_list.is_empty());
+        assert_eq!(st.region_summary(), "本地转经轮、本地场能");
+
+        let sub = st.dispatch(UiCommand::SubmitComposer);
+        assert!(sub.effects.iter().any(|e| matches!(
+            e,
+            HttpActionEffect::StartRealBroadcast { target_countries, .. } if target_countries.is_empty()
+        )));
+
+        // Start local-only session and apply real TransferLocalProgress ticks (zero timer fabrication).
+        st.dispatch(UiCommand::TransferSessionStarted {
+            session_id: "local_1".into(),
+            content_title: "心经".into(),
+            content_kind: "佛典经文".into(),
+            target_countries: Vec::new(),
+            total_bytes: 12_000,
+            chunk_size_bytes: 1_000,
+            total_chunks: 12,
+        });
+        assert_eq!(st.current_sending_country, "本地转经轮 · 本地场能");
+
+        let lp = st.dispatch(UiCommand::TransferLocalProgress {
+            session_id: "local_1".into(),
+            loopback_rounds: 4,
+            field_pulses: 2,
+            bytes_delta: 6_000,
+            throughput_bps: 120_000,
+            label: Some("本地转经轮 · 127.0.0.1".into()),
+        });
+        assert_eq!(lp.snapshot.loopback_count, 4);
+        assert_eq!(lp.snapshot.field_broadcast_count, 2);
+        assert_eq!(lp.snapshot.verified_bytes_sent, 6_000);
+
+        let done = st.dispatch(UiCommand::TransferCompleted {
+            session_id: "local_1".into(),
+            verified_bytes: 12_000,
+            sha256: "b".repeat(64),
+            delivered_nodes: vec!["LOCAL_LOOPBACK".into(), "LOCAL_FIELD".into()],
+            total_transfer_bytes: 12_000,
+            total_transfer_count: 1,
+            leaderboard: None,
+        });
+        let toast = done.snapshot.toast_message.unwrap_or_default();
+        assert!(toast.contains("转经轮 4 圈"), "toast was: {toast}");
+        assert!(toast.contains("场能 2 次"), "toast was: {toast}");
+        assert!(!toast.contains("个节点"), "toast must never say 个节点: {toast}");
     }
 }

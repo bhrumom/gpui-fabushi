@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.28.4",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "完整恢复并重构「本地转经轮」与「本地场能模式」（Global Dharma 旗舰小程序 `v1.6.2`），全部直接免费开放且无需 VIP 锁：在首页顶部新增清爽三枚快捷模式开关（`🌍 全球 250 国`、`☸️ 本地转经轮`、`📡 本地场能`），同时在「发送模式与目标地区」弹窗内保留双入口，支持任意单选或同时叠加运行与自动持久化记忆。",
+            "离线 `.fapp` 客户端通过 `fabushi_harness` 新增两个零 SSRF 风险的原生 OS UDP 能力：`net.udp.loopback`（宿主自绑定临时 `127.0.0.1:0` 收发对，真实经内核回环实发实收校验圈数与字节）与 `net.udp.fieldBroadcast`（固定非特权端口 `9999` 向局域网 `255.255.255.255` 或本地组播 `239.255.108.108` TTL=1 发送真实无线/局域网场能数据报）；在线 Web 版对应提供浏览器 `MessageChannel` 真实字节流高速回环与 `BroadcastChannel` + SHA-256 本地共振场能引擎。",
+            "恢复原版舒缓自然的全球按序递送节奏并全面升级全端视觉与动画性能：按中国→东亚→欧非→美洲大洲经度平滑巡航，每个国家在快速送达后仍持续真实发包约 `2.2s` 让地球对焦与金色双层光弧自然衔接；彻底移除地球周围形似羽毛球的杂乱贴图，改为细腻星轨光尘、30fps 高清低功耗 LUT 地球与大气辉光，并统一打磨首页、禅室与个人页的黑金质感与微动效。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Restored and rebuilt Local Prayer Wheel and Local Field Energy modes in the Global Dharma flagship MiniApp (`v1.6.2`), unlocked for all users with zero VIP gating: added a sleek 3-pill Home quick mode strip (`🌍 Global 250`, `☸️ Local Prayer Wheel`, `📡 Local Field Energy`) plus dual entry inside the Region & Modes sheet, supporting standalone or stacked execution with automatic local persistence.",
+            "Added two strictly scoped, SSRF-safe native OS UDP bridge methods under `net.udp` in `fabushi_harness` for offline `.fapp` packages: `net.udp.loopback` (host-bound ephemeral `127.0.0.1:0` UDP sender/receiver round-trip verifying real kernel loopback bytes and revolutions) and `net.udp.fieldBroadcast` (fixed non-privileged port `9999` LAN broadcast `255.255.255.255` / link-local multicast `239.255.108.108` TTL=1), paired with real browser `MessageChannel` byte-stream loopback and `BroadcastChannel` + SHA-256 local field engines for online Web.",
+            "Restored graceful sequential planetary delivery pacing and elevated full-app animation smoothness & visual craft: orders global targets along a continuous planetary longitude sweep and sustains real per-country bursts across a natural ~2.2s dwell window so globe focus and dual-layer golden arcs glide smoothly; removed the shuttlecock-like floating sprites around Earth in favor of refined celestial orbital stardust, silky 30fps HD LUT globe rendering with atmospheric rim glow (0% idle CPU), and cohesive obsidian-gold polish across Home, Zen Room, and Profile."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.28.3",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.3",

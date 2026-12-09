@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.35.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.35.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新上线跨重启与跨版本更新的工作区标签页自动持久化与还原引擎：退出、重启或一键升级 Fabushi 后，将自动完整恢复已打开的 `.fapp` 本地/内置插件、托管网址应用（Hosted URL）、在线小程序（MiniApp）、内置浏览器标签页与浏览历史（含激活标签与检查器状态）、自定义 Page / Terminal / Presentation / 文件预览标签、右侧停靠分栏与分屏布局、悬浮标签窗口（坐标、层级与会话归属）、动态（Moments）子标签、当前主面板以及当前会话与话题。",
+            "实现按会话延迟激活（Lazy Parked Tab Hydration）与严格访客/多账号隔离：启动时立即在侧边栏展示各会话的标签数量徽章，同时不提前拉起后台未访问会话的 WebView 或终端 PTY 进程，切换会话时再即时无缝唤醒；所有标签会话按账号目录（`accounts/<scope>/`）与访客目录（`global/`）严格隔离，登录、登出或切换账号零串扰、零状态泄漏。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "加固原子化实时落盘、更新前强制刷盘与原生弹窗遮挡安全：每次标签页变更均通过临时文件 + `sync_all` + 原子重命名即时持久化，一键更新重启前主动刷写待落盘状态，避免进程终止导致标签丢失；更新后首次启动自动弹出「新版本特性」、应用密码锁或登录浮层时，已还原的原生 WebView / 小程序 / 插件与浏览器视图会自动退让遮挡，杜绝原生窗口穿透覆盖弹窗；托管网址与 `.fapp` 插件按稳定 `app_id` 与同源安全策略还原，升级刷新内置资源后依然精准可用。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced automatic workspace tab-session persistence and restoration across app restarts and updates: relaunching or upgrading Fabushi now seamlessly restores open `.fapp` plugins, hosted URL apps, online MiniApps, built-in Browser tabs & navigation history (including active tab and inspector state), custom Page / Terminal / Presentation / File preview tabs, docked right side panes & split-view layout, floating tab windows (bounds, z-order, and chat ownership), Moments sub-tabs, active main panel, and active chat/topic.",
+            "Added lazy per-chat parked tab hydration and strict Guest / multi-account session isolation: sidebar tab-count badges appear immediately on launch without spawning background WebViews or PTY processes for inactive chats until switched to, while persisting sessions strictly per account (`accounts/<scope>/`) and isolated from Guest mode (`global/`) so sign-in, sign-out, and account switches never leak tabs or Moments state."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Hardened eager atomic persistence, pre-update relaunch flushing, and post-update modal occlusion safety: every tab mutation commits via atomic temp-file + `sync_all` + rename alongside an explicit pre-relaunch flush during one-click updates; restored native WebView, MiniApp, Plugin, and Browser surfaces automatically yield to the What's New dialog, passcode lock, and floating login modal on startup, while `.fapp` plugins and hosted URL tabs rehydrate safely by stable `app_id` with origin-policy validation."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.34.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.34.0",

@@ -13,8 +13,8 @@ use gpui::{Bounds, Context, Pixels, RenderImage, Window};
 use gpui_telegram_proto::miniapp_contracts::{
     CloudStorageItem, FAMAP_MANIFEST_SCHEMA_VERSION, MiniAppActionButton, MiniAppActionRequest,
     MiniAppActionResponse, MiniAppCapabilitiesSyncPayload, MiniAppControlMode,
-    MiniAppLaunchContext, MiniAppResourceSpec, MiniAppUiSchema, MiniAppWebMcpCommand,
-    MiniAppWebMcpResponse, WebMcpToolDescriptor,
+    MiniAppLaunchContext, MiniAppLaunchMode, MiniAppResourceSpec, MiniAppUiSchema,
+    MiniAppWebMcpCommand, MiniAppWebMcpResponse, WebMcpToolDescriptor,
 };
 
 use super::fapp_host::{
@@ -2271,6 +2271,107 @@ impl BotAttachWebView {
 
     pub(crate) fn target_chat_i64(&self) -> Option<i64> {
         self.source_chat_id.or(self.companion_chat_id)
+    }
+
+    pub(crate) fn is_offline_fapp_mode(&self) -> bool {
+        self.fapp_offline_mode || is_fabushi_app_uri(&self.url)
+    }
+
+    pub(crate) fn is_hosted_url_mode(&self) -> bool {
+        self.hosted_url_mode && !self.is_offline_fapp_mode()
+    }
+
+    pub(crate) fn persisted_app_id(&self) -> Option<String> {
+        [
+            self.active_fapp_id.as_deref(),
+            self.app_id.as_deref(),
+            self.isolated_app_id.as_deref(),
+            self.launch_context.as_ref().map(|c| c.app.app_id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+    }
+
+    pub(crate) fn persisted_live_url(&self) -> String {
+        if let Some(u) = self
+            .cached_page_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+        {
+            return u.to_string();
+        }
+        let u = self.url.trim();
+        if !u.is_empty() && !u.eq_ignore_ascii_case("about:blank") {
+            return u.to_string();
+        }
+        self.launch_context
+            .as_ref()
+            .map(|c| c.app.web_url.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn persisted_display_title(&self) -> String {
+        for cand in [
+            Some(self.ui_schema.title.as_str()),
+            self.launch_context.as_ref().map(|c| c.app.title.as_str()),
+            self.cached_page_title.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        self.current_short_name()
+    }
+
+    pub(crate) fn persisted_launch_mode_str(&self) -> Option<&'static str> {
+        self.launch_context.as_ref().map(|c| match c.launch_mode {
+            MiniAppLaunchMode::CompactSheet => "compact_sheet",
+            MiniAppLaunchMode::FullSize => "full_size",
+            MiniAppLaunchMode::FullScreen => "full_screen",
+            MiniAppLaunchMode::AttachMenu => "attach_menu",
+            MiniAppLaunchMode::MenuButton => "menu_button",
+            MiniAppLaunchMode::InlineKeyboard => "inline_keyboard",
+            MiniAppLaunchMode::DirectLink => "direct_link",
+            MiniAppLaunchMode::MainMiniApp => "main_mini_app",
+        })
+    }
+
+    pub(crate) fn parse_persisted_launch_mode(raw: Option<&str>) -> MiniAppLaunchMode {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("compact_sheet") => MiniAppLaunchMode::CompactSheet,
+            Some("full_size") => MiniAppLaunchMode::FullSize,
+            Some("full_screen") => MiniAppLaunchMode::FullScreen,
+            Some("attach_menu") => MiniAppLaunchMode::AttachMenu,
+            Some("menu_button") => MiniAppLaunchMode::MenuButton,
+            Some("inline_keyboard") => MiniAppLaunchMode::InlineKeyboard,
+            Some("direct_link") => MiniAppLaunchMode::DirectLink,
+            Some("main_mini_app") => MiniAppLaunchMode::MainMiniApp,
+            _ => MiniAppLaunchMode::FullSize,
+        }
+    }
+
+    pub(crate) fn persisted_start_param(&self) -> Option<String> {
+        self.launch_context
+            .as_ref()
+            .and_then(|c| c.start_param.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub(crate) fn apply_restored_hidden_state(&mut self, hide_native: bool) {
+        if hide_native {
+            self.hide_native_webview();
+        }
     }
 
     pub fn queue_widget_event(&mut self, widget_id: String, value: serde_json::Value) {

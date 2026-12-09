@@ -2062,6 +2062,7 @@ impl BrowserWorkspace {
         {
             self.assign_active_input(ActiveBrowserInput::None);
         }
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
     }
 
@@ -5473,6 +5474,264 @@ impl BrowserWorkspace {
         }
     }
 
+    /// Captures a sanitized persistence snapshot of user-owned browser tabs and UI state,
+    /// excluding transient agent-owned automation tabs (`TaskTabOrigin::Agent`).
+    pub fn capture_persisted_session_tabs(
+        &self,
+    ) -> crate::views::app_shell::tab_session_store::PersistedBrowserSession {
+        use crate::views::app_shell::tab_session_store::{
+            PersistedBrowserSession, PersistedBrowserTab, PersistedClosedBrowserTab,
+            is_safe_http_url, is_safe_persisted_browser_url,
+        };
+        use crate::views::browser::task_spaces::{TaskTabOrigin, USER_TASK_SPACE_ID};
+
+        let tabs: Vec<PersistedBrowserTab> = self
+            .session
+            .tabs
+            .iter()
+            .filter(|tab| {
+                self.task_spaces.tab_origin(&tab.id) != TaskTabOrigin::Agent
+                    && is_safe_persisted_browser_url(&tab.url)
+            })
+            .map(|tab| PersistedBrowserTab {
+                id: tab.id.clone(),
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+                nav_history: tab.nav_history.clone(),
+                nav_index: tab.nav_index,
+                profile_id: tab.profile_id.clone(),
+                profile_hue: tab.profile_hue,
+            })
+            .collect();
+
+        let captured_ids: std::collections::HashSet<&str> =
+            tabs.iter().map(|t| t.id.as_str()).collect();
+        let active_tab_id = self
+            .session
+            .active_tab_id
+            .as_deref()
+            .filter(|id| captured_ids.contains(*id))
+            .map(ToString::to_string)
+            .or_else(|| tabs.first().map(|t| t.id.clone()));
+
+        let closed_tabs: Vec<PersistedClosedBrowserTab> = self
+            .session
+            .closed_tabs
+            .iter()
+            .filter(|ct| is_safe_http_url(&ct.url))
+            .map(|ct| PersistedClosedBrowserTab {
+                title: ct.title.clone(),
+                url: ct.url.clone(),
+                index: ct.index,
+                profile_id: None,
+                profile_hue: None,
+            })
+            .collect();
+
+        let user_task_space_tab_ids: Vec<String> = self
+            .task_spaces
+            .space_by_id(USER_TASK_SPACE_ID)
+            .map(|space| {
+                space
+                    .tab_ids
+                    .iter()
+                    .filter(|id| captured_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let inspector_tab = Some(
+            match self.inspector_tab {
+                BrowserInspectorTab::Copilot => "copilot",
+                BrowserInspectorTab::Recorder => "recorder",
+                BrowserInspectorTab::Session => "session",
+                BrowserInspectorTab::Store => "store",
+                BrowserInspectorTab::Design => "design",
+            }
+            .to_string(),
+        );
+
+        let mut snapshot = PersistedBrowserSession {
+            tabs,
+            active_tab_id,
+            next_tab_seq: self.session.next_tab_seq,
+            closed_tabs,
+            page_tabs_shown: self.session.page_tabs_shown,
+            inspector_open: self.inspector_open,
+            inspector_tab,
+            user_task_space_tab_ids,
+        };
+        snapshot.sanitize();
+        snapshot
+    }
+
+    /// Replaces `self.session` with sanitized persisted browser tabs using lazy native view
+    /// hydration (`wkwebview_pending_urls` on macOS; no eager spawning for background tabs)
+    /// and registers restored tabs into `我的空间` without restoring stale agent task spaces.
+    /// Does not emit `BrowserWorkspaceEvent::TabsUpdated`.
+    pub fn restore_persisted_session_tabs(
+        &mut self,
+        persisted: &crate::views::app_shell::tab_session_store::PersistedBrowserSession,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::app_shell::tab_session_store::parse_numeric_tab_seq;
+        use crate::views::browser::openbot_session::{BROWSER_CLOSED_LIMIT, ClosedBrowserTab};
+
+        let mut clean = persisted.clone();
+        clean.sanitize();
+
+        self.close_all_browser_popovers();
+        self.event_listener_generation = self.event_listener_generation.wrapping_add(1);
+        self.automation_session = None;
+        self.control_mode = BrowserControlMode::Idle;
+        self.active_backend = None;
+        self.floating_visible_tab_ids.clear();
+
+        for (_id, cef_tid) in std::mem::take(&mut self.tab_cef_ids) {
+            self.cef_host.set_tab_ui_attached(cef_tid, false);
+            self.cef_host.close_tab(cef_tid);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for (tab_key, mut wv) in std::mem::take(&mut self.wkwebviews) {
+                wv.destroy();
+                self.session_registry.unregister_backend(&tab_key);
+            }
+            self.wkwebview_listeners.clear();
+            self.wkwebview_pending_urls.clear();
+            self.wkwebview_last_warm_snap_attempt.clear();
+        }
+        let mut old_previews = Vec::new();
+        for old_tab in &mut self.session.tabs {
+            self.session_registry.unregister_backend(&old_tab.id);
+            self.agent_overlay.clear_session(&old_tab.id);
+            if let Some(img) = old_tab.preview.image.take() {
+                old_previews.push(img);
+            }
+        }
+        if !old_previews.is_empty() {
+            crate::ui::drop_exclusive_images_app(cx, old_previews);
+        }
+        self.wkwebview_zooms.clear();
+
+        let mut next_session = OpenBotBrowserSession::new_empty();
+        let mut max_seq: u64 = 0;
+        for pt in &clean.tabs {
+            let profile = if pt.profile_id.trim().is_empty() {
+                "default"
+            } else {
+                pt.profile_id.as_str()
+            };
+            let mut entry =
+                BrowserTabEntry::new(pt.id.clone(), pt.url.clone(), None, None, profile);
+            if !pt.title.trim().is_empty() {
+                entry.title = pt.title.clone();
+            }
+            entry.profile_hue = pt.profile_hue;
+            if !pt.nav_history.is_empty() {
+                entry.nav_history = pt.nav_history.clone();
+                entry.nav_index = pt.nav_index.min(entry.nav_history.len().saturating_sub(1));
+                entry.can_go_back = entry.nav_index > 0;
+                entry.can_go_forward = entry.nav_index + 1 < entry.nav_history.len();
+            }
+            if let Some(seq) = parse_numeric_tab_seq(&entry.id) {
+                max_seq = max_seq.max(seq);
+            }
+            next_session.noticed_tab_ids.insert(entry.id.clone());
+            next_session.tabs.push(entry);
+        }
+        next_session.next_tab_seq = clean.next_tab_seq.max(max_seq.saturating_add(1)).max(1);
+        next_session.active_tab_id = clean
+            .active_tab_id
+            .clone()
+            .filter(|aid| next_session.tabs.iter().any(|t| t.id == *aid))
+            .or_else(|| next_session.tabs.first().map(|t| t.id.clone()));
+        next_session.closed_tabs = clean
+            .closed_tabs
+            .iter()
+            .take(BROWSER_CLOSED_LIMIT)
+            .map(|ct| ClosedBrowserTab {
+                url: ct.url.clone(),
+                title: ct.title.clone(),
+                index: ct.index,
+            })
+            .collect();
+        next_session.page_tabs_shown = clean.page_tabs_shown;
+        self.session = next_session;
+
+        self.inspector_open = clean.inspector_open;
+        if let Some(tab) = clean.inspector_tab.as_deref().and_then(|raw| match raw {
+            "copilot" => Some(BrowserInspectorTab::Copilot),
+            "recorder" => Some(BrowserInspectorTab::Recorder),
+            "session" => Some(BrowserInspectorTab::Session),
+            "store" => Some(BrowserInspectorTab::Store),
+            "design" => Some(BrowserInspectorTab::Design),
+            _ => None,
+        }) {
+            self.inspector_tab = tab;
+        }
+
+        let mut next_spaces = TaskSpacesState::new(None);
+        let mut registered = std::collections::HashSet::new();
+        for tid in &clean.user_task_space_tab_ids {
+            if self.session.tab_by_id(tid).is_some() && registered.insert(tid.clone()) {
+                next_spaces.register_user_tab(tid, true);
+            }
+        }
+        for tab in &self.session.tabs {
+            if registered.insert(tab.id.clone()) {
+                next_spaces.register_user_tab(&tab.id, true);
+            }
+        }
+        if let Some(ref active_id) = self.session.active_tab_id {
+            next_spaces.select_tab(active_id);
+        }
+        self.task_spaces = next_spaces;
+
+        #[cfg(target_os = "macos")]
+        {
+            for tab in &self.session.tabs {
+                if !tab.url.trim().is_empty() {
+                    self.wkwebview_pending_urls
+                        .insert(tab.id.clone(), tab.url.clone());
+                }
+            }
+        }
+
+        if let Some(active) = self.session.active_tab().cloned() {
+            self.active_session_id = active.id.clone();
+            self.url_input = active.url.clone();
+            self.current_url = active.url.clone();
+            self.page_title = active.title.clone();
+            self.can_go_back = active.can_go_back;
+            self.can_go_forward = active.can_go_forward;
+            self.is_loading = false;
+            if self.active_engine == BrowserEngineKind::CefEngine {
+                let tid = self.cef_host.open_tab(&active.url, false, false);
+                self.tab_cef_ids.insert(active.id, tid);
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| s.set_tab_id(tid, scx));
+                }
+            }
+        } else {
+            self.active_session_id = DEFAULT_BROWSER_SESSION_ID.to_string();
+            self.url_input.clear();
+            self.current_url.clear();
+            self.page_title.clear();
+            self.can_go_back = false;
+            self.can_go_forward = false;
+            self.is_loading = false;
+        }
+
+        if !self.is_wkwebview_surface_visible() {
+            self.set_native_webview_hidden(true);
+        }
+        self.sync_cef_visibility(cx);
+        self.sync_cdp_surface_interactivity(cx);
+        cx.notify();
+    }
+
     /// Dispatches OpenBot's `BrowserViewCommand` keyboard shortcuts (`browser-view-shortcuts.ts`).
     pub fn handle_browser_view_command(
         &mut self,
@@ -7565,6 +7824,7 @@ impl BrowserWorkspace {
                 self.design_mode.last_status = Some(format!("Captured element: {selector}"));
                 self.inspector_open = true;
                 self.inspector_tab = BrowserInspectorTab::Design;
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
             Err(err) => {
                 self.design_mode.last_error = Some(err);

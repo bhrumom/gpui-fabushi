@@ -906,7 +906,10 @@ impl AppShell {
                             }
                             if let Some(selected_id) = shell.sidebar.read(cx).active_chat_id {
                                 shell.sync_selected_chat_inspector_and_stage(selected_id, cx);
+                            } else {
+                                let _ = shell.try_apply_pending_restore_active_chat(cx);
                             }
+                            shell.sync_floating_counts_to_sidebar(cx);
                             shell.prefetch_top_chat_histories(cx);
                             shell.refresh_miniapps_catalog(None, cx);
                         }

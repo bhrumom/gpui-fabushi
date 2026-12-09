@@ -11871,12 +11871,17 @@ impl AppShell {
                             && !self.bot_fusion.side_panel.state.maximized
                         {
                             self.open_unified_side_panel_pane(browser_pane, cx);
-                        } else if !self.bot_fusion.side_panel.open_tabs.contains(&browser_pane)
-                            && self.bot_fusion.side_panel.split_bottom_pane != Some(browser_pane)
-                        {
-                            self.bot_fusion.side_panel.open_tabs.push(browser_pane);
+                        } else {
+                            if !self.bot_fusion.side_panel.open_tabs.contains(&browser_pane)
+                                && self.bot_fusion.side_panel.split_bottom_pane
+                                    != Some(browser_pane)
+                            {
+                                self.bot_fusion.side_panel.open_tabs.push(browser_pane);
+                            }
+                            self.persist_workspace_tab_session_now(cx);
                         }
                     } else if let Some(ocid) = owner_chat_id {
+                        self.hydrate_deferred_chat_into_parked_if_needed(ocid, cx);
                         let parked = self.bot_fusion.side_panel_for_chat_mut(ocid);
                         parked.browser_page_tabs_shown = true;
                         if !parked.state.open && !parked.state.maximized {
@@ -11887,6 +11892,7 @@ impl AppShell {
                             parked.open_tabs.push(browser_pane);
                         }
                         self.sync_floating_counts_to_sidebar(cx);
+                        self.persist_workspace_tab_session_now(cx);
                     }
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
@@ -14638,6 +14644,7 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
+        let external_occluded = self.has_browser_visual_occlusion_overlay(cx);
         let bw = self.ensure_browser_workspace_background(cx);
         bw.update(cx, |w, wcx| {
             let was_hidden = was_outside || !w.is_workspace_visible() || w.is_externally_occluded();
@@ -14646,7 +14653,10 @@ impl AppShell {
             }
             w.set_shared_local_fabushi(shared_fabushi);
             let side_occluded = w.is_side_panel_occluded();
-            w.sync_visibility_state(true, false, side_occluded, false, wcx);
+            w.sync_visibility_state(true, external_occluded, side_occluded, false, wcx);
+            if external_occluded {
+                w.set_native_webview_hidden(true);
+            }
             w.notify_surface_view_transition(wcx);
             if let Some(ref orch) = self.bot_browser.orchestrator {
                 w.set_orchestrator(Arc::clone(orch));

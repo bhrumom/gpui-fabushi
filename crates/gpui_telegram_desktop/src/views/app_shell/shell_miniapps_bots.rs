@@ -288,6 +288,7 @@ impl AppShell {
             }
             self.sync_floating_counts_to_sidebar(cx);
             self.sync_local_miniapp_bridge_snapshot(cx);
+            self.persist_workspace_tab_session_now(cx);
             cx.notify();
             return;
         }

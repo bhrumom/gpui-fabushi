@@ -222,6 +222,7 @@ pub struct AppShell {
     pub bot_browser: ShellBotBrowserState,
     pub bot_fusion: ShellBotFusionState,
     pub floating_tabs: ShellFloatingTabsState,
+    pub(crate) tab_session: crate::views::app_shell::ShellTabSessionState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
     pub(crate) window_activation_observed: bool,
@@ -478,6 +479,7 @@ impl AppShell {
             bot_browser: ShellBotBrowserState::new(),
             bot_fusion: ShellBotFusionState::default(),
             floating_tabs: ShellFloatingTabsState::new(),
+            tab_session: crate::views::app_shell::ShellTabSessionState::default(),
             theme_state: init_theme_state,
             last_window_appearance: None,
             window_activation_observed: false,
@@ -723,6 +725,11 @@ impl AppShell {
                 },
             )
             .detach();
+        } else if shell_instance.persist_account_stores {
+            let prefs_dir = shell_instance.preferences_dir.clone();
+            shell_instance.restore_workspace_tab_session_from_dir(&prefs_dir, cx);
+        } else {
+            shell_instance.tab_session.suppress_persist = false;
         }
 
         shell_instance
@@ -1588,6 +1595,8 @@ impl AppShell {
         clear_local_store: bool,
         cx: &mut Context<Self>,
     ) {
+        self.persist_workspace_tab_session_now(cx);
+        self.tab_session.reset_for_account_boundary();
         let srv_url = self.client.config.server_url.clone();
         self.fire_graceful_host_offline();
         self.client.stop_tailnet_mesh();
@@ -1788,6 +1797,10 @@ impl AppShell {
         if had_active_account && is_scope_boundary {
             let clear_in_memory_store = !self.persist_account_stores && is_user_switch;
             self.teardown_active_account_state(clear_in_memory_store, cx);
+        } else if !had_active_account && !self.tab_session.suppress_persist {
+            self.persist_workspace_tab_session_now(cx);
+            self.tab_session.reset_for_account_boundary();
+            self.clear_guest_tab_surfaces_before_account_login(cx);
         }
         // Ensure a freshly signed-in session never inherits a stale remote kill-switch latch;
         // persisted `allow_assist` from the server will sync in `register_current_host_and_start_relay`.
@@ -1893,6 +1906,14 @@ impl AppShell {
                 st.is_loading_workspace = true;
                 st_cx.notify();
             });
+        }
+        if is_scope_boundary {
+            if self.persist_account_stores {
+                let prefs_dir = self.preferences_dir.clone();
+                self.restore_workspace_tab_session_from_dir(&prefs_dir, cx);
+            } else {
+                self.tab_session.suppress_persist = false;
+            }
         }
 
         self.bootstrap_e2ee_on_session_auth(cx);
@@ -2040,6 +2061,12 @@ impl AppShell {
         self.overlays.login_modal_subtitle = None;
         self.sync_settings_advanced_to_active_proxy(cx);
         self.sync_auth_chrome_state(cx);
+        if self.persist_account_stores {
+            let global_dir = self.preferences_dir.clone();
+            self.restore_workspace_tab_session_from_dir(&global_dir, cx);
+        } else {
+            self.tab_session.suppress_persist = false;
+        }
 
         if let (Some(token), Some(session_id)) = (token, session_id) {
             let http = client.http_client.clone();
@@ -2131,6 +2158,14 @@ impl AppShell {
             w.on_modal_closed(wcx);
         });
         self.clear_all_ime_preedits(cx);
+        if !self.is_authenticated && self.tab_session.suppress_persist {
+            if self.persist_account_stores {
+                let global_dir = self.preferences_dir.clone();
+                self.restore_workspace_tab_session_from_dir(&global_dir, cx);
+            } else {
+                self.tab_session.suppress_persist = false;
+            }
+        }
         cx.notify();
     }
 
@@ -2429,6 +2464,9 @@ impl AppShell {
                 .update(cx, |r, rcx| r.close_silent(rcx));
         }
         self.sync_computers_visibility_and_tailnet_demand(cx);
+        if was_in_settings {
+            self.persist_workspace_tab_session_now(cx);
+        }
         if was_in_settings || needs_router_close {
             cx.notify();
         }
@@ -3822,6 +3860,7 @@ impl AppShell {
             self.refresh_openbot_usage_and_credits(cx);
         }
         self.sync_apple_sidebar_to_active_panel(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
         ws
     }
@@ -5797,6 +5836,7 @@ impl Render for AppShell {
 
         let show_conn_banner =
             self.is_authenticated && self.window_runtime.connecting_widget.should_show_banner();
+        self.sync_passive_tab_session_mutations(cx);
         let conn_banner_text = self
             .window_runtime
             .connecting_widget
@@ -6779,6 +6819,7 @@ impl Render for AppShell {
                         changed = true;
                     }
                 }
+                let mut tab_layout_changed = false;
                 if this.bot_fusion.side_panel.is_resizing_width {
                     if let Some(outcome) = this
                         .bot_fusion
@@ -6795,6 +6836,7 @@ impl Render for AppShell {
                             this.sync_unified_side_panel_flags(cx);
                         }
                         changed = true;
+                        tab_layout_changed = true;
                     }
                 }
                 if this.bot_fusion.side_panel.is_resizing_split {
@@ -6806,6 +6848,7 @@ impl Render for AppShell {
                             this.bot_fusion.side_panel.state.lower_share =
                                 raw_share.clamp(0.22, 0.72);
                             changed = true;
+                            tab_layout_changed = true;
                         }
                     }
                 }
@@ -6818,7 +6861,11 @@ impl Render for AppShell {
                         resizing.start_height + dy,
                     ) {
                         changed = true;
+                        tab_layout_changed = true;
                     }
+                }
+                if tab_layout_changed {
+                    this.schedule_workspace_tab_session_save(cx);
                 }
                 if changed {
                     cx.notify();
@@ -6828,6 +6875,7 @@ impl Render for AppShell {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     let mut changed = false;
+                    let mut tab_layout_finished = false;
                     if this.sidebar.read(cx).is_resizing {
                         this.sidebar.update(cx, |sb, scx| {
                             sb.is_resizing = false;
@@ -6846,9 +6894,14 @@ impl Render for AppShell {
                         this.bot_fusion.side_panel.is_resizing_split = false;
                         this.bot_fusion.side_panel.split_drag_start_y = None;
                         changed = true;
+                        tab_layout_finished = true;
                     }
                     if this.floating_tabs.resizing_window.take().is_some() {
                         changed = true;
+                        tab_layout_finished = true;
+                    }
+                    if tab_layout_finished {
+                        this.persist_workspace_tab_session_now(cx);
                     }
                     if changed {
                         cx.notify();
@@ -8914,6 +8967,7 @@ impl AppShell {
                     self.active_panel = ActiveWorkspacePanel::Chats;
                     self.open_or_select_chat(cid, None, false, cx);
                     self.reclaim_on_tab_switch_or_close();
+                    self.persist_workspace_tab_session_now(cx);
                 }
             }
             CommandPaletteAction::QuickOpenFile { .. }

@@ -693,6 +693,7 @@ impl AppShell {
                     wcx.notify();
                 });
                 self.sync_local_miniapp_bridge_snapshot(cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
                 return Some(resolved_tab_id);
             }
@@ -808,6 +809,7 @@ impl AppShell {
                     wcx.notify();
                 });
                 self.sync_local_miniapp_bridge_snapshot(cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
                 return Some(host_id);
             }
@@ -933,6 +935,7 @@ impl AppShell {
                     }
                     self.sync_floating_counts_to_sidebar(cx);
                     self.sync_local_miniapp_bridge_snapshot(cx);
+                    self.persist_workspace_tab_session_now(cx);
                     cx.notify();
                     return Some(host_id);
                 }
@@ -982,6 +985,7 @@ impl AppShell {
                 };
                 if launch_in_background_chat {
                     if let Some(bg_cid) = owner_chat_id {
+                        self.hydrate_deferred_chat_into_parked_if_needed(bg_cid, cx);
                         let sp = self.bot_fusion.side_panel_for_chat_mut(bg_cid);
                         if !sp.user_resized_width
                             && sp.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
@@ -1025,6 +1029,7 @@ impl AppShell {
                 }
                 self.sync_floating_counts_to_sidebar(cx);
                 self.sync_local_miniapp_bridge_snapshot(cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
                 Some(instance_id)
             }
@@ -1147,6 +1152,7 @@ impl AppShell {
             self.sync_floating_counts_to_sidebar(cx);
             self.sync_local_miniapp_bridge_snapshot(cx);
             self.reconcile_chat_scoped_toasts(cx);
+            self.persist_workspace_tab_session_now(cx);
             cx.notify();
             return Some(host_id);
         }
@@ -1182,6 +1188,7 @@ impl AppShell {
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.reconcile_chat_scoped_toasts(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
         Some(instance_id)
     }
@@ -1385,6 +1392,120 @@ impl AppShell {
                 self.close_miniapp_entity(&ov, cx);
             }
         }
+        self.persist_workspace_tab_session_now(cx);
+    }
+
+    /// Restores a verified installed offline `.fapp` Plugin tab by stable `app_id` without
+    /// altering `active_panel`, firing toasts, or stealing native z-order over startup modals.
+    /// Returns `None` cleanly if the plugin is uninstalled, quarantined, or fails integrity checks.
+    pub(crate) fn restore_persisted_fapp_plugin_tab(
+        &mut self,
+        app_id: &str,
+        preferred_instance_id: Option<&str>,
+        owner_chat_id: Option<u64>,
+        presentation_mode: MiniAppPresentationMode,
+        hide_native: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<SidePanelMiniAppTab> {
+        let clean_app_id = app_id.trim();
+        if clean_app_id.is_empty() {
+            return None;
+        }
+        let host = self.ensure_fapp_host();
+        if host.prepare_offline_launch(clean_app_id).is_err() {
+            return None;
+        }
+        let flagship_companion_bot_id =
+            (clean_app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
+                .then(|| self.resolve_flagship_companion_bot_id())
+                .flatten();
+        let instance_id = self
+            .bot_fusion
+            .reserve_miniapp_instance_id(preferred_instance_id);
+        let fresh = self.spawn_miniapp_webview_entity(presentation_mode, cx);
+        let initial_hide = hide_native || self.has_browser_visual_occlusion_overlay(cx);
+        let launch_res = fresh.update(cx, |wv, wv_cx| {
+            wv.host_tab_id = Some(instance_id.clone());
+            let res = wv.load_fapp_offline(Arc::clone(&host), clean_app_id);
+            wv.presentation_mode = presentation_mode;
+            wv.source_chat_id = owner_chat_id.map(|id| id as i64);
+            if res.is_ok() {
+                if let Some(bid) = flagship_companion_bot_id {
+                    wv.set_fapp_companion_bot_id(bid as i64);
+                }
+            }
+            wv.apply_restored_hidden_state(initial_hide);
+            wv_cx.notify();
+            res
+        });
+        let spec = launch_res.ok()?;
+        Some(SidePanelMiniAppTab {
+            instance_id,
+            bot_username: spec.compat_bot_username,
+            short_name: spec.compat_short_name,
+            app_title: spec.name,
+            url: spec.entry_uri,
+            app_id: Some(spec.app_id),
+            source_chat_id: owner_chat_id,
+            webview: fresh,
+        })
+    }
+
+    /// Restores an installed `hostedUrl` online Mini App tab by stable `app_id` without
+    /// altering `active_panel`, firing toasts, or stealing native z-order over startup modals.
+    /// Returns `None` cleanly if the hosted app is no longer installed.
+    pub(crate) fn restore_persisted_hosted_url_tab(
+        &mut self,
+        app_id: &str,
+        persisted_url: Option<&str>,
+        preferred_instance_id: Option<&str>,
+        owner_chat_id: Option<u64>,
+        presentation_mode: MiniAppPresentationMode,
+        hide_native: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<SidePanelMiniAppTab> {
+        let clean_app_id = app_id.trim();
+        if clean_app_id.is_empty() {
+            return None;
+        }
+        let host = self.ensure_fapp_host();
+        let mut plan = host.prepare_hosted_launch(clean_app_id).ok()?;
+        if let Some(live_url) = persisted_url
+            .map(str::trim)
+            .filter(|u| crate::views::app_shell::tab_session_store::is_safe_http_url(u))
+        {
+            let allowed = crate::components::bots::bot_attach_web_view::evaluate_hosted_navigation_policy(
+                live_url,
+                true,
+                &plan.allowed_nav_origins,
+            ) == crate::components::bots::bot_attach_web_view::HostedNavDecision::AllowInWebView;
+            if allowed {
+                plan.launch_url = live_url.to_string();
+            }
+        }
+        let instance_id = self
+            .bot_fusion
+            .reserve_miniapp_instance_id(preferred_instance_id);
+        let fresh = self.spawn_miniapp_webview_entity(presentation_mode, cx);
+        let initial_hide = hide_native || self.has_browser_visual_occlusion_overlay(cx);
+        fresh.update(cx, |wv, wv_cx| {
+            wv.host_tab_id = Some(instance_id.clone());
+            wv.load_hosted_url_plan(&plan);
+            wv.presentation_mode = presentation_mode;
+            wv.source_chat_id = owner_chat_id.map(|id| id as i64);
+            wv.apply_restored_hidden_state(initial_hide);
+            wv_cx.notify();
+        });
+        Some(SidePanelMiniAppTab {
+            instance_id,
+            bot_username: String::new(),
+            short_name: plan.slug,
+            app_title: plan.title,
+            url: plan.launch_url,
+            app_id: Some(plan.app_id),
+            source_chat_id: owner_chat_id,
+            webview: fresh,
+        })
     }
 
     /// Pushes a lightweight `host.stateInvalidated` event ONLY to already-open offline

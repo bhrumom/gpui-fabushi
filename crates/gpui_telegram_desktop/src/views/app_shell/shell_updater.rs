@@ -299,6 +299,7 @@ impl AppShell {
                 published_at: None,
             },
         );
+        self.persist_workspace_tab_session_now(cx);
 
         let exe_path = std::env::current_exe().unwrap_or_default();
         let target_app = DesktopUpdater::resolve_target_app_bundle(&exe_path);

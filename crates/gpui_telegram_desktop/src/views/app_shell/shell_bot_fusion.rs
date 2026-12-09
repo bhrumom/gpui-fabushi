@@ -1885,6 +1885,19 @@ impl ShellBotFusionState {
         format!("miniapp-tab-{next}")
     }
 
+    /// Reserves a persisted MiniApp tab `instance_id` (bumping global/local sequence counters
+    /// above any numeric suffix to avoid future ID collisions), or allocates a fresh ID if empty.
+    pub(crate) fn reserve_miniapp_instance_id(&mut self, preferred: Option<&str>) -> String {
+        if let Some(raw) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(suffix) = raw.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                self.global_miniapp_tab_seq = self.global_miniapp_tab_seq.max(suffix);
+                self.side_panel.miniapp_tab_seq = self.side_panel.miniapp_tab_seq.max(suffix);
+            }
+            return raw.to_string();
+        }
+        self.alloc_miniapp_instance_id()
+    }
+
     /// Allocates a globally unique custom tab `(seq, id)` across all per-chat side panels so
     /// `side_terminal_sessions` keys never collide between bots.
     pub fn alloc_custom_tab_id(&mut self) -> (u64, String) {
@@ -1896,6 +1909,27 @@ impl ShellBotFusionState {
         self.global_custom_tab_seq = next;
         self.side_panel.custom_tab_seq = next;
         (next, format!("custom-{next}"))
+    }
+
+    /// Reserves a persisted custom tab `id` (bumping global/local sequence counters above any
+    /// numeric suffix to avoid future ID collisions), or allocates a fresh `(seq, id)` if empty.
+    pub(crate) fn reserve_custom_tab_id(&mut self, preferred: Option<&str>) -> (u64, String) {
+        if let Some(raw) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+            let suffix = raw
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next_seq = self
+                .global_custom_tab_seq
+                .max(self.side_panel.custom_tab_seq)
+                .max(suffix);
+            self.global_custom_tab_seq = next_seq;
+            self.side_panel.custom_tab_seq = next_seq;
+            let seq = if suffix > 0 { suffix } else { next_seq.max(1) };
+            return (seq, raw.to_string());
+        }
+        self.alloc_custom_tab_id()
     }
 
     /// Swaps the active right-sidebar workspace (`self.side_panel`) from its previous chat to
@@ -3337,6 +3371,7 @@ impl AppShell {
         }
         self.bot_fusion.side_panel.last_synced_companion_open = self.bot_fusion.companion_open;
         self.refresh_active_bot_fusion_snapshot(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -7840,6 +7875,7 @@ impl AppShell {
                     self.bot_fusion.side_panel.state.open = false;
                     self.bot_fusion.companion_open = false;
                 }
+                self.persist_workspace_tab_session_now(cx);
             }
             self.sync_bot_published_creations_to_inspector(cx);
             self.sync_side_browser_pane_from_workspace(cx);
@@ -8121,11 +8157,13 @@ impl AppShell {
         };
         let cur_comp = self.bot_fusion.companion_open;
 
+        let mut side_panel_mutated = false;
         if cur_insp != self.bot_fusion.side_panel.last_synced_inspector_open {
             if cur_insp {
                 self.bot_fusion
                     .side_panel
                     .open_pane(SidePanelPaneKind::Settings);
+                side_panel_mutated = true;
             } else if self.bot_fusion.side_panel.is_settings_visible() {
                 self.bot_fusion
                     .side_panel
@@ -8138,6 +8176,7 @@ impl AppShell {
                     self.bot_fusion.side_panel.state.open = false;
                     self.bot_fusion.companion_open = false;
                 }
+                side_panel_mutated = true;
             }
         } else if cur_comp != self.bot_fusion.side_panel.last_synced_companion_open {
             if cur_comp {
@@ -8151,9 +8190,13 @@ impl AppShell {
                 self.bot_fusion.side_panel.state.open = false;
                 self.bot_fusion.side_panel.state.maximized = false;
             }
+            side_panel_mutated = true;
         }
 
         self.sync_unified_side_panel_flags(cx);
+        if side_panel_mutated {
+            self.persist_workspace_tab_session_now(cx);
+        }
     }
 
     /// Keeps `inspector.is_open`, `inspector.embedded_in_side_panel`, `stage.is_inspector_open`,
@@ -8211,6 +8254,7 @@ impl AppShell {
     /// parking the outgoing bot/chat's live tabs (without reloading them) and immediately hiding
     /// any outgoing native `WKWebView` / CEF surfaces so zero tabs leak across bots.
     pub fn switch_right_side_panel_to_chat(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        self.tab_session.pending_restore_active_chat_id = None;
         if self.bot_fusion.active_side_panel_chat_id == Some(chat_id) {
             return;
         }
@@ -8232,7 +8276,36 @@ impl AppShell {
                 wcx.notify();
             });
         }
+        let had_parked = self.bot_fusion.side_panel_by_chat.contains_key(&chat_id);
         let _ = self.bot_fusion.switch_side_panel_chat(chat_id);
+        if !had_parked {
+            let _ = self.hydrate_deferred_chat_workspace_if_needed(chat_id, cx);
+        } else {
+            let _ = self.hydrate_deferred_floating_windows_for_chat_if_needed(chat_id, false, cx);
+            if self.bot_fusion.side_panel.open_tabs.contains(&SidePanelPaneKind::Feed)
+                || self.bot_fusion.side_panel.split_bottom_pane == Some(SidePanelPaneKind::Feed)
+            {
+                let _ = self.ensure_community_workspace_background(cx);
+                let _ = self.apply_deferred_moments_if_present(cx);
+            }
+            let side_visible = !self.has_browser_visual_occlusion_overlay(cx)
+                && self.active_panel == ActiveWorkspacePanel::Chats
+                && self.bot_fusion.side_panel.state.open
+                && !self.bot_fusion.side_panel.full_view_showing_bot;
+            if side_visible {
+                if let Some((tid, title)) = self
+                    .bot_fusion
+                    .side_panel
+                    .active_custom_tab()
+                    .filter(|t| t.kind == WorkspaceCustomTabKind::Terminal)
+                    .map(|t| (t.id.clone(), t.title.clone()))
+                {
+                    if !self.bot_fusion.side_terminal_sessions.contains_key(&tid) {
+                        self.spawn_side_panel_pty_terminal(&tid, &title, cx);
+                    }
+                }
+            }
+        }
 
         // Keep `miniapp_overlay` scoped to the incoming chat (preserving any explicit legacy ModalSheet).
         let is_legacy_modal = self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
@@ -8273,7 +8346,7 @@ impl AppShell {
             self.bot_fusion
                 .side_panel
                 .prune_browser_tabs(&live_ids, &detached_ids);
-            if incoming_browser_visible {
+            if incoming_browser_visible && self.active_panel == ActiveWorkspacePanel::Chats {
                 if let Some(tid) = self
                     .bot_fusion
                     .side_panel
@@ -8282,10 +8355,18 @@ impl AppShell {
                     .or_else(|| self.bot_fusion.side_panel.browser_tab_ids.last().cloned())
                 {
                     let page_tabs_shown = self.bot_fusion.side_panel.browser_page_tabs_shown;
+                    let occluded = self.has_browser_visual_occlusion_overlay(cx);
                     bw.update(cx, |w, wcx| {
                         w.activate_tab(&tid, wcx);
                         w.session.page_tabs_shown = page_tabs_shown;
-                        w.set_side_panel_preview_active(true, wcx);
+                        if occluded {
+                            w.set_side_panel_occluded(true, wcx);
+                            w.set_side_panel_preview_active(false, wcx);
+                            w.set_native_webview_hidden(true);
+                        } else {
+                            w.set_side_panel_occluded(false, wcx);
+                            w.set_side_panel_preview_active(true, wcx);
+                        }
                         w.notify_surface_view_transition(wcx);
                     });
                 } else {
@@ -8305,6 +8386,7 @@ impl AppShell {
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.sync_moments_context_for_active_chat(Some(chat_id), cx);
+        self.persist_workspace_tab_session_now(cx);
     }
 
     /// Ensures `bot_fusion.active_side_panel_chat_id` is bound to the currently active chat.
@@ -8322,13 +8404,15 @@ impl AppShell {
         cid
     }
 
-    /// Returns whether browser `tab_id` is owned by ANY chat's right sidebar or floating window.
+    /// Returns whether browser `tab_id` is owned by ANY chat's right sidebar or floating window
+    /// (including unvisited deferred chats from a restored workspace session).
     pub fn is_browser_tab_owned_anywhere(&self, tab_id: &str) -> bool {
         self.bot_fusion.is_browser_tab_owned_by_any_panel(tab_id)
             || self
                 .floating_tabs
                 .detached_browser_tab_ids()
                 .contains(tab_id)
+            || self.is_browser_tab_owned_by_deferred_chat(tab_id)
     }
 
     /// Assigns exclusive ownership of browser `tab_id` to `chat_id`'s right sidebar and updates
@@ -8350,6 +8434,7 @@ impl AppShell {
             self.bot_fusion.remove_browser_tab_from_all_panels(&tab_id);
         }
         if let Some(cid) = chat_id {
+            self.hydrate_deferred_chat_into_parked_if_needed(cid, cx);
             self.bot_fusion
                 .side_panel_for_chat_mut(cid)
                 .register_browser_tab(tab_id.clone(), activate);
@@ -8364,6 +8449,7 @@ impl AppShell {
             bot_visible,
         );
         self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
     }
 
     /// Closes a single browser tab owned by the active chat's right sidebar without ever
@@ -8397,6 +8483,7 @@ impl AppShell {
         self.sync_side_browser_pane_from_workspace(cx);
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8460,6 +8547,7 @@ impl AppShell {
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8474,6 +8562,7 @@ impl AppShell {
         self.bot_fusion.side_panel.open_new_tab_page();
         self.cancel_floating_profile_card_immediately(cx);
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8515,6 +8604,7 @@ impl AppShell {
         }
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8526,20 +8616,23 @@ impl AppShell {
         }
         self.bot_fusion.side_panel.select_custom_tab(&id);
         self.cancel_floating_profile_card_immediately(cx);
-        let is_term = self
+        let term_title = self
             .bot_fusion
             .side_panel
             .custom_tabs
             .iter()
-            .find(|t| t.id == id)
-            .is_some_and(|t| t.kind == WorkspaceCustomTabKind::Terminal);
-        if is_term {
+            .find(|t| t.id == id && t.kind == WorkspaceCustomTabKind::Terminal)
+            .map(|t| t.title.clone());
+        if let Some(title) = term_title {
             self.bot_fusion.side_panel.custom_tab_editor_focused = false;
             self.bot_fusion.side_panel.new_tab_search_focused = false;
             self.composer.update(cx, |c, ccx| {
                 c.is_input_focused = false;
                 ccx.notify();
             });
+            if !self.bot_fusion.side_terminal_sessions.contains_key(&id) {
+                self.spawn_side_panel_pty_terminal(&id, &title, cx);
+            }
             for (tid, handle) in &self.bot_fusion.side_terminal_sessions {
                 let focus_this = tid == &id;
                 handle.view.update(cx, |v, vcx| {
@@ -8551,6 +8644,7 @@ impl AppShell {
             self.blur_side_terminals(cx);
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8561,6 +8655,7 @@ impl AppShell {
         self.bot_fusion.side_panel.close_custom_tab(&id);
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8590,6 +8685,7 @@ impl AppShell {
         }
         self.cancel_floating_profile_card_immediately(cx);
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8631,6 +8727,7 @@ impl AppShell {
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -8702,7 +8799,25 @@ impl AppShell {
         self.blur_side_terminals(cx);
 
         let shell = resolve_local_interactive_shell();
-        let cwd = resolve_user_home_dir();
+        let saved_cwd = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.terminal_cwd.as_str())
+            .or_else(|| {
+                self.floating_tabs.windows.iter().find_map(|fw| match &fw.content {
+                    crate::views::app_shell::shell_floating_tabs::FloatingTabContent::CustomTab(
+                        t,
+                    ) if t.id == tab_id => Some(t.terminal_cwd.as_str()),
+                    _ => None,
+                })
+            })
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_dir())
+            .map(str::to_string);
+        let cwd = saved_cwd.unwrap_or_else(resolve_user_home_dir);
         let cols: u16 = if self.bot_fusion.side_panel.state.maximized {
             116
         } else {
@@ -9802,6 +9917,7 @@ impl AppShell {
                     .or_else(|| self.stage.read(cx).active_chat_id)
                     .or_else(|| self.sidebar.read(cx).active_chat_id);
                 self.sync_moments_context_for_active_chat(active_cid, cx);
+                let _ = self.apply_deferred_moments_if_present(cx);
                 cw.update(cx, |w, wcx| w.sync_moments_from_server(wcx));
             } else if self.bot_fusion.side_panel.split_bottom_pane != Some(SidePanelPaneKind::Feed)
             {
@@ -9839,6 +9955,7 @@ impl AppShell {
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.reclaim_on_tab_switch_or_close();
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -9857,6 +9974,7 @@ impl AppShell {
             }
             wcx.notify();
         });
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -9928,6 +10046,7 @@ impl AppShell {
             });
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -9938,6 +10057,7 @@ impl AppShell {
         } else {
             self.bot_fusion.side_panel.open_new_tab_page();
             self.sync_unified_side_panel_flags(cx);
+            self.persist_workspace_tab_session_now(cx);
             cx.notify();
         }
     }
@@ -9989,6 +10109,7 @@ impl AppShell {
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.reclaim_on_tab_switch_or_close();
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10010,6 +10131,7 @@ impl AppShell {
             self.notify_browser_surface_view_transition(cx);
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10020,6 +10142,7 @@ impl AppShell {
             self.notify_browser_surface_view_transition(cx);
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10040,6 +10163,7 @@ impl AppShell {
             ccx.notify();
         });
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10077,6 +10201,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10093,6 +10218,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10117,6 +10243,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -10161,6 +10288,7 @@ impl AppShell {
                 ccx.notify();
             });
         }
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -12409,6 +12537,7 @@ impl AppShell {
                                         this.notify_browser_surface_view_transition(cx);
                                     }
                                     this.sync_unified_side_panel_flags(cx);
+                                    this.persist_workspace_tab_session_now(cx);
                                     cx.notify();
                                 }),
                             )
@@ -12989,6 +13118,7 @@ impl AppShell {
                             this.bot_fusion.side_panel.is_resizing_width = false;
                             this.bot_fusion.side_panel.resize_drag_start_x = None;
                             this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
+                            this.persist_workspace_tab_session_now(cx);
                         } else {
                             this.bot_fusion.side_panel.is_resizing_width = true;
                             this.bot_fusion.side_panel.resize_drag_start_x =
@@ -13249,6 +13379,7 @@ impl AppShell {
                                                                 this.notify_browser_surface_view_transition(cx);
                                                             }
                                                             this.sync_unified_side_panel_flags(cx);
+                                                            this.persist_workspace_tab_session_now(cx);
                                                             cx.notify();
                                                         }),
                                                     )
@@ -14366,6 +14497,7 @@ impl AppShell {
                                     {
                                         t.active_slide_idx = sidx;
                                     }
+                                    this.schedule_workspace_tab_session_save(cx);
                                     cx.notify();
                                 }),
                             )
@@ -14422,6 +14554,7 @@ impl AppShell {
                                         ));
                                         t.active_slide_idx = t.slides.len() - 1;
                                     }
+                                    this.persist_workspace_tab_session_now(cx);
                                     cx.notify();
                                 }),
                             )

@@ -490,6 +490,7 @@ impl BrowserWorkspace {
                                                                 } else {
                                                                     cx.notify();
                                                                 }
+                                                                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                                                             }),
                                                         )
                                                         .child(openbot_browser_icon(

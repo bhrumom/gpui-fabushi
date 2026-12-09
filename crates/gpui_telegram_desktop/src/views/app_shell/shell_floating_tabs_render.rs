@@ -187,6 +187,7 @@ impl AppShell {
                                                 cx,
                                             );
                                         }
+                                        this.persist_workspace_tab_session_now(cx);
                                         cx.notify();
                                     }),
                                 )
@@ -295,6 +296,7 @@ impl AppShell {
                     cx.listener(move |this, _, _, cx| {
                         this.floating_tabs.bring_to_front(&win_id_focus);
                         this.bring_floating_window_native_front(&win_id_focus, cx);
+                        this.schedule_workspace_tab_session_save(cx);
                         cx.notify();
                     }),
                 )

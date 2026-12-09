@@ -546,6 +546,30 @@ impl ShellFloatingTabsState {
         Some(self.windows.remove(idx))
     }
 
+    pub(crate) fn insert_restored_window(&mut self, mut window: ChatFloatingWindow) {
+        if let Some(suffix) = window
+            .id
+            .rsplit('-')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.next_seq = self.next_seq.max(suffix);
+        }
+        if window.z_order == 0 {
+            window.z_order = self.alloc_z();
+        } else {
+            self.next_z = self.next_z.max(window.z_order);
+        }
+        if let Some((cw, ch)) = self.last_chat_column_size {
+            Self::clamp_single_window(&mut window, cw, ch);
+        }
+        if let Some(existing) = self.windows.iter_mut().find(|w| w.id == window.id) {
+            *existing = window;
+        } else {
+            self.windows.push(window);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.windows.clear();
         self.last_chat_drop_local_pos = None;
@@ -636,10 +660,31 @@ impl AppShell {
     }
 
     /// Synchronizes per-chat floating window counts and isolated right-sidebar tab counts into the
-    /// left `ChatSidebar`.
+    /// left `ChatSidebar`, including deferred restored chats not yet hydrated into memory.
     pub fn sync_floating_counts_to_sidebar(&mut self, cx: &mut Context<Self>) {
-        let floating_counts = self.floating_tabs.floating_count_by_chat();
-        let side_counts = self.bot_fusion.side_panel_tab_counts_by_chat();
+        let dialog_ids: Vec<u64> = self
+            .sidebar
+            .read(cx)
+            .dialogs
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        let mut floating_counts = self.floating_tabs.floating_count_by_chat();
+        let mut side_counts = self.bot_fusion.side_panel_tab_counts_by_chat();
+        for cid in dialog_ids {
+            let def_floating = self.deferred_floating_window_count_for_chat(cid);
+            if def_floating > 0 {
+                *floating_counts.entry(cid).or_insert(0) += def_floating;
+            }
+            let has_live_side_panel = self.bot_fusion.active_side_panel_chat_id == Some(cid)
+                || self.bot_fusion.side_panel_by_chat.contains_key(&cid);
+            if !has_live_side_panel {
+                let def_side = self.deferred_side_panel_tab_count_for_chat(cid);
+                if def_side > 0 {
+                    *side_counts.entry(cid).or_insert(0) += def_side;
+                }
+            }
+        }
         self.sidebar.update(cx, |sb, sb_cx| {
             let mut changed = false;
             if sb.floating_window_counts_by_chat != floating_counts {
@@ -1233,6 +1278,7 @@ impl AppShell {
                     w_cx.notify();
                 });
                 self.bring_floating_window_native_front(&win_id, cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
                 return true;
             }
@@ -1311,6 +1357,7 @@ impl AppShell {
                         self.floating_tabs.bring_to_front(&window_id);
                     }
                     self.bring_floating_window_native_front(&window_id, cx);
+                    self.persist_workspace_tab_session_now(cx);
                     cx.notify();
                     return;
                 }
@@ -1358,6 +1405,7 @@ impl AppShell {
                         };
                         self.show_chat_toast(toast_chat, msg, 2200, cx);
                     }
+                    self.persist_workspace_tab_session_now(cx);
                     cx.notify();
                 }
             }
@@ -1389,6 +1437,7 @@ impl AppShell {
                 self.sync_floating_counts_to_sidebar(cx);
                 self.sync_local_miniapp_bridge_snapshot(cx);
                 self.notify_tab_floated_toast(&title, target_chat_id, active_chat_id, is_zh, cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
             }
             TabDragSource::SidePanelBrowserTab { tab_id } => {
@@ -1414,6 +1463,7 @@ impl AppShell {
                         }
                     }
                     self.sync_floating_counts_to_sidebar(cx);
+                    self.persist_workspace_tab_session_now(cx);
                     cx.notify();
                     return;
                 }
@@ -1451,6 +1501,7 @@ impl AppShell {
                 }
                 self.sync_floating_counts_to_sidebar(cx);
                 self.notify_tab_floated_toast(&title, target_chat_id, active_chat_id, is_zh, cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
             }
             TabDragSource::SidePanelCustomTab { tab_id } => {
@@ -1466,6 +1517,7 @@ impl AppShell {
                 );
                 self.sync_floating_counts_to_sidebar(cx);
                 self.notify_tab_floated_toast(&title, target_chat_id, active_chat_id, is_zh, cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
             }
             TabDragSource::SidePanelPane { pane } => {
@@ -1513,6 +1565,7 @@ impl AppShell {
                     .map(|w| w.id.clone())
                 {
                     self.floating_tabs.bring_to_front(&existing_id);
+                    self.persist_workspace_tab_session_now(cx);
                     cx.notify();
                     return;
                 }
@@ -1528,6 +1581,7 @@ impl AppShell {
                 );
                 self.sync_floating_counts_to_sidebar(cx);
                 self.notify_tab_floated_toast(&title, target_chat_id, active_chat_id, is_zh, cx);
+                self.persist_workspace_tab_session_now(cx);
                 cx.notify();
             }
         }
@@ -1656,6 +1710,7 @@ impl AppShell {
         }
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
@@ -1771,6 +1826,7 @@ impl AppShell {
             FloatingTabContent::SidePane(_) => {}
         }
         self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 

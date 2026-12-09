@@ -885,6 +885,8 @@ impl BrowserWorkspace {
                                 this.inspector_open = !this.inspector_open;
                                 if this.inspector_open {
                                     this.set_inspector_tab(BrowserInspectorTab::Copilot, cx);
+                                } else {
+                                    cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                                 }
                                 cx.notify();
                                 cx.stop_propagation();
@@ -3488,6 +3490,7 @@ impl BrowserWorkspace {
                     cx.listener(|this, _, _, cx| {
                         this.close_all_browser_popovers();
                         this.inspector_open = !this.inspector_open;
+                        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                         cx.notify();
                         cx.stop_propagation();
                     }),

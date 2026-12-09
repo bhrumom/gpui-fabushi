@@ -125,6 +125,7 @@ pub fn run_desktop_gui() {
                     WindowBackgroundAppearance::Opaque
                 };
 
+            let mut shell_weak: Option<WeakEntity<AppShell>> = None;
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -137,10 +138,29 @@ pub fn run_desktop_gui() {
                 },
                 |window, cx| {
                     window.activate_window();
-                    cx.new(|cx| AppShell::new_with_app_dir(root_dir.clone(), app_client, cx))
+                    let shell =
+                        cx.new(|cx| AppShell::new_with_app_dir(root_dir.clone(), app_client, cx));
+                    let weak_for_close = shell.downgrade();
+                    shell_weak = Some(shell.downgrade());
+                    window.on_window_should_close(cx, move |_window, app| {
+                        let _ = weak_for_close.update(app, |shell, cx| {
+                            shell.persist_workspace_tab_session_now(cx);
+                        });
+                        true
+                    });
+                    shell
                 },
             )
             .expect("Failed to open main window");
+            if let Some(weak_for_quit) = shell_weak {
+                cx.on_app_quit(move |app| {
+                    let _ = weak_for_quit.update(app, |shell, cx| {
+                        shell.persist_workspace_tab_session_now(cx);
+                    });
+                    async {}
+                })
+                .detach();
+            }
             cx.activate(true);
         });
 }

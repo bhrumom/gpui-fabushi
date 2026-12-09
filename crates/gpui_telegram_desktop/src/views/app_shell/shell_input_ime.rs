@@ -1292,19 +1292,29 @@ impl AppShell {
                 self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
+                let mut mutated = false;
                 if let Some(tab) = self.active_editable_custom_tab_mut() {
                     match tab.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
-                            tab.body.clear();
+                            if !tab.body.is_empty() {
+                                tab.body.clear();
+                                mutated = true;
+                            }
                         }
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
                             let idx = tab.active_slide_idx;
                             if let Some((_, body)) = tab.slides.get_mut(idx) {
-                                body.clear();
+                                if !body.is_empty() {
+                                    body.clear();
+                                    mutated = true;
+                                }
                             }
                         }
                     }
+                }
+                if mutated {
+                    self.schedule_workspace_tab_session_save(cx);
                 }
             }
             ShellInputTarget::Composer => {
@@ -1597,11 +1607,13 @@ impl AppShell {
                 }
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
+                let mut mutated = false;
                 if let Some(tab) = self.active_editable_custom_tab_mut() {
                     match tab.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             if !clean_multiline.is_empty() {
                                 tab.body.push_str(&clean_multiline);
+                                mutated = true;
                             }
                         }
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
@@ -1610,10 +1622,14 @@ impl AppShell {
                                 let idx = tab.active_slide_idx;
                                 if let Some((_, body)) = tab.slides.get_mut(idx) {
                                     body.push_str(&clean_multiline);
+                                    mutated = true;
                                 }
                             }
                         }
                     }
+                }
+                if mutated {
+                    self.schedule_workspace_tab_session_save(cx);
                 }
             }
             ShellInputTarget::Composer => {
@@ -3387,26 +3403,31 @@ impl AppShell {
             },
             ShellInputTarget::SidePanelCustomTabEditor => match key {
                 "backspace" => {
+                    let mut mutated = false;
                     if self.ime.ime_preedit.take().is_none() {
                         if let Some(tab) = self.active_editable_custom_tab_mut() {
                             match tab.kind {
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
-                                    backspace_string(&mut tab.body, is_alt);
+                                    mutated = backspace_string(&mut tab.body, is_alt);
                                 }
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
                                     let idx = tab.active_slide_idx;
                                     if let Some((_, body)) = tab.slides.get_mut(idx) {
-                                        backspace_string(body, is_alt);
+                                        mutated = backspace_string(body, is_alt);
                                     }
                                 }
                             }
                         }
                     }
+                    if mutated {
+                        self.schedule_workspace_tab_session_save(cx);
+                    }
                     cx.notify();
                     true
                 }
                 "enter" => {
+                    let mut mutated = false;
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
                         let kind = self.active_editable_custom_tab().map(|t| t.kind);
                         match kind {
@@ -3414,6 +3435,7 @@ impl AppShell {
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
                                 if let Some(tab) = self.active_editable_custom_tab_mut() {
                                     tab.body.push('\n');
+                                    mutated = true;
                                 }
                             }
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation) => {
@@ -3421,11 +3443,15 @@ impl AppShell {
                                     let idx = tab.active_slide_idx;
                                     if let Some((_, body)) = tab.slides.get_mut(idx) {
                                         body.push('\n');
+                                        mutated = true;
                                     }
                                 }
                             }
                             None => {}
                         }
+                    }
+                    if mutated {
+                        self.schedule_workspace_tab_session_save(cx);
                     }
                     cx.notify();
                     true

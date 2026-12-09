@@ -100,11 +100,40 @@ impl AppShell {
                 w
             });
             let mut last_input_gen = created.read(cx).active_input_generation();
+            let mut last_moments_nav = {
+                let m = &created.read(cx).state.moments;
+                (
+                    m.sub_view.clone(),
+                    m.feed_tab,
+                    m.profile_tab,
+                    m.music_filter,
+                    m.books_filter,
+                    m.games_filter,
+                    m.shop_filter,
+                )
+            };
             cx.observe(&created, move |shell, cw, cx| {
-                let (cur_input, cur_gen) = {
+                let (cur_input, cur_gen, cur_moments_nav) = {
                     let r = cw.read(cx);
-                    (r.state.active_input, r.active_input_generation())
+                    let m = &r.state.moments;
+                    (
+                        r.state.active_input,
+                        r.active_input_generation(),
+                        (
+                            m.sub_view.clone(),
+                            m.feed_tab,
+                            m.profile_tab,
+                            m.music_filter,
+                            m.books_filter,
+                            m.games_filter,
+                            m.shop_filter,
+                        ),
+                    )
                 };
+                if cur_moments_nav != last_moments_nav {
+                    last_moments_nav = cur_moments_nav;
+                    shell.persist_workspace_tab_session_now(cx);
+                }
                 if cur_gen != last_input_gen {
                     last_input_gen = cur_gen;
                     let preedit_matches = cur_input != ActiveCommunityInput::None
@@ -822,11 +851,13 @@ impl AppShell {
             w.refresh_editorial_feed(wcx);
             w.sync_moments_from_server(wcx);
         });
+        let _ = self.apply_deferred_moments_if_present(cx);
 
         // `sync_community_identities` also hydrates Music/Books/Games/Shop snapshots and empty caches
         // because `active_panel == ActiveWorkspacePanel::Community`.
         self.sync_community_identities(cx);
         self.reconcile_chat_scoped_toasts(cx);
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
         cw
     }
@@ -863,6 +894,7 @@ impl AppShell {
             }
             _ => {}
         }
+        self.persist_workspace_tab_session_now(cx);
         cx.notify();
         cw
     }

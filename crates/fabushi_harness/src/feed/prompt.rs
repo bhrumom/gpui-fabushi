@@ -49,8 +49,8 @@ Synthesize ONE concrete, high-signal, evidence-grounded intelligence card from t
 
 Hard quality & honesty rules:
 - Concrete substance ONLY: Every card MUST center on a real, specific entity/service/project, a concrete change/deadline/blocker/release, and its direct impact on the user.
-- STRICT PROHIBITION: NEVER write generic communication etiquette tips, message-rewriting advice, phrasing coaching (e.g. \"问「现在呢？」时...\", \"把...换成...\", \"试着改写\"), or generic productivity platitudes.
-- NO FORCED FILLER: Do NOT repeat or resurrect any item in `Previously Published & Dismissed Posts`. If the provided evidence contains NO concrete, fresh, genuinely valuable signal, honestly return `{{\"skip_reason\": \"<brief concrete reason>\"}}`. Never fabricate events, deadlines, services, or URLs.
+- STRICT PROHIBITION: NEVER write generic communication etiquette tips, message-rewriting advice, phrasing coaching (e.g. \"问「现在呢？」时...\", \"把...换成...\", \"试着改写\"), trivial \"X 不等于 Y\" truisms, internal UI toggle/status chatter (e.g. \"开关已开不等于任务在跑\", \"暂存不等于已发送\"), or generic productivity platitudes.
+- NO FORCED FILLER: Silence is ALWAYS better than low-nutrition filler. Do NOT repeat or resurrect any item in `Previously Published & Dismissed Posts`. If the provided evidence contains NO concrete, fresh, genuinely high-value signal, honestly return `{{\"skip_reason\": \"<brief concrete reason>\"}}`. Never fabricate events, deadlines, services, or URLs.
 - Tone & formatting: Calm, direct, scannable (2-4 crisp sentences; use `\\n\\n` between paragraphs when helpful). Embed verified URLs inline naturally when citing a source or deep-link.
 {lang_rule}
 - STRICT URL GROUNDING: Every URL in `source_links`, `preview_cards`, `attachment_cards[].action_url`, `image_url`, or `body` MUST appear verbatim in `Grounded Source URLs (Strict Allowlist)` below (public `https://` or allowlisted `fabushi://`). NEVER invent, guess, or alter a URL.

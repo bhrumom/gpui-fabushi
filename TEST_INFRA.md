@@ -4392,3 +4392,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.30.1 High-Signal Autonomous Moments Quality Engine, Unified Pacing/Budgets & Silence-by-Default Reflection Architecture (2026-12-09) — Append-Only Validation Log
+
+- **Scope (`v2.30.1` atop `v2.30.0` `1c4d81e6`)**:
+  - **Layer-1 Deterministic Autonomous Quality Gate, Pacing Budgets & 7-Day Semantic Deduplication (`crates/fabushi_harness`)**:
+    - Added `crates/fabushi_harness/src/feed/{moments_quality.rs, moments_quality_rules.rs, moments_quality_tests.rs}` (every file strictly `<= 800` lines, `H1` compliant): enforces mechanism-named headlines, multi-part substantive length/structure (`>= 160` CJK / `>= 260` EN effective chars + `>= 3` substantive clauses), dual causal-mechanism + verified-fix markers, `>= 2` distinct concrete anchor categories, secret-leak blocking, generic junk-tag stripping, and explicit anti-slop rejection of `"X 不等于 Y"` / `"暂存不等于已发送"` / `"循环开关已开，不等于发送任务在跑"` / `"站点地图返回 200，也可能是错的"` truisms and UI status chatter.
+    - Added unified autonomous pacing constants (`BOT_AUTONOMOUS_COOLDOWN_MS = 4h`, `BOT_AUTONOMOUS_DAILY_CAP_PER_BOT = 2`, `BOT_AUTONOMOUS_GLOBAL_COOLDOWN_MS = 45m`, `BOT_AUTONOMOUS_DAILY_CAP_GLOBAL = 5`, `BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS = 7d`), SQLite lookback/pacing queries (`moments_store_sync.rs`), and typed `FeedError::{QualityRejected, RateLimited}` (`types.rs`).
+    - Wired all 4 gates (10m exact retry idempotency, deterministic quality gate, per-bot/global pacing caps, 7-day CJK+Latin semantic/topic dedup) directly into `FabushiFeedService::publish_moment` (`moments_service.rs`) for `FeedPostOrigin::BotAutonomous` while keeping `Manual` and `BotUserRequested` unencumbered.
+    - Upgraded `fabushi_moment_publish` (`moments_tools.rs`) so rejected/rate-limited `autonomous_insight` calls return a clean non-retriable `{ "published": false, "skipped": true, "reason": ... }` envelope (preventing LLM retry loops and guarding `moment_published_callback` in `feed_tools.rs`), and hardened Editorial Feed v2 (`quality.rs`, `prompt.rs`) against status-narration platitudes.
+  - **Layer-2 Strict Pre-LLM Reflection Eligibility, Editorial Rubric & Prompt Restraint (`crates/gpui_telegram_agent`)**:
+    - Overhauled `moments_reflection.rs` and `hermes/mod.rs`: collects up to 20 tool signals with redacted argument summaries (`summarize_tool_args_for_reflection`) + turn `iterations`; rejects short answers (`< 180` chars), meta-Moments turns, and pure MiniApp/WebMCP/UI status-polling turns before touching any LLM; adds per-bot in-flight reflection lock (`BotReflectionFlightGuard`), pre-LLM pacing check, 7-day recent autonomous Moments history injection, explicit 5-dimension editorial rubric (`novelty`, `depth`, `actionability`, `transferability`, `distinctiveness`, every dimension `>= 4` and total `>= 21/25`), concrete anti-slop ban list, and 4-part structured writing blueprint (`max_tokens = 2048`, `thinking_budget_tokens = 512`, `timeout = 45s`).
+    - Updated Tier-1 system prompt (`hermes/context.rs`) and `personal_feed_prompt_guidance()` (`feed_tools.rs`) to enforce strict silence-by-default and stop nudging bots to fire autonomous Moments during routine chat turns.
+  - **Server & Desktop Parity (`crates/gpui_telegram_server`, `crates/gpui_telegram_desktop`)**:
+    - Upgraded server `upsert_moment_post` (`db/moments_store.rs`) to 7-day exact + semantic deduplication for `BotAutonomous` posts and mapped `FeedError::{QualityRejected, RateLimited}` to HTTP `422` / `429` in `routes/fabushi_harness.rs`.
+    - Upgraded Moments composer prefilled summary prompt (`shell_community.rs`) to request structured high-value analysis and permit honest silence when nothing substantive exists; tuned `moments_view.rs` collapse thresholds (`LONG_BODY_CHAR_LIMIT = 420`, `LONG_BODY_LINE_LIMIT = 11`) for cleaner display of structured insights.
+- **Automated Verification (`--offline --locked`)**:
+  - `cargo test --offline --locked -p fabushi_harness --lib feed:: -- --test-threads=2`: **35 / 35 PASS** (incl. 5 new `moments_quality_tests` verifying verbatim rejection of all 3 low-nutrition screenshot posts, high-value zh/en/non-coding acceptance, per-bot 4h/2-day & global 45m/5-day caps, 7-day semantic dedup, and non-retriable `execute_moment_tool` skip).
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib moments_reflection -- --test-threads=2`: **8 / 8 PASS** (incl. MiniApp/WebMCP status-poll rejection, rubric score enforcement, Layer-1 slop defense even with spoofed 5/5 scores, per-bot + global pacing, and 7-day history prompt fencing).
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib feed_tools -- --test-threads=2`: **10 / 10 PASS** (incl. skipped low-value autonomous publish never invoking `moment_published_callback`).
+  - `cargo test --offline --locked -p gpui_telegram_server --lib moments -- --test-threads=2`: **11 / 11 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_server --lib harness_service -- --test-threads=2`: **2 / 2 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test moments_publish_prefill_and_local_send_tests -- --test-threads=2`: **2 / 2 PASS**.
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (`0` warnings in modified files).
+  - **Total Verified: 68 / 68 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.30.1` across `Cargo.toml`, `Cargo.lock` (workspace crates `2.30.0 -> 2.30.1`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`132` entries, `2.30.1` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

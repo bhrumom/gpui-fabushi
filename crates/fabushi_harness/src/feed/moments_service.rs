@@ -11,9 +11,14 @@ use crate::feed::FabushiFeedService;
 use crate::feed::generator::{
     sanitize_manual_links, sanitize_manual_preview_cards, validate_and_normalize_public_url,
 };
+use crate::feed::moments_quality::{
+    AutonomousRateLimitBlock, evaluate_autonomous_moment_quality, evaluate_autonomous_pacing,
+    find_semantic_duplicate,
+};
 use crate::feed::moments_store::normalize_dedup;
 use crate::feed::moments_types::{
-    AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, FeedAuthorKind,
+    AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS,
+    BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, FeedAuthorKind,
     FeedMomentComment, FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPostOrigin,
     MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
     MAX_MOMENT_TITLE_CHARS, MomentActorIdentity, MomentsListFilter, PublishMomentInput,
@@ -22,7 +27,8 @@ use crate::feed::types::{FeedError, FeedPost, FeedTriggerKind};
 
 impl FabushiFeedService {
     /// Publishes a Human or Bot Moment post with strict validation, SSRF URL sanitization,
-    /// 10-minute identical `BotAutonomous` deduplication, and `FeedEvent::PostsChanged` emission.
+    /// deterministic `BotAutonomous` quality gating, pacing/daily caps, 7-day semantic dedup,
+    /// and `FeedEvent::PostsChanged` emission.
     pub fn publish_moment(&self, input: PublishMomentInput) -> Result<FeedPost, FeedError> {
         let body = input.body.trim();
         if body.is_empty() {
@@ -47,10 +53,11 @@ impl FabushiFeedService {
             .collect::<String>();
 
         let media = sanitize_moment_media_list(input.media)?;
-        let tags = sanitize_moment_tags(input.tags);
+        let mut tags = sanitize_moment_tags(input.tags);
         let now_ms = Utc::now().timestamp_millis();
 
         if input.moment_origin == FeedPostOrigin::BotAutonomous {
+            // 1. Idempotent retry of an already-accepted identical autonomous post within 10m.
             let since_ms = now_ms.saturating_sub(BOT_AUTONOMOUS_DEDUP_WINDOW_MS);
             if let Some(existing) = self.store().find_recent_bot_autonomous_duplicate(
                 &author.actor_id,
@@ -59,6 +66,38 @@ impl FabushiFeedService {
                 since_ms,
             )? {
                 return Ok(existing);
+            }
+
+            // 2. Deterministic quality gate (rejects clichés, shallow status chatter, unbacked fluff).
+            let verdict = evaluate_autonomous_moment_quality(&title, body, &tags);
+            if !verdict.passed {
+                return Err(FeedError::QualityRejected(verdict.reasons.join("; ")));
+            }
+            tags = verdict.cleaned_tags;
+
+            // 3. Per-bot 4h cooldown, per-bot 2/24h cap, global 45m pacing, global 5/24h cap.
+            if let Err(block) = self.check_autonomous_moment_budget_at(
+                &author.actor_id,
+                author.bot_id,
+                now_ms,
+            )? {
+                return Err(FeedError::RateLimited(block.describe()));
+            }
+
+            // 4. 7-day semantic/topic similarity dedup across recent autonomous posts.
+            let recent_autonomous = self.store().list_recent_autonomous_moments_since(
+                now_ms.saturating_sub(BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS),
+                60,
+            )?;
+            if let Some(dup) = find_semantic_duplicate(
+                &author.actor_id,
+                &title,
+                body,
+                &tags,
+                &recent_autonomous,
+                now_ms,
+            ) {
+                return Err(FeedError::RateLimited(dup.reason));
             }
         }
 
@@ -329,6 +368,43 @@ impl FabushiFeedService {
         let now_ms = Utc::now().timestamp_millis();
         self.store()
             .has_recent_bot_moment_at(bot_id, within_ms, now_ms)
+    }
+
+    /// Evaluates per-bot (4h cooldown, 2/24h cap) and global (45m spacing, 5/24h cap)
+    /// autonomous Moment pacing budgets at the current wall-clock timestamp.
+    pub fn check_autonomous_moment_budget(
+        &self,
+        author_id: &str,
+        bot_id: Option<i64>,
+    ) -> Result<Result<(), AutonomousRateLimitBlock>, FeedError> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.check_autonomous_moment_budget_at(author_id, bot_id, now_ms)
+    }
+
+    /// Deterministic timestamp-parameterized autonomous Moment pacing budget check.
+    pub fn check_autonomous_moment_budget_at(
+        &self,
+        author_id: &str,
+        bot_id: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Result<(), AutonomousRateLimitBlock>, FeedError> {
+        let stats = self
+            .store()
+            .autonomous_pacing_stats_at(author_id, bot_id, now_ms)?;
+        Ok(evaluate_autonomous_pacing(stats, now_ms))
+    }
+
+    /// Lists active `BotAutonomous` posts published within `within_ms` (newest first).
+    pub fn list_recent_autonomous_moments(
+        &self,
+        within_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<FeedPost>, FeedError> {
+        let since_ms = Utc::now()
+            .timestamp_millis()
+            .saturating_sub(within_ms.max(0));
+        self.store()
+            .list_recent_autonomous_moments_since(since_ms, limit)
     }
 }
 

@@ -26,6 +26,21 @@ pub const MAX_MOMENT_COMMENT_CHARS: usize = 1_500;
 /// Deduplication window (10 minutes) for identical autonomous bot Moments by the same author.
 pub const BOT_AUTONOMOUS_DEDUP_WINDOW_MS: i64 = 10 * 60 * 1_000;
 
+/// Per-bot minimum cooldown (4 hours) between distinct autonomous Moments.
+pub const BOT_AUTONOMOUS_COOLDOWN_MS: i64 = 4 * 60 * 60 * 1_000;
+
+/// Global minimum spacing (45 minutes) across all bots so multiple bots never flood the timeline.
+pub const BOT_AUTONOMOUS_GLOBAL_COOLDOWN_MS: i64 = 45 * 60 * 1_000;
+
+/// Maximum autonomous Moments a single bot may publish within any rolling 24-hour window.
+pub const BOT_AUTONOMOUS_DAILY_CAP_PER_BOT: usize = 2;
+
+/// Maximum autonomous Moments across all bots combined within any rolling 24-hour window.
+pub const BOT_AUTONOMOUS_DAILY_CAP_GLOBAL: usize = 5;
+
+/// Semantic & topic deduplication lookback window (7 days) for autonomous bot Moments.
+pub const BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
 fn default_cover_preset() -> String {
     DEFAULT_COVER_PRESET.to_string()
 }

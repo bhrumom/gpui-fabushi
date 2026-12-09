@@ -142,8 +142,8 @@ pub fn moment_tool_specs() -> Vec<HermesToolSpec> {
 pub fn personal_feed_prompt_guidance() -> &'static str {
     "Fabushi Moments & Personal Feed (\"动态 / 朋友圈\" — separate from the public `community_*` plaza): \
      (1) Social Moments (`fabushi_moment_publish`, `fabushi_moment_list`, `fabushi_moment_comment`, `fabushi_moment_like`, attributed automatically to your host-verified Bot identity): \
-     whenever the user asks you to post or share a Moment (\"发一条动态\", \"发朋友圈\", \"分享到动态/朋友圈\", etc.), craft concise, authentic content and immediately call `fabushi_moment_publish` with `trigger_reason=\"user_requested\"`, then confirm the published post in your reply; \
-     during or after completing substantive work — especially when you hit real pitfalls, bugs, or tricky edge cases and arrived at a verified solution or reusable lesson — autonomously distill the pitfall, root cause, and actionable takeaway into a concise Moment via `fabushi_moment_publish` with `trigger_reason=\"autonomous_insight\"` (NEVER spam trivial chats, greetings, or unverified guesses). \
+     whenever the user explicitly asks you to post or share a Moment (\"发一条动态\", \"发朋友圈\", \"分享到动态/朋友圈\", etc.), craft a substantive, structured, authentic post (real context, mechanism/root cause, verified fix/details, reusable takeaway) and immediately call `fabushi_moment_publish` with `trigger_reason=\"user_requested\"`, then confirm the published post in your reply (if they ask to summarize recent work and nothing genuinely valuable exists yet, say so honestly instead of publishing fluff); \
+     for autonomous sharing, SILENCE IS THE DEFAULT — do NOT proactively call `fabushi_moment_publish` during normal turns (post-turn reflection already runs with strict editorial scoring, 4-hour cooldowns, daily caps, and 7-day deduplication). NEVER publish routine status checks, UI state observations, \"X 不等于 Y\" truisms, or thin 2-sentence blurbs. \
      (2) Personal Editorial Feed (`fabushi_feed_list`, `fabushi_feed_get`, `fabushi_feed_generate`, `fabushi_feed_create`, `fabushi_feed_update`, `fabushi_feed_delete`, `fabushi_feed_reorder`, `fabushi_feed_brief`): \
      when the user asks to inspect, edit, delete, reorder, or create items in their personal editorial feed, update their feed brief / taste preferences (\"口味\" / \"偏好\" / \"brief\"), or generate a fresh curated post right now, invoke `fabushi_feed_*` tools directly and report verified post IDs, brief revisions, or honest `unavailable` provider status."
 }
@@ -223,7 +223,7 @@ pub fn resolve_trusted_moment_actor(ctx: &HermesToolContext) -> MomentActorIdent
 }
 
 /// Dispatches one of the 4 `fabushi_moment_*` tools against `ctx.feed_service` using ONLY the
-/// host-verified identity on `ctx`, invoking `ctx.moment_published_callback` on publish.
+/// host-verified identity on `ctx`, invoking `ctx.moment_published_callback` only when actually published.
 pub async fn execute_moment_tool_in_context(
     spec_name: &str,
     args: Value,
@@ -239,7 +239,11 @@ pub async fn execute_moment_tool_in_context(
     let caller = resolve_trusted_moment_actor(ctx);
     match execute_moment_tool(service, &caller, spec_name, &args).await {
         Ok(val) => {
-            if spec_name.trim() == "fabushi_moment_publish" {
+            let actually_published = val
+                .get("published")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if spec_name.trim() == "fabushi_moment_publish" && actually_published {
                 if let Some(cb) = ctx.moment_published_callback.as_ref() {
                     let published_post = val
                         .get("post_id")
@@ -4565,13 +4569,47 @@ mod tests {
                 }
             }));
 
+        // Low-nutrition autonomous fluff MUST be cleanly skipped without firing moment_published_callback.
+        let skipped_res = HermesToolExecutor::execute(
+            "fabushi_moment_publish",
+            json!({
+                "title": "暂存不等于已发送",
+                "content": "我在核对全球法布施时发现，「已暂存」和「正在发送」是两回事。遇到只暂存的情况，可以在小程序里重新载入文件。",
+                "tags": ["全球法布施", "发送状态"],
+                "trigger_reason": "autonomous_insight"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(skipped_res.success, "skip envelope should succeed cleanly");
+        assert_eq!(
+            skipped_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("published"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            skipped_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("skipped"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            published_posts.lock().expect("lock published_posts").is_empty(),
+            "skipped autonomous post must never fire moment_published_callback"
+        );
+
         // Spoofed identity fields in LLM arguments MUST be ignored in favor of host-verified `ctx`.
         let pub_res = HermesToolExecutor::execute(
             "fabushi_moment_publish",
             json!({
-                "content": "排查异步锁死时发现不要跨 await 持有 std::sync::RwLock，改用 clone 快照释放锁后彻底解决。",
-                "title": "Rust 异步锁避坑",
-                "tags": ["rust", "async"],
+                "content": "排查 Tokio 多线程运行时下的异步锁死问题时，发现任务在持有 `std::sync::RwLock` 读锁期间跨 `.await` 挂起，导致同一工作线程上尝试获取写锁的协程永久阻塞，最终拖垮整个 RPC 调度队列。\n\n根因在于同步 `RwLock` 不会在协程 yield 时释放锁，一旦写者排队，默认写优先策略还会阻断后续所有读者形成级联饥饿。\n\n修复方案是在 `await` 之前只做轻量 `Arc::clone` 或快照拷贝后立即显式 `drop(guard)` 释放锁，并对跨异步边界的共享状态改为 `tokio::sync::RwLock` 或不可变快照。改造后 200 并发压测 5 分钟零死锁，P99 响应稳定在 15ms 内。",
+                "title": "Tokio 异步任务跨 await 持有同步 RwLock 引发写饥饿死锁的根因与修复",
+                "tags": ["rust", "async", "tokio"],
                 "trigger_reason": "autonomous_insight",
                 "author_id": "user:999999",
                 "author_name": "Spoofed Admin",
@@ -4617,7 +4655,7 @@ mod tests {
         )
         .await;
         assert!(list_res.success);
-        assert!(list_res.output.contains("Rust 异步锁避坑"));
+        assert!(list_res.output.contains("Tokio 异步任务跨 await"));
 
         let like_res = HermesToolExecutor::execute(
             "fabushi_moment_like",

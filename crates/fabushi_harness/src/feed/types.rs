@@ -226,6 +226,10 @@ pub enum FeedError {
     NotFound(String),
     #[error("invalid feed argument: {0}")]
     InvalidArgument(String),
+    #[error("autonomous moment rejected by quality gate: {0}")]
+    QualityRejected(String),
+    #[error("autonomous moment skipped by rate limit or duplicate guard: {0}")]
+    RateLimited(String),
 }
 
 /// Grounded external HTTP(S) or allowlisted `fabushi://` link attached to a feed post.

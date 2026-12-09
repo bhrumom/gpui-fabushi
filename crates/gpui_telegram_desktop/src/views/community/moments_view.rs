@@ -54,8 +54,8 @@ use super::shared_widgets::resolve_community_media_url;
 use super::state::{ActiveCommunityInput, CommunityWorkspaceAction};
 use super::workspace::CommunityWorkspace;
 
-const LONG_BODY_CHAR_LIMIT: usize = 240;
-const LONG_BODY_LINE_LIMIT: usize = 7;
+const LONG_BODY_CHAR_LIMIT: usize = 420;
+const LONG_BODY_LINE_LIMIT: usize = 11;
 const VISIBLE_REPLIES_COLLAPSED_CAP: usize = 4;
 
 /// Root renderer for the unified X/Twitter-style `动态` surface (Standalone & DockedSidebar).

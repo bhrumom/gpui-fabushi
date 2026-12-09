@@ -9,7 +9,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
-use fabushi_harness::{BOT_AUTONOMOUS_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET};
+use fabushi_harness::{
+    BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, find_semantic_duplicate,
+};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAuthorKindDto, FabushiMomentCommentDto, FabushiMomentLikeDto,
@@ -890,14 +892,15 @@ impl ServerDatabase {
                     );
                 }
             } else if input.source_origin == FabushiMomentOriginDto::BotAutonomous {
-                let since_ms = now_ms.saturating_sub(BOT_AUTONOMOUS_DEDUP_WINDOW_MS);
+                let since_ms = now_ms.saturating_sub(BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS);
                 let norm_title = normalize_dedup_text(&input.title);
                 let norm_body = normalize_dedup_text(&input.body);
+                let mut recent_candidates: Vec<fabushi_harness::FeedPost> = Vec::new();
                 let mut dup_id: Option<String> = None;
                 {
                     let mut stmt = tx
                         .prepare(
-                            "SELECT id, title, body
+                            "SELECT id, title, body, tags_json, created_at_ms
                              FROM fabushi_moments_posts
                              WHERE author_id = ?1
                                AND owner_user_id = ?2
@@ -905,7 +908,7 @@ impl ServerDatabase {
                                AND deleted_at_ms IS NULL
                                AND created_at_ms >= ?3
                              ORDER BY created_at_ms DESC
-                             LIMIT 20",
+                             LIMIT 40",
                         )
                         .map_db()?;
                     let rows = stmt
@@ -914,17 +917,42 @@ impl ServerDatabase {
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
                             ))
                         })
                         .map_db()?;
                     for row in rows {
-                        let (candidate_id, c_title, c_body) = row.map_db()?;
+                        let (candidate_id, c_title, c_body, c_tags_raw, c_created_at) =
+                            row.map_db()?;
                         if normalize_dedup_text(&c_title) == norm_title
                             && normalize_dedup_text(&c_body) == norm_body
                         {
                             dup_id = Some(candidate_id);
                             break;
                         }
+                        recent_candidates.push(fabushi_harness::FeedPost {
+                            id: candidate_id,
+                            title: c_title,
+                            body: c_body,
+                            author_id: Some(input.author_id.clone()),
+                            tags: serde_json::from_str::<Vec<String>>(&c_tags_raw)
+                                .unwrap_or_default(),
+                            created_at_ms: c_created_at,
+                            ..Default::default()
+                        });
+                    }
+                }
+                if dup_id.is_none() {
+                    if let Some(sem_match) = find_semantic_duplicate(
+                        &input.author_id,
+                        &input.title,
+                        &input.body,
+                        &input.tags,
+                        &recent_candidates,
+                        now_ms,
+                    ) {
+                        dup_id = Some(sem_match.existing_post_id);
                     }
                 }
                 if let Some(existing_id) = dup_id {

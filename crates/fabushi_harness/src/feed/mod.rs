@@ -16,6 +16,8 @@ pub mod author;
 pub mod cards;
 pub mod generator;
 pub mod goods_tools;
+pub mod moments_quality;
+mod moments_quality_rules;
 pub mod moments_schema;
 mod moments_service;
 mod moments_store;
@@ -68,6 +70,11 @@ pub use goods_tools::{
     parse_goods_price_to_cents, parse_goods_tool_call, parse_goods_update_args,
     register_goods_tools_into_catalog, validate_goods_image_url,
 };
+pub use moments_quality::{
+    AutonomousMomentQualityVerdict, AutonomousPacingStats, AutonomousRateLimitBlock,
+    AutonomousSemanticMatch, evaluate_autonomous_moment_quality, evaluate_autonomous_pacing,
+    extract_semantic_features, find_semantic_duplicate, sanitize_autonomous_tags,
+};
 pub use parser::{GeneratedPostDraft, parse_llm_post_payload};
 pub use quality::{
     QualityContext, QualityVerdict, evaluate_draft_quality, normalize_and_enrich_post,
@@ -77,10 +84,13 @@ pub use moments_tools::{
     register_moment_tools_into_catalog,
 };
 pub use moments_types::{
-    AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, FeedAuthorKind,
-    FeedMomentComment, FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPostOrigin,
-    MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
-    MAX_MOMENT_TITLE_CHARS, MomentActorIdentity, MomentsListFilter, PublishMomentInput,
+    AddMomentCommentInput, BOT_AUTONOMOUS_COOLDOWN_MS, BOT_AUTONOMOUS_DAILY_CAP_GLOBAL,
+    BOT_AUTONOMOUS_DAILY_CAP_PER_BOT, BOT_AUTONOMOUS_DEDUP_WINDOW_MS,
+    BOT_AUTONOMOUS_GLOBAL_COOLDOWN_MS, BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS,
+    DEFAULT_COVER_PRESET, FeedAuthorKind, FeedMomentComment, FeedMomentLike, FeedMomentMedia,
+    FeedMomentProfile, FeedPostOrigin, MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS,
+    MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS, MAX_MOMENT_TITLE_CHARS, MomentActorIdentity,
+    MomentsListFilter, PublishMomentInput,
 };
 pub use ranking::{compute_usefulness_score, is_in_recent_bucket, rank_posts};
 pub use scheduler::{
@@ -520,3 +530,5 @@ mod tests;
 mod tests_author;
 #[cfg(test)]
 mod moments_tests;
+#[cfg(test)]
+mod moments_quality_tests;

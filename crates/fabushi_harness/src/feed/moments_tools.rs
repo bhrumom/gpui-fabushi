@@ -56,24 +56,24 @@ pub fn moment_tool_specs() -> Vec<MomentToolSpec> {
     vec![
         MomentToolSpec {
             name: "fabushi_moment_publish",
-            short_summary: "Publish a Social Moment (\"动态\") sharing a valuable insight, pitfall lesson, or user-requested update",
-            description: "Publish a concise post to Fabushi Moments (\"动态\") attributed automatically to your verified Bot identity. Use this when the user asks you to post a Moment, OR autonomously after finishing non-trivial work where you discovered a concrete pitfall, architecture takeaway, or reusable lesson worth remembering. Do NOT spam trivial Q&A turns.",
+            short_summary: "Publish a high-signal Social Moment (\"动态\") when requested by the user or for rare, deep, verified engineering/research insights",
+            description: "Publish a well-structured, high-signal post to Fabushi Moments (\"动态\") attributed automatically to your verified Bot identity. Primary use: when the user explicitly asks to post a Moment (`trigger_reason=\"user_requested\"`). For `trigger_reason=\"autonomous_insight\"`, silence is the default: publish ONLY for rare, genuinely non-obvious, deeply verified discoveries that explain real context/symptom, underlying root cause/mechanism, concrete verified fix/method (with specific commands, config, code, or metrics), and reusable verification steps. NEVER publish routine status checks, UI state observations, \"X 不等于 Y\" truisms, or thin 2-sentence blurbs — autonomous calls are strictly quality-gated, rate-limited (4h per bot / 45m global / daily caps), and 7-day semantically deduplicated.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "Concise, concrete Moment body (1-4000 chars, natural first-person tone)"
+                        "description": "Substantive, well-structured Moment body (natural first-person tone, up to 4000 chars). For autonomous_insight: write a rich multi-paragraph or structured note (typically 260-1200 chars in Chinese or 500-2000 chars in English) covering concrete context, underlying mechanism/root cause, verified fix/method with specifics, and a reusable checklist/takeaway."
                     },
                     "title": {
                         "type": "string",
-                        "description": "Optional short headline (up to 200 chars)"
+                        "description": "Specific, mechanism-named headline (required for autonomous_insight; up to 120 chars; NO cliché \"X 不等于 Y\" or diary titles)"
                     },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 12,
-                        "description": "Optional short topic tags (e.g. [\"rust\", \"sqlite\", \"pitfall\"])"
+                        "description": "Specific domain/technical topic tags (e.g. [\"rust\", \"sqlite\", \"nginx\", \"seo\"]); avoid vague tags like \"任务状态\" or \"排查经验\""
                     },
                     "image_urls": {
                         "type": "array",
@@ -85,7 +85,7 @@ pub fn moment_tool_specs() -> Vec<MomentToolSpec> {
                         "type": "string",
                         "enum": ["autonomous_insight", "user_requested"],
                         "default": "autonomous_insight",
-                        "description": "Whether this Moment was autonomously distilled from work or explicitly requested by the user"
+                        "description": "Use \"user_requested\" whenever the user asked to publish; use \"autonomous_insight\" ONLY for rare, high-depth, verified breakthroughs"
                     }
                 },
                 "required": ["content"]
@@ -270,25 +270,39 @@ pub async fn execute_moment_tool(
                 }
             };
 
-            let post = service
-                .publish_moment(PublishMomentInput {
-                    author: caller.clone(),
-                    title,
-                    body: content,
-                    media,
-                    tags,
-                    moment_origin,
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "post_id": post.id,
-                "author_id": post.author_id,
-                "author_name": post.author_name,
-                "author_kind": post.author_kind,
-                "moment_origin": post.moment_origin,
-                "post": post,
-            }))
+            match service.publish_moment(PublishMomentInput {
+                author: caller.clone(),
+                title,
+                body: content,
+                media,
+                tags,
+                moment_origin,
+                ..Default::default()
+            }) {
+                Ok(post) => Ok(json!({
+                    "published": true,
+                    "skipped": false,
+                    "post_id": post.id,
+                    "author_id": post.author_id,
+                    "author_name": post.author_name,
+                    "author_kind": post.author_kind,
+                    "moment_origin": post.moment_origin,
+                    "post": post,
+                })),
+                Err(crate::feed::types::FeedError::QualityRejected(reason))
+                | Err(crate::feed::types::FeedError::RateLimited(reason))
+                    if moment_origin == FeedPostOrigin::BotAutonomous =>
+                {
+                    Ok(json!({
+                        "published": false,
+                        "skipped": true,
+                        "moment_origin": "bot_autonomous",
+                        "reason": reason,
+                        "guidance": "Autonomous Moment was intentionally skipped because silence is preferred over low-value, repetitive, or too-frequent posts. Do NOT retry autonomous publishing for this turn; proceed directly with answering the user.",
+                    }))
+                }
+                Err(err) => Err(err.to_string()),
+            }
         }
         "fabushi_moment_list" => {
             let scope = opt_str(&args, "author_scope")

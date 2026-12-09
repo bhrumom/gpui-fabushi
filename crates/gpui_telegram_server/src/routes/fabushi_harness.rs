@@ -1901,6 +1901,14 @@ fn feed_err(err: FeedError) -> Response {
         FeedError::InvalidArgument(msg) => {
             crate::routes::err_resp(StatusCode::BAD_REQUEST, "invalid_argument", &msg)
         }
+        FeedError::QualityRejected(msg) => crate::routes::err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "moment_quality_rejected",
+            &msg,
+        ),
+        FeedError::RateLimited(msg) => {
+            crate::routes::err_resp(StatusCode::TOO_MANY_REQUESTS, "moment_rate_limited", &msg)
+        }
         FeedError::Driver(FeedDriverError::Unavailable(msg)) => feed_unavailable_response(msg),
         FeedError::Driver(FeedDriverError::Failed(msg)) => {
             crate::routes::err_resp(StatusCode::BAD_GATEWAY, "feed_generation_failed", &msg)

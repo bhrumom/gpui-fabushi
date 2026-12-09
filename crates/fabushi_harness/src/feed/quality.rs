@@ -42,6 +42,11 @@ const ZH_COACH_PATTERNS: &[&str] = &[
     "这样说更好",
     "日常小贴士",
     "效率小贴士",
+    "不能只看开关",
+    "还要核对任务状态",
+    "这两件事要分开验证",
+    "本次完成了0轮",
+    "是两回事",
 ];
 
 /// English communication-coaching / phrasing-rewrite patterns.
@@ -55,6 +60,8 @@ const EN_COACH_PATTERNS: &[&str] = &[
     "pro tip: when asking",
     "say this instead",
     "how to ask better",
+    "verify these two things separately",
+    "don't just look at the switch",
 ];
 
 /// Banned coaching CTA labels that models invent instead of canonical actions.

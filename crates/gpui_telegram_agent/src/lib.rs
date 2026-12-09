@@ -93,9 +93,11 @@ pub mod fabushi {
         MOMENT_TOOL_NAMES, PERSONAL_FEED_TOOL_NAMES,
     };
     pub use crate::moments_reflection::{
-        check_turn_eligibility, maybe_reflect_and_publish_moment, parse_reflection_decision,
-        CompletedTurnTelemetry, ReflectionDecision, ReflectionOutcome, ReflectionSkipReason,
-        TurnToolSignal, MOMENT_REFLECTION_COOLDOWN_MS,
+        build_reflection_prompts_with_history, check_turn_eligibility,
+        maybe_reflect_and_publish_moment, parse_reflection_decision,
+        summarize_tool_args_for_reflection, CompletedTurnTelemetry, ReflectionDecision,
+        ReflectionOutcome, ReflectionQualityScores, ReflectionSkipReason, TurnToolSignal,
+        MOMENT_REFLECTION_COOLDOWN_MS,
     };
     pub use crate::mcp::{register_reverse_mcp_bridge_tools, McpRuntimeBridge};
     pub use crate::opencode::tool_io::ToolOutputSpiller as ToolOutputSpooler;
@@ -138,9 +140,11 @@ pub use feed_tools::{
     MOMENT_TOOL_NAMES, PERSONAL_FEED_TOOL_NAMES,
 };
 pub use moments_reflection::{
-    check_turn_eligibility, maybe_reflect_and_publish_moment, parse_reflection_decision,
-    CompletedTurnTelemetry, ReflectionDecision, ReflectionOutcome, ReflectionSkipReason,
-    TurnToolSignal, MOMENT_REFLECTION_COOLDOWN_MS,
+    build_reflection_prompts_with_history, check_turn_eligibility,
+    maybe_reflect_and_publish_moment, parse_reflection_decision,
+    summarize_tool_args_for_reflection, CompletedTurnTelemetry, ReflectionDecision,
+    ReflectionOutcome, ReflectionQualityScores, ReflectionSkipReason, TurnToolSignal,
+    MOMENT_REFLECTION_COOLDOWN_MS,
 };
 pub use computer::{
     parse_cloud_credentials_from_prompt, redact_cloud_secrets, AgentCloudServerConfigInput,

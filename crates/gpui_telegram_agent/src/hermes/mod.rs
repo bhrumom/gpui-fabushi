@@ -8833,21 +8833,26 @@ impl HermesEngine {
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .is_some_and(|n| n.trim() == "fabushi_moment_publish"));
-                    if invoked_moment_publish && result.success {
+                    if invoked_moment_publish {
                         published_moment_in_turn = true;
                     }
                     if !result.success {
                         had_tool_error = true;
                     }
-                    if reflection_tool_signals.len() < 12 {
+                    if reflection_tool_signals.len() < 20 {
                         let detail_src = if result.success {
                             result.output.as_str()
                         } else {
                             result.error.as_deref().unwrap_or(result.output.as_str())
                         };
+                        let args_summary =
+                            crate::moments_reflection::summarize_tool_args_for_reflection(
+                                &start_args_val,
+                            );
                         reflection_tool_signals.push(
-                            crate::moments_reflection::TurnToolSignal::from_raw(
+                            crate::moments_reflection::TurnToolSignal::from_raw_with_args(
                                 &tc.name,
+                                &args_summary,
                                 result.success,
                                 detail_src,
                             ),
@@ -9641,6 +9646,7 @@ impl HermesEngine {
                     caller_depth: tool_ctx.caller_depth,
                     turn_succeeded,
                     published_moment_in_turn,
+                    iterations: iterations_executed,
                     tool_calls_count,
                     had_tool_error,
                     user_prompt: req.prompt.clone(),

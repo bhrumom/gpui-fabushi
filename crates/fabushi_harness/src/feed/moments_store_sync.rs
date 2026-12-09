@@ -370,4 +370,87 @@ impl FeedStore {
         })?;
         Ok(found)
     }
+
+    /// Lists active `BotAutonomous` posts created at or after `since_ms` (newest first).
+    pub fn list_recent_autonomous_moments_since(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<FeedPost>, FeedError> {
+        let sql_limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(40);
+        let sql = format!(
+            "SELECT {}
+             FROM feed_posts
+             WHERE deleted_at_ms IS NULL
+               AND dismissed = 0
+               AND moment_origin = 'bot_autonomous'
+               AND created_at_ms >= ?1
+             ORDER BY created_at_ms DESC
+             LIMIT ?2",
+            crate::feed::moments_store::FEED_POST_SELECT_COLS
+        );
+        let posts = self.db().with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mapped =
+                stmt.query_map(params![since_ms, sql_limit], crate::feed::moments_store::row_to_post)?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item?);
+            }
+            Ok(out)
+        })?;
+        Ok(posts)
+    }
+
+    /// Computes per-bot and global autonomous Moment timestamps & rolling 24-hour counts at `now_ms`.
+    pub fn autonomous_pacing_stats_at(
+        &self,
+        author_id: &str,
+        bot_id: Option<i64>,
+        now_ms: i64,
+    ) -> Result<crate::feed::moments_quality::AutonomousPacingStats, FeedError> {
+        let day_cutoff = now_ms.saturating_sub(24 * 60 * 60 * 1_000);
+        let stats = self.db().with_reader(|conn| {
+            let (last_bot_autonomous_at_ms, bot_count): (Option<i64>, i64) =
+                if let Some(bid) = bot_id {
+                    conn.query_row(
+                        "SELECT MAX(created_at_ms),
+                                COALESCE(SUM(CASE WHEN created_at_ms >= ?3 THEN 1 ELSE 0 END), 0)
+                         FROM feed_posts
+                         WHERE deleted_at_ms IS NULL
+                           AND moment_origin = 'bot_autonomous'
+                           AND (author_bot_id = ?1 OR author_id = ?2)",
+                        params![bid, author_id, day_cutoff],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                } else {
+                    conn.query_row(
+                        "SELECT MAX(created_at_ms),
+                                COALESCE(SUM(CASE WHEN created_at_ms >= ?2 THEN 1 ELSE 0 END), 0)
+                         FROM feed_posts
+                         WHERE deleted_at_ms IS NULL
+                           AND moment_origin = 'bot_autonomous'
+                           AND author_id = ?1",
+                        params![author_id, day_cutoff],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                };
+            let (last_global_autonomous_at_ms, global_count): (Option<i64>, i64) = conn.query_row(
+                "SELECT MAX(created_at_ms),
+                        COALESCE(SUM(CASE WHEN created_at_ms >= ?1 THEN 1 ELSE 0 END), 0)
+                 FROM feed_posts
+                 WHERE deleted_at_ms IS NULL
+                   AND moment_origin = 'bot_autonomous'",
+                params![day_cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(crate::feed::moments_quality::AutonomousPacingStats {
+                last_bot_autonomous_at_ms,
+                bot_autonomous_count_24h: usize::try_from(bot_count.max(0)).unwrap_or(0),
+                last_global_autonomous_at_ms,
+                global_autonomous_count_24h: usize::try_from(global_count.max(0)).unwrap_or(0),
+            })
+        })?;
+        Ok(stats)
+    }
 }

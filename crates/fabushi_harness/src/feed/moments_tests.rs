@@ -229,11 +229,13 @@ fn publish_moment_validates_body_media_ssrf_and_dedups_bot_autonomous_within_10m
     ));
 
     // Identical BotAutonomous post by same author within 10 minutes deduplicates idempotently
+    let high_quality_body = "When stress-testing concurrent SQLite WAL writers across 100 worker tasks, `BEGIN DEFERRED` transactions repeatedly failed with `SQLITE_BUSY` even with `busy_timeout=5000ms` configured.\n\nThe root cause is lock escalation: a deferred transaction takes a shared read lock on its first `SELECT` and later attempts to upgrade to a write lock on `INSERT`, which SQLite aborts immediately to avoid deadlock without waiting.\n\nSwitching write paths to `TransactionBehavior::Immediate` and separating read-only queries into a dedicated reader pool resolved the contention completely—verified across 100 concurrent writers with zero lock failures and 11ms P99 latency.";
     let bot_first = svc
         .publish_moment(PublishMomentInput {
             author: build_bot_actor(),
-            title: Some("SQLite WAL Race Lesson".into()),
-            body: "Clear AtomicBool flags before broadcasting terminal events.".into(),
+            title: Some("SQLite WAL Write Contention: Fix DEFERRED Lock Escalation".into()),
+            body: high_quality_body.into(),
+            tags: vec!["sqlite".into(), "rust".into()],
             moment_origin: FeedPostOrigin::BotAutonomous,
             ..Default::default()
         })
@@ -241,20 +243,21 @@ fn publish_moment_validates_body_media_ssrf_and_dedups_bot_autonomous_within_10m
     let bot_dup = svc
         .publish_moment(PublishMomentInput {
             author: build_bot_actor(),
-            title: Some("  sqlite   wal race lesson ".into()),
-            body: "clear  atomicbool flags before broadcasting terminal events.".into(),
+            title: Some("  sqlite wal write contention: fix deferred lock escalation ".into()),
+            body: high_quality_body.to_lowercase(),
+            tags: vec!["sqlite".into(), "rust".into()],
             moment_origin: FeedPostOrigin::BotAutonomous,
             ..Default::default()
         })
         .expect("bot dedup publish");
     assert_eq!(bot_dup.id, bot_first.id);
 
-    // Explicit BotUserRequested is not blocked by autonomous dedup
+    // Explicit BotUserRequested is not blocked by autonomous dedup or cooldown
     let bot_requested = svc
         .publish_moment(PublishMomentInput {
             author: build_bot_actor(),
             title: Some("SQLite WAL Race Lesson".into()),
-            body: "Clear AtomicBool flags before broadcasting terminal events.".into(),
+            body: "User-requested concise summary.".into(),
             moment_origin: FeedPostOrigin::BotUserRequested,
             ..Default::default()
         })
@@ -288,8 +291,9 @@ fn multi_actor_likes_comments_replies_filtering_and_snapshot_hydration_work() {
     let bot_post = svc
         .publish_moment(PublishMomentInput {
             author: build_bot_actor(),
-            title: Some("TIR PATH_KEYS Note".into()),
-            body: "Never name non-filesystem tool params `path` or `target`.".into(),
+            title: Some("Avoiding TIR PATH_KEYS Collisions in Tool Schemas".into()),
+            body: "While adding new social Moment tool schemas, valid calls were unexpectedly rejected by the workspace path sandbox guard.\n\nThe root cause is that the Tool Input Router inspects any top-level parameter named `path`, `target`, or `source` and forces workspace containment checks even when the value is an opaque post ID or remote image URL.\n\nRenaming non-filesystem keys to `post_id` and `image_urls` and adding a schema-hygiene regression test resolved the false positives completely across all 4 tool specs.".into(),
+            tags: vec!["security".into(), "tools".into()],
             moment_origin: FeedPostOrigin::BotAutonomous,
             ..Default::default()
         })
@@ -586,9 +590,9 @@ async fn moment_tools_enforce_host_verified_identity_tiers_and_tir_safe_schemas(
         &bot_caller,
         "fabushi_moment_publish",
         &json!({
-            "content": "Fixed GPUI frame eviction stall by clearing stale GPU textures.",
-            "title": "GPUI Texture Eviction",
-            "tags": ["gpui", "perf"],
+            "content": "While profiling GPUI scrolling frames during long Moments feeds with 50+ high-res avatars, frame times spiked from 4ms to 38ms after switching tabs.\n\nThe root cause was stale GPU texture atlas handles remaining pinned after off-screen image views unmounted, forcing full texture eviction and synchronous re-uploads on every redraw.\n\nReleasing detached `RenderImage` slots on tab deactivation and bounding decoded thumbnail dimensions to 256px resolved the stutter—verified via 60fps trace capture with 0% idle CPU.",
+            "title": "GPUI Frame Stall: Evicting Detached RenderImage GPU Textures",
+            "tags": ["gpui", "perf", "gpu"],
             "trigger_reason": "autonomous_insight",
             "author_id": "user:1",
             "author_name": "SpoofedAdmin",
@@ -599,6 +603,7 @@ async fn moment_tools_enforce_host_verified_identity_tiers_and_tir_safe_schemas(
     )
     .await
     .expect("tool publish");
+    assert_eq!(publish_res["published"], true);
     let post_id = publish_res["post_id"]
         .as_str()
         .expect("post_id")

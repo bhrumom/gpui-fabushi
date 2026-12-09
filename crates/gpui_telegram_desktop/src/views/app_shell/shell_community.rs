@@ -2484,9 +2484,9 @@ impl AppShell {
 
                 self.leave_community_panel_if_active(cx);
                 let prompt = if lang.starts_with("zh") {
-                    "请总结你最近帮我完成的重要工作、解决的关键问题或踩坑经验，提炼成一条简洁真实、有干货的朋友圈动态，并立即调用 fabushi_moment_publish 工具发布到动态中。".to_string()
+                    "请深度复盘你最近帮我完成的高价值工作、攻克的棘手问题或可复用的实战经验，按「背景与反直觉现象 → 底层根因/关键机制 → 经验证的解法与关键细节 → 可复用的检查清单/结论」写成一条结构清晰、有真实含金量的动态，并调用 fabushi_moment_publish（trigger_reason=\"user_requested\"）发布；如果近期只是常规状态核对或琐碎问答、没有真正值得沉淀的高质量干货，请直接告诉我暂无可发布内容，不要勉强发水帖。".to_string()
                 } else {
-                    "Please summarize your recent substantive work, key bugs solved, or reusable lessons learned into a concise, authentic Moment post and immediately call fabushi_moment_publish to publish it.".to_string()
+                    "Please distill a genuinely high-value engineering, research, or workflow lesson from our recent substantive work—structured clearly as Context & Symptom -> Root Cause / Mechanism -> Verified Fix & Concrete Specifics -> Reusable Checklist—and call fabushi_moment_publish (trigger_reason=\"user_requested\") to publish it. If recent turns were only routine checks or trivial Q&A with no lasting insight, tell me honestly instead of publishing filler.".to_string()
                 };
 
                 if let Some(cid) = target_cid {

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.30.1",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面重构 Bot 动态「自主总结」质量引擎，确立「宁缺毋滥、默认静默」铁律：在核心层 `fabushi_harness` 新增确定性质量门禁（`moments_quality`），强制校验标题具体性、正文结构深度、根因机制 + 已验证解法双锚点与具体技术/业务细节，彻底拦截「暂存不等于已发送」「开关已开不等于任务在跑」「X 也可能是错的」等套话水帖与小程序/界面状态流水账，并自动剔除无效泛化标签与敏感凭据。",
+            "重构全链路自主发帖节流与去重体系，杜绝多 Bot 高频刷屏：统一对轮内直接调用 `fabushi_moment_publish(autonomous_insight)` 与轮后反思施加单 Bot `4 小时` 冷却 + `2 条/24h` 上限、全局跨 Bot `45 分钟` 间隔 + `5 条/24h` 上限、同 Bot 并发反思互斥锁以及 `7 天` 中英文语义与主题相似度去重（服务端与本地双向兜底）；当不满足门槛时静默跳过且不触发重试循环。",
+            "全面升级轮后自主反思准入与编辑部评分流水线：纯界面/小程序状态核对、短回复与元动态查询在调用大模型前即直接过滤（零 Token 消耗）；仅对真正攻克报错、多步工程落地或深度多源调研的回合触发反思，并将过去 7 天已发自主动态与脱敏工具参数摘要纳入上下文，强制执行 5 维编辑部评分（新颖度/深度/可执行性/可迁移性/差异性，单项 ≥4 且总分 ≥21/25）及四段式结构化深度写作规范，同时优化「让 Bot 总结发动态」提示词与动态长文展示阈值。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the autonomous Bot Moments ('Auto Insight') quality architecture around a strict silence-by-default principle: added a deterministic Layer-1 quality gate (`moments_quality`) in `fabushi_harness` that enforces mechanism-named titles, multi-part depth, both root-cause and verified-fix substance, concrete technical/domain anchors, secret-leak blocking, and junk-tag filtering—eliminating low-nutrition status chatter and 'X does not equal Y' truism filler.",
+            "Unified autonomous pacing and 7-day semantic deduplication across both in-turn `fabushi_moment_publish(autonomous_insight)` calls and post-turn reflection: enforces 4-hour per-bot cooldowns, 2/24h per-bot caps, 45-minute global cross-bot spacing, 5/24h global caps, per-bot in-flight reflection locking, and 7-day CJK+Latin semantic/topic deduplication on both local harness and server; low-value or rate-limited autonomous calls cleanly skip without triggering retry loops.",
+            "Upgraded post-turn reflection eligibility and editorial rubric auditing: pure UI/MiniApp status polling, short answers, and meta-Moments turns are filtered before invoking any LLM (zero wasted tokens); deep debugging, multi-step engineering, and multi-source research turns receive 7-day history awareness and redacted tool-argument context under a strict 5-dimension rubric (novelty, depth, actionability, transferability, distinctiveness; every score >= 4 and total >= 21/25), paired with a higher-bar user-triggered summary composer prompt and refined timeline collapse thresholds."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.30.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.0",

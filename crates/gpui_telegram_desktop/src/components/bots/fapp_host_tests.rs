@@ -160,7 +160,7 @@ fn flagship_install_offline_asset_resolution_and_tamper_rejection() {
     assert_eq!(spec.entry_uri, index_uri);
     assert!(spec.verified_index.is_some());
     assert!(!spec.ui_schema.widgets.is_empty());
-    assert_eq!(spec.ai_tools.len(), 5);
+    assert_eq!(spec.ai_tools.len(), 6);
 
     // Tamper with extracted index.html on disk -> must FAIL CLOSED!
     let slot_dir = host
@@ -400,7 +400,7 @@ fn bot_attach_webview_offline_rpc_dispatch_and_xss_safe_js_encoding() {
     assert!(wv.fapp_offline_mode);
     assert!(wv.is_fapp_offline_uri());
     assert_eq!(wv.resolved_webview_url(), spec.entry_uri);
-    assert_eq!(wv.webmcp_discovered_tools.len(), 5);
+    assert_eq!(wv.webmcp_discovered_tools.len(), 6);
 
     // 1. Dispatch `host.getCapabilities` via `__fabushi_host_rpc` bridge path.
     wv.handle_bridge_event(
@@ -567,9 +567,10 @@ fn contribution_projection_navrail_composer_inspector_aitools_and_sync() {
     assert_eq!(inspector.fapp_inspector_sections.len(), 1);
 
     // 4. WebMCP / AI Tool contributions registered into Desktop `FabushiToolCatalog`
-    assert_eq!(snap.ai_tools.len(), 5);
+    assert_eq!(snap.ai_tools.len(), 6);
     let catalog = host.tool_catalog().lock();
     assert!(catalog.resolve_call_target("app.global-dharma.dedicate_merit").is_some());
+    assert!(catalog.resolve_call_target("app.global-dharma.configure_broadcast").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.stop_dharma").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.select_country").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.open_zen_room").is_some());
@@ -1629,7 +1630,7 @@ fn offline_fapp_webview_readiness_authoritative_origin_non_clobber_and_rpc_sync(
         Some("fabushi-app://com.fabushi.global-dharma")
     );
     assert!(wv.iframe_origin.is_none());
-    assert_eq!(wv.webmcp_discovered_tools.len(), 5);
+    assert_eq!(wv.webmcp_discovered_tools.len(), 6);
 
     // 2. Early DOMContentLoaded ready event carrying ONLY builtin DOM tools + spoofed origin:
     //    must keep authoritative `fabushi-app://` origin and preserve pre-hydrated domain tools.

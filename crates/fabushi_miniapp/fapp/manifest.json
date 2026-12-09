@@ -3,8 +3,8 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.6.2",
-  "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮（127.0.0.1 回环 / 浏览器字节流回环）、本地场能模式（局域网 UDP 广播 / 本地共振脉冲）、八大经典藏经阁与禅室共修",
+  "version": "1.6.3",
+  "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮、本地场能模式、四档发送速度与全参数精调（支持 AI 调参发送）、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
@@ -246,21 +246,127 @@
               "type": "boolean",
               "description": "本地场能模式开关（snake_case 别名）"
             },
+            "speedPreset": {
+              "type": "string",
+              "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+              "description": "发送速度档位：gentle(舒缓静心 2.2s/1并发)、balanced(标准均衡 0.85s/2并发，默认)、swift(疾速精进 0.28s/6并发)、turbo(全速极涌 0ms/16并发) 或 custom"
+            },
+            "speed_preset": {
+              "type": "string",
+              "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+              "description": "发送速度档位（snake_case 别名）"
+            },
+            "countryDwellMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "description": "全球直发每国停留/持续发包毫秒数（0 表示不停留全速）"
+            },
+            "country_dwell_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "description": "全球直发每国停留毫秒数（snake_case 别名）"
+            },
+            "globalConcurrency": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "全球同时并发发送国家数（1-24）"
+            },
+            "global_concurrency": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "全球同时并发发送国家数（snake_case 别名）"
+            },
+            "sustainBursts": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8,
+              "description": "单国停留窗口内续传实发次数（0-8）"
+            },
+            "sustain_bursts": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8,
+              "description": "单国停留窗口内续传实发次数（snake_case 别名）"
+            },
+            "wheelRoundsPerBurst": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32,
+              "description": "本地转经轮每批回环圈数（1-32）"
+            },
+            "wheel_rounds_per_burst": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32,
+              "description": "本地转经轮每批回环圈数（snake_case 别名）"
+            },
+            "wheelIntervalMs": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 5000,
+              "description": "本地转经轮批次间隔毫秒数（50-5000）"
+            },
+            "wheel_interval_ms": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 5000,
+              "description": "本地转经轮批次间隔毫秒数（snake_case 别名）"
+            },
+            "wheelStandaloneBursts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "仅开本地转经轮单轮批次数（1-64）"
+            },
+            "wheel_standalone_bursts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "仅开本地转经轮单轮批次数（snake_case 别名）"
+            },
+            "fieldIntervalMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 5000,
+              "description": "本地场能脉冲间隔毫秒数（100-5000）"
+            },
+            "field_interval_ms": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 5000,
+              "description": "本地场能脉冲间隔毫秒数（snake_case 别名）"
+            },
+            "fieldStandalonePulses": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "仅开本地场能单轮脉冲次数（1-64）"
+            },
+            "field_standalone_pulses": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "仅开本地场能单轮脉冲次数（snake_case 别名）"
+            },
             "looping": {
               "type": "boolean",
               "description": "是否开启持续循环普渡模式（开启后在切换标签页或后台保活期间均持续循环）"
             },
             "intervalSecs": {
               "type": "integer",
-              "minimum": 5,
+              "minimum": 0,
               "maximum": 86400,
-              "description": "后台循环发送每轮间隔秒数（默认 60）"
+              "description": "循环发送每轮间隔秒数（0 表示连续不间断，默认按所选档位）"
             },
             "interval_secs": {
               "type": "integer",
-              "minimum": 5,
+              "minimum": 0,
               "maximum": 86400,
-              "description": "后台循环发送每轮间隔秒数（snake_case 别名）"
+              "description": "循环发送每轮间隔秒数（snake_case 别名）"
             },
             "maxRounds": {
               "type": "integer",
@@ -294,9 +400,65 @@
             "fileSha256": { "type": ["string", "null"] },
             "bytesSize": { "type": "integer" },
             "targetCountry": { "type": "string" },
+            "speedPreset": { "type": "string" },
+            "broadcastConfig": { "type": "object" },
             "looping": { "type": "boolean" },
             "globalSentCount": { "type": "integer" },
             "statusText": { "type": "string" }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
+      },
+      {
+        "name": "configure_broadcast",
+        "description": "调整法布施发送档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）及全部精细参数（全球并发国家数、每国停留时长、续传次数、本地转经轮圈数与间隔、本地场能脉冲间隔、循环间隔与轮次、以及全球/转经轮/场能模式开关），运行中也可实时热生效",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "speedPreset": { "type": "string", "enum": ["gentle", "balanced", "swift", "turbo", "custom"] },
+            "speed_preset": { "type": "string", "enum": ["gentle", "balanced", "swift", "turbo", "custom"] },
+            "countryDwellMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "country_dwell_ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "globalConcurrency": { "type": "integer", "minimum": 1, "maximum": 24 },
+            "global_concurrency": { "type": "integer", "minimum": 1, "maximum": 24 },
+            "sustainBursts": { "type": "integer", "minimum": 0, "maximum": 8 },
+            "sustain_bursts": { "type": "integer", "minimum": 0, "maximum": 8 },
+            "wheelRoundsPerBurst": { "type": "integer", "minimum": 1, "maximum": 32 },
+            "wheel_rounds_per_burst": { "type": "integer", "minimum": 1, "maximum": 32 },
+            "wheelIntervalMs": { "type": "integer", "minimum": 50, "maximum": 5000 },
+            "wheel_interval_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
+            "wheelStandaloneBursts": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "wheel_standalone_bursts": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "fieldIntervalMs": { "type": "integer", "minimum": 100, "maximum": 5000 },
+            "field_interval_ms": { "type": "integer", "minimum": 100, "maximum": 5000 },
+            "fieldStandalonePulses": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "field_standalone_pulses": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "loopIntervalSecs": { "type": "integer", "minimum": 0, "maximum": 3600 },
+            "loop_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
+            "maxRounds": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "max_rounds": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "targetCountry": { "type": "string" },
+            "target_country": { "type": "string" },
+            "localLoopback": { "type": "boolean" },
+            "local_loopback": { "type": "boolean" },
+            "fieldEnergy": { "type": "boolean" },
+            "field_energy": { "type": "boolean" },
+            "looping": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["configured", "speedPreset", "broadcastConfig"],
+          "properties": {
+            "configured": { "type": "boolean" },
+            "speedPreset": { "type": "string" },
+            "speedPresetLabel": { "type": "string" },
+            "broadcastConfig": { "type": "object" },
+            "summary": { "type": "string" }
           }
         },
         "riskLevel": "low",
@@ -328,7 +490,7 @@
       },
       {
         "name": "select_country",
-        "description": "选择法布施目标国家/地区（ISO-2 代码、ALL 或 NONE），并独立开关本地转经轮与本地场能模式",
+        "description": "选择法布施目标国家/地区（ISO-2 代码、ALL 或 NONE），并独立开关本地转经轮、本地场能模式与发送档位",
         "inputSchema": {
           "type": "object",
           "required": ["countryCode"],
@@ -344,6 +506,16 @@
             "localLoopback": {
               "type": "boolean",
               "description": "开关本地转经轮模式（离线原生 UDP 127.0.0.1 本机回环 / 在线浏览器 MessageChannel 字节流回环）"
+            },
+            "speedPreset": {
+              "type": "string",
+              "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+              "description": "可选同时切换发送速度档位"
+            },
+            "speed_preset": {
+              "type": "string",
+              "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+              "description": "可选同时切换发送速度档位（snake_case 别名）"
             }
           },
           "additionalProperties": false

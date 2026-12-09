@@ -586,6 +586,8 @@ pub enum UiCommand {
         throughput_bps: u64,
         #[serde(default)]
         country_code: Option<String>,
+        #[serde(default)]
+        beam_duration_ms: Option<f64>,
     },
     TransferLocalProgress {
         session_id: String,
@@ -1957,7 +1959,7 @@ impl FabushiClientState {
                     error: None,
                 });
                 if !self.transfer_targets.is_empty() {
-                    self.spawn_visual_beam_for_chunk(0);
+                    self.spawn_visual_beam_for_chunk(0, 1150.0);
                 }
             }
             UiCommand::TransferChunkAcked {
@@ -1968,6 +1970,7 @@ impl FabushiClientState {
                 total_bytes,
                 throughput_bps,
                 country_code,
+                beam_duration_ms,
             } => {
                 let Some(ref mut sess) = self.transfer_session else {
                     return effects;
@@ -1990,14 +1993,18 @@ impl FabushiClientState {
                 self.current_country_progress = progress;
                 self.global_data_sent_bytes = received_bytes;
                 self.global_sent_count = sess.chunks_acked as u64;
+                let dur = beam_duration_ms
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(450.0, 2600.0))
+                    .unwrap_or(1150.0);
                 if let Some(code) = country_code
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    self.spawn_visual_beam_for_country(code, chunk_index as usize);
+                    self.spawn_visual_beam_for_country(code, chunk_index as usize, dur);
                 } else {
-                    self.spawn_visual_beam_for_chunk(chunk_index as usize);
+                    self.spawn_visual_beam_for_chunk(chunk_index as usize, dur);
                 }
             }
             UiCommand::TransferLocalProgress {
@@ -2674,7 +2681,12 @@ impl FabushiClientState {
             .collect()
     }
 
-    fn spawn_visual_beam_for_country(&mut self, country_code: &str, fallback_idx: usize) {
+    fn spawn_visual_beam_for_country(
+        &mut self,
+        country_code: &str,
+        fallback_idx: usize,
+        duration_ms: f64,
+    ) {
         if let Some(c) = country_by_code(country_code) {
             self.current_sending_country = c.name_zh.clone();
             self.globe_scene.add_beam(
@@ -2684,14 +2696,14 @@ impl FabushiClientState {
                 c.longitude,
                 Some(c.name_zh.clone()),
                 self.now_ms,
-                1750.0,
+                duration_ms,
             );
             return;
         }
-        self.spawn_visual_beam_for_chunk(fallback_idx);
+        self.spawn_visual_beam_for_chunk(fallback_idx, duration_ms);
     }
 
-    fn spawn_visual_beam_for_chunk(&mut self, chunk_idx: usize) {
+    fn spawn_visual_beam_for_chunk(&mut self, chunk_idx: usize, duration_ms: f64) {
         if self.transfer_targets.is_empty() {
             return;
         }
@@ -2704,7 +2716,7 @@ impl FabushiClientState {
             target.lng,
             Some(target.name_zh.clone()),
             self.now_ms,
-            1750.0,
+            duration_ms,
         );
     }
 
@@ -3047,6 +3059,7 @@ mod tests {
             total_bytes: 1_048_576,
             throughput_bps: 4_000_000,
             country_code: Some("JP".into()),
+            beam_duration_ms: Some(900.0),
         });
         assert_eq!(ack0.snapshot.verified_bytes_sent, 524_288);
         assert!((ack0.snapshot.current_country_progress - 0.5).abs() < 1e-6);

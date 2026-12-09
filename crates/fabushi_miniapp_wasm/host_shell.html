@@ -39,6 +39,23 @@
     .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid var(--gold-border);color:var(--gold);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .16s ease,transform .12s ease}
     .chip-subtle{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:rgba(238,242,255,.88);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .16s ease,border-color .16s ease,color .16s ease,transform .12s ease}
     .chip-loop-on{background:rgba(212,175,55,.22);border-color:rgba(255,217,112,.68);color:var(--gold-hi)}
+    .chip-gear{background:linear-gradient(180deg,rgba(245,196,74,.18) 0%,rgba(180,132,24,.12) 100%);border-color:rgba(255,217,112,.48);color:var(--gold-hi);flex-shrink:0}
+    .chip-gear-turbo{background:linear-gradient(180deg,rgba(249,115,22,.26) 0%,rgba(194,65,12,.18) 100%);border-color:rgba(251,146,60,.72);color:#FFEDD5}
+    .chip-gear-swift{background:linear-gradient(180deg,rgba(56,189,248,.22) 0%,rgba(14,116,144,.16) 100%);border-color:rgba(125,211,252,.64);color:#E0F2FE}
+    .gear-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+    .gear-card{padding:10px 11px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.11);color:var(--text);text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:background .16s ease,border-color .16s ease,transform .12s ease}
+    .gear-card:active{transform:scale(.97)}
+    .gear-card.on{background:linear-gradient(180deg,rgba(245,196,74,.20) 0%,rgba(168,128,24,.12) 100%);border-color:rgba(255,217,112,.76);box-shadow:0 4px 16px rgba(212,175,55,.16)}
+    .gear-card-t{font-size:12.5px;font-weight:700;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:4px}
+    .gear-card.on .gear-card-t{color:var(--gold-hi)}
+    .gear-card-d{font-size:10.8px;color:rgba(226,232,240,.68);line-height:1.35}
+    .param-sec{padding:11px 12px;border-radius:14px;background:rgba(10,15,28,.72);border:1px solid rgba(255,255,255,.09);display:flex;flex-direction:column;gap:9px}
+    .param-sec-h{font-size:11.5px;font-weight:700;color:var(--gold);letter-spacing:.02em;display:flex;align-items:center;justify-content:space-between}
+    .param-row{display:flex;flex-direction:column;gap:4px}
+    .param-row-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+    .param-lbl{color:rgba(238,242,255,.88);font-weight:600}
+    .param-val{font-size:11.5px;font-weight:700;color:var(--gold-hi);font-variant-numeric:tabular-nums;padding:1px 7px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid rgba(255,217,112,.26)}
+    .param-range{width:100%;accent-color:#F2CD60;height:5px;cursor:pointer;margin:2px 0}
     .tx-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(11,17,32,.90) 0%,rgba(7,11,22,.95) 100%);border:1px solid var(--gold-border);box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,244,210,.12);display:flex;flex-direction:column;gap:7px}
     .tx-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .tx-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -76,7 +93,10 @@
     #tabs button.on{color:var(--gold);box-shadow:inset 0 2px 0 var(--gold);background:rgba(255,217,112,.06)}
     #sheet{position:fixed;inset:0;z-index:10;background:rgba(4,7,14,.78);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
     .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:24px 24px 0 0;background:linear-gradient(180deg,#141B2D 0%,#0E1422 100%);border-top:1px solid rgba(255,240,200,.16);box-shadow:0 -10px 34px rgba(0,0,0,.55);overflow:hidden}
-    .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0}
+    .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0;scrollbar-width:thin;scrollbar-color:rgba(255,217,112,.26) transparent;padding-right:2px}
+    .scroll::-webkit-scrollbar{width:4px}
+    .scroll::-webkit-scrollbar-track{background:transparent}
+    .scroll::-webkit-scrollbar-thumb{background:rgba(255,217,112,.26);border-radius:999px}
     #toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(10,15,28,.96);border:1px solid var(--gold);color:#fff;padding:8px 15px;border-radius:999px;font-size:12px;font-weight:600;display:none;max-width:90%;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.45)}
     .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px;box-shadow:0 10px 26px rgba(0,0,0,.5)}
     .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
@@ -556,6 +576,209 @@
     return btoa(bin);
   }
 
+  const BROADCAST_PRESETS = {
+    gentle: {
+      id: 'gentle',
+      label: '🕯️ 舒缓静心',
+      short: '🕯️ 舒缓',
+      desc: '2.2s/国 · 1并发 · 逐国细观',
+      country_dwell_ms: 2200,
+      global_concurrency: 1,
+      sustain_bursts: 3,
+      wheel_rounds_per_burst: 2,
+      wheel_interval_ms: 900,
+      wheel_standalone_bursts: 4,
+      field_interval_ms: 1400,
+      field_standalone_pulses: 6,
+      loop_interval_secs: 5,
+      max_rounds: 0,
+    },
+    balanced: {
+      id: 'balanced',
+      label: '⚡ 标准均衡',
+      short: '⚡ 标准',
+      desc: '0.85s/国 · 2并发 · 流畅自然',
+      country_dwell_ms: 850,
+      global_concurrency: 2,
+      sustain_bursts: 2,
+      wheel_rounds_per_burst: 4,
+      wheel_interval_ms: 450,
+      wheel_standalone_bursts: 4,
+      field_interval_ms: 800,
+      field_standalone_pulses: 6,
+      loop_interval_secs: 2,
+      max_rounds: 0,
+    },
+    swift: {
+      id: 'swift',
+      label: '🚀 疾速精进',
+      short: '🚀 疾速',
+      desc: '0.28s/国 · 6并发 · 高速巡航',
+      country_dwell_ms: 280,
+      global_concurrency: 6,
+      sustain_bursts: 1,
+      wheel_rounds_per_burst: 8,
+      wheel_interval_ms: 220,
+      wheel_standalone_bursts: 6,
+      field_interval_ms: 420,
+      field_standalone_pulses: 8,
+      loop_interval_secs: 1,
+      max_rounds: 0,
+    },
+    turbo: {
+      id: 'turbo',
+      label: '🔥 全速极涌',
+      short: '🔥 全速',
+      desc: '0ms · 16并发 · 极限直发',
+      country_dwell_ms: 0,
+      global_concurrency: 16,
+      sustain_bursts: 0,
+      wheel_rounds_per_burst: 16,
+      wheel_interval_ms: 100,
+      wheel_standalone_bursts: 8,
+      field_interval_ms: 220,
+      field_standalone_pulses: 12,
+      loop_interval_secs: 0,
+      max_rounds: 0,
+    },
+  };
+  const BROADCAST_PRESET_ORDER = ['gentle', 'balanced', 'swift', 'turbo'];
+
+  function canonicalPresetId(raw) {
+    const t = String(raw || '').trim();
+    if (!t) return '';
+    const l = t.toLowerCase();
+    if (l === 'gentle' || l === 'slow' || l === 'calm' || l === 'meditate' || t === '舒缓' || t === '舒缓静心' || t === '静心' || t === '慢' || t === '慢速') return 'gentle';
+    if (l === 'balanced' || l === 'normal' || l === 'default' || l === 'standard' || l === 'medium' || t === '标准' || t === '标准均衡' || t === '均衡' || t === '默认') return 'balanced';
+    if (l === 'swift' || l === 'fast' || l === 'rapid' || l === 'high' || t === '疾速' || t === '疾速精进' || t === '快速' || t === '快' || t === '高速') return 'swift';
+    if (l === 'turbo' || l === 'max' || l === 'ultra' || l === 'extreme' || l === 'full' || t === '全速' || t === '全速极涌' || t === '极速' || t === '满速' || t === '最高') return 'turbo';
+    if (l === 'custom' || t === '自定义') return 'custom';
+    return '';
+  }
+
+  function clampIntParam(val, min, max, fallback) {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  }
+
+  function detectMatchingBroadcastPreset(cfg) {
+    for (const id of BROADCAST_PRESET_ORDER) {
+      const p = BROADCAST_PRESETS[id];
+      if (
+        cfg.country_dwell_ms === p.country_dwell_ms &&
+        cfg.global_concurrency === p.global_concurrency &&
+        cfg.sustain_bursts === p.sustain_bursts &&
+        cfg.wheel_rounds_per_burst === p.wheel_rounds_per_burst &&
+        cfg.wheel_interval_ms === p.wheel_interval_ms &&
+        cfg.field_interval_ms === p.field_interval_ms
+      ) {
+        return id;
+      }
+    }
+    return 'custom';
+  }
+
+  function normalizeBroadcastConfig(raw, baseCfg = null) {
+    const rawObj = (raw && typeof raw === 'object') ? raw : {};
+    const presetHint = canonicalPresetId(
+      rawObj.speed_preset ?? rawObj.speedPreset ?? rawObj.preset ?? rawObj.gear ?? rawObj.speed,
+    );
+    const seed = (presetHint && presetHint !== 'custom' && BROADCAST_PRESETS[presetHint])
+      ? BROADCAST_PRESETS[presetHint]
+      : (baseCfg || BROADCAST_PRESETS.balanced);
+    const out = {
+      speed_preset: seed.id || seed.speed_preset || 'balanced',
+      country_dwell_ms: clampIntParam(rawObj.country_dwell_ms ?? rawObj.countryDwellMs ?? rawObj.dwell_ms, 0, 10000, seed.country_dwell_ms),
+      global_concurrency: clampIntParam(rawObj.global_concurrency ?? rawObj.globalConcurrency ?? rawObj.concurrency, 1, 24, seed.global_concurrency),
+      sustain_bursts: clampIntParam(rawObj.sustain_bursts ?? rawObj.sustainBursts, 0, 8, seed.sustain_bursts),
+      wheel_rounds_per_burst: clampIntParam(rawObj.wheel_rounds_per_burst ?? rawObj.wheelRoundsPerBurst ?? rawObj.loopback_rounds_per_burst, 1, 32, seed.wheel_rounds_per_burst),
+      wheel_interval_ms: clampIntParam(rawObj.wheel_interval_ms ?? rawObj.wheelIntervalMs ?? rawObj.loopback_interval_ms, 50, 5000, seed.wheel_interval_ms),
+      wheel_standalone_bursts: clampIntParam(rawObj.wheel_standalone_bursts ?? rawObj.wheelStandaloneBursts, 1, 64, seed.wheel_standalone_bursts),
+      field_interval_ms: clampIntParam(rawObj.field_interval_ms ?? rawObj.fieldIntervalMs, 100, 5000, seed.field_interval_ms),
+      field_standalone_pulses: clampIntParam(rawObj.field_standalone_pulses ?? rawObj.fieldStandalonePulses, 1, 64, seed.field_standalone_pulses),
+      loop_interval_secs: clampIntParam(rawObj.loop_interval_secs ?? rawObj.loopIntervalSecs ?? rawObj.interval_secs ?? rawObj.intervalSecs, 0, 86400, seed.loop_interval_secs),
+      max_rounds: clampIntParam(rawObj.max_rounds ?? rawObj.maxRounds, 0, 100000, seed.max_rounds),
+    };
+    const matched = detectMatchingBroadcastPreset(out);
+    out.speed_preset = matched;
+    out.speed_preset_label = matched === 'custom' ? '🎛️ 自定义' : BROADCAST_PRESETS[matched].label;
+    return out;
+  }
+
+  let broadcastConfig = normalizeBroadcastConfig({ speed_preset: 'balanced' });
+  let broadcastSettingsOpen = false;
+
+  function formatSpeedGearShort(cfg = broadcastConfig) {
+    const id = cfg && cfg.speed_preset;
+    if (id && BROADCAST_PRESETS[id]) return BROADCAST_PRESETS[id].short;
+    return `🎛️ ${cfg.global_concurrency}x`;
+  }
+
+  function formatSpeedGearClass(cfg = broadcastConfig) {
+    const id = cfg && cfg.speed_preset;
+    if (id === 'turbo') return 'chip-subtle chip-gear chip-gear-turbo';
+    if (id === 'swift') return 'chip-subtle chip-gear chip-gear-swift';
+    return 'chip-subtle chip-gear';
+  }
+
+  function formatBroadcastConfigSummary(cfg = broadcastConfig) {
+    const dwellStr = cfg.country_dwell_ms === 0 ? '0ms(全速)' : `${cfg.country_dwell_ms}ms`;
+    return `${cfg.speed_preset_label} · 并发 ${cfg.global_concurrency} 国 · 停留 ${dwellStr} · 续传 ${cfg.sustain_bursts} 次 · 转经轮 ${cfg.wheel_rounds_per_burst}圈/${cfg.wheel_interval_ms}ms · 场能 ${cfg.field_interval_ms}ms`;
+  }
+
+  function hasAnyBroadcastParamInArgs(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const keys = [
+      'speed_preset', 'speedPreset', 'preset', 'gear', 'speed',
+      'country_dwell_ms', 'countryDwellMs', 'dwell_ms',
+      'global_concurrency', 'globalConcurrency', 'concurrency',
+      'sustain_bursts', 'sustainBursts',
+      'wheel_rounds_per_burst', 'wheelRoundsPerBurst', 'loopback_rounds_per_burst',
+      'wheel_interval_ms', 'wheelIntervalMs', 'loopback_interval_ms',
+      'wheel_standalone_bursts', 'wheelStandaloneBursts',
+      'field_interval_ms', 'fieldIntervalMs',
+      'field_standalone_pulses', 'fieldStandalonePulses',
+      'loop_interval_secs', 'loopIntervalSecs',
+    ];
+    return keys.some(k => raw[k] !== undefined && raw[k] !== null && raw[k] !== '');
+  }
+
+  function applyBroadcastConfigPatch(patch, opts = {}) {
+    broadcastConfig = normalizeBroadcastConfig(patch, broadcastConfig);
+    if (typeof localStore === 'object' && localStore) {
+      localStore.broadcast_config = Object.assign({}, broadcastConfig);
+    }
+    if (activeBroadcast.running && activeBroadcast.params) {
+      Object.assign(activeBroadcast.params, broadcastConfig);
+      if (activeBroadcast.loopActive) {
+        activeBroadcast.loopIntervalSecs = broadcastConfig.loop_interval_secs;
+        activeBroadcast.loopMaxRounds = broadcastConfig.max_rounds;
+      }
+      if (typeof activeBroadcast.onParamsUpdated === 'function') {
+        try { activeBroadcast.onParamsUpdated(); } catch (_) {}
+      }
+    }
+    if (opts.persist !== false && typeof persistLocalStore === 'function') {
+      persistLocalStore(!!opts.immediate);
+    }
+    if (opts.refresh !== false && typeof forceHudRefresh === 'function') {
+      forceHudRefresh();
+    }
+    return Object.assign({}, broadcastConfig);
+  }
+
+  function openBroadcastSettingsSheet(open = true) {
+    broadcastSettingsOpen = !!open;
+    if (broadcastSettingsOpen && wasm && lastVm && lastVm.is_region_selector_open) {
+      dispatch({ type: 'open_region_selector', open: false });
+    }
+    if (typeof forceHudRefresh === 'function') {
+      forceHudRefresh();
+    }
+  }
+
   const activeBroadcast = {
     running: false,
     sessionId: '',
@@ -588,6 +811,8 @@
     status: 'idle',
     receiptText: '',
     errorText: '',
+    params: null,
+    onParamsUpdated: null,
     loopActive: false,
     loopRound: 0,
     loopMaxRounds: 0,
@@ -1738,15 +1963,25 @@
     const transport = resolveDirectBroadcastTransport();
     const transportLbl = directTransportLabel(transport);
 
+    const runParams = normalizeBroadcastConfig(
+      (overrideSpec && overrideSpec.params)
+        ? overrideSpec.params
+        : (hasAnyBroadcastParamInArgs(overrideSpec) ? overrideSpec : broadcastConfig),
+      broadcastConfig,
+    );
+
     const wantLoop = (overrideSpec && typeof overrideSpec.looping === 'boolean')
       ? overrideSpec.looping
       : (isContinuation ? !!activeBroadcast.loopActive : !!(lastVm && lastVm.is_looping));
     const parsedMaxRounds = (overrideSpec && overrideSpec.maxRounds != null && overrideSpec.maxRounds !== '')
       ? Math.max(0, Math.min(100000, Math.floor(Number(overrideSpec.maxRounds) || 0)))
-      : (isContinuation ? (activeBroadcast.loopMaxRounds || 0) : 0);
-    const parsedIntervalSecs = (overrideSpec && overrideSpec.intervalSecs != null && Number(overrideSpec.intervalSecs) > 0)
-      ? Math.max(1, Math.min(86400, Math.floor(Number(overrideSpec.intervalSecs))))
-      : (isContinuation ? (activeBroadcast.loopIntervalSecs || 0) : 0);
+      : (isContinuation ? (activeBroadcast.loopMaxRounds || runParams.max_rounds || 0) : (runParams.max_rounds || 0));
+    const hasExplicitInterval = overrideSpec && overrideSpec.intervalSecs != null && overrideSpec.intervalSecs !== '';
+    const parsedIntervalSecs = hasExplicitInterval
+      ? Math.max(0, Math.min(86400, Math.floor(Number(overrideSpec.intervalSecs) || 0)))
+      : (isContinuation ? (activeBroadcast.loopIntervalSecs ?? runParams.loop_interval_secs) : runParams.loop_interval_secs);
+    runParams.max_rounds = parsedMaxRounds;
+    runParams.loop_interval_secs = parsedIntervalSecs;
 
     if (!isContinuation) {
       activeBroadcast.loopRound = 0;
@@ -1777,8 +2012,8 @@
     const HTTPS_SLICE_BYTES = 64 * 1024;
     const UDP_SLICE_BYTES = 256 * 1024;
     const LOCAL_PULSE_LIMIT = 64 * 1024;
-    const STANDALONE_WHEEL_ROUNDS = 12;
-    const STANDALONE_FIELD_PULSES = 6;
+    const standaloneWheelRoundsEst = runParams.wheel_rounds_per_burst * runParams.wheel_standalone_bursts;
+    const standaloneFieldPulsesEst = runParams.field_standalone_pulses;
     const isSmallFullPayload = src.totalBytes <= SMALL_FULL_LIMIT;
     const localUnitBytes = Math.min(src.totalBytes, LOCAL_PULSE_LIMIT);
     const expectedGlobalBytes = wantGlobal
@@ -1787,8 +2022,8 @@
           : (targets.length <= 5 ? src.totalBytes * targets.length : targets.length * HTTPS_SLICE_BYTES))
       : 0;
     const expectedLocalBytes =
-      (wantLoopback ? localUnitBytes * (wantGlobal ? 4 : STANDALONE_WHEEL_ROUNDS) : 0) +
-      (wantField ? localUnitBytes * (wantGlobal ? 2 : STANDALONE_FIELD_PULSES) : 0);
+      (wantLoopback ? localUnitBytes * (wantGlobal ? runParams.wheel_rounds_per_burst : standaloneWheelRoundsEst) : 0) +
+      (wantField ? localUnitBytes * (wantGlobal ? 2 : standaloneFieldPulsesEst) : 0);
     const expectedRoundBytes = Math.max(src.totalBytes, expectedGlobalBytes + expectedLocalBytes);
     const initialTargetLabel = wantGlobal && targets[0]
       ? formatTargetLocationLine(targets[0], transport)
@@ -1816,7 +2051,7 @@
       totalBytes: expectedRoundBytes,
       uploadedBytes: 0,
       chunksAcked: 0,
-      totalChunks: wantGlobal ? targets.length : ((wantLoopback ? STANDALONE_WHEEL_ROUNDS : 0) + (wantField ? STANDALONE_FIELD_PULSES : 0)),
+      totalChunks: wantGlobal ? targets.length : ((wantLoopback ? standaloneWheelRoundsEst : 0) + (wantField ? standaloneFieldPulsesEst : 0)),
       speedBps: 0,
       startedAtMs: Date.now(),
       nodeLabel: transportLbl,
@@ -1829,6 +2064,8 @@
       status: 'uploading',
       receiptText: '',
       errorText: '',
+      params: runParams,
+      onParamsUpdated: null,
     });
 
     if (wasm && lastVm) {
@@ -1904,15 +2141,23 @@
       let lastFieldTransport = canUseNativeUdp() ? 'udp_lan_broadcast' : 'web_field';
       let completedTargets = 0;
       let globalFinished = !wantGlobal;
+      let lastWasmBeamAt = 0;
 
       const totalCombinedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
       const computeThroughput = () => {
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
         return Math.round(totalCombinedBytes() / elapsedSec);
       };
+      const computeBeamDurationMs = () => {
+        const dwell = Number(runParams.country_dwell_ms) || 0;
+        const conc = Number(runParams.global_concurrency) || 1;
+        if (dwell > 0) return Math.round(Math.max(680, Math.min(2000, dwell * 0.92)));
+        return conc >= 12 ? 560 : 760;
+      };
 
       const recordCountryDelivery = (target, countryBytes) => {
         completedTargets += 1;
+        const nowTs = performance.now();
         if (countryBytes > 0) {
           deliveredCountries.push(target.code);
           totalGlobalBytes += countryBytes;
@@ -1925,7 +2170,7 @@
             lng: Number(target.lng) || 0,
             udp_ip: target.udp_ip || '',
             udp_port: target.udp_port || 9999,
-            ts: performance.now(),
+            ts: nowTs,
           });
           if (activeBroadcast.recentTargets.length > 16) {
             activeBroadcast.recentTargets.shift();
@@ -1939,7 +2184,14 @@
         activeBroadcast.currentTarget = target;
         activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
 
-        if (wasm && lastVm) {
+        const highRate = (runParams.global_concurrency >= 6 && runParams.country_dwell_ms < 220);
+        const minGapMs = highRate ? 115 : 0;
+        const shouldDispatchWasm =
+          completedTargets === 1 ||
+          completedTargets >= targets.length ||
+          (nowTs - lastWasmBeamAt) >= minGapMs;
+        if (wasm && lastVm && shouldDispatchWasm) {
+          lastWasmBeamAt = nowTs;
           dispatch({
             type: 'transfer_chunk_acked',
             session_id: sessionId,
@@ -1949,6 +2201,7 @@
             total_bytes: Math.max(expectedRoundBytes, combined),
             throughput_bps: throughputBps,
             country_code: target.code,
+            beam_duration_ms: computeBeamDurationMs(),
           });
         }
         syncLiveMetrics(lastVm, false);
@@ -1987,12 +2240,6 @@
 
       if (wantGlobal) {
         channelTasks.push((async () => {
-          const COUNTRY_DWELL_MS = (overrideSpec && typeof overrideSpec.countryDwellMs === 'number' && overrideSpec.countryDwellMs >= 0)
-            ? overrideSpec.countryDwellMs
-            : 2200;
-          const SUSTAIN_INTERVAL_MS = 580;
-          const MAX_SUSTAIN_BURSTS = 3;
-
           const sendOneBurstToCountry = async (target, idx) => {
             let burstBytes = 0;
             if (transport === 'udp_direct') {
@@ -2057,59 +2304,98 @@
             return burstBytes;
           };
 
-          try {
-            // Sequential country-by-country graceful planetary sweep:
-            // each country receives real network transmission sustained over ~2.2s so the globe
-            // glides naturally to each nation and golden Dharma arcs flow smoothly without jumping.
-            for (let i = 0; i < targets.length; i++) {
-              if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-              const target = targets[i];
-              const countryStart = performance.now();
+          const processCountry = async (idx) => {
+            if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+            const target = targets[idx];
+            const countryStart = performance.now();
+            if ((runParams.global_concurrency || 1) <= 2) {
               activeBroadcast.currentTarget = target;
               activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
               syncLiveMetrics(lastVm, false);
+            }
 
-              const firstBytes = await sendOneBurstToCountry(target, i);
-              recordCountryDelivery(target, firstBytes);
+            const firstBytes = await sendOneBurstToCountry(target, idx);
+            recordCountryDelivery(target, firstBytes);
 
-              // If the country finished quickly, continue sustaining real sends across the dwell window
-              let sustainBursts = 0;
-              while (
-                !ac.signal.aborted &&
-                firstBytes > 0 &&
-                COUNTRY_DWELL_MS > 0 &&
-                (performance.now() - countryStart) < (COUNTRY_DWELL_MS - 260) &&
-                sustainBursts < MAX_SUSTAIN_BURSTS
-              ) {
-                const remainBeforeNext = Math.min(
-                  SUSTAIN_INTERVAL_MS,
-                  Math.max(120, COUNTRY_DWELL_MS - (performance.now() - countryStart) - 180),
-                );
-                await sleepAbortable(remainBeforeNext, ac.signal);
-                if (ac.signal.aborted) break;
-                const extraBytes = await sendOneBurstToCountry(target, i + sustainBursts + 1);
-                sustainBursts += 1;
-                if (extraBytes > 0) {
-                  totalGlobalBytes += extraBytes;
-                  const combined = totalCombinedBytes();
-                  const throughputBps = computeThroughput();
-                  activeBroadcast.uploadedBytes = combined;
-                  activeBroadcast.speedBps = throughputBps;
-                  if (activeBroadcast.recentTargets.length > 0) {
-                    activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
-                  }
-                  syncLiveMetrics(lastVm, false);
-                } else {
-                  break;
+            let sustainBursts = 0;
+            while (!ac.signal.aborted && firstBytes > 0) {
+              const dwellMs = Number(runParams.country_dwell_ms) || 0;
+              const maxSustain = Number(runParams.sustain_bursts) || 0;
+              if (dwellMs <= 0 || maxSustain <= 0 || sustainBursts >= maxSustain) break;
+              const elapsed = performance.now() - countryStart;
+              if (elapsed >= Math.max(0, dwellMs - 140)) break;
+              const sustainStep = Math.max(90, Math.min(560, Math.round(dwellMs / (maxSustain + 1))));
+              const waitMs = Math.min(sustainStep, Math.max(70, dwellMs - elapsed - 90));
+              await sleepAbortable(waitMs, ac.signal);
+              if (ac.signal.aborted) break;
+              if ((Number(runParams.country_dwell_ms) || 0) <= 0 || sustainBursts >= (Number(runParams.sustain_bursts) || 0)) break;
+              const extraBytes = await sendOneBurstToCountry(target, idx + sustainBursts + 1);
+              sustainBursts += 1;
+              if (extraBytes > 0) {
+                totalGlobalBytes += extraBytes;
+                const combined = totalCombinedBytes();
+                const throughputBps = computeThroughput();
+                activeBroadcast.uploadedBytes = combined;
+                activeBroadcast.speedBps = throughputBps;
+                if (activeBroadcast.recentTargets.length > 0) {
+                  activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
                 }
-              }
-
-              const remainingDwell = COUNTRY_DWELL_MS - (performance.now() - countryStart);
-              if (remainingDwell > 60 && !ac.signal.aborted) {
-                await sleepAbortable(remainingDwell, ac.signal);
+                syncLiveMetrics(lastVm, false);
+              } else {
+                break;
               }
             }
+
+            const dwellFinal = Number(runParams.country_dwell_ms) || 0;
+            const remainingDwell = dwellFinal - (performance.now() - countryStart);
+            if (remainingDwell > 45 && !ac.signal.aborted) {
+              await sleepAbortable(remainingDwell, ac.signal);
+            }
+          };
+
+          try {
+            // Dynamic concurrent planetary sweep: honors live gear / concurrency changes mid-broadcast.
+            let nextIdx = 0;
+            let activeWorkers = 0;
+            let firstError = null;
+            await new Promise((resolve, reject) => {
+              const maybeFinish = () => {
+                if (activeWorkers === 0) {
+                  activeBroadcast.onParamsUpdated = null;
+                  if (firstError) reject(firstError);
+                  else resolve();
+                }
+              };
+              const launchWorkers = () => {
+                if (firstError || ac.signal.aborted) {
+                  maybeFinish();
+                  return;
+                }
+                const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 2));
+                while (activeWorkers < targetConc && nextIdx < targets.length && !firstError && !ac.signal.aborted) {
+                  const idx = nextIdx++;
+                  activeWorkers += 1;
+                  processCountry(idx)
+                    .catch(err => {
+                      if (!firstError) firstError = err;
+                    })
+                    .finally(() => {
+                      activeWorkers -= 1;
+                      if (ac.signal.aborted && !firstError) {
+                        firstError = Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+                      }
+                      launchWorkers();
+                    });
+                }
+                if (activeWorkers === 0) {
+                  maybeFinish();
+                }
+              };
+              activeBroadcast.onParamsUpdated = launchWorkers;
+              launchWorkers();
+            });
           } finally {
+            activeBroadcast.onParamsUpdated = null;
             globalFinished = true;
           }
         })());
@@ -2117,10 +2403,11 @@
 
       if (wantLoopback && localSliceBytes && localSliceBytes.byteLength > 0) {
         channelTasks.push((async () => {
-          const burstRounds = 4;
           let bursts = 0;
-          const standaloneBursts = 4;
-          while (!ac.signal.aborted && (wantGlobal ? (!globalFinished || bursts === 0) : bursts < standaloneBursts)) {
+          while (!ac.signal.aborted) {
+            const targetBursts = Math.max(1, Math.min(64, Number(runParams.wheel_standalone_bursts) || 4));
+            if (wantGlobal ? (globalFinished && bursts > 0) : (bursts >= targetBursts)) break;
+            const burstRounds = Math.max(1, Math.min(32, Number(runParams.wheel_rounds_per_burst) || 4));
             const res = await sendLocalPrayerWheelBurst(localSliceBytes, localSliceB64, burstRounds, ac.signal);
             bursts += 1;
             if (res && res.ok && res.bytesReceived > 0) {
@@ -2133,8 +2420,9 @@
               recordLocalTick(res.roundsCompleted, 0, res.bytesReceived, `本地转经轮 · ${activeBroadcast.loopbackEndpoint}`);
             }
             if (wantGlobal && globalFinished) break;
-            if (!wantGlobal && bursts >= standaloneBursts) break;
-            await sleepAbortable(wantGlobal ? 720 : 520, ac.signal);
+            if (!wantGlobal && bursts >= Math.max(1, Math.min(64, Number(runParams.wheel_standalone_bursts) || 4))) break;
+            const waitMs = Math.max(50, Math.min(5000, Number(runParams.wheel_interval_ms) || 450));
+            await sleepAbortable(waitMs, ac.signal);
           }
         })());
       }
@@ -2142,7 +2430,9 @@
       if (wantField && localSliceBytes && localSliceBytes.byteLength > 0) {
         channelTasks.push((async () => {
           let pulses = 0;
-          while (!ac.signal.aborted && (wantGlobal ? (!globalFinished || pulses === 0) : pulses < STANDALONE_FIELD_PULSES)) {
+          while (!ac.signal.aborted) {
+            const targetPulses = Math.max(1, Math.min(64, Number(runParams.field_standalone_pulses) || 6));
+            if (wantGlobal ? (globalFinished && pulses > 0) : (pulses >= targetPulses)) break;
             const res = await sendLocalFieldEnergyPulse(localSliceBytes, localSliceB64, src.title, pulses + 1, ac.signal);
             pulses += 1;
             if (res && res.ok && res.bytesSent > 0) {
@@ -2155,8 +2445,9 @@
               recordLocalTick(0, 1, res.bytesSent, `本地场能 · ${activeBroadcast.fieldEndpoint}`);
             }
             if (wantGlobal && globalFinished) break;
-            if (!wantGlobal && pulses >= STANDALONE_FIELD_PULSES) break;
-            await sleepAbortable(wantGlobal ? 1150 : 620, ac.signal);
+            if (!wantGlobal && pulses >= Math.max(1, Math.min(64, Number(runParams.field_standalone_pulses) || 6))) break;
+            const waitMs = Math.max(100, Math.min(5000, Number(runParams.field_interval_ms) || 800));
+            await sleepAbortable(waitMs, ac.signal);
           }
         })());
       }
@@ -2241,6 +2532,8 @@
         target_countries: targetCountries,
         loopback_rounds: totalLoopbackRounds,
         field_pulses: totalFieldPulses,
+        speed_preset: runParams.speed_preset,
+        broadcast_config: Object.assign({}, runParams),
         cloud_synced: cloudSynced,
         committed_at: new Date().toISOString(),
       };
@@ -2248,6 +2541,7 @@
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
+      activeBroadcast.onParamsUpdated = null;
       activeBroadcast.uploadedBytes = verifiedBytes;
       activeBroadcast.deliveredNodes = deliveredNodes;
       activeBroadcast.sha256 = contentSha256;
@@ -2264,14 +2558,16 @@
       if (totalFieldPulses > 0) detailParts.push(`场能 ${totalFieldPulses} 次`);
       const detailText = detailParts.join(' · ');
 
+      const effectiveMaxRounds = activeBroadcast.loopMaxRounds || runParams.max_rounds || 0;
       const shouldContinueLoop = !!(
         activeBroadcast.loopActive &&
-        (activeBroadcast.loopMaxRounds === 0 || activeBroadcast.loopRound < activeBroadcast.loopMaxRounds)
+        (effectiveMaxRounds === 0 || activeBroadcast.loopRound < effectiveMaxRounds)
       );
 
       if (shouldContinueLoop) {
-        const delayMs = activeBroadcast.loopIntervalSecs > 0 ? activeBroadcast.loopIntervalSecs * 1000 : 1200;
-        const roundCapText = activeBroadcast.loopMaxRounds > 0 ? `/${activeBroadcast.loopMaxRounds}` : '';
+        const effInterval = activeBroadcast.loopIntervalSecs != null ? activeBroadcast.loopIntervalSecs : runParams.loop_interval_secs;
+        const delayMs = effInterval > 0 ? effInterval * 1000 : 300;
+        const roundCapText = effectiveMaxRounds > 0 ? `/${effectiveMaxRounds}` : '';
         activeBroadcast.status = 'loop_waiting';
         activeBroadcast.receiptText = `已完成第 ${activeBroadcast.loopRound}${roundCapText} 轮 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · ${detailText}（循环中）`;
         clearBroadcastLoopTimer();
@@ -2283,8 +2579,8 @@
           const nextSpec = activeBroadcast.loopSpec
             ? Object.assign({}, activeBroadcast.loopSpec, {
                 looping: true,
-                maxRounds: activeBroadcast.loopMaxRounds,
-                intervalSecs: activeBroadcast.loopIntervalSecs,
+                maxRounds: effectiveMaxRounds,
+                intervalSecs: effInterval,
                 _loopContinuation: true,
               })
             : { looping: true, _loopContinuation: true };
@@ -2561,6 +2857,7 @@
       is_looping: false,
       is_field_energy_mode: false,
       is_local_loopback_enabled: false,
+      broadcast_config: normalizeBroadcastConfig({ speed_preset: 'balanced' }),
       next_record_id: 1,
       updated_at_ms: 0,
       chant_count: 0,
@@ -2724,6 +3021,10 @@
             ? defaults.profile
             : Object.assign({}, defaults.profile, parsedProf);
           localStore = Object.assign(defaults, parsed, { profile: mergedProfile });
+          if (parsed.broadcast_config && typeof parsed.broadcast_config === 'object') {
+            broadcastConfig = normalizeBroadcastConfig(parsed.broadcast_config);
+            localStore.broadcast_config = Object.assign({}, broadcastConfig);
+          }
         }
       } catch (_) {}
     }
@@ -2742,6 +3043,7 @@
       localStore.chant_count = Number(lastVm.chant_count) || 0;
       localStore.is_in_session = !!lastVm.is_in_session;
     }
+    localStore.broadcast_config = Object.assign({}, broadcastConfig);
     localStore.updated_at_ms = Math.max(Date.now(), (Number(localStore.updated_at_ms) || 0) + 1);
     storageWriteKey(LOCAL_STATE_KEY, JSON.stringify(localStore), immediate);
   }
@@ -2750,6 +3052,7 @@
   const canvas = document.getElementById('scene');
   const ctx = (canvas && (canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d'))) || null;
   const hud = document.getElementById('hud'), tabsEl = document.getElementById('tabs'), sheetEl = document.getElementById('sheet'), toastEl = document.getElementById('toast'), filePicker = document.getElementById('file-picker');
+  if (sheetEl) sheetEl.addEventListener('click', e => { if (e.target === sheetEl && broadcastSettingsOpen) openBroadcastSettingsSheet(false); });
   const enc = new TextEncoder(), dec = new TextDecoder(), imgs = {};
   let wasm = null, lastVm = null, bootError = null, lastUiRev = -1, lastSheetKey = '', lastTab = '', editRec = null, composing = false;
   let lastHomeFrame = null, lastZenFrame = null;
@@ -3931,6 +4234,7 @@
     } else {
       status_text = `${transportLbl} (${countryTotal} 国) · 就绪`;
     }
+    const cfgSnap = Object.assign({}, activeBroadcast.running && activeBroadcast.params ? activeBroadcast.params : broadcastConfig);
     return {
       appId: APP_ID,
       offlineMode: !serverReachable,
@@ -3940,6 +4244,18 @@
       transport,
       transportLabel: transportLbl,
       global_country_count: countryTotal,
+      speed_preset: cfgSnap.speed_preset,
+      speedPreset: cfgSnap.speed_preset,
+      speed_preset_label: cfgSnap.speed_preset_label,
+      speedPresetLabel: cfgSnap.speed_preset_label,
+      broadcast_config: cfgSnap,
+      broadcastConfig: cfgSnap,
+      local_loopback: !!lastVm.is_local_loopback_enabled,
+      localLoopback: !!lastVm.is_local_loopback_enabled,
+      field_energy: !!lastVm.is_field_energy_mode,
+      fieldEnergy: !!lastVm.is_field_energy_mode,
+      loopback_rounds: activeBroadcast.running ? (activeBroadcast.loopbackRounds || 0) : (Number(lastVm.loopback_count) || 0),
+      field_pulses: activeBroadcast.running ? (activeBroadcast.fieldPulses || 0) : (Number(lastVm.field_broadcast_count) || 0),
       active_tab: lastVm.active_tab,
       activeTab: lastVm.active_tab,
       is_transferring: isTx,
@@ -3950,10 +4266,10 @@
       loopActive: isLoopActive,
       loop_count: loopCount,
       loopCount: loopCount,
-      max_rounds: activeBroadcast.loopMaxRounds || 0,
-      maxRounds: activeBroadcast.loopMaxRounds || 0,
-      interval_secs: activeBroadcast.loopIntervalSecs || 0,
-      intervalSecs: activeBroadcast.loopIntervalSecs || 0,
+      max_rounds: activeBroadcast.loopMaxRounds || cfgSnap.max_rounds || 0,
+      maxRounds: activeBroadcast.loopMaxRounds || cfgSnap.max_rounds || 0,
+      interval_secs: activeBroadcast.loopActive ? (activeBroadcast.loopIntervalSecs ?? cfgSnap.loop_interval_secs) : cfgSnap.loop_interval_secs,
+      intervalSecs: activeBroadcast.loopActive ? (activeBroadcast.loopIntervalSecs ?? cfgSnap.loop_interval_secs) : cfgSnap.loop_interval_secs,
       current_sending_scripture: activeBroadcast.title || lastVm.current_sending_scripture,
       currentSendingScripture: activeBroadcast.title || lastVm.current_sending_scripture,
       current_sending_country: activeBroadcast.currentTargetLabel || lastVm.current_sending_country,
@@ -3982,6 +4298,7 @@
   };
 
   function isModalOpen(vm) {
+    if (broadcastSettingsOpen) return true;
     if (!vm) return false;
     return !!(vm.is_region_selector_open || vm.is_leaderboard_open || vm.is_practice_leaderboard_open || vm.is_practice_selector_open || vm.is_sutra_reader_open || vm.is_reflection_open || vm.is_practice_records_open || vm.is_membership_open || vm.is_edit_profile_open);
   }
@@ -4328,11 +4645,19 @@
 
       let telemetry = null;
       if (activeBroadcast.running || vm.is_transferring) {
+        const curGearCfg = (activeBroadcast.running && activeBroadcast.params) ? activeBroadcast.params : broadcastConfig;
         telemetry = h('div', { class: 'tx-card pe' },
           h('div', { class: 'tx-head' },
             h('div', { class: 'tx-title' },
               h('span', { style: 'color:#FFD76B;font-size:10px', text: '●' }),
-              h('span', { id: 'xfer-title' })
+              h('span', { id: 'xfer-title' }),
+              h('button', {
+                class: 'tx-tag',
+                style: 'cursor:pointer;max-width:none;padding:1px 7px;margin-left:2px',
+                title: '点击实时切换发送档位或调参',
+                text: formatSpeedGearShort(curGearCfg),
+                onClick: () => openBroadcastSettingsSheet(true),
+              })
             ),
             h('span', { id: 'xfer-stat', class: 'tx-stat' })
           ),
@@ -4431,27 +4756,38 @@
             })
           ),
           h('div', { class: 'dock-bar' },
-            h('div', { class: 'row', style: 'gap:6px;min-width:0' },
+            h('div', { class: 'row', style: 'gap:5px;min-width:0;flex:1' },
               h('button', {
                 class: 'chip-subtle',
+                style: 'min-width:0;overflow:hidden;text-overflow:ellipsis',
                 title: '选择目标国家或配置本地转经轮与本地场能',
                 text: `🌐 ${scopeLabel}`,
                 onClick: () => dispatch({ type: 'open_region_selector', open: true }),
               }),
               !vm.is_dharma_composer_mode && h('button', {
                 class: 'chip-subtle',
-                style: 'border-color:rgba(167,139,250,.45);color:#DDD6FE',
+                style: 'border-color:rgba(167,139,250,.45);color:#DDD6FE;flex-shrink:0',
                 text: '✨ 佛学问答 ×',
                 onClick: () => dispatch({ type: 'activate_dharma_mode' }),
               })
             ),
-            h('button', {
-              id: 'btn-loop-toggle',
-              class: 'chip-subtle' + (loopOn ? ' chip-loop-on' : ''),
-              title: loopOn ? '持续循环模式已开启（点击切回单轮）' : '单轮发送（点击开启持续循环）',
-              text: loopBtnLabel,
-              onClick: () => toggleLoopMode(),
-            })
+            h('div', { class: 'row', style: 'gap:5px;flex-shrink:0' },
+              h('button', {
+                id: 'btn-speed-gear',
+                class: formatSpeedGearClass(broadcastConfig),
+                title: `发送档位与参数：${formatBroadcastConfigSummary(broadcastConfig)}（点击调整，运行中即时生效）`,
+                text: `${formatSpeedGearShort(broadcastConfig)} ▾`,
+                onClick: () => openBroadcastSettingsSheet(true),
+              }),
+              h('button', {
+                id: 'btn-loop-toggle',
+                class: 'chip-subtle' + (loopOn ? ' chip-loop-on' : ''),
+                style: 'flex-shrink:0',
+                title: loopOn ? '持续循环模式已开启（点击切回单轮）' : '单轮发送（点击开启持续循环）',
+                text: loopBtnLabel,
+                onClick: () => toggleLoopMode(),
+              })
+            )
           ),
           h('div', { class: 'dock-input' },
             h('button', { id: 'btn-plus', class: 'icon-btn', title: '选择佛经或本机文件', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }),
@@ -4553,9 +4889,146 @@
   }
 
   let lastRegListKey = '';
+  function syncBroadcastSettingsSheetInPlace() {
+    const badge = document.getElementById('cfg-active-label');
+    if (badge) badge.textContent = broadcastConfig.speed_preset_label;
+    for (const id of BROADCAST_PRESET_ORDER) {
+      const card = document.getElementById(`cfg-gear-${id}`);
+      if (card) card.classList.toggle('on', broadcastConfig.speed_preset === id);
+      const chk = document.getElementById(`cfg-gear-chk-${id}`);
+      if (chk) chk.textContent = broadcastConfig.speed_preset === id ? '✓' : '';
+    }
+    const fmtMap = {
+      global_concurrency: `${broadcastConfig.global_concurrency} 国`,
+      country_dwell_ms: broadcastConfig.country_dwell_ms === 0 ? '0ms（全速）' : `${(broadcastConfig.country_dwell_ms / 1000).toFixed(2).replace(/\.?0+$/, '')}s`,
+      sustain_bursts: broadcastConfig.sustain_bursts === 0 ? '0 次（不续传）' : `${broadcastConfig.sustain_bursts} 次`,
+      wheel_rounds_per_burst: `${broadcastConfig.wheel_rounds_per_burst} 圈/批`,
+      wheel_interval_ms: `${broadcastConfig.wheel_interval_ms} ms`,
+      field_interval_ms: `${broadcastConfig.field_interval_ms} ms`,
+      loop_interval_secs: broadcastConfig.loop_interval_secs === 0 ? '0s（连续）' : `${broadcastConfig.loop_interval_secs} 秒`,
+      max_rounds: broadcastConfig.max_rounds === 0 ? '无限循环' : `${broadcastConfig.max_rounds} 轮`,
+    };
+    for (const [key, txt] of Object.entries(fmtMap)) {
+      const valEl = document.getElementById(`cfg-val-${key}`);
+      if (valEl) valEl.textContent = txt;
+      const inpEl = document.getElementById(`cfg-inp-${key}`);
+      if (inpEl && document.activeElement !== inpEl) {
+        inpEl.value = String(broadcastConfig[key]);
+      }
+    }
+    const gearBtn = document.getElementById('btn-speed-gear');
+    if (gearBtn) {
+      gearBtn.className = formatSpeedGearClass(broadcastConfig);
+      gearBtn.textContent = `${formatSpeedGearShort(broadcastConfig)} ▾`;
+      gearBtn.title = `发送档位与参数：${formatBroadcastConfigSummary(broadcastConfig)}（点击调整，运行中即时生效）`;
+    }
+  }
+
   function renderSheet(vm, uiRev = lastUiRev) {
-    const s = vm.strings, modal = vm.is_region_selector_open ? 'reg' : vm.is_leaderboard_open ? 'lb' : vm.is_practice_leaderboard_open ? 'plb' : vm.is_practice_selector_open ? 'psel' : vm.is_sutra_reader_open ? 'read' : vm.is_reflection_open ? 'refl' : vm.is_practice_records_open ? 'rec' : vm.is_membership_open ? 'vip' : vm.is_edit_profile_open ? 'prof' : '';
+    const s = vm.strings, modal = broadcastSettingsOpen ? 'cfg' : vm.is_region_selector_open ? 'reg' : vm.is_leaderboard_open ? 'lb' : vm.is_practice_leaderboard_open ? 'plb' : vm.is_practice_selector_open ? 'psel' : vm.is_sutra_reader_open ? 'read' : vm.is_reflection_open ? 'refl' : vm.is_practice_records_open ? 'rec' : vm.is_membership_open ? 'vip' : vm.is_edit_profile_open ? 'prof' : '';
     sheetEl.classList.toggle('open', !!modal); if (!modal) { lastSheetKey = ''; lastRegListKey = ''; sheetEl.innerHTML = ''; return; }
+    if (modal === 'cfg') {
+      if (lastSheetKey !== 'cfg') {
+        lastSheetKey = 'cfg'; lastRegListKey = ''; sheetEl.innerHTML = '';
+        const makeSlider = (key, label, min, max, step) => {
+          const inp = h('input', {
+            id: `cfg-inp-${key}`,
+            class: 'param-range',
+            type: 'range',
+            min: String(min),
+            max: String(max),
+            step: String(step),
+            value: String(broadcastConfig[key]),
+            onInput: e => {
+              applyBroadcastConfigPatch({ [key]: Number(e.target.value) }, { persist: false, refresh: false });
+              syncBroadcastSettingsSheetInPlace();
+            },
+            onChange: e => {
+              applyBroadcastConfigPatch({ [key]: Number(e.target.value) }, { persist: true, refresh: false });
+              syncBroadcastSettingsSheetInPlace();
+            },
+          });
+          return h('div', { class: 'param-row' },
+            h('div', { class: 'param-row-top' },
+              h('span', { class: 'param-lbl', text: label }),
+              h('span', { id: `cfg-val-${key}`, class: 'param-val' })
+            ),
+            inp
+          );
+        };
+        sheetEl.append(h('div', { id: 'cfg-sheet-card', class: 'sheet-card' },
+          h('div', { class: 'row sp' },
+            h('div', { class: 'row', style: 'gap:8px' },
+              h('strong', { style: 'font-size:15.5px', text: '🎛️ 发送档位与参数' }),
+              h('span', { id: 'cfg-active-label', class: 'param-val', text: broadcastConfig.speed_preset_label })
+            ),
+            h('button', { id: 'btn-cfg-done', class: 'btn btn-gold', text: '完成', onClick: () => openBroadcastSettingsSheet(false) })
+          ),
+          h('div', { style: 'font-size:11.5px;opacity:.76;line-height:1.4', text: '支持一键切换四档速度或微调每项参数；发送中可随时热调整，AI 助手也可直接调参并发送。' }),
+          h('div', { class: 'scroll', style: 'gap:10px;padding-bottom:4px' },
+            h('div', { class: 'gear-grid' },
+              BROADCAST_PRESET_ORDER.map(id => {
+                const p = BROADCAST_PRESETS[id];
+                return h('button', {
+                  id: `cfg-gear-${id}`,
+                  class: 'gear-card' + (broadcastConfig.speed_preset === id ? ' on' : ''),
+                  onClick: () => {
+                    applyBroadcastConfigPatch({ speed_preset: id }, { persist: true, refresh: false });
+                    syncBroadcastSettingsSheetInPlace();
+                    showDirectToast(`已切换至 ${p.label}（${p.desc}）`, 2200);
+                  },
+                },
+                  h('div', { class: 'gear-card-t' },
+                    h('span', { text: p.label }),
+                    h('span', { id: `cfg-gear-chk-${id}`, style: 'color:#FFD76B;font-size:12px', text: broadcastConfig.speed_preset === id ? '✓' : '' })
+                  ),
+                  h('div', { class: 'gear-card-d', text: p.desc })
+                );
+              })
+            ),
+            h('div', { class: 'param-sec' },
+              h('div', { class: 'param-sec-h' }, h('span', { text: '🌍 全球 250 国直发参数' }), h('span', { style: 'font-size:10.5px;opacity:.68', text: 'HTTPS / UDP 通用' })),
+              makeSlider('global_concurrency', '并发发送国家数', 1, 24, 1),
+              makeSlider('country_dwell_ms', '单国停留时长', 0, 5000, 50),
+              makeSlider('sustain_bursts', '单国续传包数', 0, 8, 1)
+            ),
+            h('div', { class: 'param-sec' },
+              h('div', { class: 'param-sec-h' }, h('span', { text: '☸️ 本地转经轮 · 📡 本地场能' }), h('span', { style: 'font-size:10.5px;opacity:.68', text: '免费独立/叠加' })),
+              makeSlider('wheel_rounds_per_burst', '转经轮每批圈数', 1, 32, 1),
+              makeSlider('wheel_interval_ms', '转经轮批次间隔', 50, 3000, 50),
+              makeSlider('field_interval_ms', '场能脉冲间隔', 100, 3000, 50)
+            ),
+            h('div', { class: 'param-sec' },
+              h('div', { class: 'param-sec-h' }, h('span', { text: '🔁 持续循环设置' }), h('span', { style: 'font-size:10.5px;opacity:.68', text: '开启循环时生效' })),
+              makeSlider('loop_interval_secs', '循环轮间间隔', 0, 300, 1),
+              makeSlider('max_rounds', '最大循环轮次（0=无限）', 0, 200, 1)
+            ),
+            h('div', { class: 'row sp', style: 'gap:8px;padding-top:2px' },
+              h('button', {
+                id: 'btn-cfg-reset',
+                class: 'btn grow',
+                text: '↺ 恢复标准均衡档',
+                onClick: () => {
+                  applyBroadcastConfigPatch({ speed_preset: 'balanced' }, { persist: true, refresh: false });
+                  syncBroadcastSettingsSheetInPlace();
+                  showDirectToast('已恢复默认「⚡ 标准均衡」档位', 2000);
+                },
+              }),
+              h('button', {
+                class: 'btn grow',
+                text: '🌍 地区与模式 ›',
+                onClick: () => {
+                  broadcastSettingsOpen = false;
+                  dispatch({ type: 'open_region_selector', open: true });
+                },
+              })
+            )
+          )
+        ));
+      }
+      syncBroadcastSettingsSheetInPlace();
+      return;
+    }
     if (modal === 'reg') {
       if (lastSheetKey !== 'reg') {
         lastSheetKey = 'reg'; lastRegListKey = ''; sheetEl.innerHTML = '';
@@ -4567,6 +5040,17 @@
         sheetEl.append(h('div', { class: 'sheet-card' },
           h('div', { class: 'row sp' }, h('strong', { text: `发送模式与目标地区 (${cnt} 国)` }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
           h('div', { style: 'font-size:11.5px;opacity:.75;line-height:1.4', text: nodeSummary }),
+          h('button', {
+            class: 'card row sp',
+            style: 'padding:10px 12px;border-color:rgba(255,217,112,.45);cursor:pointer;text-align:left;width:100%',
+            onClick: () => openBroadcastSettingsSheet(true),
+          },
+            h('div', null,
+              h('div', { style: 'font-size:12.5px;font-weight:700;color:#FFF3C4', text: `🎛️ 当前档位：${broadcastConfig.speed_preset_label}` }),
+              h('div', { style: 'font-size:11px;opacity:.72;margin-top:2px', text: formatBroadcastConfigSummary(broadcastConfig) })
+            ),
+            h('span', { style: 'color:#FFD76B;font-weight:700', text: '调速 ›' })
+          ),
           h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }),
           h('div', { id: 'reg-list', class: 'scroll' })
         ));
@@ -5401,6 +5885,18 @@
     });
     persistLocalStore(false);
 
+    let appliedCfg = Object.assign({}, broadcastConfig);
+    if (hasAnyBroadcastParamInArgs(rawArgs) || intervalArg != null || maxRoundsArg != null) {
+      const cfgPatch = Object.assign({}, rawArgs || {});
+      if (intervalArg != null && cfgPatch.loop_interval_secs == null && cfgPatch.loopIntervalSecs == null) {
+        cfgPatch.loop_interval_secs = Number(intervalArg);
+      }
+      if (maxRoundsArg != null && cfgPatch.max_rounds == null && cfgPatch.maxRounds == null) {
+        cfgPatch.max_rounds = Number(maxRoundsArg);
+      }
+      appliedCfg = applyBroadcastConfigPatch(cfgPatch, { persist: true, refresh: false });
+    }
+
     const resolvedLooping = explicitLoop !== null ? explicitLoop : !!(lastVm && lastVm.is_looping);
     const result = await startRealBroadcast({
       bytes: payloadBytes,
@@ -5411,8 +5907,9 @@
       fieldEnergy: explicitField,
       localLoopback: explicitLoopback,
       looping: resolvedLooping,
-      intervalSecs: intervalArg != null ? Number(intervalArg) : undefined,
-      maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : undefined,
+      intervalSecs: intervalArg != null ? Number(intervalArg) : appliedCfg.loop_interval_secs,
+      maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : appliedCfg.max_rounds,
+      params: appliedCfg,
     });
     return Object.assign({
       dispatched: !!result.ok,
@@ -5422,9 +5919,73 @@
       target_country: targetCodes.join(','),
       field_energy: explicitField,
       local_loopback: explicitLoopback,
+      speed_preset: appliedCfg.speed_preset,
+      speedPreset: appliedCfg.speed_preset,
+      speed_preset_label: appliedCfg.speed_preset_label,
+      broadcast_config: appliedCfg,
+      broadcastConfig: appliedCfg,
       bytes_size: payloadBytes.byteLength,
       looping: resolvedLooping,
     }, result);
+  }
+
+  async function executeConfigureBroadcast(rawArgs = {}) {
+    await ensureReady();
+    const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
+    const targetArg = args.target_country ?? args.targetCountry;
+    const explicitField = typeof (args.field_energy ?? args.fieldEnergy) === 'boolean'
+      ? !!(args.field_energy ?? args.fieldEnergy)
+      : null;
+    const explicitLoopback = typeof (args.local_loopback ?? args.localLoopback) === 'boolean'
+      ? !!(args.local_loopback ?? args.localLoopback)
+      : null;
+    const explicitLoop = typeof args.looping === 'boolean' ? args.looping : null;
+
+    if (targetArg !== undefined || explicitField !== null || explicitLoopback !== null) {
+      let nextCountries = (lastVm && Array.isArray(lastVm.country_list)) ? lastVm.country_list.slice() : ['ALL'];
+      if (targetArg !== undefined && targetArg !== null) {
+        const rawT = String(targetArg).trim().toUpperCase();
+        if (rawT === 'NONE' || rawT === '') {
+          nextCountries = [];
+        } else {
+          const targetRes = resolveTargetCountries(targetArg);
+          if (!targetRes.ok) {
+            return { ok: false, configured: false, error: targetRes.error, summary: targetRes.error, state_summary: snapshotSummary() };
+          }
+          if (targetRes.codes) nextCountries = targetRes.codes;
+        }
+      }
+      dispatch({
+        type: 'apply_region_selection',
+        country_codes: nextCountries,
+        field_energy: explicitField !== null ? explicitField : !!(lastVm && lastVm.is_field_energy_mode),
+        local_loopback: explicitLoopback !== null ? explicitLoopback : !!(lastVm && lastVm.is_local_loopback_enabled),
+      });
+    }
+
+    if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
+      dispatch({ type: 'toggle_looping' });
+      localStore.is_looping = explicitLoop;
+    }
+
+    const updated = applyBroadcastConfigPatch(args, { persist: true, immediate: true, refresh: true });
+    if (broadcastSettingsOpen) syncBroadcastSettingsSheetInPlace();
+    const summary = `已更新发送参数：${formatBroadcastConfigSummary(updated)}${activeBroadcast.running ? '（已对正在进行的发送实时生效）' : ''}`;
+    showDirectToast(`已调参：${updated.speed_preset_label} · ${updated.global_concurrency}并发/${updated.country_dwell_ms}ms`, 2600);
+    const snap = snapshotSummary();
+    return Object.assign({
+      ok: true,
+      configured: true,
+      speed_preset: updated.speed_preset,
+      speedPreset: updated.speed_preset,
+      speed_preset_label: updated.speed_preset_label,
+      speedPresetLabel: updated.speed_preset_label,
+      broadcast_config: updated,
+      broadcastConfig: updated,
+      applied_live: !!activeBroadcast.running,
+      summary,
+      state_summary: snap,
+    }, snap || {});
   }
 
   async function executeStopDharma() {
@@ -5457,14 +6018,37 @@
     }, snap || {});
   }
 
+  const BROADCAST_PARAM_SCHEMA_PROPS = {
+    speedPreset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '发送速度档位：gentle(舒缓)、balanced(标准)、swift(疾速)、turbo(全速)、custom' },
+    speed_preset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '发送速度档位（snake_case）' },
+    countryDwellMs: { type: 'integer', minimum: 0, maximum: 10000, description: '每国停留/持续发包毫秒数（0=全速）' },
+    country_dwell_ms: { type: 'integer', minimum: 0, maximum: 10000 },
+    globalConcurrency: { type: 'integer', minimum: 1, maximum: 24, description: '全球并发国家数（1-24）' },
+    global_concurrency: { type: 'integer', minimum: 1, maximum: 24 },
+    sustainBursts: { type: 'integer', minimum: 0, maximum: 8, description: '单国续传实发次数（0-8）' },
+    sustain_bursts: { type: 'integer', minimum: 0, maximum: 8 },
+    wheelRoundsPerBurst: { type: 'integer', minimum: 1, maximum: 32, description: '转经轮每批圈数（1-32）' },
+    wheel_rounds_per_burst: { type: 'integer', minimum: 1, maximum: 32 },
+    wheelIntervalMs: { type: 'integer', minimum: 50, maximum: 5000, description: '转经轮间隔毫秒（50-5000）' },
+    wheel_interval_ms: { type: 'integer', minimum: 50, maximum: 5000 },
+    wheelStandaloneBursts: { type: 'integer', minimum: 1, maximum: 64 },
+    wheel_standalone_bursts: { type: 'integer', minimum: 1, maximum: 64 },
+    fieldIntervalMs: { type: 'integer', minimum: 100, maximum: 5000, description: '场能脉冲间隔毫秒（100-5000）' },
+    field_interval_ms: { type: 'integer', minimum: 100, maximum: 5000 },
+    fieldStandalonePulses: { type: 'integer', minimum: 1, maximum: 64 },
+    field_standalone_pulses: { type: 'integer', minimum: 1, maximum: 64 },
+    loopIntervalSecs: { type: 'integer', minimum: 0, maximum: 3600 },
+    loop_interval_secs: { type: 'integer', minimum: 0, maximum: 3600 },
+  };
+
   const toolMap = new Map();
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '发起全球法布施（全球 250 国直发 + 本地转经轮 + 本地场能，支持单选或叠加；在线 Web 走 HTTPS no-cors / 浏览器字节回环与场能，离线 .fapp 走原生 UDP 直发 / 127.0.0.1 回环 / 局域网广播）',
+      description: '发起全球法布施（全球 250 国直发 + 本地转经轮 + 本地场能，支持单选或叠加，并支持一步指定四档速度与并发/停留/转经轮/场能/循环参数）',
       inputSchema: {
         type: 'object',
-        properties: {
+        properties: Object.assign({
           sutra: { type: 'string' },
           customTitle: { type: 'string' },
           customText: { type: 'string' },
@@ -5482,14 +6066,33 @@
           localLoopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
           fieldEnergy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振场能）' },
           looping: { type: 'boolean', description: '是否开启持续循环发送' },
-          intervalSecs: { type: 'integer', description: '可选每轮间隔秒数（默认快速连续循环）' },
+          intervalSecs: { type: 'integer', description: '可选每轮间隔秒数（0 表示连续不间断）' },
           interval_secs: { type: 'integer', description: 'Optional loop interval seconds' },
           maxRounds: { type: 'integer', description: '循环最大轮次（0 表示持续循环直至手动停止）' },
           max_rounds: { type: 'integer', description: 'Optional max rounds (0 for continuous loop until stopped)' },
           note: { type: 'string' },
-        },
+        }, BROADCAST_PARAM_SCHEMA_PROPS),
       },
       execute: executeSendDharma,
+    },
+    {
+      name: 'configure_broadcast',
+      description: '查看或调整法布施发送档位（gentle/balanced/swift/turbo/custom）及全项精细参数（并发数、单国停留、续传次数、转经轮圈数与间隔、场能脉冲间隔、循环间隔与轮次及三模开关），发送中也可实时热生效',
+      inputSchema: {
+        type: 'object',
+        properties: Object.assign({
+          targetCountry: { type: 'string' },
+          target_country: { type: 'string' },
+          localLoopback: { type: 'boolean' },
+          local_loopback: { type: 'boolean' },
+          fieldEnergy: { type: 'boolean' },
+          field_energy: { type: 'boolean' },
+          looping: { type: 'boolean' },
+          maxRounds: { type: 'integer', minimum: 0, maximum: 100000 },
+          max_rounds: { type: 'integer', minimum: 0, maximum: 100000 },
+        }, BROADCAST_PARAM_SCHEMA_PROPS),
+      },
+      execute: executeConfigureBroadcast,
     },
     {
       name: 'stop_dharma',
@@ -5499,7 +6102,7 @@
     },
     {
       name: 'select_country',
-      description: '选择全球法布施目标国家代码（或 ALL），并可独立开关本地转经轮与本地场能模式',
+      description: '选择全球法布施目标国家代码（或 ALL/NONE），并可独立开关本地转经轮、本地场能模式与发送档位',
       inputSchema: {
         type: 'object',
         required: ['countryCode'],
@@ -5507,9 +6110,12 @@
           countryCode: { type: 'string' },
           fieldEnergy: { type: 'boolean' },
           localLoopback: { type: 'boolean' },
+          speedPreset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'] },
+          speed_preset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'] },
         },
       },
-      execute: async ({ countryCode = 'ALL', fieldEnergy, localLoopback } = {}) => {
+      execute: async (args = {}) => {
+        const { countryCode = 'ALL', fieldEnergy, localLoopback } = args || {};
         await ensureReady();
         const code = String(countryCode).trim().toUpperCase();
         const nextField = typeof fieldEnergy === 'boolean' ? fieldEnergy : !!(lastVm && lastVm.is_field_energy_mode);
@@ -5521,12 +6127,18 @@
         } else {
           dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: nextField, local_loopback: nextLoopback });
         }
-        persistLocalStore(false);
+        if (hasAnyBroadcastParamInArgs(args)) {
+          applyBroadcastConfigPatch(args, { persist: true, refresh: true });
+        } else {
+          persistLocalStore(false);
+        }
         return {
           regionSummary: lastVm.region_summary,
           countryList: lastVm.country_list,
           fieldEnergy: !!lastVm.is_field_energy_mode,
           localLoopback: !!lastVm.is_local_loopback_enabled,
+          speedPreset: broadcastConfig.speed_preset,
+          broadcastConfig: Object.assign({}, broadcastConfig),
           status: snapshotSummary(),
         };
       },
@@ -5560,7 +6172,7 @@
     },
     {
       name: 'get_offering_summary',
-      description: '读取服务器已验证的法布施累计字节、禅室念诵遍数、登录状态与成就',
+      description: '读取服务器已验证的法布施累计字节、当前发送档位与参数、禅室念诵遍数、登录状态与成就',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -5568,7 +6180,7 @@
     // Backward-compatible legacy WebMCP tool aliases
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输与循环轮次进度、已验证累计字节、禅修会话与功德档案）',
+      description: '读取全球法布施小程序当前实时状态（连接/登录状态、发送档位与参数、真实传输与循环轮次进度、已验证累计字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -5611,10 +6223,10 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: `向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999；支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件；支持 looping 持续循环）`,
+      description: `向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999；支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或本机/内联文件；支持一步传入四档速度、并发、停留、本地转经轮/场能与循环参数）`,
       inputSchema: {
         type: 'object',
-        properties: {
+        properties: Object.assign({
           sutra: { type: 'string', enum: CANONICAL_SUTRAS },
           custom_title: { type: 'string' },
           custom_text: { type: 'string' },
@@ -5624,12 +6236,29 @@
           file_base64: { type: 'string' },
           file_mime_type: { type: 'string' },
           target_country: { type: 'string' },
+          local_loopback: { type: 'boolean' },
+          field_energy: { type: 'boolean' },
           looping: { type: 'boolean' },
           interval_secs: { type: 'integer' },
           max_rounds: { type: 'integer' },
-        },
+        }, BROADCAST_PARAM_SCHEMA_PROPS),
       },
       execute: executeSendDharma,
+    },
+    {
+      name: 'fabushi_configure_broadcast',
+      description: '调整全球法布施发送档位（gentle/balanced/swift/turbo/custom）及全项精细参数（并发数、单国停留、续传、转经轮、场能、循环与三模开关），运行中即时生效',
+      inputSchema: {
+        type: 'object',
+        properties: Object.assign({
+          target_country: { type: 'string' },
+          local_loopback: { type: 'boolean' },
+          field_energy: { type: 'boolean' },
+          looping: { type: 'boolean' },
+          max_rounds: { type: 'integer' },
+        }, BROADCAST_PARAM_SCHEMA_PROPS),
+      },
+      execute: executeConfigureBroadcast,
     },
     {
       name: 'fabushi_stop_dharma',
@@ -5662,10 +6291,15 @@
     },
     {
       name: 'fabushi_open_sheet',
-      description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）',
+      description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector / broadcast_settings）',
       inputSchema: { type: 'object', required: ['sheet'], properties: { sheet: { type: 'string' }, open: { type: 'boolean' }, title: { type: 'string' } } },
       execute: async ({ sheet, open = true, title = null } = {}) => {
         await ensureReady();
+        const key = String(sheet || '').toLowerCase();
+        if (key === 'broadcast_settings' || key === 'speed_settings' || key === 'settings') {
+          openBroadcastSettingsSheet(!!open);
+          return snapshotSummary();
+        }
         const mapSheet = {
           leaderboard: { type: 'open_leaderboard', open },
           practice_leaderboard: { type: 'open_practice_leaderboard', open },
@@ -5673,7 +6307,7 @@
           practice_records: { type: 'open_practice_records', open },
           region_selector: { type: 'open_region_selector', open },
         };
-        const cmd = mapSheet[String(sheet || '').toLowerCase()];
+        const cmd = mapSheet[key];
         if (!cmd) throw new Error('未知弹窗名称: ' + sheet);
         dispatch(cmd);
         return snapshotSummary();
@@ -5795,11 +6429,11 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施（249 国家/地区 HTTPS/UDP 直发，支持持续循环）',
-        description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）；传入 looping=true 开启持续循环发送`,
+        title: '发起全球法布施（249 国直发 + 本地转经轮/场能 + 四档调速与持续循环）',
+        description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或本机/内联文件；支持一步传入四档速度（speed_preset）、并发数（global_concurrency）、每国停留（country_dwell_ms）、本地转经轮（local_loopback）、本地场能（field_energy）与持续循环（looping）`,
         inputSchema: {
           type: 'object',
-          properties: {
+          properties: Object.assign({
             sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name）` },
             custom_title: { type: 'string', description: '自定义经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
             custom_text: { type: 'string', description: '自定义经文正文或佛号文本（可选）' },
@@ -5808,18 +6442,41 @@
             file_text: { type: 'string', description: '内联 UTF-8 文本文件内容' },
             file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
             file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
-            target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
+            target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球，NONE 表示仅运行本地模式（默认 ALL，如 CN / US / JP）' },
+            local_loopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
+            field_energy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振脉冲）' },
             looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
-            interval_secs: { type: 'integer', description: '循环每轮间隔秒数（可选，不传则每轮完成后短暂间隔立即发起下一轮）' },
+            interval_secs: { type: 'integer', description: '循环每轮间隔秒数（0 表示连续不间断）' },
             max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限持续循环直至手动停止）' },
-          },
+          }, BROADCAST_PARAM_SCHEMA_PROPS),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
         intents: ['发送金刚经', '循环发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '持续循环法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
-        examples: ['发送金刚经', '循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
+        examples: ['发送金刚经', '用全速档循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
         execute: executeSendDharma,
+      },
+      {
+        name: 'fabushi_configure_broadcast',
+        title: '调整法布施发送档位与参数',
+        description: '查看或调整全球法布施发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）与全项精细参数（并发数、单国停留、续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环间隔与轮次、以及全球/本地转经轮/本地场能开关），发送中即时热生效并持久化保存',
+        inputSchema: {
+          type: 'object',
+          properties: Object.assign({
+            target_country: { type: 'string', description: '可选同时设置目标国家/地区（ALL、NONE 或 ISO 代码如 CN/JP）' },
+            local_loopback: { type: 'boolean', description: '可选同时开关本地转经轮' },
+            field_energy: { type: 'boolean', description: '可选同时开关本地场能模式' },
+            looping: { type: 'boolean', description: '可选同时开关循环发送' },
+            max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限循环）' },
+          }, BROADCAST_PARAM_SCHEMA_PROPS),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'pip',
+        intents: ['调整发送速度', '切换发送档位', '调快发送速度', '设置全速档', '设置疾速档', '设置舒缓档', '调整并发数', '调整转经轮参数', '调整场能参数', '修改法布施参数', 'configure broadcast', 'set broadcast speed'],
+        examples: ['把发送速度调到疾速档', '切换到全速档并开启本地转经轮', '把并发调到10，单国停留200毫秒'],
+        execute: executeConfigureBroadcast,
       },
       {
         name: 'fabushi_stop_dharma',
@@ -5966,12 +6623,12 @@
       {
         name: 'fabushi_open_sheet',
         title: '打开小程序详情弹窗',
-        description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）',
+        description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector / broadcast_settings）',
         inputSchema: {
           type: 'object',
           required: ['sheet'],
           properties: {
-            sheet: { type: 'string', enum: ['leaderboard', 'practice_leaderboard', 'sutra_reader', 'practice_records', 'region_selector'] },
+            sheet: { type: 'string', enum: ['leaderboard', 'practice_leaderboard', 'sutra_reader', 'practice_records', 'region_selector', 'broadcast_settings'] },
             open: { type: 'boolean' },
             title: { type: 'string' },
           },
@@ -5979,10 +6636,16 @@
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'web_mcp',
         ui_mode: 'expanded',
-        intents: ['打开排行榜', '打开藏经阁', '查看修行记录列表', '选择国家地区'],
-        examples: ['打开全球法布施排行榜'],
+        intents: ['打开排行榜', '打开藏经阁', '查看修行记录列表', '选择国家地区', '打开发送参数设置'],
+        examples: ['打开全球法布施排行榜', '打开发送档位与参数设置面板'],
         execute: async ({ sheet, open = true, title = null } = {}) => {
           await ensureReady();
+          const sheetKey = String(sheet || '').toLowerCase();
+          if (sheetKey === 'broadcast_settings' || sheetKey === 'speed_settings' || sheetKey === 'settings') {
+            openBroadcastSettingsSheet(!!open);
+            const snap = snapshotSummary();
+            return Object.assign({ ok: true, sheet: 'broadcast_settings', open: !!open, summary: `${open ? '已打开' : '已关闭'}发送档位与参数设置面板。`, state_summary: snap }, snap || {});
+          }
           let resolvedTitle = title;
           if (title != null && String(title).trim() !== '') {
             const matched = matchSutra(title);
@@ -5995,12 +6658,12 @@
             practice_records: { type: 'open_practice_records', open },
             region_selector: { type: 'open_region_selector', open },
           };
-          const cmd = mapSheet[String(sheet || '').toLowerCase()];
+          const cmd = mapSheet[sheetKey];
           if (!cmd) {
             return {
               ok: false,
               error: '未知弹窗名称: ' + String(sheet || ''),
-              available_sheets: Object.keys(mapSheet),
+              available_sheets: [...Object.keys(mapSheet), 'broadcast_settings'],
               state_summary: snapshotSummary(),
             };
           }
@@ -6374,7 +7037,9 @@
     isOfflineMode: () => !serverReachable,
     isPackagedFappBundle,
     getAuthState: () => Object.assign({}, authState),
-    getBroadcastState: () => Object.assign({}, activeBroadcast, { abortController: null }),
+    getBroadcastState: () => Object.assign({}, activeBroadcast, { abortController: null, onParamsUpdated: null }),
+    getBroadcastConfig: () => Object.assign({}, broadcastConfig),
+    configureBroadcast: patch => executeConfigureBroadcast(patch),
     getGlobalTargetsCount: () => globalCountryTargets.length,
     getDirectTransport: () => resolveDirectBroadcastTransport(),
     getPaymentState: () => Object.assign({}, paymentState, { verifyRetryTimer: null }),

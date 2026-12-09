@@ -4605,3 +4605,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).
   - `python3 scripts/clean_build_garbage.py`: **PASS**.
+
+
+---
+
+### Release v2.33.2: Global Dharma Multi-Gear Speed Presets, Full Live-Adjustable Broadcast Parameters & AI Configuration Tools (`Flagship .fapp v1.6.3`) (2026-12-09)
+- **Scope**:
+  - **Multi-Gear Speed Presets & Dynamic Concurrent Planetary Worker Pool (`crates/fabushi_miniapp_wasm/host_shell.html` -> `crates/fabushi_miniapp/assets/{hosted_bundle.html, fabushi_miniapp.wasm}`, `crates/fabushi_miniapp/src/state.rs`)**:
+    - Introduced 4 selectable speed gears (`gentle` 🕯️ 舒缓静心 `2.2s`/1x, `balanced` ⚡ 标准均衡 `0.85s`/2x [new default], `swift` 🚀 疾速精进 `0.28s`/6x, `turbo` 🔥 全速极涌 `0ms`/16x) plus `custom` (🎛️ 自定义), persisted in `localStore.broadcast_config` and strictly normalized/clamped.
+    - Upgraded `startRealBroadcast` to a dynamic concurrent planetary worker pool (`1..=24` parallel countries) supporting **live hot-adjustability mid-broadcast** (`activeBroadcast.onParamsUpdated`), adaptive golden arc timing via `UiCommand::TransferChunkAcked { beam_duration_ms: Option<f64> }` (clamped `450..=2600ms`), and high-rate WASM dispatch coalescing (`115ms` minimum gap under turbo while flushing first and final targets).
+    - Exposed all delivery parameters in a redesigned obsidian-gold `🎛️ 发送档位与参数` sheet (`#btn-speed-gear` on Home `.dock-bar`, live clickable gear pill in `#xfer-card`, and quick jump tile in Region modal) featuring 2×2 gear preset cards and 8 drag-safe live range sliders (concurrency, country dwell, sustain bursts, prayer wheel rounds/interval/standalone bursts, field pulse interval/standalone pulses, loop interval & max loops).
+  - **Full AI Parameter Adjustment & One-Shot Speed Configuration (`crates/fabushi_miniapp/src/{manifest.rs, web_server.rs, flagship_fapp.rs}`, `crates/fabushi_miniapp/fapp/{manifest.json, skills/SKILL.md}`, `crates/gpui_telegram_desktop/src/components/bots/fapp_host_tests.rs`)**:
+    - Added pure-Rust `BroadcastConfig` & `resolve_broadcast_config()` in `manifest.rs` with Chinese/English gear aliases and safe bounds clamping; added 10th FAMAP tool `fabushi_configure_broadcast`, 6th `.fapp` tool `configure_broadcast`, `broadcast_settings` sheet target in `fabushi_open_sheet`, and one-shot parameter fields (`speed_preset`, `country_dwell_ms`, `global_concurrency`, `sustain_bursts`, `local_loopback`, `field_energy`, `wheel_rounds_per_burst`, `wheel_interval_ms`, `wheel_standalone_bursts`, `field_interval_ms`, `field_standalone_pulses`, plus camelCase `.fapp` equivalents) directly on `fabushi_send_dharma` / `dedicate_merit`.
+    - Wired `fabushi_configure_broadcast` / `configure_broadcast` across WebMCP (`host_shell.html`), headless HTTP `/api/v1/fabushi-miniapp/agent-action` (`web_server.rs`), and Desktop `FabushiToolCatalog` (`app.global-dharma.configure_broadcast`).
+- **Automated Verification (`--offline --locked`, `v2.33.2` atop `v2.33.1` `0b32c66d`)**:
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`fabushi_miniapp.wasm` `1,370,702` bytes, `27` exports verified, `hosted_bundle.html` synced); `node --check` + zero forbidden tokens (`backdrop-filter`, `ctx.filter`, `requestAnimationFrame`, `setInterval`): **PASS**.
+  - Live browser E2E (`http://127.0.0.1:18998/`, `420×780`, host-verified screenshots, `0` console errors): verified Home `#btn-speed-gear` dock alignment, obsidian-gold `🎛️ 发送档位与参数` sheet (`4` gear cards + `8` live sliders), `🚀 疾速精进` pacing (`54 / 250 国` at `t ≈ 2.0s`, `72.9 KB/s`), and mid-broadcast hot-switch to `🔥 全速极涌` completing all `250 / 250` countries + `216` wheel rounds + `12` field pulses (`514.7 KB`) within ~1s.
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml -- --test-threads=2`: **14 / 14 PASS**.
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p fabushi_miniapp --all-features -- --test-threads=2`: **37 / 37 PASS** (`35` lib + `2` bin, incl. `broadcast_config_presets_aliases_and_clamping_work`, `flagship_v1_6_bundles_global_249_targets_https_no_cors_and_offline_udp`, and HTTP `agent-action` integration tests for `fabushi_configure_broadcast` & `speed_preset: "turbo"`).
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p fabushi_harness --lib apps:: -- --test-threads=2`: **57 / 57 PASS**.
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_server --test fabushi_miniapp_mount_e2e_tests --test fapp_apps_routes_tests -- --test-threads=2`: **7 / 7 PASS** (`1` + `6`).
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_agent --test miniapp_famap_tests -- --test-threads=2`: **15 / 15 PASS**.
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_desktop --lib components::bots::fapp_host::tests:: -- --test-threads=2`: **34 / 34 PASS** (verifying 6 flagship tools including `app.global-dharma.configure_broadcast`).
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests -- --test-threads=2`: **5 / 5 PASS** (at `v2.33.2`, 139-entry `whats_new_releases.json`).
+  - `CARGO_BUILD_JOBS=4 cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (`0` errors, `0` new warnings).
+  - **Total Verified at `v2.33.2`: 169 / 169 Rust tests PASS (`0` failures) + live headless Chromium E2E PASS (`0` console errors)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.33.2` (Flagship `.fapp` `1.6.3`) atop `v2.33.1` `0b32c66d` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.33.1 -> 2.33.2` + `fabushi_miniapp` `1.6.2 -> 1.6.3`, `0` third-party drift), `crates/fabushi_miniapp/Cargo.toml`, `crates/fabushi_miniapp_wasm/Cargo.{toml,lock}`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`139` entries, `2.33.2` at index `0`, `2.33.1` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

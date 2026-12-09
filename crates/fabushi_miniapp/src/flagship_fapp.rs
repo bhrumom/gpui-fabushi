@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.2";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.3";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -415,14 +415,17 @@ mod tests {
         let ai_tools = manifest["contributions"]["aiTools"]
             .as_array()
             .expect("aiTools array");
-        assert_eq!(ai_tools.len(), 5);
+        assert_eq!(ai_tools.len(), 6);
         assert!(ai_tools.iter().any(|t| t["name"] == "stop_dharma"));
+        assert!(ai_tools.iter().any(|t| t["name"] == "configure_broadcast"));
         let dedicate = ai_tools
             .iter()
             .find(|t| t["name"] == "dedicate_merit")
             .expect("dedicate_merit tool");
         assert!(dedicate["inputSchema"]["properties"]["customTitle"].is_object());
         assert!(dedicate["inputSchema"]["properties"]["customText"].is_object());
+        assert!(dedicate["inputSchema"]["properties"]["speedPreset"].is_object());
+        assert!(dedicate["inputSchema"]["properties"]["globalConcurrency"].is_object());
         assert!(dedicate["inputSchema"]["properties"]["looping"].is_object());
         for drifted in ["阿弥陀经", "大悲咒", "药师经"] {
             assert!(
@@ -667,6 +670,10 @@ mod tests {
             "home-mode-strip",
             "btn-mode-loopback",
             "btn-mode-field",
+            "btn-speed-gear",
+            "BROADCAST_PRESETS",
+            "fabushi_configure_broadcast",
+            "configure_broadcast",
             "本地转经轮",
             "本地场能",
         ] {

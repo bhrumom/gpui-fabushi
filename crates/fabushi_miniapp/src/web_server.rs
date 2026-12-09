@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::flagship_fapp::FLAGSHIP_APP_ID;
 use crate::manifest::{
     fabushi_miniapp_capability_manifest, find_sutra_fuzzy, normalize_scripture_query,
-    resolve_country_targets,
+    resolve_broadcast_config, resolve_country_targets,
 };
 use crate::platform_bridge::{
     ct_eq_bytes, hmac_sha256, AuthSessionExchangeRequest, CreatePlatformOrderRequest,
@@ -2839,14 +2839,16 @@ async fn agent_action_handler(
                 )
             };
 
+            let bcfg = resolve_broadcast_config(&req.arguments, None);
             match recorded {
                 Ok(tr) => {
                     let bytes_fmt = format_leaderboard_bytes(verified_bytes);
                     let total_fmt = format_leaderboard_bytes(tr.total_transfer_bytes);
                     let summary = format!(
-                        "已完成真实校验法布施：《{}》（{}，SHA-256 {}…），累计已校验 {}（共 {} 次）。",
+                        "已完成真实校验法布施：《{}》（{}，档位 {}，SHA-256 {}…），累计已校验 {}（共 {} 次）。",
                         content_title,
                         bytes_fmt,
+                        bcfg.speed_preset_label,
                         &sha256[..12],
                         total_fmt,
                         tr.total_transfer_count
@@ -2867,6 +2869,9 @@ async fn agent_action_handler(
                             "sha256": sha256,
                             "delivered_nodes": delivered_nodes,
                             "target_countries": targets,
+                            "speed_preset": bcfg.speed_preset,
+                            "speed_preset_label": bcfg.speed_preset_label,
+                            "broadcast_config": bcfg,
                             "total_transfer_bytes": tr.total_transfer_bytes,
                             "total_transfer_count": tr.total_transfer_count,
                         }),
@@ -2882,7 +2887,39 @@ async fn agent_action_handler(
                 ),
             }
         }
-        "fabushi_stop_dharma" => rich_tool_response(
+        "fabushi_configure_broadcast" | "configure_broadcast" => {
+            let bcfg = resolve_broadcast_config(&req.arguments, None);
+            let dwell_desc = if bcfg.country_dwell_ms == 0 {
+                "0ms（无停留全速）".to_string()
+            } else {
+                format!("{}ms", bcfg.country_dwell_ms)
+            };
+            let summary = format!(
+                "已解析发送参数（{}）：全球并发 {} 国、每国停留 {}、续传 {} 次、转经轮 {} 圈/{}ms、场能脉冲 {}ms、循环间隔 {}s。",
+                bcfg.speed_preset_label,
+                bcfg.global_concurrency,
+                dwell_desc,
+                bcfg.sustain_bursts,
+                bcfg.wheel_rounds_per_burst,
+                bcfg.wheel_interval_ms,
+                bcfg.field_interval_ms,
+                bcfg.loop_interval_secs
+            );
+            rich_tool_response(
+                StatusCode::OK,
+                true,
+                summary,
+                json!({
+                    "configured": true,
+                    "speed_preset": bcfg.speed_preset,
+                    "speed_preset_label": bcfg.speed_preset_label,
+                    "broadcast_config": bcfg,
+                }),
+                None,
+                vec![open_miniapp_button(&state, "🎛️ 打开 全球法布施")],
+            )
+        }
+        "fabushi_stop_dharma" | "stop_dharma" => rich_tool_response(
             StatusCode::OK,
             true,
             "后台模拟循环已移除；若正在流式上传文件，请在小程序界面点击取消传输。",
@@ -3769,6 +3806,54 @@ mod tests {
         assert_eq!(local_body["transport"], "udp_loopback");
         assert_eq!(local_body["total_transfer_bytes"], 80_691 * 3 + 12_000);
         assert_eq!(local_body["total_transfer_count"], 2);
+
+        // AI tool: `fabushi_configure_broadcast` resolves gears + clamped custom overrides
+        let cfg_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/agent-action"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool_name": "fabushi_configure_broadcast",
+                "arguments": {
+                    "speed_preset": "swift",
+                    "global_concurrency": 12,
+                    "country_dwell_ms": 150,
+                    "wheel_rounds_per_burst": 16
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status().as_u16(), 200);
+        let cfg_body: Value = cfg_resp.json().await.unwrap();
+        assert_eq!(cfg_body["ok"], true);
+        assert_eq!(cfg_body["data"]["configured"], true);
+        assert_eq!(cfg_body["data"]["speed_preset"], "custom");
+        assert_eq!(cfg_body["data"]["broadcast_config"]["global_concurrency"], 12);
+        assert_eq!(cfg_body["data"]["broadcast_config"]["country_dwell_ms"], 150);
+        assert_eq!(cfg_body["data"]["broadcast_config"]["wheel_rounds_per_burst"], 16);
+
+        // AI tool: `fabushi_send_dharma` with one-shot `speed_preset: "turbo"`
+        let send_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/agent-action"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "tool_name": "fabushi_send_dharma",
+                "arguments": {
+                    "sutra": "心经",
+                    "target_country": "CN",
+                    "speed_preset": "turbo"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_resp.status().as_u16(), 200);
+        let send_body: Value = send_resp.json().await.unwrap();
+        assert_eq!(send_body["ok"], true);
+        assert_eq!(send_body["data"]["dispatched"], true);
+        assert_eq!(send_body["data"]["speed_preset"], "turbo");
+        assert_eq!(send_body["data"]["broadcast_config"]["global_concurrency"], 16);
+        assert_eq!(send_body["data"]["broadcast_config"]["country_dwell_ms"], 0);
 
         server_task.abort();
     }

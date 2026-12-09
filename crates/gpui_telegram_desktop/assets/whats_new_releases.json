@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.33.2",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全球法布施旗舰小程序（`v1.6.3`）升级四档可调发送速度与全参数精调引擎，默认切换为节奏明快且过渡顺滑的「⚡ 标准均衡」档（`0.85s`/国 · `2` 国并发），同时提供「🕯️ 舒缓静心」（`2.2s`/国 · `1` 并发）、「🚀 疾速精进」（`0.28s`/国 · `6` 并发）与「🔥 全速极涌」（`0ms` · `16` 并发）四档一键切换，并支持运行中实时热调动态扩缩并发工作池。",
+            "首页底部新增档位快捷按钮与黑金「🎛️ 发送档位与参数」设置面板，全面开放全球并发国家数（`1–24`）、单国停留时长（`0–5000ms`）、单国续传包数（`0–8`）、本地转经轮每批圈数（`1–32`）与间隔（`50–3000ms`）、本地场能脉冲间隔（`100–3000ms`）、循环轮间间隔与最大轮次的顺滑滑块精调，配置自动本地持久化记忆。",
+            "全面开放 AI 助手调参发送能力：新增 `fabushi_configure_broadcast` / `configure_broadcast` 工具并在 `fabushi_send_dharma` / `dedicate_merit` 内原生支持传入 `speed_preset` 及全部并发、停留、转经轮、场能与循环参数，AI 可在运行中实时调速或一步完成调参并发送，同时在状态快照（`fabushi_get_status`）中完整汇报当前档位与参数。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded the Global Dharma flagship MiniApp (`v1.6.3`) with a 4-tier speed gear & live-tunable broadcast engine: new default `⚡ Balanced` gear (`850ms`/country, `2` concurrent countries) delivers brisk yet silky transitions alongside `🕯️ Gentle` (`2200ms`/1x), `🚀 Swift` (`280ms`/6x), and `🔥 Turbo` (`0ms`/16x), backed by a dynamic worker pool that hot-scales concurrency mid-broadcast.",
+            "Added a quick speed-gear pill to the Home dock bar and live telemetry header opening the obsidian-gold `🎛️ Broadcast Gears & Parameters` sheet with drag-safe sliders for global concurrency (`1–24`), per-country dwell (`0–5000ms`), sustain bursts (`0–8`), Local Prayer Wheel rounds/interval (`1–32` / `50–3000ms`), Local Field Energy pulse interval (`100–3000ms`), and loop interval/max rounds with automatic local persistence.",
+            "Enabled full AI parameter control across WebMCP, `.fapp` manifests, FAMAP, and headless server actions: added `fabushi_configure_broadcast` / `configure_broadcast` and extended `fabushi_send_dharma` / `dedicate_merit` with `speed_preset` and all fine-grained delivery parameters so AI assistants can hot-tune gears mid-flight or configure-and-send in a single call."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.33.1",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.1",

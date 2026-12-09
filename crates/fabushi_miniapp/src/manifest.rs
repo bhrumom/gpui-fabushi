@@ -228,6 +228,224 @@ pub fn resolve_country_targets(raw: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Canonical configurable broadcast speed gear & pacing parameters shared by
+/// FAMAP manifest, server agent actions, and the MiniApp WASM/WebMCP runtime.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BroadcastConfig {
+    pub speed_preset: String,
+    pub speed_preset_label: String,
+    pub country_dwell_ms: u32,
+    pub global_concurrency: u8,
+    pub sustain_bursts: u8,
+    pub wheel_rounds_per_burst: u8,
+    pub wheel_interval_ms: u32,
+    pub wheel_standalone_bursts: u8,
+    pub field_interval_ms: u32,
+    pub field_standalone_pulses: u8,
+    pub loop_interval_secs: u32,
+    pub max_rounds: u32,
+}
+
+impl BroadcastConfig {
+    pub fn from_preset(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        let trimmed = raw.trim();
+        let canonical = match lower.as_str() {
+            "gentle" | "slow" | "calm" | "meditate" => "gentle",
+            "swift" | "fast" | "rapid" | "high" => "swift",
+            "turbo" | "max" | "ultra" | "extreme" | "full" => "turbo",
+            _ if matches!(trimmed, "舒缓" | "舒缓静心" | "静心" | "慢" | "慢速") => "gentle",
+            _ if matches!(trimmed, "疾速" | "疾速精进" | "快速" | "快" | "高速") => "swift",
+            _ if matches!(trimmed, "全速" | "全速极涌" | "极速" | "最高" | "满速") => "turbo",
+            _ => "balanced",
+        };
+        match canonical {
+            "gentle" => Self {
+                speed_preset: "gentle".to_string(),
+                speed_preset_label: "🕯️ 舒缓静心".to_string(),
+                country_dwell_ms: 2200,
+                global_concurrency: 1,
+                sustain_bursts: 3,
+                wheel_rounds_per_burst: 2,
+                wheel_interval_ms: 900,
+                wheel_standalone_bursts: 4,
+                field_interval_ms: 1400,
+                field_standalone_pulses: 6,
+                loop_interval_secs: 5,
+                max_rounds: 0,
+            },
+            "swift" => Self {
+                speed_preset: "swift".to_string(),
+                speed_preset_label: "🚀 疾速精进".to_string(),
+                country_dwell_ms: 280,
+                global_concurrency: 6,
+                sustain_bursts: 1,
+                wheel_rounds_per_burst: 8,
+                wheel_interval_ms: 220,
+                wheel_standalone_bursts: 6,
+                field_interval_ms: 420,
+                field_standalone_pulses: 8,
+                loop_interval_secs: 1,
+                max_rounds: 0,
+            },
+            "turbo" => Self {
+                speed_preset: "turbo".to_string(),
+                speed_preset_label: "🔥 全速极涌".to_string(),
+                country_dwell_ms: 0,
+                global_concurrency: 16,
+                sustain_bursts: 0,
+                wheel_rounds_per_burst: 16,
+                wheel_interval_ms: 100,
+                wheel_standalone_bursts: 8,
+                field_interval_ms: 220,
+                field_standalone_pulses: 12,
+                loop_interval_secs: 0,
+                max_rounds: 0,
+            },
+            _ => Self {
+                speed_preset: "balanced".to_string(),
+                speed_preset_label: "⚡ 标准均衡".to_string(),
+                country_dwell_ms: 850,
+                global_concurrency: 2,
+                sustain_bursts: 2,
+                wheel_rounds_per_burst: 4,
+                wheel_interval_ms: 450,
+                wheel_standalone_bursts: 4,
+                field_interval_ms: 800,
+                field_standalone_pulses: 6,
+                loop_interval_secs: 2,
+                max_rounds: 0,
+            },
+        }
+    }
+
+    fn matches_preset_core(&self, preset: &Self) -> bool {
+        self.country_dwell_ms == preset.country_dwell_ms
+            && self.global_concurrency == preset.global_concurrency
+            && self.sustain_bursts == preset.sustain_bursts
+            && self.wheel_rounds_per_burst == preset.wheel_rounds_per_burst
+            && self.wheel_interval_ms == preset.wheel_interval_ms
+            && self.field_interval_ms == preset.field_interval_ms
+    }
+
+    pub fn refresh_preset_label(&mut self) {
+        for name in ["gentle", "balanced", "swift", "turbo"] {
+            let candidate = Self::from_preset(name);
+            if self.matches_preset_core(&candidate) {
+                self.speed_preset = candidate.speed_preset;
+                self.speed_preset_label = candidate.speed_preset_label;
+                return;
+            }
+        }
+        self.speed_preset = "custom".to_string();
+        self.speed_preset_label = "🎛️ 自定义".to_string();
+    }
+}
+
+fn read_u64_arg(args: &Value, keys: &[&str]) -> Option<u64> {
+    let map = args.as_object()?;
+    for key in keys {
+        if let Some(val) = map.get(*key) {
+            if let Some(n) = val.as_u64() {
+                return Some(n);
+            }
+            if let Some(n) = val.as_i64() {
+                if n >= 0 {
+                    return Some(n as u64);
+                }
+            }
+            if let Some(f) = val.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f.round() as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a normalized, safely clamped `BroadcastConfig` from AI tool arguments
+/// (supporting both `snake_case` and `camelCase`, preset names, and fine-grained overrides).
+pub fn resolve_broadcast_config(args: &Value, base: Option<&BroadcastConfig>) -> BroadcastConfig {
+    let preset_arg = args
+        .as_object()
+        .and_then(|m| {
+            m.get("speed_preset")
+                .or_else(|| m.get("speedPreset"))
+                .or_else(|| m.get("preset"))
+                .or_else(|| m.get("gear"))
+                .or_else(|| m.get("speed"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut cfg = if let Some(p) = preset_arg {
+        if p.eq_ignore_ascii_case("custom") || p == "自定义" {
+            base.cloned().unwrap_or_else(|| BroadcastConfig::from_preset("balanced"))
+        } else {
+            BroadcastConfig::from_preset(p)
+        }
+    } else {
+        base.cloned().unwrap_or_else(|| BroadcastConfig::from_preset("balanced"))
+    };
+
+    if let Some(v) = read_u64_arg(args, &["country_dwell_ms", "countryDwellMs", "dwell_ms"]) {
+        cfg.country_dwell_ms = (v as u32).clamp(0, 10_000);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &["global_concurrency", "globalConcurrency", "concurrency"],
+    ) {
+        cfg.global_concurrency = (v as u8).clamp(1, 24);
+    }
+    if let Some(v) = read_u64_arg(args, &["sustain_bursts", "sustainBursts"]) {
+        cfg.sustain_bursts = (v as u8).clamp(0, 8);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &[
+            "wheel_rounds_per_burst",
+            "wheelRoundsPerBurst",
+            "loopback_rounds_per_burst",
+        ],
+    ) {
+        cfg.wheel_rounds_per_burst = (v as u8).clamp(1, 32);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &["wheel_interval_ms", "wheelIntervalMs", "loopback_interval_ms"],
+    ) {
+        cfg.wheel_interval_ms = (v as u32).clamp(50, 5_000);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &["wheel_standalone_bursts", "wheelStandaloneBursts"],
+    ) {
+        cfg.wheel_standalone_bursts = (v as u8).clamp(1, 64);
+    }
+    if let Some(v) = read_u64_arg(args, &["field_interval_ms", "fieldIntervalMs"]) {
+        cfg.field_interval_ms = (v as u32).clamp(100, 5_000);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &["field_standalone_pulses", "fieldStandalonePulses"],
+    ) {
+        cfg.field_standalone_pulses = (v as u8).clamp(1, 64);
+    }
+    if let Some(v) = read_u64_arg(
+        args,
+        &["loop_interval_secs", "loopIntervalSecs", "interval_secs", "intervalSecs"],
+    ) {
+        cfg.loop_interval_secs = (v as u32).clamp(0, 86_400);
+    }
+    if let Some(v) = read_u64_arg(args, &["max_rounds", "maxRounds"]) {
+        cfg.max_rounds = (v as u32).clamp(0, 100_000);
+    }
+    cfg.refresh_preset_label();
+    cfg
+}
+
 fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
     let val = item.into();
     let trimmed = val.trim();
@@ -327,8 +545,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             .join("；")
     );
 
-    let tools = json!([
-        {
+    let send_dharma_tool = json!({
             "name": "fabushi_send_dharma",
             "title": "发起全球法布施（支持内置经典、本机/自定义文件、自定义经文与持续循环发送）",
             "description": format!(
@@ -378,8 +595,69 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                     },
                     "target_country": {
                         "type": "string",
-                        "description": "目标国家/地区 ISO 两位代码或中文名，ALL 代表全球 249+ 节点（默认 ALL，如 CN / US / JP / SG）",
+                        "description": "目标国家/地区 ISO 两位代码或中文名，ALL 代表全球 249+ 节点，NONE 表示仅运行本地转经轮/场能（默认 ALL，如 CN / US / JP / SG）",
                         "default": "ALL"
+                    },
+                    "local_loopback": {
+                        "type": "boolean",
+                        "description": "是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器 MessageChannel 字节回环，可单开或与全球叠加）"
+                    },
+                    "field_energy": {
+                        "type": "boolean",
+                        "description": "是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振场能脉冲，可单开或与全球叠加）"
+                    },
+                    "speed_preset": {
+                        "type": "string",
+                        "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+                        "description": "发送速度档位：gentle(舒缓静心 2.2s/1并发)、balanced(标准均衡 0.85s/2并发，默认)、swift(疾速精进 0.28s/6并发)、turbo(全速极涌 0ms/16并发) 或 custom"
+                    },
+                    "country_dwell_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000,
+                        "description": "全球直发每个国家的停留/持续发包时长毫秒数（0 表示不停留全速直发，默认按所选档位）"
+                    },
+                    "global_concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 24,
+                        "description": "全球直发同时并发发送的国家数量（1-24，1 为逐国巡航，16 为极速并发）"
+                    },
+                    "sustain_bursts": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 8,
+                        "description": "单个国家在停留窗口内的续传实发次数（0-8）"
+                    },
+                    "wheel_rounds_per_burst": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "本地转经轮每批真实回环圈数（1-32）"
+                    },
+                    "wheel_interval_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 5000,
+                        "description": "本地转经轮批次间隔毫秒数（50-5000）"
+                    },
+                    "wheel_standalone_bursts": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "仅开本地转经轮单轮运行的批次数（1-64）"
+                    },
+                    "field_interval_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 5000,
+                        "description": "本地场能脉冲间隔毫秒数（100-5000）"
+                    },
+                    "field_standalone_pulses": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "仅开本地场能单轮运行的脉冲次数（1-64）"
                     },
                     "looping": {
                         "type": "boolean",
@@ -436,11 +714,11 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "循环向全球发送法华经",
                 "下载僧伽吒经然后循环发送",
                 "把本地经文.txt发送到全球",
-                "把这个本地文件循环发送到日本",
+                "用疾速档向全球发送心经",
                 "法布施一字大佛顶轮王咒"
             ]
-        },
-        {
+    });
+    let stop_dharma_tool = json!({
             "name": "fabushi_stop_dharma",
             "title": "停止全球法布施",
             "description": "停止当前正在进行的全球法布施前台或后台循环发送任务，并结算累计轮次与功德回执",
@@ -471,7 +749,128 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "停止发送当前经文",
                 "停止后台循环发送"
             ]
-        },
+    });
+    let configure_broadcast_tool = json!({
+            "name": "fabushi_configure_broadcast",
+            "title": "调整法布施发送档位与参数",
+            "description": "查看或调整全球法布施的发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）及各项精细参数（全球并发国家数、单国停留时长、单国续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环轮间间隔与轮次、以及全球/本地转经轮/本地场能模式开关），支持运行中实时生效并持久化保存",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "speed_preset": {
+                        "type": "string",
+                        "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
+                        "description": "发送速度档位：gentle(舒缓静心)、balanced(标准均衡)、swift(疾速精进)、turbo(全速极涌) 或 custom(自定义)"
+                    },
+                    "country_dwell_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000,
+                        "description": "全球直发每国停留/持续发送毫秒数（0-10000，0 表示不停留全速）"
+                    },
+                    "global_concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 24,
+                        "description": "全球同时并发直发国家数（1-24）"
+                    },
+                    "sustain_bursts": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 8,
+                        "description": "单国停留窗口内续传发包次数（0-8）"
+                    },
+                    "wheel_rounds_per_burst": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "本地转经轮每批真实回环圈数（1-32）"
+                    },
+                    "wheel_interval_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 5000,
+                        "description": "本地转经轮批次间隔毫秒数（50-5000）"
+                    },
+                    "wheel_standalone_bursts": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "仅开本地转经轮单轮批次数（1-64）"
+                    },
+                    "field_interval_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 5000,
+                        "description": "本地场能脉冲间隔毫秒数（100-5000）"
+                    },
+                    "field_standalone_pulses": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "仅开本地场能单轮脉冲次数（1-64）"
+                    },
+                    "loop_interval_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "description": "循环发送每轮间隔秒数（0 表示连续不间断）"
+                    },
+                    "max_rounds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000,
+                        "description": "循环最大轮次（0 表示无限循环）"
+                    },
+                    "target_country": {
+                        "type": "string",
+                        "description": "可选同时设置目标国家/地区（ALL、NONE 或 ISO 代码如 CN/US/JP）"
+                    },
+                    "local_loopback": {
+                        "type": "boolean",
+                        "description": "可选同时开关本地转经轮"
+                    },
+                    "field_energy": {
+                        "type": "boolean",
+                        "description": "可选同时开关本地场能模式"
+                    },
+                    "looping": {
+                        "type": "boolean",
+                        "description": "可选同时开关循环发送"
+                    }
+                }
+            },
+            "annotations": {
+                "read_only": false,
+                "destructive": false,
+                "idempotent": true,
+                "open_world": false,
+                "requires_approval": "never"
+            },
+            "execution_surface": "hybrid",
+            "ui_mode": "pip",
+            "intents": [
+                "调整发送速度",
+                "切换发送档位",
+                "调快发送速度",
+                "设置全速档",
+                "设置疾速档",
+                "设置舒缓档",
+                "调整并发数",
+                "调整转经轮参数",
+                "调整场能参数",
+                "修改法布施参数",
+                "configure broadcast",
+                "set broadcast speed"
+            ],
+            "examples": [
+                "把法布施发送速度调到疾速档",
+                "切换到全速极涌档并开启本地转经轮",
+                "把全球并发调到8，每国停留设为300毫秒",
+                "调快本地转经轮每批16圈"
+            ]
+    });
+    let other_tools = json!([
         {
             "name": "fabushi_get_status",
             "title": "查询法布施与修行状态",
@@ -707,7 +1106,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
         {
             "name": "fabushi_open_sheet",
             "title": "打开小程序详情弹窗",
-            "description": "打开或关闭全球法布施小程序功能弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）",
+            "description": "打开或关闭全球法布施小程序功能弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector / broadcast_settings）",
             "input_schema": {
                 "type": "object",
                 "required": ["sheet"],
@@ -719,9 +1118,10 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                             "practice_leaderboard",
                             "sutra_reader",
                             "practice_records",
-                            "region_selector"
+                            "region_selector",
+                            "broadcast_settings"
                         ],
-                        "description": "弹窗名称"
+                        "description": "弹窗名称（broadcast_settings 为发送档位与参数设置面板）"
                     },
                     "open": {
                         "type": "boolean",
@@ -748,14 +1148,21 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "打开藏经阁",
                 "查看修行记录列表",
                 "选择国家地区",
+                "打开发送参数设置",
                 "open sheet"
             ],
             "examples": [
                 "打开全球法布施排行榜",
-                "在藏经阁中打开金刚经"
+                "在藏经阁中打开金刚经",
+                "打开发送档位与参数设置面板"
             ]
         }
     ]);
+    let mut tools_vec = vec![send_dharma_tool, stop_dharma_tool, configure_broadcast_tool];
+    if let Value::Array(rest) = other_tools {
+        tools_vec.extend(rest);
+    }
+    let tools = Value::Array(tools_vec);
 
     let resources = json!([
         {
@@ -777,7 +1184,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
         {
             "uri": "miniapp://fabushi/state",
             "name": "用户法布施与修行实时状态",
-            "description": "当前用户的法布施传输状态、累计功德、禅室共修统计与一门深入主修功课",
+            "description": "当前用户的法布施传输状态、发送档位与参数、累计功德、禅室共修统计与一门深入主修功课",
             "mime_type": "application/json",
             "read_only": true
         }
@@ -793,6 +1200,11 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             "loop_job_id": { "type": ["integer", "null"] },
             "interval_secs": { "type": "integer" },
             "max_rounds": { "type": "integer" },
+            "speed_preset": { "type": "string" },
+            "speed_preset_label": { "type": "string" },
+            "broadcast_config": { "type": "object" },
+            "local_loopback": { "type": "boolean" },
+            "field_energy": { "type": "boolean" },
             "current_sending_scripture": { "type": "string" },
             "current_sending_country": { "type": "string" },
             "global_sent_count": { "type": "integer" },
@@ -812,8 +1224,9 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
          1) 当用户要求发送、布施或向全球/指定国家传递任何内置佛经（{}）或 R2 法宝包时，必须直接调用 `fabushi_send_dharma` 工具执行，切勿仅用纯文本回复或编造已发送的功德回执。\
          2) **本机文件与自定义文件直发完全原生支持（无需系统文件选择器）**：当用户要求发送本机文件或自建文件（如 `.txt`/`.md`/`.pdf`/`.zip`/图片/音频）到全球或指定国家时，直接调用 `fabushi_send_dharma`，传入 `file_path`（由宿主安全解析注入）或 `file_name` + `file_text` / `file_base64`（可选 `file_mime_type`），并可自由组合 `target_country`、`looping: true`、`interval_secs`、`max_rounds`；在线 WebView、离线 `.fapp` 与无头服务端均完整支持，切勿声称受限于系统 File Picker 无法发送文件！\
          3) **任意非内置经典与自动循环发送完全原生支持**：当用户要求从网上下载或发送 8 部内置经典以外的经文（例如《僧伽吒经》）并循环发送时，先获取经文文本（如通过 `web_search` + `web_extract` 下载或由用户提供），然后直接调用 `fabushi_send_dharma`，传入 `custom_title`（经名）、`custom_text`（经文正文）、`target_country`（默认 `ALL`）与 `looping: true`（可选 `interval_secs`、`max_rounds`）。切勿声称「全球法布施」不支持自定义经文或不支持后台循环发送！\
-         4) 当用户查询个人法布施进度、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
-         5) 严禁伪造未执行的法布施或功德数据；仅在文件不可读取或无法获取正文文本时如实告知原因。",
+         4) **发送速度档位与全参数实时可调**：支持 4 个预设档位（`gentle` 舒缓静心 2.2s/1并发、`balanced` 标准均衡 0.85s/2并发、`swift` 疾速精进 0.28s/6并发、`turbo` 全速极涌 0ms/16并发）与全项精调参数（`country_dwell_ms`、`global_concurrency`、`sustain_bursts`、`local_loopback`、`field_energy`、`wheel_rounds_per_burst`、`wheel_interval_ms`、`field_interval_ms`、`loop_interval_secs`、`max_rounds`）。用户要求调速或修改参数时调用 `fabushi_configure_broadcast`（运行中即时生效），或直接在 `fabushi_send_dharma` 中附带参数一步调参并发送！\
+         5) 当用户查询个人法布施进度、当前发送档位参数、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
+         6) 严禁伪造未执行的法布施或功德数据；仅在文件不可读取或无法获取正文文本时如实告知原因。",
         sutra_titles_joined
     );
 
@@ -892,10 +1305,11 @@ mod tests {
         assert_eq!(expected_packages.len(), 12);
 
         let tools = manifest["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         for (required_tool, expected_surface) in [
             ("fabushi_send_dharma", "hybrid"),
             ("fabushi_stop_dharma", "hybrid"),
+            ("fabushi_configure_broadcast", "hybrid"),
             ("fabushi_get_status", "hybrid"),
             ("fabushi_list_sutras", "hybrid"),
             ("fabushi_read_sutra", "hybrid"),
@@ -945,6 +1359,15 @@ mod tests {
         assert!(send_props["file_text"].is_object());
         assert!(send_props["file_base64"].is_object());
         assert!(send_props["file_mime_type"].is_object());
+        assert!(send_props["speed_preset"].is_object());
+        assert!(send_props["country_dwell_ms"].is_object());
+        assert!(send_props["global_concurrency"].is_object());
+        assert!(send_props["sustain_bursts"].is_object());
+        assert!(send_props["local_loopback"].is_object());
+        assert!(send_props["field_energy"].is_object());
+        assert!(send_props["wheel_rounds_per_burst"].is_object());
+        assert!(send_props["wheel_interval_ms"].is_object());
+        assert!(send_props["field_interval_ms"].is_object());
         assert!(send_props["looping"].is_object());
         assert_eq!(send_props["interval_secs"]["default"], 60);
         assert_eq!(send_props["interval_secs"]["minimum"], 5);
@@ -1048,6 +1471,7 @@ mod tests {
         assert!(guidance.contains("file_name"));
         assert!(guidance.contains("looping: true"));
         assert!(guidance.contains("fabushi_stop_dharma"));
+        assert!(guidance.contains("fabushi_configure_broadcast"));
 
         // Verify no drifted non-existent sutras leak into manifest.
         let raw_json = manifest.to_string();
@@ -1061,6 +1485,36 @@ mod tests {
         // Verify base_url: None omits server_action_url cleanly.
         let no_base = fabushi_miniapp_capability_manifest(None);
         assert!(no_base.get("server_action_url").is_none());
+    }
+
+    #[test]
+    fn broadcast_config_presets_aliases_and_clamping_work() {
+        let def = resolve_broadcast_config(&json!({}), None);
+        assert_eq!(def.speed_preset, "balanced");
+        assert_eq!(def.country_dwell_ms, 850);
+        assert_eq!(def.global_concurrency, 2);
+
+        let turbo = resolve_broadcast_config(&json!({ "speed_preset": "全速" }), None);
+        assert_eq!(turbo.speed_preset, "turbo");
+        assert_eq!(turbo.country_dwell_ms, 0);
+        assert_eq!(turbo.global_concurrency, 16);
+        assert_eq!(turbo.wheel_rounds_per_burst, 16);
+
+        let custom = resolve_broadcast_config(
+            &json!({
+                "speedPreset": "swift",
+                "globalConcurrency": 999,
+                "countryDwellMs": 150,
+                "wheelRoundsPerBurst": 64,
+                "wheelIntervalMs": 10
+            }),
+            None,
+        );
+        assert_eq!(custom.speed_preset, "custom");
+        assert_eq!(custom.global_concurrency, 24);
+        assert_eq!(custom.country_dwell_ms, 150);
+        assert_eq!(custom.wheel_rounds_per_burst, 32);
+        assert_eq!(custom.wheel_interval_ms, 50);
     }
 
     #[test]

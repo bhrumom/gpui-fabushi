@@ -88,13 +88,14 @@ pub const LAUNCHER_PRIMARY_PANES: [SidePanelPaneKind; 4] = [
     SidePanelPaneKind::Settings,
 ];
 
-/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Editorial `Feed` + `MiniApps` + `Tasks` + `Review`).
+/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Editorial `Feed` + `MiniApps` + `Plugins` + `Tasks` + `Review`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidePanelPaneKind {
     Feed,
     Browser,
     MiniApps,
+    Plugins,
     Files,
     Threads,
     Settings,
@@ -105,10 +106,11 @@ pub enum SidePanelPaneKind {
 }
 
 impl SidePanelPaneKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Feed,
         Self::Browser,
         Self::MiniApps,
+        Self::Plugins,
         Self::Files,
         Self::Threads,
         Self::Settings,
@@ -123,6 +125,7 @@ impl SidePanelPaneKind {
             Self::Feed => "feed",
             Self::Browser => "browser",
             Self::MiniApps => "miniapps",
+            Self::Plugins => "plugins",
             Self::Files => "files",
             Self::Threads => "threads",
             Self::Settings => "settings",
@@ -138,6 +141,7 @@ impl SidePanelPaneKind {
             Self::Feed => "Feed",
             Self::Browser => "Browser",
             Self::MiniApps => "Mini Apps",
+            Self::Plugins => "Plugins",
             Self::Files => "Files",
             Self::Threads => "Threads",
             Self::Settings => "Settings",
@@ -155,6 +159,8 @@ impl SidePanelPaneKind {
             }
             "browser" => Some(Self::Browser),
             "miniapps" | "miniapp" | "mini_apps" | "mini-apps" | "小程序" => Some(Self::MiniApps),
+            "plugins" | "plugin" | "fapp" | ".fapp" | "offline_plugins" | "插件" | "离线插件"
+            | "打开插件" => Some(Self::Plugins),
             "files" => Some(Self::Files),
             "threads" => Some(Self::Threads),
             "settings" => Some(Self::Settings),
@@ -171,6 +177,7 @@ impl SidePanelPaneKind {
             Self::Feed => IconName::CommunityGlobe,
             Self::Browser => IconName::ComputerDesktop,
             Self::MiniApps => IconName::HubAppStore,
+            Self::Plugins => IconName::MarketplacePlug,
             Self::Files => IconName::FileDoc,
             Self::Threads => IconName::Reply,
             Self::Settings => IconName::SettingsGear,
@@ -193,6 +200,8 @@ impl SidePanelPaneKind {
             (Self::Browser, false) => "Open Browser",
             (Self::MiniApps, true) => "打开 小程序",
             (Self::MiniApps, false) => "Open Mini Apps",
+            (Self::Plugins, true) => "打开 插件",
+            (Self::Plugins, false) => "Open Plugins",
             (Self::Files, true) => "打开 文件",
             (Self::Files, false) => "Open Files",
             (Self::Threads, true) => "打开 话题",
@@ -221,6 +230,8 @@ impl SidePanelPaneKind {
             (Self::Browser, false) => "Browser",
             (Self::MiniApps, true) => "小程序",
             (Self::MiniApps, false) => "Mini Apps",
+            (Self::Plugins, true) => "插件",
+            (Self::Plugins, false) => "Plugins",
             (Self::Files, true) => "文件",
             (Self::Files, false) => "Files",
             (Self::Threads, true) => "话题",

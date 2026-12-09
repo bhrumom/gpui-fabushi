@@ -234,6 +234,11 @@ pub enum ContentHubEvent {
         short_name: String,
         web_url: Option<String>,
     },
+    LaunchMiniAppOnlineNewTab {
+        bot_username: String,
+        short_name: String,
+        web_url: Option<String>,
+    },
     UninstallOnlineMiniApp {
         bot_username: String,
         short_name: String,
@@ -661,7 +666,11 @@ impl ContentHubWorkspace {
         match section {
             ContentHubSection::Books => self.marketplace.select_tab(MarketplaceNavTab::Books),
             ContentHubSection::Games => self.marketplace.select_tab(MarketplaceNavTab::Games),
-            ContentHubSection::AppStore => self.marketplace.select_tab(MarketplaceNavTab::MiniApps),
+            ContentHubSection::AppStore => {
+                if self.marketplace.active_tab != MarketplaceNavTab::Plugins {
+                    self.marketplace.select_tab(MarketplaceNavTab::MiniApps);
+                }
+            }
             _ => {}
         }
     }
@@ -685,7 +694,7 @@ impl ContentHubWorkspace {
             self.active_input = ContentHubInputTarget::None;
         }
         match tab {
-            MarketplaceNavTab::MiniApps => {
+            MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins => {
                 self.active_sub_tab = ContentHubSection::AppStore.default_sub_tab().to_string();
                 cx.emit(ContentHubEvent::RefreshCatalog(ContentHubSection::AppStore));
             }
@@ -1954,7 +1963,10 @@ impl Render for ContentHubWorkspace {
                     marketplace_view::render_marketplace_hub_view(self, cx)
                 }
                 ContentHubSection::AppStore => {
-                    if self.marketplace.active_tab != MarketplaceNavTab::MiniApps {
+                    if !matches!(
+                        self.marketplace.active_tab,
+                        MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins
+                    ) {
                         self.marketplace.select_tab(MarketplaceNavTab::MiniApps);
                     }
                     marketplace_view::render_marketplace_hub_view(self, cx)

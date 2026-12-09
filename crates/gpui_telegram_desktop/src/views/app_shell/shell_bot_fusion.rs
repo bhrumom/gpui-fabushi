@@ -143,6 +143,7 @@ pub enum SidePanelOmniboxItemKind {
     BrowserPane,
     FeedPane,
     MiniAppsPane,
+    PluginsPane,
 }
 
 /// Action executed when selecting a suggestion row in the New Tab omnibox.
@@ -331,6 +332,9 @@ pub fn classify_side_panel_new_tab_query(
         }
         "小程序" | "miniapp" | "miniapps" | "mini app" | "mini apps" | "打开小程序" => {
             return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::MiniApps));
+        }
+        "插件" | "plugin" | "plugins" | "fapp" | ".fapp" | "离线插件" | "打开插件" => {
+            return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Plugins));
         }
         _ => {}
     }
@@ -8087,8 +8091,14 @@ impl AppShell {
                         ),
                         SidePanelPaneKind::MiniApps => (
                             tr_str(lang, "小程序", "Mini Apps").to_string(),
-                            tr_str(lang, "打开小程序列表", "Open Mini Apps").to_string(),
+                            tr_str(lang, "打开在线小程序列表", "Open online Mini Apps").to_string(),
                             SidePanelOmniboxItemKind::MiniAppsPane,
+                        ),
+                        SidePanelPaneKind::Plugins => (
+                            tr_str(lang, "插件", "Plugins").to_string(),
+                            tr_str(lang, "打开离线 .fapp 插件列表", "Open offline .fapp Plugins")
+                                .to_string(),
+                            SidePanelOmniboxItemKind::PluginsPane,
                         ),
                         SidePanelPaneKind::Browser => (
                             tr_str(lang, "浏览器", "Browser").to_string(),
@@ -8662,7 +8672,10 @@ impl AppShell {
                     }
                 }
             }
-            if pane == SidePanelPaneKind::MiniApps {
+            if pane == SidePanelPaneKind::MiniApps || pane == SidePanelPaneKind::Plugins {
+                if pane == SidePanelPaneKind::Plugins {
+                    self.sync_fapp_contributions(cx);
+                }
                 if self.is_authenticated
                     && self.miniapps.catalog_miniapps.is_empty()
                     && self.miniapps.installed_miniapps.is_empty()
@@ -10074,12 +10087,19 @@ impl AppShell {
             .side_panel
             .compute_header_layout(target, width_px, is_zh);
         let open_tabs = self.bot_fusion.side_panel.open_tabs.clone();
-        let miniapp_tabs: Vec<(String, String, String)> = self
+        let miniapp_tabs: Vec<(String, String, String, bool)> = self
             .bot_fusion
             .side_panel
             .miniapp_tabs
             .iter()
-            .map(|t| (t.instance_id.clone(), t.app_title.clone(), t.bot_username.clone()))
+            .map(|t| {
+                (
+                    t.instance_id.clone(),
+                    t.app_title.clone(),
+                    t.bot_username.clone(),
+                    t.is_plugin_tab(cx),
+                )
+            })
             .collect();
         let active_miniapp_id = self.bot_fusion.side_panel.active_miniapp_tab_id.clone();
         let custom_tabs: Vec<(String, WorkspaceCustomTabKind, String)> = self
@@ -10164,11 +10184,17 @@ impl AppShell {
                 this.handle_drop_tab_to_side_panel(payload.clone(), cx);
             }));
 
-        // Render docked Mini App tabs (default host for Mini Apps; draggable into chat or left contacts)
-        for (midx, (mid, mtitle, mbot)) in miniapp_tabs.iter().enumerate() {
+        // Render docked Mini App & Plugin (.fapp) tabs side-by-side (draggable into chat or left contacts)
+        for (midx, (mid, mtitle, mbot, is_plugin)) in miniapp_tabs.iter().enumerate() {
             let is_active = !showing_bot && active_miniapp_id.as_deref() == Some(mid.as_str());
+            let is_plugin = *is_plugin;
             let mid_sel = mid.clone();
             let mid_close = mid.clone();
+            let tab_badge = if is_plugin {
+                tr_str(&lang, "插件", "Plugin")
+            } else {
+                tr_str(&lang, "小程序", "Mini App")
+            };
             let drag_payload = TabDragPayload {
                 source: TabDragSource::SidePanelMiniApp {
                     instance_id: mid.clone(),
@@ -10179,14 +10205,30 @@ impl AppShell {
                 } else {
                     format!("@{}", mbot.trim().trim_start_matches('@'))
                 },
-                badge: tr_str(&lang, "小程序", "Mini App").to_string(),
+                badge: tab_badge.to_string(),
+            };
+            let tab_icon = if is_plugin {
+                IconName::MarketplacePlug
+            } else {
+                IconName::HubAppStore
+            };
+            let tab_icon_color = if is_plugin {
+                if is_active {
+                    rgba(0x16A34AFF)
+                } else {
+                    rgba(0x16A34ABB)
+                }
+            } else if is_active {
+                ob.accent()
+            } else {
+                ob.text_muted()
             };
             let mtab_el = div()
                 .id(("openbot-sp-miniapp-tab", midx))
                 .cursor_pointer()
                 .h(px(if is_active { 32.0 } else { 28.0 }))
-                .max_w(px(176.0))
-                .min_w(px(88.0))
+                .max_w(px(196.0))
+                .min_w(px(92.0))
                 .px(px(8.0))
                 .mb(px(if is_active { 0.0 } else { 5.0 }))
                 .when(is_active, |el| {
@@ -10217,15 +10259,7 @@ impl AppShell {
                         .flex()
                         .items_center()
                         .gap(px(5.0))
-                        .child(tg_icon_rgba(
-                            IconName::HubAppStore,
-                            13.0,
-                            if is_active {
-                                ob.accent()
-                            } else {
-                                ob.text_muted()
-                            },
-                        ))
+                        .child(tg_icon_rgba(tab_icon, 13.0, tab_icon_color))
                         .child(
                             div()
                                 .truncate()
@@ -10241,7 +10275,21 @@ impl AppShell {
                                     ob.text_secondary()
                                 })
                                 .child(mtitle.clone()),
-                        ),
+                        )
+                        .when(is_plugin, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0x16A34A22))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x16A34A))
+                                    .child(tr_str(&lang, "插件", "Plugin")),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -12241,7 +12289,8 @@ impl AppShell {
                         WorkspaceCustomTabKind::Presentation,
                     ) => OpenBotStageIcon::Presentation,
                     SidePanelOmniboxItemKind::FeedPane => OpenBotStageIcon::Sparkles,
-                    SidePanelOmniboxItemKind::MiniAppsPane => OpenBotStageIcon::Puzzle,
+                    SidePanelOmniboxItemKind::MiniAppsPane => OpenBotStageIcon::Blocks,
+                    SidePanelOmniboxItemKind::PluginsPane => OpenBotStageIcon::Puzzle,
                 };
                 let icon_color = if is_selected
                     || matches!(
@@ -12395,6 +12444,7 @@ impl AppShell {
             Browser,
             Files,
             MiniApps,
+            Plugins,
         }
 
         let all_cards: &[(
@@ -12448,10 +12498,17 @@ impl AppShell {
             ),
             (
                 "newtab-open-miniapps",
-                OpenBotStageIcon::Puzzle,
+                OpenBotStageIcon::Blocks,
                 "小程序",
                 "Mini Apps",
                 NewTabAction::MiniApps,
+            ),
+            (
+                "newtab-open-plugins",
+                OpenBotStageIcon::Puzzle,
+                "插件",
+                "Plugins",
+                NewTabAction::Plugins,
             ),
         ];
         let filtered: Vec<_> = all_cards
@@ -12465,6 +12522,10 @@ impl AppShell {
                         && ("moments".contains(&q_lower)
                             || "社区".contains(&q_lower)
                             || "信息流".contains(&q_lower)))
+                    || (matches!(act, NewTabAction::Plugins)
+                        && ("fapp".contains(&q_lower)
+                            || ".fapp".contains(&q_lower)
+                            || "离线".contains(&q_lower)))
             })
             .collect();
 
@@ -12542,6 +12603,12 @@ impl AppShell {
                                     NewTabAction::MiniApps => {
                                         this.open_unified_side_panel_pane(
                                             SidePanelPaneKind::MiniApps,
+                                            cx,
+                                        );
+                                    }
+                                    NewTabAction::Plugins => {
+                                        this.open_unified_side_panel_pane(
+                                            SidePanelPaneKind::Plugins,
                                             cx,
                                         );
                                     }
@@ -15371,6 +15438,9 @@ impl AppShell {
                 let active_chat_miniapp: Option<(String, String)> = active_chat_id.and_then(|cid| {
                     let sb = self.sidebar.read(cx);
                     let uri = sb.bot_main_app_uris.get(&cid)?.clone();
+                    if crate::components::bots::fapp_host::is_fabushi_app_uri(&uri) {
+                        return None;
+                    }
                     let name = sb
                         .dialogs
                         .iter()
@@ -15384,6 +15454,9 @@ impl AppShell {
                 let mut rows: Vec<(String, String, String, String, String, bool)> = Vec::new();
                 let mut push_entry = |entry: &gpui_telegram_proto::miniapp_contracts::MiniAppEntry,
                                       is_recent: bool| {
+                    if crate::components::bots::fapp_host::is_fabushi_app_uri(&entry.web_url) {
+                        return;
+                    }
                     let key = format!(
                         "{}:{}",
                         entry.bot_username.trim().trim_start_matches('@').to_ascii_lowercase(),
@@ -15441,8 +15514,8 @@ impl AppShell {
                         .text_color(ob.text_secondary())
                         .child(tr_str(
                             lang,
-                            "小程序默认在右侧边栏打开；拖动任意标签页到聊天窗口或左侧联系人列表可转为悬浮窗，对应 Bot 即可感知标签内容。",
-                            "Mini Apps open in this right sidebar by default. Drag any tab into a chat or onto a contact/bot on the left to float it so that chat's bot can see it.",
+                            "在线 Web App 小程序在独立标签页运行，可与「插件」中的离线 .fapp 同时打开互不覆盖；拖动任意标签页到聊天窗口可转为悬浮窗。",
+                            "Online Web App Mini Apps run in independent tabs alongside offline .fapp Plugins without overwriting. Drag any tab into a chat to float it.",
                         )),
                 );
 
@@ -15519,8 +15592,8 @@ impl AppShell {
                                                     .text_color(ob.text_muted())
                                                     .child(tr_str(
                                                         lang,
-                                                        "当前对话关联小程序",
-                                                        "Linked to current chat",
+                                                        "当前对话关联在线小程序",
+                                                        "Linked online Mini App",
                                                     )),
                                             ),
                                     ),
@@ -15555,8 +15628,8 @@ impl AppShell {
                                     .text_color(ob.text_secondary())
                                     .child(tr_str(
                                         lang,
-                                        "暂无可用小程序，可点击刷新或前往应用中心发现",
-                                        "No Mini Apps cached yet. Refresh or browse Apps Center.",
+                                        "暂无可用在线小程序，可点击刷新或前往应用市场发现",
+                                        "No online Mini Apps cached yet. Refresh or browse Marketplace.",
                                     )),
                             ),
                     );
@@ -15566,7 +15639,10 @@ impl AppShell {
                     {
                         let b_open = bot_un.clone();
                         let s_open = short_name.clone();
-                        let u_open = (!web_url.trim().is_empty()).then_some(web_url);
+                        let u_open = (!web_url.trim().is_empty()).then_some(web_url.clone());
+                        let b_new = bot_un.clone();
+                        let s_new = short_name.clone();
+                        let u_new = (!web_url.trim().is_empty()).then_some(web_url);
                         let sub = if !desc.trim().is_empty() {
                             desc
                         } else {
@@ -15593,7 +15669,7 @@ impl AppShell {
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         let cid = this.stage.read(cx).active_chat_id;
-                                        this.launch_miniapp_with_url(
+                                        this.launch_miniapp_online_explicit(
                                             &b_open,
                                             &s_open,
                                             cid,
@@ -15671,13 +15747,50 @@ impl AppShell {
                                 )
                                 .child(
                                     div()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .bg(ob.bg_control())
-                                        .text_size(px(11.0))
-                                        .text_color(ob.text_primary())
-                                        .child(tr_str(lang, "打开", "Open")),
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id(("openbot-sp-miniapp-newtab", idx))
+                                                .cursor_pointer()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(ob.bg_control())
+                                                .hover(|s| s.bg(ob.hover()))
+                                                .text_size(px(10.5))
+                                                .text_color(ob.text_secondary())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let cid = this.stage.read(cx).active_chat_id;
+                                                        this.launch_miniapp_online_new_tab(
+                                                            &b_new,
+                                                            &s_new,
+                                                            cid,
+                                                            gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode::DirectLink,
+                                                            None,
+                                                            u_new.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "新标签", "New Tab")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(ob.accent())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(tr_str(lang, "打开", "Open")),
+                                        ),
                                 ),
                         );
                     }
@@ -15757,10 +15870,379 @@ impl AppShell {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.open_miniapps_center(cx);
+                                                    this.open_marketplace_tab(
+                                                        crate::views::content_hub::MarketplaceNavTab::MiniApps,
+                                                        cx,
+                                                    );
                                                 }),
                                             )
                                             .child(tr_str(lang, "发现更多", "Explore")),
+                                    ),
+                            ),
+                    )
+                    .child(list)
+                    .into_any_element()
+            }
+            SidePanelPaneKind::Plugins => {
+                let mut plugins = self.miniapps.fapp_installed_records.clone();
+                plugins.sort_by_key(|r| {
+                    (
+                        r.status != fabushi_harness::apps::InstalledAppStatus::Active,
+                        r.name.to_ascii_lowercase(),
+                    )
+                });
+
+                let mut list = div()
+                    .id("openbot-sp-plugins-list")
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0));
+
+                list = list.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .text_size(px(11.5))
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(
+                            lang,
+                            "本地离线 .fapp 插件在独立标签页运行，可与在线「小程序」同时打开并排使用，绝不会互相覆盖；Bot 也可以自由选择在哪个标签页打开或切换。",
+                            "Local offline .fapp Plugins run in independent tabs side-by-side with online Mini Apps without overwriting. Bots can also pick or switch tabs freely.",
+                        )),
+                );
+
+                if plugins.is_empty() {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .py(px(32.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(tg_icon_rgba(
+                                IconName::MarketplacePlug,
+                                28.0,
+                                rgba(0x16A34ACC),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(tr_str(
+                                        lang,
+                                        "尚未安装本地离线插件 (.fapp)",
+                                        "No local offline plugins (.fapp) installed yet",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("openbot-sp-plugins-empty-store")
+                                    .cursor_pointer()
+                                    .px(px(14.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(0x16A34A))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_marketplace_tab(
+                                                crate::views::content_hub::MarketplaceNavTab::Plugins,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "前往插件市场安装", "Browse Plugin Store")),
+                            ),
+                    );
+                } else {
+                    for (idx, rec) in plugins.iter().enumerate() {
+                        let is_active =
+                            rec.status == fabushi_harness::apps::InstalledAppStatus::Active;
+                        let aid_open = rec.app_id.clone();
+                        let aid_new = rec.app_id.clone();
+                        let online_target =
+                            crate::components::bots::fapp_host::fapp_record_online_target(rec);
+                        let title = if rec.name.trim().is_empty() {
+                            rec.app_id.clone()
+                        } else {
+                            rec.name.clone()
+                        };
+                        let subtitle = format!("{} · v{}", rec.app_id, rec.version);
+                        list = list.child(
+                            div()
+                                .id(("openbot-sp-plugin-item", idx))
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(11.0))
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .when(is_active, |el| {
+                                    let aid_click = aid_open.clone();
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.launch_installed_fapp_offline(&aid_click, cx);
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(32.0))
+                                                .h(px(32.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgba(0x16A34A1F))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(tg_icon_rgba(
+                                                    IconName::MarketplacePlug,
+                                                    15.0,
+                                                    rgba(0x16A34AFF),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(ob.text_primary())
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(if is_active {
+                                                                    rgba(0x16A34A22)
+                                                                } else {
+                                                                    rgba(0xEF444422)
+                                                                })
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if is_active {
+                                                                    rgb(0x16A34A)
+                                                                } else {
+                                                                    rgb(0xEF4444)
+                                                                })
+                                                                .child(if is_active {
+                                                                    tr_str(lang, "离线 .fapp", "Offline .fapp")
+                                                                } else {
+                                                                    tr_str(lang, "已隔离", "Disabled")
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(ob.text_muted())
+                                                        .child(subtitle),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .when_some(online_target, |row, (ob_bot, ob_short, ob_url)| {
+                                            row.child(
+                                                div()
+                                                    .id(("openbot-sp-plugin-online", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(7.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(ob.bg_control())
+                                                    .hover(|s| s.bg(ob.hover()))
+                                                    .text_size(px(10.5))
+                                                    .text_color(ob.text_secondary())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let cid =
+                                                                this.stage.read(cx).active_chat_id;
+                                                            this.launch_miniapp_online_explicit(
+                                                                &ob_bot,
+                                                                &ob_short,
+                                                                cid,
+                                                                gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode::DirectLink,
+                                                                None,
+                                                                ob_url.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "在线版", "Online")),
+                                            )
+                                        })
+                                        .when(is_active, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("openbot-sp-plugin-newtab", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(7.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(ob.bg_control())
+                                                    .hover(|s| s.bg(ob.hover()))
+                                                    .text_size(px(10.5))
+                                                    .text_color(ob.text_secondary())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.launch_installed_fapp_offline_new_tab(
+                                                                &aid_new, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "新标签", "New Tab")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(9.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgb(0x16A34A))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child(tr_str(lang, "打开", "Open")),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(14.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(tg_icon_rgba(
+                                        IconName::MarketplacePlug,
+                                        15.0,
+                                        rgba(0x16A34AFF),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(tr_str(lang, "插件", "Plugins")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-plugins-refresh")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .bg(ob.bg_control())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_secondary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.sync_fapp_contributions(cx);
+                                                    this.refresh_miniapps_catalog(None, cx);
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "刷新", "Refresh")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-plugins-store")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .bg(ob.bg_control())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_secondary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_marketplace_tab(
+                                                        crate::views::content_hub::MarketplaceNavTab::Plugins,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "插件市场", "Plugin Store")),
                                     ),
                             ),
                     )

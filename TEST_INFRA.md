@@ -4360,3 +4360,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7; `udp_egress.rs` 723 lines, `runtime_udp.rs` 758 lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.30.0 Dedicated Plugins (`.fapp`) Category, Simultaneous Online MiniApp + Offline Plugin Execution & Autonomous Bot Tab Selection Verification (Append-Only)
+
+- **Root Cause & Architecture Changes**:
+  1. **Dedicated 「插件 (Plugins)」 Entry Category Separating Offline `.fapp` from Online 「小程序 (Mini Apps)」**:
+     - Added `MarketplaceNavTab::Plugins` (`crates/gpui_telegram_desktop/src/views/content_hub/{marketplace_state.rs, mod.rs, marketplace_view.rs, app_store_view.rs}`, `shell_content_hub.rs`, `shell_marketplace.rs`): `MEDIA_STORE_TABS = [MiniApps, Plugins]` (preserving `v2.29.0` Moments consolidation of Books/Music/Games and MiniApp Game category filtering), dedicated `render_plugins_embedded_body` strictly hosting installed offline `.fapp` plugins & official `FappBundle` store, strictly online Web App `render_app_store_inner` with Open + New Tab actions, separated "你的应用" entries without hiding online Mini Apps when a `.fapp` is installed, and fixed `ContentHubWorkspace::set_section(AppStore)` to preserve active `MarketplaceNavTab::Plugins`.
+     - Added `SidePanelPaneKind::Plugins` (`crates/gpui_telegram_desktop/src/views/openbot/side_panel.rs`, `shell_bot_fusion.rs`, `shell_floating_tabs.rs`): first-class Right Sidebar `+` New Tab launcher card (`NewTabAction::Plugins`), omnibox routing (`"插件"` / `"plugin"` / `".fapp"`), dedicated right-sidebar Plugins panel with Open / New Tab / Online Companion actions, emerald `"插件"` / `"插件 · .fapp"` vs `"小程序 · 在线"` visual badges in the tab strip & WebView chrome (`webview_chrome_render.rs`), and updated `fapp_host_ui.rs` controls (`FappManageAction::LaunchOfflineNewTab`).
+  2. **Simultaneous Side-by-Side Execution Without Overwriting**:
+     - Refactored `crates/gpui_telegram_desktop/src/views/app_shell/{shell_fapp_host.rs, shell_miniapp_catalog.rs, shell_miniapps_bots.rs, shell_floating_tabs.rs, shell_state.rs}` with `MiniAppTabRuntimeFilter` (`Any` / `OnlineMiniAppOnly` / `OfflinePluginOnly`) and `MiniAppTabOpenPolicy` (`ReuseSameKindOrNew` / `NewTab` / `CurrentTab` / `SpecificTab(String)`).
+     - Removed legacy automatic Step 2.5 online-to-offline in-place tab clobbering, stopped closing companion tabs on `SwitchToOnlineMode` / `SwitchToOfflineFapp` / `InstallAndSwitchOfflineFapp`, added `BotAttachWebView::host_tab_id`, and fenced queued WebMCP command draining with `_fabushi_bound_tab_id` + `_fabushi_target_offline` so online Web App tabs and offline `.fapp` Plugin tabs for the exact same app coexist side-by-side without overwriting or leaking commands.
+  3. **Autonomous Bot Tab Inspection, Selection & Per-Tab Targeting**:
+     - Added `tab_id` (`alias = "tabId"`) and `"manage_tabs"` operation to `MiniAppWebMcpResponse` / `MiniAppWebMcpCommand` (`crates/gpui_telegram_proto/src/miniapp_contracts.rs`).
+     - Added `webmcp_tabs` (`list`, `focus`/`switch`/`select`, `close`) tool and `kind` (`auto`/`miniapp`/`plugin`), `open_in` (`reuse_or_new`/`new_tab`/`current_tab`/`tab`), `tab_id` parameters across `launch_miniapp`, `webmcp_list_miniapps`, `webmcp_discover`, `webmcp_call_tool`, `webmcp_read_resource`, and `miniapp_request_takeover` in `crates/gpui_telegram_agent/src/hermes/{toolsets.rs, context.rs, progress.rs}`, `crates/gpui_telegram_server/src/{hermes_im_bridge.rs, routes/hermes.rs}`, and `crates/gpui_telegram_desktop/src/views/app_shell/{local_miniapp_bridge.rs, shell_miniapp_catalog.rs}`.
+     - Enforced strict per-chat `chat_id` isolation on all `tab_id` lookups and `webmcp_tabs` operations (immediate fail-closed rejection on cross-chat `tab_id`), bypassed Headless WASM when targeting an explicit UI tab, and stripped internal routing keys (`open_in`, `target_tab_id`, `tab_kind`, `explicit_launch`, `_fabushi_bound_tab_id`, `_fabushi_target_offline`) before forwarding `call_tool` args to guest JS/WASM.
+- **Automated Verification Executed**:
+  - `cargo test --offline --locked -p gpui_telegram_proto miniapp_contracts`: **9 / 9 PASS** (incl. `MiniAppWebMcpResponse.tab_id` JSON roundtrip & backward compat).
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib hermes::`: **86 / 86 PASS** (incl. `test_webmcp_tabs_and_plugin_tab_targeting_schema_validation_and_progressive_scene`).
+  - `cargo test --offline --locked -p gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_server --lib hermes_im_bridge::tests::`: **6 / 6 PASS** (incl. `test_webmcp_list_kind_filter_and_webmcp_tabs_and_launch_tab_routing`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --lib local_miniapp_bridge::tests::`: **21 / 21 PASS** (incl. `test_plugin_and_miniapp_tab_routing_policies_and_meta_stripping` & `test_local_miniapp_bridge_simultaneous_miniapp_and_plugin_tabs_with_per_chat_isolation`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --lib shell_floating_tabs::tests::`: **9 / 9 PASS** (incl. `plugins_side_panel_pane_is_registered_and_localized`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test floating_tabs_miniapp_tests --test openbot_marketplace_alignment_tests --test muse_apple_ui_alignment_tests --test desktop_autoupdate_e2e_tests`: **38 / 38 PASS** (`11` + `5` + `17` + `5` at `v2.30.0`).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server --bin gpui_telegram_server -p gpui_telegram_cli --bin fabushi`: **PASS** (0 new warnings in modified files).
+  - **Total Verified: 184 / 184 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.30.0` atop `v2.29.1` `a020af35` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.29.1 -> 2.30.0`, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (131 entries, `2.30.0` at index `0`, `2.29.1` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

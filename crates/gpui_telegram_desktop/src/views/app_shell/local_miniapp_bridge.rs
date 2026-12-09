@@ -769,22 +769,46 @@ pub(crate) fn parse_miniapp_launch_mode_intent(args: &Value) -> MiniAppLaunchMod
         .get("offline")
         .or_else(|| args.get("prefer_offline"))
         .and_then(Value::as_bool);
+    let kind_raw = args
+        .get("kind")
+        .or_else(|| args.get("tab_kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_plugin = kind_raw.is_some_and(|k| {
+        k.eq_ignore_ascii_case("plugin")
+            || k.eq_ignore_ascii_case("plugins")
+            || k.eq_ignore_ascii_case("fapp")
+            || k.eq_ignore_ascii_case("offline")
+            || k.eq_ignore_ascii_case("offline_plugin")
+    });
+    let kind_miniapp = kind_raw.is_some_and(|k| {
+        k.eq_ignore_ascii_case("miniapp")
+            || k.eq_ignore_ascii_case("miniapps")
+            || k.eq_ignore_ascii_case("online")
+            || k.eq_ignore_ascii_case("web")
+            || k.eq_ignore_ascii_case("webapp")
+    });
     let mode_raw = args
         .get("mode")
         .or_else(|| args.get("launch_mode"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mode_offline = mode_raw.is_some_and(|m| {
-        m.eq_ignore_ascii_case("offline")
-            || m.eq_ignore_ascii_case("offline_fapp")
-            || m.eq_ignore_ascii_case("fapp")
-    });
-    let mode_online = mode_raw.is_some_and(|m| {
-        m.eq_ignore_ascii_case("online")
-            || m.eq_ignore_ascii_case("online_web")
-            || m.eq_ignore_ascii_case("web")
-    });
+    let mode_offline = kind_plugin
+        || mode_raw.is_some_and(|m| {
+            m.eq_ignore_ascii_case("offline")
+                || m.eq_ignore_ascii_case("offline_fapp")
+                || m.eq_ignore_ascii_case("fapp")
+                || m.eq_ignore_ascii_case("plugin")
+        });
+    let mode_online = kind_miniapp
+        || mode_raw.is_some_and(|m| {
+            m.eq_ignore_ascii_case("online")
+                || m.eq_ignore_ascii_case("online_web")
+                || m.eq_ignore_ascii_case("web")
+                || m.eq_ignore_ascii_case("miniapp")
+        });
     let raw_app_id = args
         .get("app_id")
         .and_then(Value::as_str)
@@ -807,7 +831,8 @@ pub(crate) fn parse_miniapp_launch_mode_intent(args: &Value) -> MiniAppLaunchMod
 
     let explicit_online = mode_online || explicit_offline_bool == Some(false);
     let explicit_offline = !explicit_online
-        && (explicit_offline_bool == Some(true)
+        && (kind_plugin
+            || explicit_offline_bool == Some(true)
             || mode_offline
             || short_is_fapp_uri
             || app_id_is_fapp_uri
@@ -830,6 +855,49 @@ pub(crate) fn parse_miniapp_launch_mode_intent(args: &Value) -> MiniAppLaunchMod
     }
 }
 
+/// Parsed tab placement & kind intent from bot tool arguments (`open_in`, `tab_id`, `kind`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MiniAppTabIntent {
+    pub open_in: Option<String>,
+    pub target_tab_id: Option<String>,
+    pub tab_kind: Option<String>,
+}
+
+impl MiniAppTabIntent {
+    pub fn targets_explicit_ui_tab(&self) -> bool {
+        self.target_tab_id.is_some() || self.open_in.is_some()
+    }
+}
+
+pub(crate) fn parse_miniapp_tab_intent(args: &Value) -> MiniAppTabIntent {
+    let open_in = args
+        .get("open_in")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let target_tab_id = args
+        .get("tab_id")
+        .or_else(|| args.get("target_tab_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tab_kind = args
+        .get("kind")
+        .or_else(|| args.get("tab_kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|k| k != "auto" && k != "all");
+    MiniAppTabIntent {
+        open_in,
+        target_tab_id,
+        tab_kind,
+    }
+}
+
 /// Injects the shared offline/online launch routing wire fields into a `MiniAppWebMcpCommand`
 /// arguments JSON object.
 pub(crate) fn inject_webmcp_launch_mode_meta(
@@ -847,6 +915,21 @@ pub(crate) fn inject_webmcp_launch_mode_meta(
     }
 }
 
+/// Injects bot-chosen tab placement & kind metadata into a `MiniAppWebMcpCommand` arguments object.
+pub(crate) fn inject_webmcp_tab_meta(cmd_args: &mut Value, tab_intent: &MiniAppTabIntent) {
+    if let Some(obj) = cmd_args.as_object_mut() {
+        if let Some(ref open_in) = tab_intent.open_in {
+            obj.insert("open_in".to_string(), json!(open_in));
+        }
+        if let Some(ref tid) = tab_intent.target_tab_id {
+            obj.insert("target_tab_id".to_string(), json!(tid));
+        }
+        if let Some(ref tk) = tab_intent.tab_kind {
+            obj.insert("tab_kind".to_string(), json!(tk));
+        }
+    }
+}
+
 /// Strips Desktop/Server WebMCP routing-only metadata keys before forwarding `call_tool`
 /// arguments to a MiniApp's JS handler or Headless WASM plugin (preserving any app-owned
 /// parameters such as `mode`).
@@ -857,6 +940,12 @@ pub(crate) fn strip_webmcp_routing_meta_keys(val: &mut Value) {
         obj.remove("launch_mode");
         obj.remove("explicit_app_id");
         obj.remove("open_in_ui");
+        obj.remove("open_in");
+        obj.remove("target_tab_id");
+        obj.remove("tab_kind");
+        obj.remove("explicit_launch");
+        obj.remove("_fabushi_bound_tab_id");
+        obj.remove("_fabushi_target_offline");
     }
 }
 
@@ -1317,6 +1406,12 @@ impl LocalDesktopMiniAppBridge {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let req_tab_id = args
+            .get("tab_id")
+            .or_else(|| args.get("target_tab_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let guard = self.state.read();
         let apps = &guard.miniapps;
@@ -1324,6 +1419,50 @@ impl LocalDesktopMiniAppBridge {
         let caller_bot_id = caller.bot_id.filter(|&id| id > 0);
         let allow_uninstalled_fapp_probe = caller_bot_id == Some(OFFICIAL_DEFAULT_BOT_USER_ID)
             || (caller_chat_id.is_none() && caller_bot_id.is_none());
+
+        // When the bot addresses an open tab solely by `tab_id` (e.g. `webmcp_call_tool(tab_id=...)`
+        // or `webmcp_discover(tab_id=...)`), resolve strictly from this chat's open tab snapshot.
+        if req_app_id.is_none() && req_bot.is_none() && req_short.is_none() {
+            if let Some(tid) = req_tab_id {
+                let scoped_tabs = match caller_chat_id {
+                    Some(cid) => guard.open_tabs_by_chat.get(&cid),
+                    None => guard
+                        .open_tabs_by_chat
+                        .get(&0)
+                        .or_else(|| guard.open_tabs_by_chat.values().next()),
+                };
+                if let Some(tab) = scoped_tabs.and_then(|ts| {
+                    ts.iter()
+                        .find(|t| t.tab_id == tid || t.window_id.as_deref() == Some(tid))
+                }) {
+                    if let Some(aid) = tab.app_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if let Some(found) = Self::find_app_by_fapp_id(&guard, aid) {
+                            return Ok(found);
+                        }
+                    }
+                    if !tab.bot_username.trim().is_empty() && !tab.short_name.trim().is_empty() {
+                        if let Some(found) =
+                            Self::find_app_by_bot_short(&guard, &tab.bot_username, &tab.short_name)
+                        {
+                            return Ok(found);
+                        }
+                    }
+                    return Ok(MiniAppEntry {
+                        app_id: tab.app_id.clone().unwrap_or_default(),
+                        bot_user_id: caller.bot_id.unwrap_or(0),
+                        bot_username: tab.bot_username.clone(),
+                        short_name: tab.short_name.clone(),
+                        title: tab.title.clone(),
+                        web_url: tab.url.clone(),
+                        is_installed: tab.kind == "plugin",
+                        ..Default::default()
+                    });
+                }
+                return Err(format!(
+                    "未在当前会话找到标签页 '{tid}'；请先调用 webmcp_tabs(action=\"list\") 查看当前会话打开的标签页。"
+                ));
+            }
+        }
 
         if let Some(aid) = req_app_id {
             let aid_norm = strip_fabushi_app_uri_prefix(aid);
@@ -1869,6 +2008,90 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
         Box::pin(async move {
             let caller_chat_id = caller.chat_id.filter(|&id| id > 0).map(|id| id as u64);
             match tool_name {
+                "webmcp_tabs" => {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "list".to_string());
+                    let tab_id = args
+                        .get("tab_id")
+                        .or_else(|| args.get("target_tab_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let scoped_chat = args
+                        .get("chat_id")
+                        .and_then(Value::as_i64)
+                        .filter(|&id| id > 0)
+                        .map(|id| id as u64)
+                        .or(caller_chat_id);
+                    if action == "list" {
+                        let guard = self.state.read();
+                        let has_live_client = guard.webmcp_tx.is_some();
+                        let cid = scoped_chat.unwrap_or(0);
+                        let tabs = guard
+                            .open_tabs_by_chat
+                            .get(&cid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let active_tab_id = guard.active_tab_id_by_chat.get(&cid).cloned();
+                        return Ok(json!({
+                            "success": true,
+                            "action": "list",
+                            "chat_id": cid,
+                            "active_tab_id": active_tab_id,
+                            "count": tabs.len(),
+                            "tabs": tabs,
+                            "has_live_client": has_live_client,
+                        }));
+                    }
+                    if let Some(ref tid) = tab_id {
+                        let guard = self.state.read();
+                        if !guard.open_tabs_by_chat.is_empty() {
+                            let cid = scoped_chat.unwrap_or(0);
+                            let owned = guard.open_tabs_by_chat.get(&cid).is_some_and(|ts| {
+                                ts.iter().any(|t| {
+                                    t.tab_id == *tid || t.window_id.as_deref() == Some(tid.as_str())
+                                })
+                            });
+                            if !owned {
+                                return Err(format!(
+                                    "未在当前会话找到标签页 '{tid}'；请先调用 webmcp_tabs(action=\"list\") 查看当前会话打开的标签页。"
+                                ));
+                            }
+                        }
+                    }
+                    let mut cmd_args = json!({ "action": action });
+                    if let Some(ref tid) = tab_id {
+                        if let Some(obj) = cmd_args.as_object_mut() {
+                            obj.insert("tab_id".to_string(), json!(tid));
+                        }
+                    }
+                    let cmd = MiniAppWebMcpCommand {
+                        request_id: format!("local_wmcp_tabs_{}", Uuid::new_v4().simple()),
+                        app_id: None,
+                        bot_username: String::new(),
+                        short_name: String::new(),
+                        chat_id: scoped_chat.map(|id| id as i64).unwrap_or(0),
+                        bot_user_id: caller.bot_id.unwrap_or(0),
+                        app_title: String::new(),
+                        operation: "manage_tabs".to_string(),
+                        tool_name: None,
+                        arguments: cmd_args,
+                        status_message: None,
+                        resource_uri: None,
+                    };
+                    let resp = self.dispatch_webmcp(cmd).await?;
+                    if !resp.ok {
+                        return Err(resp.error.unwrap_or_else(|| {
+                            format!("webmcp_tabs action '{action}' failed")
+                        }));
+                    }
+                    Ok(resp.result)
+                }
                 "webmcp_list_miniapps" => {
                     let guard = self.state.read();
                     let has_live_client = guard.webmcp_tx.is_some();
@@ -1880,8 +2103,31 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty());
+                    let kind_filter = args
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty() && s != "all");
+                    let chat_tabs: Vec<crate::views::app_shell::shell_state::OpenMiniAppTabSnapshot> =
+                        match caller_chat_id {
+                            Some(cid) => guard
+                                .open_tabs_by_chat
+                                .get(&cid)
+                                .cloned()
+                                .unwrap_or_default(),
+                            None => guard
+                                .open_tabs_by_chat
+                                .get(&0)
+                                .cloned()
+                                .unwrap_or_default(),
+                        };
+                    let active_tab_id = match caller_chat_id {
+                        Some(cid) => guard.active_tab_id_by_chat.get(&cid).cloned(),
+                        None => guard.active_tab_id_by_chat.get(&0).cloned(),
+                    };
                     let mut seen = HashSet::new();
                     let mut items = Vec::new();
+                    let mut plugins = Vec::new();
                     for app in &guard.miniapps {
                         let key = miniapp_cache_key(&app.bot_username, &app.short_name);
                         if !seen.insert(key.clone()) {
@@ -1936,6 +2182,30 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             .cloned()
                             .or_else(|| extract_fapp_app_id_from_entry(app));
                         let offline_installed = installed_fapp_id.is_some();
+                        let is_online_web = !app.web_url.trim().is_empty()
+                            && !is_fabushi_app_uri(&app.web_url);
+                        let primary_kind = if is_fabushi_app_uri(&app.web_url)
+                            || (!is_online_web && offline_installed)
+                        {
+                            "plugin"
+                        } else {
+                            "miniapp"
+                        };
+                        let mut available_kinds: Vec<&'static str> = Vec::new();
+                        if is_online_web || !app.bot_username.trim().is_empty() && !is_fabushi_app_uri(&app.web_url) {
+                            available_kinds.push("miniapp");
+                        }
+                        if offline_installed {
+                            available_kinds.push("plugin");
+                        }
+                        if available_kinds.is_empty() {
+                            available_kinds.push(primary_kind);
+                        }
+                        if let Some(ref kf) = kind_filter {
+                            if !available_kinds.iter().any(|k| k.eq_ignore_ascii_case(kf)) {
+                                continue;
+                            }
+                        }
                         let runtime_mode = if open_fapp_id.is_some() {
                             "offline_fapp"
                         } else if is_open_for_chat {
@@ -1959,15 +2229,41 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                 continue;
                             }
                         }
+                        let online_open_tabs: Vec<String> = chat_tabs
+                            .iter()
+                            .filter(|t| {
+                                t.kind == "miniapp"
+                                    && ((t.bot_username.eq_ignore_ascii_case(
+                                        app.bot_username.trim().trim_start_matches('@'),
+                                    ) && t.short_name.eq_ignore_ascii_case(app.short_name.trim()))
+                                        || (!app.app_id.trim().is_empty()
+                                            && t.app_id
+                                                .as_deref()
+                                                .is_some_and(|id| id.eq_ignore_ascii_case(&app.app_id))))
+                            })
+                            .map(|t| t.tab_id.clone())
+                            .collect();
+                        let plugin_open_tabs: Vec<String> = chat_tabs
+                            .iter()
+                            .filter(|t| {
+                                t.kind == "plugin"
+                                    && fapp_app_id.as_deref().is_some_and(|fid| {
+                                        t.app_id
+                                            .as_deref()
+                                            .is_some_and(|id| id.eq_ignore_ascii_case(fid))
+                                    })
+                            })
+                            .map(|t| t.tab_id.clone())
+                            .collect();
                         let offline_uri = fapp_app_id
                             .as_deref()
                             .map(|fid| format!("fabushi-app://{fid}"));
                         let offline_launch_hint = fapp_app_id.as_deref().map(|fid| {
                             format!(
-                                "调用 launch_miniapp({{ \"app_id\": \"{fid}\", \"offline\": true }}) 或 mode=\"offline\" 可直接打开/切换至本地离线版"
+                                "调用 launch_miniapp({{ \"app_id\": \"{fid}\", \"kind\": \"plugin\", \"offline\": true }}) 可在独立插件标签页中打开本地离线 .fapp（不会覆盖已打开的在线小程序）；传 open_in=\"new_tab\" 可强制新开标签页"
                             )
                         });
-                        items.push(json!({
+                        let item_val = json!({
                             "app_id": app.app_id,
                             "fapp_app_id": fapp_app_id,
                             "bot_username": app.bot_username,
@@ -1975,6 +2271,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             "title": app.title,
                             "description": app.description,
                             "web_url": app.web_url,
+                            "kind": primary_kind,
+                            "available_kinds": available_kinds,
                             "offline_installed": offline_installed,
                             "offline_uri": offline_uri,
                             "offline_launch_hint": offline_launch_hint,
@@ -1983,10 +2281,19 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             "attached_in_chat": attached_in_chat,
                             "has_live_client": has_live_client,
                             "is_open": is_open_for_chat,
-                        }));
+                            "online_open_tabs": online_open_tabs,
+                            "plugin_open_tabs": plugin_open_tabs,
+                        });
+                        if offline_installed {
+                            plugins.push(item_val.clone());
+                        }
+                        items.push(item_val);
                     }
                     Ok(json!({
                         "miniapps": items,
+                        "plugins": plugins,
+                        "open_tabs": chat_tabs,
+                        "active_tab_id": active_tab_id,
                         "count": items.len(),
                         "has_live_client": has_live_client,
                     }))
@@ -1995,11 +2302,13 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     let is_launch = tool_name == "launch_miniapp";
                     let app = self.resolve_target_miniapp(args, &caller)?;
                     let intent = parse_miniapp_launch_mode_intent(args);
+                    let tab_intent = parse_miniapp_tab_intent(args);
                     let open_in_ui = is_launch
+                        || tab_intent.targets_explicit_ui_tab()
                         || args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
 
-                    // `launch_miniapp` ALWAYS opens/switches the live WebView UI (`v2.13.1`).
-                    // `webmcp_discover` without `open_in_ui: true` tries Tier-1 Headless WASM first.
+                    // `launch_miniapp` ALWAYS opens/focuses the live WebView UI (`v2.13.1`).
+                    // `webmcp_discover` without `open_in_ui: true` or explicit `tab_id`/`open_in` tries Tier-1 Headless WASM first.
                     if !open_in_ui {
                         if let Some((host, fapp_id)) =
                             self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
@@ -2041,6 +2350,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                     "execution_surface": "headless_wasm",
                                     "webview_opened": false,
                                     "webview_connected": false,
+                                    "kind": "plugin",
+                                    "tab_id": Value::Null,
                                     "app_id": app.app_id,
                                     "fapp_app_id": fapp_id,
                                     "runtime_mode": "offline_fapp",
@@ -2066,8 +2377,12 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let mut cmd_args = json!({ "open_in_ui": true });
+                    let mut cmd_args = json!({
+                        "open_in_ui": true,
+                        "explicit_launch": is_launch,
+                    });
                     inject_webmcp_launch_mode_meta(&mut cmd_args, intent);
+                    inject_webmcp_tab_meta(&mut cmd_args, &tab_intent);
                     if let Some(sp) = start_param {
                         if let Some(obj) = cmd_args.as_object_mut() {
                             obj.insert("start_param".to_string(), json!(sp));
@@ -2086,7 +2401,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         arguments: cmd_args,
                         status_message: Some(if is_launch {
                             if intent.prefer_offline {
-                                format!("正在为您打开「{}」离线版小程序...", app.title)
+                                format!("正在为您打开「{}」插件...", app.title)
                             } else {
                                 format!("正在为您打开「{}」小程序...", app.title)
                             }
@@ -2099,7 +2414,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     if !resp.ok {
                         return Err(resp.error.unwrap_or_else(|| {
                             if is_launch {
-                                format!("打开小程序「{}」桌面窗口失败", app.title)
+                                format!("打开「{}」桌面窗口失败", app.title)
                             } else {
                                 "WebMCP discover failed".to_string()
                             }
@@ -2110,6 +2425,16 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         caller_chat_id,
                         resp.observed_origin.as_deref(),
                     );
+                    let resolved_kind = if runtime_mode == "offline_fapp" {
+                        "plugin"
+                    } else {
+                        "miniapp"
+                    };
+                    let open_tabs_snapshot = {
+                        let guard = self.state.read();
+                        let cid = caller_chat_id.unwrap_or(0);
+                        guard.open_tabs_by_chat.get(&cid).cloned().unwrap_or_default()
+                    };
                     let page_error = extract_webmcp_page_error(resp.state_summary.as_ref());
                     let mut payload = json!({
                         "success": true,
@@ -2117,6 +2442,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "execution_surface": "web_mcp",
                         "webview_opened": true,
                         "webview_connected": true,
+                        "kind": resolved_kind,
+                        "tab_id": resp.tab_id,
                         "app_id": app.app_id,
                         "fapp_app_id": fapp_app_id,
                         "runtime_mode": runtime_mode,
@@ -2130,6 +2457,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "tools": resp.tools,
                         "resources": resp.resources.unwrap_or_default(),
                         "state_summary": resp.state_summary,
+                        "open_tabs": open_tabs_snapshot,
                         "takeover_triggered": false,
                     });
                     if let Some(err) = page_error {
@@ -2153,6 +2481,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
                     let intent = parse_miniapp_launch_mode_intent(args);
+                    let tab_intent = parse_miniapp_tab_intent(args);
                     // Preserve legitimate app tool arguments (including host-injected `_fabushi_files`),
                     // while ALWAYS extracting & stripping internal `_fabushi_host_file_leases` and
                     // stripping any LLM-injected host-privileged auth/payment/approval fields first.
@@ -2188,7 +2517,10 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
 
                     // Tier 1: Headless WASM Direct Invocation (zero WebView launch, zero focus steal,
                     // <5ms, zero-copy streaming file handles with no 4 MiB base64 ceiling).
-                    if !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args) {
+                    // Skip Tier 1 when caller explicitly targeted a UI tab via `tab_id` or `open_in`.
+                    if !tab_intent.targets_explicit_ui_tab()
+                        && !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args)
+                    {
                         if let Some((host, fapp_id)) =
                             self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
                         {
@@ -2219,6 +2551,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                             "mode": "headless_wasm",
                                             "execution_surface": "headless_wasm",
                                             "webview_opened": false,
+                                            "kind": "plugin",
+                                            "tab_id": Value::Null,
                                             "app_id": app.app_id,
                                             "fapp_app_id": fapp_id,
                                             "runtime_mode": "offline_fapp",
@@ -2274,6 +2608,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             .is_some_and(|p| !p.trim().is_empty());
 
                     if declared_surface == Some(ProtoExecutionSurface::ServerAction)
+                        && !tab_intent.targets_explicit_ui_tab()
                         && !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args)
                         && self.client.is_some()
                     {
@@ -2310,6 +2645,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         tier2_args = json!({});
                     }
                     inject_webmcp_launch_mode_meta(&mut tier2_args, intent);
+                    inject_webmcp_tab_meta(&mut tier2_args, &tab_intent);
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -2326,6 +2662,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     };
                     let dispatch_res = self.dispatch_webmcp(cmd).await;
                     let allow_http_fallback = self.client.is_some()
+                        && !tab_intent.targets_explicit_ui_tab()
                         && (has_server_action_url
                             || matches!(
                                 declared_surface,
@@ -2342,6 +2679,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                     .as_deref()
                                     .is_some_and(|e| e.contains("desktop_webview_unavailable"));
                             if self.client.is_some()
+                                && !tab_intent.targets_explicit_ui_tab()
                                 && (is_webview_unavailable || allow_http_fallback)
                             {
                                 if let Ok(val) = self
@@ -2404,7 +2742,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             .error
                             .unwrap_or_else(|| format!("WebMCP tool '{tool}' failed"));
                         if let Some(page_err) = page_error {
-                            err_msg.push_str(&format!("（小程序页面异常: {page_err}）"));
+                            err_msg.push_str(&format!("（页面异常: {page_err}）"));
                         }
                         return Err(err_msg);
                     }
@@ -2413,10 +2751,17 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         caller_chat_id,
                         resp.observed_origin.as_deref(),
                     );
+                    let resolved_kind = if runtime_mode == "offline_fapp" {
+                        "plugin"
+                    } else {
+                        "miniapp"
+                    };
                     let mut payload = json!({
                         "success": true,
                         "mode": "live_webmcp",
                         "execution_surface": "web_mcp",
+                        "kind": resolved_kind,
+                        "tab_id": resp.tab_id,
                         "app_id": app.app_id,
                         "fapp_app_id": fapp_app_id,
                         "runtime_mode": runtime_mode,
@@ -2533,6 +2878,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "success": true,
                         "mode": "live_webmcp",
                         "execution_surface": "web_mcp",
+                        "tab_id": resp.tab_id,
                         "app_id": app.app_id,
                         "bot_username": app.bot_username,
                         "short_name": app.short_name,
@@ -2551,8 +2897,9 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .ok_or_else(|| "'resource_uri' is required".to_string())?;
                     let app = self.resolve_target_miniapp(args, &caller)?;
                     let intent = parse_miniapp_launch_mode_intent(args);
-                    let open_in_ui =
-                        args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
+                    let tab_intent = parse_miniapp_tab_intent(args);
+                    let open_in_ui = tab_intent.targets_explicit_ui_tab()
+                        || args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
                     if !open_in_ui {
                         if let Some((host, fapp_id)) =
                             self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
@@ -2572,6 +2919,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                         "mode": "headless_wasm",
                                         "execution_surface": "headless_wasm",
                                         "webview_opened": false,
+                                        "kind": "plugin",
+                                        "tab_id": Value::Null,
                                         "app_id": app.app_id,
                                         "fapp_app_id": fapp_id,
                                         "runtime_mode": "offline_fapp",
@@ -2600,6 +2949,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
 
                     let mut cmd_args = json!({ "resource_uri": uri });
                     inject_webmcp_launch_mode_meta(&mut cmd_args, intent);
+                    inject_webmcp_tab_meta(&mut cmd_args, &tab_intent);
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -2625,10 +2975,17 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         caller_chat_id,
                         resp.observed_origin.as_deref(),
                     );
+                    let resolved_kind = if runtime_mode == "offline_fapp" {
+                        "plugin"
+                    } else {
+                        "miniapp"
+                    };
                     Ok(json!({
                         "success": true,
                         "mode": "live_webmcp",
                         "execution_surface": "web_mcp",
+                        "kind": resolved_kind,
+                        "tab_id": resp.tab_id,
                         "app_id": app.app_id,
                         "fapp_app_id": fapp_app_id,
                         "runtime_mode": runtime_mode,
@@ -2653,9 +3010,14 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'reason' is required".to_string())?;
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let intent = parse_miniapp_launch_mode_intent(args);
+                    let tab_intent = parse_miniapp_tab_intent(args);
                     let tx = self.state.read().takeover_tx.clone().ok_or_else(|| {
                         "Desktop Mini App takeover channel is not attached".to_string()
                     })?;
+                    let mut cmd_args = json!({ "reason": reason });
+                    inject_webmcp_launch_mode_meta(&mut cmd_args, intent);
+                    inject_webmcp_tab_meta(&mut cmd_args, &tab_intent);
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_takeover_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -2666,7 +3028,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         app_title: app.title.clone(),
                         operation: "request_takeover".to_string(),
                         tool_name: None,
-                        arguments: json!({ "reason": reason }),
+                        arguments: cmd_args,
                         status_message: Some(reason.to_string()),
                         resource_uri: None,
                     };
@@ -2696,6 +3058,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "success": true,
                         "resumed": true,
                         "execution_surface": "web_mcp",
+                        "kind": if runtime_mode == "offline_fapp" { "plugin" } else { "miniapp" },
+                        "tab_id": tab_intent.target_tab_id,
                         "app_id": app.app_id,
                         "fapp_app_id": fapp_app_id,
                         "runtime_mode": runtime_mode,
@@ -2735,13 +3099,14 @@ impl CompositeDesktopPlatformImBridge {
         }
     }
 
-    /// Returns `true` when `tool_name` belongs to the FAMAP v1 / WebMCP Mini-App tool surface.
+    /// Returns `true` when `tool_name` belongs to the FAMAP v1 / WebMCP Mini-App & Plugin tool surface.
     pub fn is_miniapp_webmcp_tool(tool_name: &str) -> bool {
         matches!(
             tool_name,
             "launch_miniapp"
                 | "invoke_miniapp_action"
                 | "webmcp_list_miniapps"
+                | "webmcp_tabs"
                 | "webmcp_discover"
                 | "webmcp_call_tool"
                 | "webmcp_read_resource"
@@ -5575,6 +5940,277 @@ mod tests {
                 cancel_rx.try_recv().expect("cancel notice on waiter drop"),
                 "req_drop_v2232"
             );
+        });
+    }
+
+    #[test]
+    fn test_plugin_and_miniapp_tab_routing_policies_and_meta_stripping() {
+        use crate::views::app_shell::shell_miniapp_catalog::{
+            resolve_webmcp_launch_mode_flags, resolve_webmcp_tab_policy,
+        };
+        use crate::views::app_shell::shell_state::MiniAppTabOpenPolicy;
+
+        // 1. `kind` maps strictly to plugin (offline) vs miniapp (online).
+        let plugin_intent = parse_miniapp_launch_mode_intent(&json!({ "kind": "plugin" }));
+        assert_eq!(plugin_intent.launch_mode, "offline");
+        assert!(plugin_intent.prefer_offline);
+        assert!(plugin_intent.explicit_offline);
+        assert!(!plugin_intent.explicit_online);
+
+        let miniapp_intent = parse_miniapp_launch_mode_intent(&json!({ "kind": "miniapp" }));
+        assert_eq!(miniapp_intent.launch_mode, "online");
+        assert!(!miniapp_intent.prefer_offline);
+        assert!(miniapp_intent.explicit_online);
+
+        let web_intent = parse_miniapp_launch_mode_intent(&json!({ "kind": "web" }));
+        assert_eq!(web_intent.launch_mode, "online");
+        assert!(web_intent.explicit_online);
+
+        // 2. `parse_miniapp_tab_intent` and `resolve_webmcp_tab_policy`.
+        let new_tab = parse_miniapp_tab_intent(&json!({ "open_in": "new_tab", "kind": "plugin" }));
+        assert_eq!(new_tab.open_in.as_deref(), Some("new_tab"));
+        assert_eq!(new_tab.tab_kind.as_deref(), Some("plugin"));
+        assert!(new_tab.targets_explicit_ui_tab());
+
+        let specific_tab = parse_miniapp_tab_intent(&json!({ "open_in": "tab", "tab_id": "tab_42" }));
+        assert_eq!(
+            resolve_webmcp_tab_policy(&json!({ "open_in": "tab", "tab_id": "tab_42" })),
+            MiniAppTabOpenPolicy::SpecificTab("tab_42".to_string())
+        );
+        assert!(specific_tab.targets_explicit_ui_tab());
+        assert_eq!(
+            resolve_webmcp_tab_policy(&json!({ "open_in": "new_tab" })),
+            MiniAppTabOpenPolicy::NewTab
+        );
+        assert_eq!(
+            resolve_webmcp_tab_policy(&json!({ "open_in": "current_tab" })),
+            MiniAppTabOpenPolicy::CurrentTab
+        );
+        assert_eq!(
+            resolve_webmcp_tab_policy(&json!({})),
+            MiniAppTabOpenPolicy::ReuseSameKindOrNew
+        );
+
+        // 3. `resolve_webmcp_launch_mode_flags` respects `tab_kind`.
+        assert_eq!(
+            resolve_webmcp_launch_mode_flags(
+                &json!({ "tab_kind": "plugin" }),
+                "fabushi",
+                None,
+                None,
+            ),
+            (true, true, false)
+        );
+        assert_eq!(
+            resolve_webmcp_launch_mode_flags(
+                &json!({ "tab_kind": "miniapp" }),
+                "fabushi",
+                Some("com.fabushi.global-dharma"),
+                None,
+            ),
+            (false, false, true)
+        );
+
+        // 4. Internal routing keys are stripped before forwarding call_tool args to guest JS/WASM
+        //    (while preserving user/app-owned parameters like `sutra`).
+        let mut dirty = json!({
+            "sutra": "Heart Sutra",
+            "open_in": "new_tab",
+            "target_tab_id": "tab_42",
+            "tab_kind": "plugin",
+            "explicit_launch": true,
+            "_fabushi_bound_tab_id": "tab_42",
+            "_fabushi_target_offline": true
+        });
+        strip_webmcp_routing_meta_keys(&mut dirty);
+        assert_eq!(dirty, json!({ "sutra": "Heart Sutra" }));
+    }
+
+    #[test]
+    fn test_local_miniapp_bridge_simultaneous_miniapp_and_plugin_tabs_with_per_chat_isolation() {
+        use crate::views::app_shell::shell_state::OpenMiniAppTabSnapshot;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (webmcp_tx, mut webmcp_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut state_val = LocalMiniAppBridgeState {
+                webmcp_tx: Some(webmcp_tx),
+                miniapps: vec![MiniAppEntry {
+                    app_id: "flagship_uuid".to_string(),
+                    bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    title: "全球法布施 / 禅房".to_string(),
+                    web_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string(),
+                    is_installed: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            state_val.installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            state_val.open_tabs_by_chat.insert(
+                101,
+                vec![
+                    OpenMiniAppTabSnapshot {
+                        tab_id: "tab_online_101".to_string(),
+                        window_id: None,
+                        placement: "side_panel".to_string(),
+                        kind: "miniapp".to_string(),
+                        runtime_mode: "online_web".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        app_id: None,
+                        title: "全球法布施 / 禅房".to_string(),
+                        url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string(),
+                        observed_origin: Some("https://connect.ombhrum.com".to_string()),
+                        is_active: true,
+                        has_active_work: false,
+                    },
+                    OpenMiniAppTabSnapshot {
+                        tab_id: "tab_plugin_101".to_string(),
+                        window_id: None,
+                        placement: "side_panel".to_string(),
+                        kind: "plugin".to_string(),
+                        runtime_mode: "offline_fapp".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        app_id: Some("com.fabushi.global-dharma".to_string()),
+                        title: "全球法布施 / 禅房".to_string(),
+                        url: "fabushi-app://com.fabushi.global-dharma/index.html".to_string(),
+                        observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                        is_active: false,
+                        has_active_work: true,
+                    },
+                ],
+            );
+            state_val
+                .active_tab_id_by_chat
+                .insert(101, "tab_online_101".to_string());
+            state_val.open_tabs_by_chat.insert(
+                202,
+                vec![OpenMiniAppTabSnapshot {
+                    tab_id: "tab_other_202".to_string(),
+                    window_id: None,
+                    placement: "side_panel".to_string(),
+                    kind: "plugin".to_string(),
+                    runtime_mode: "offline_fapp".to_string(),
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    app_id: Some("com.fabushi.global-dharma".to_string()),
+                    title: "Chat 202 Plugin".to_string(),
+                    url: "fabushi-app://com.fabushi.global-dharma/index.html".to_string(),
+                    observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                    is_active: true,
+                    has_active_work: false,
+                }],
+            );
+
+            let bridge = LocalDesktopMiniAppBridge::new_shared(Arc::new(SyncRwLock::new(state_val)));
+            let caller_101 = PlatformImCaller {
+                user_id: Some(1),
+                chat_id: Some(101),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "s101".to_string(),
+            };
+
+            // 1. `CompositeDesktopPlatformImBridge` routes `webmcp_tabs`.
+            assert!(CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool("webmcp_tabs"));
+
+            // 2. `webmcp_tabs(action="list")` returns both simultaneous online + plugin tabs in
+            //    chat 101 and leaks ZERO tabs from chat 202.
+            let tabs = bridge
+                .execute_im_tool("webmcp_tabs", &json!({ "action": "list" }), caller_101.clone())
+                .await
+                .expect("list chat 101 tabs");
+            assert_eq!(tabs["count"], 2);
+            assert_eq!(tabs["active_tab_id"], "tab_online_101");
+            let tab_ids: Vec<&str> = tabs["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["tab_id"].as_str())
+                .collect();
+            assert_eq!(tab_ids, vec!["tab_online_101", "tab_plugin_101"]);
+
+            // 3. Cross-chat `webmcp_tabs(action="focus", tab_id="tab_other_202")` is rejected.
+            let cross_err = bridge
+                .execute_im_tool(
+                    "webmcp_tabs",
+                    &json!({ "action": "focus", "tab_id": "tab_other_202" }),
+                    caller_101.clone(),
+                )
+                .await
+                .expect_err("cross-chat tab focus must fail closed");
+            assert!(cross_err.contains("tab_other_202"));
+
+            // 4. Cross-chat `webmcp_call_tool(tab_id="tab_other_202")` is rejected.
+            let cross_call_err = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({ "tab_id": "tab_other_202", "tool_name": "fabushi_get_status" }),
+                    caller_101.clone(),
+                )
+                .await
+                .expect_err("cross-chat tab_id call must fail closed");
+            assert!(cross_call_err.contains("tab_other_202"));
+
+            // 5. `webmcp_list_miniapps` surfaces both `online_open_tabs` and `plugin_open_tabs`.
+            let list = bridge
+                .execute_im_tool("webmcp_list_miniapps", &json!({}), caller_101.clone())
+                .await
+                .expect("list miniapps with open tabs");
+            assert_eq!(list["active_tab_id"], "tab_online_101");
+            assert_eq!(list["open_tabs"].as_array().map(Vec::len), Some(2));
+            let first = &list["miniapps"][0];
+            assert_eq!(first["available_kinds"], json!(["miniapp", "plugin"]));
+            assert_eq!(first["online_open_tabs"], json!(["tab_online_101"]));
+            assert_eq!(first["plugin_open_tabs"], json!(["tab_plugin_101"]));
+
+            // 6. `webmcp_call_tool` addressed solely by `tab_id` routes to the exact tab and
+            //    preserves `target_tab_id` on the command & `tab_id` on the response.
+            let responder = tokio::spawn(async move {
+                let (cmd, resp_tx) = webmcp_rx.recv().await.expect("cmd received");
+                let sent_tab = cmd
+                    .arguments
+                    .get("target_tab_id")
+                    .or_else(|| cmd.arguments.get("tab_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let _ = resp_tx.send(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id,
+                    ok: true,
+                    result: json!({ "status": "chanting" }),
+                    tab_id: sent_tab.clone(),
+                    app_ready: true,
+                    ..Default::default()
+                });
+                (cmd.operation, sent_tab)
+            });
+
+            let call_res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "tab_id": "tab_plugin_101",
+                        "tool_name": "fabushi_get_status"
+                    }),
+                    caller_101,
+                )
+                .await
+                .expect("tab_id-targeted call_tool");
+            let (op, sent_tab) = responder.await.expect("responder join");
+            assert_eq!(op, "call_tool");
+            assert_eq!(sent_tab.as_deref(), Some("tab_plugin_101"));
+            assert_eq!(call_res["tab_id"], "tab_plugin_101");
+            assert_eq!(call_res["result"]["status"], "chanting");
         });
     }
 }

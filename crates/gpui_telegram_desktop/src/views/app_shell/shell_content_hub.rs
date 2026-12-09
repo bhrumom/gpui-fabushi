@@ -1410,6 +1410,35 @@ impl AppShell {
                     cx,
                 );
             }
+            ContentHubEvent::LaunchMiniAppOnlineNewTab {
+                bot_username,
+                short_name,
+                web_url,
+            } => {
+                if web_url
+                    .as_deref()
+                    .is_some_and(|u| self.try_handle_or_swallow_apple_deep_link(u, false, cx))
+                {
+                    return;
+                }
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                let online_url = web_url
+                    .as_deref()
+                    .filter(|u| {
+                        !u.trim().is_empty()
+                            && !crate::components::bots::fapp_host::is_fabushi_app_uri(u)
+                    })
+                    .map(ToString::to_string);
+                self.launch_miniapp_online_new_tab(
+                    bot_username,
+                    short_name,
+                    None,
+                    MiniAppLaunchMode::DirectLink,
+                    None,
+                    online_url,
+                    cx,
+                );
+            }
             ContentHubEvent::UninstallOnlineMiniApp {
                 bot_username,
                 short_name,
@@ -2191,7 +2220,10 @@ impl AppShell {
                     == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                     && matches!(
                         (shell.content_hub.read(cx).marketplace.active_tab, section),
-                        (MarketplaceNavTab::MiniApps, ContentHubSection::AppStore)
+                        (
+                            MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins,
+                            ContentHubSection::AppStore
+                        )
                             | (MarketplaceNavTab::Books, ContentHubSection::Books)
                             | (MarketplaceNavTab::Games, ContentHubSection::Games)
                     ))
@@ -2241,8 +2273,10 @@ impl AppShell {
                         == ActiveWorkspacePanel::ContentHub(section)
                         || (shell.active_panel
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
-                            && shell.content_hub.read(cx).marketplace.active_tab
-                                == MarketplaceNavTab::MiniApps);
+                            && matches!(
+                                shell.content_hub.read(cx).marketplace.active_tab,
+                                MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins
+                            ));
                     shell.sync_fapp_contributions(cx);
                     shell.content_hub.update(cx, |h, hcx| {
                         if still_active {

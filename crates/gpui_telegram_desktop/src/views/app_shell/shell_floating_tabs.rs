@@ -51,6 +51,15 @@ pub struct SidePanelMiniAppTab {
     pub webview: Entity<BotAttachWebView>,
 }
 
+impl SidePanelMiniAppTab {
+    /// Returns `true` when this tab hosts an offline `.fapp` Plugin (`fabushi-app://` runtime),
+    /// as opposed to an online Web App Mini App.
+    pub fn is_plugin_tab(&self, cx: &App) -> bool {
+        self.webview.read(cx).fapp_offline_mode
+            || crate::components::bots::fapp_host::is_fabushi_app_uri(&self.url)
+    }
+}
+
 impl std::fmt::Debug for SidePanelMiniAppTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SidePanelMiniAppTab")
@@ -180,6 +189,8 @@ impl FloatingTabContent {
                     tab.app_title.clone()
                 } else if !tab.short_name.trim().is_empty() {
                     tab.short_name.clone()
+                } else if crate::components::bots::fapp_host::is_fabushi_app_uri(&tab.url) {
+                    tr_str(if is_zh { "zh" } else { "en" }, "插件", "Plugin").to_string()
                 } else {
                     tr_str(if is_zh { "zh" } else { "en" }, "小程序", "Mini App").to_string()
                 }
@@ -207,7 +218,13 @@ impl FloatingTabContent {
     pub fn kind_badge(&self, is_zh: bool) -> &'static str {
         let lang = if is_zh { "zh" } else { "en" };
         match self {
-            Self::MiniApp(_) => tr_str(lang, "小程序", "Mini App"),
+            Self::MiniApp(tab) => {
+                if crate::components::bots::fapp_host::is_fabushi_app_uri(&tab.url) {
+                    tr_str(lang, "插件", "Plugin")
+                } else {
+                    tr_str(lang, "小程序", "Mini App")
+                }
+            }
             Self::BrowserTab { .. } => tr_str(lang, "网页", "Web"),
             Self::CustomTab(tab) => match tab.kind {
                 WorkspaceCustomTabKind::Page => tr_str(lang, "页面", "Page"),
@@ -218,6 +235,7 @@ impl FloatingTabContent {
                 SidePanelPaneKind::Feed => tr_str(lang, "动态", "Feed"),
                 SidePanelPaneKind::Browser => tr_str(lang, "浏览器", "Browser"),
                 SidePanelPaneKind::MiniApps => tr_str(lang, "小程序", "Apps"),
+                SidePanelPaneKind::Plugins => tr_str(lang, "插件", "Plugins"),
                 SidePanelPaneKind::Files => tr_str(lang, "文件", "Files"),
                 SidePanelPaneKind::Threads => tr_str(lang, "话题", "Threads"),
                 SidePanelPaneKind::Settings => tr_str(lang, "设置", "Settings"),
@@ -681,6 +699,82 @@ impl AppShell {
         )
     }
 
+    /// Locates an open Mini App or Plugin tab by its exact `tab_id` (docked `instance_id` or
+    /// floating window `id` / inner `tab.instance_id`).
+    ///
+    /// When `preferred_chat_id` is `Some(cid)`, lookup is STRICTLY isolated to `cid` so a bot in
+    /// one chat can never address, focus, replace, or inspect tabs belonging to another chat.
+    ///
+    /// Returns `(is_floating, resolved_tab_id, webview_entity)`.
+    pub fn find_miniapp_tab_by_id(
+        &self,
+        preferred_chat_id: Option<u64>,
+        tab_id: &str,
+        cx: &App,
+    ) -> Option<(bool, String, Entity<BotAttachWebView>)> {
+        let want = tab_id.trim();
+        if want.is_empty() {
+            return None;
+        }
+        let matches_docked = |tab: &SidePanelMiniAppTab| -> bool {
+            tab.instance_id == want
+                || tab.webview.read(cx).host_tab_id.as_deref() == Some(want)
+        };
+        let matches_floating = |fw: &ChatFloatingWindow, tab: &SidePanelMiniAppTab| -> bool {
+            fw.id == want
+                || tab.instance_id == want
+                || tab.webview.read(cx).host_tab_id.as_deref() == Some(want)
+        };
+
+        if let Some(cid) = preferred_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(cid).into_iter().rev() {
+                if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                    if matches_floating(fw, tab) {
+                        return Some((true, fw.id.clone(), tab.webview.clone()));
+                    }
+                }
+            }
+            if let Some(sp) = self.bot_fusion.side_panel_for_chat(cid) {
+                if let Some(tab) = sp.miniapp_tabs.iter().find(|t| matches_docked(t)) {
+                    return Some((false, tab.instance_id.clone(), tab.webview.clone()));
+                }
+            }
+            if let Some(ref ov) = self.miniapps.miniapp_overlay {
+                let w = ov.read(cx);
+                if w.presentation_mode == MiniAppPresentationMode::ModalSheet
+                    && w.target_chat_i64() == Some(cid as i64)
+                    && w.host_tab_id.as_deref() == Some(want)
+                {
+                    return Some((false, want.to_string(), ov.clone()));
+                }
+            }
+            return None;
+        }
+
+        if let Some(tab) = self
+            .bot_fusion
+            .side_panel
+            .miniapp_tabs
+            .iter()
+            .find(|t| matches_docked(t))
+        {
+            return Some((false, tab.instance_id.clone(), tab.webview.clone()));
+        }
+        for fw in self.floating_tabs.windows.iter().rev() {
+            if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                if matches_floating(fw, tab) {
+                    return Some((true, fw.id.clone(), tab.webview.clone()));
+                }
+            }
+        }
+        for tab in self.bot_fusion.all_side_panel_miniapp_tabs() {
+            if matches_docked(tab) {
+                return Some((false, tab.instance_id.clone(), tab.webview.clone()));
+            }
+        }
+        None
+    }
+
     /// Finds the best matching live MiniApp entity for `(bot_username, short_name)` plus optional
     /// authoritative `app_id` and `bot_user_id`.
     ///
@@ -697,6 +791,31 @@ impl AppShell {
         bot_user_id: Option<u64>,
         cx: &App,
     ) -> Option<Entity<BotAttachWebView>> {
+        self.find_miniapp_entity_for_target_filtered(
+            preferred_chat_id,
+            bot_username,
+            short_name,
+            app_id,
+            bot_user_id,
+            crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter::Any,
+            cx,
+        )
+    }
+
+    /// Runtime-filtered variant of [`Self::find_miniapp_entity_for_target_with_app_id`] so online
+    /// Web App Mini Apps (`OnlineMiniAppOnly`) and offline `.fapp` Plugins (`OfflinePluginOnly`)
+    /// can coexist in separate tabs without matching or clobbering each other.
+    pub fn find_miniapp_entity_for_target_filtered(
+        &self,
+        preferred_chat_id: Option<u64>,
+        bot_username: &str,
+        short_name: &str,
+        app_id: Option<&str>,
+        bot_user_id: Option<u64>,
+        runtime_filter: crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter,
+        cx: &App,
+    ) -> Option<Entity<BotAttachWebView>> {
+        use crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter;
         let want_bot = bot_username.trim().trim_start_matches('@');
         let want_short = short_name.trim();
         let want_app_id = app_id.map(str::trim).filter(|s| !s.is_empty());
@@ -713,6 +832,19 @@ impl AppShell {
                 || w.is_loading;
             if !is_live {
                 return false;
+            }
+            match runtime_filter {
+                MiniAppTabRuntimeFilter::Any => {}
+                MiniAppTabRuntimeFilter::OnlineMiniAppOnly => {
+                    if w.fapp_offline_mode {
+                        return false;
+                    }
+                }
+                MiniAppTabRuntimeFilter::OfflinePluginOnly => {
+                    if !w.fapp_offline_mode {
+                        return false;
+                    }
+                }
             }
             let w_bot = if !w.bot_username.trim().is_empty() {
                 w.bot_username.trim().trim_start_matches('@')
@@ -914,15 +1046,45 @@ impl AppShell {
         app_id: &str,
         cx: &App,
     ) -> Option<Entity<BotAttachWebView>> {
+        self.find_miniapp_entity_for_app_id_filtered(
+            preferred_chat_id,
+            app_id,
+            crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter::Any,
+            cx,
+        )
+    }
+
+    /// Runtime-filtered variant of [`Self::find_miniapp_entity_for_app_id`].
+    pub fn find_miniapp_entity_for_app_id_filtered(
+        &self,
+        preferred_chat_id: Option<u64>,
+        app_id: &str,
+        runtime_filter: crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter,
+        cx: &App,
+    ) -> Option<Entity<BotAttachWebView>> {
+        use crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter;
         let want = app_id.trim();
         if want.is_empty() {
             return None;
         }
         let matches_tab = |tab: &SidePanelMiniAppTab| -> bool {
+            let w = tab.webview.read(cx);
+            match runtime_filter {
+                MiniAppTabRuntimeFilter::Any => {}
+                MiniAppTabRuntimeFilter::OnlineMiniAppOnly => {
+                    if w.fapp_offline_mode {
+                        return false;
+                    }
+                }
+                MiniAppTabRuntimeFilter::OfflinePluginOnly => {
+                    if !w.fapp_offline_mode {
+                        return false;
+                    }
+                }
+            }
             if tab.app_id.as_deref().is_some_and(|id| id == want) {
                 return true;
             }
-            let w = tab.webview.read(cx);
             w.app_id.as_deref() == Some(want)
                 || w.active_fapp_id.as_deref() == Some(want)
                 || w.isolated_app_id.as_deref() == Some(want)
@@ -990,6 +1152,22 @@ impl AppShell {
         app_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.try_restore_running_miniapp_by_app_id_filtered(
+            app_id,
+            crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter::Any,
+            cx,
+        )
+    }
+
+    /// Runtime-filtered variant of [`Self::try_restore_running_miniapp_by_app_id`] so online
+    /// `hostedUrl` Mini Apps never focus/clobber an offline `.fapp` Plugin tab (and vice versa).
+    pub fn try_restore_running_miniapp_by_app_id_filtered(
+        &mut self,
+        app_id: &str,
+        runtime_filter: crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::views::app_shell::shell_state::MiniAppTabRuntimeFilter;
         let want = app_id.trim();
         if want.is_empty() {
             return false;
@@ -1003,6 +1181,19 @@ impl AppShell {
                 || w.launch_context.is_some();
             if !is_live {
                 return false;
+            }
+            match runtime_filter {
+                MiniAppTabRuntimeFilter::Any => {}
+                MiniAppTabRuntimeFilter::OnlineMiniAppOnly => {
+                    if w.fapp_offline_mode {
+                        return false;
+                    }
+                }
+                MiniAppTabRuntimeFilter::OfflinePluginOnly => {
+                    if !w.fapp_offline_mode {
+                        return false;
+                    }
+                }
             }
             tab.app_id.as_deref() == Some(want)
                 || w.app_id.as_deref() == Some(want)
@@ -1690,10 +1881,12 @@ impl AppShell {
             let num = idx + 1;
             match &fw.content {
                 FloatingTabContent::MiniApp(tab) => {
+                    let is_plugin = tab.is_plugin_tab(cx);
+                    let kind_tag = if is_plugin { "Plugin (.fapp)" } else { "Mini App" };
                     let summary = tab.webview.read(cx).extract_bot_context_summary();
                     sections.push(format!(
-                        "### Floating Window #{num} [Mini App] (window_id={}, collapsed={})\n{summary}",
-                        fw.id, fw.collapsed
+                        "### Floating Window #{num} [{kind_tag}] (window_id={}, tab_id={}, collapsed={})\n{summary}",
+                        fw.id, tab.instance_id, fw.collapsed
                     ));
                 }
                 FloatingTabContent::BrowserTab { tab_id, title, url } => {
@@ -1887,11 +2080,24 @@ impl AppShell {
                                 .installed_miniapps
                                 .iter()
                                 .chain(self.miniapps.catalog_miniapps.iter())
+                                .filter(|a| !crate::components::bots::fapp_host::is_fabushi_app_uri(&a.web_url))
                                 .take(15)
                                 .map(|a| format!("- {} (@{}/{})", a.title, a.bot_username, a.short_name))
                                 .collect();
                             if !names.is_empty() {
-                                block.push_str(&format!("\nAvailable Mini Apps:\n{}", names.join("\n")));
+                                block.push_str(&format!("\nAvailable Mini Apps (Online):\n{}", names.join("\n")));
+                            }
+                        }
+                        SidePanelPaneKind::Plugins => {
+                            let names: Vec<String> = self
+                                .miniapps
+                                .fapp_installed_records
+                                .iter()
+                                .take(15)
+                                .map(|r| format!("- {} (app_id={}, v{})", r.name, r.app_id, r.version))
+                                .collect();
+                            if !names.is_empty() {
+                                block.push_str(&format!("\nInstalled Offline Plugins (.fapp):\n{}", names.join("\n")));
                             }
                         }
                         _ => {}
@@ -2062,6 +2268,29 @@ mod tests {
         );
         assert_eq!(zh, "小程序");
         assert_eq!(en, "Mini Apps");
+    }
+
+    #[std::prelude::v1::test]
+    fn plugins_side_panel_pane_is_registered_and_localized() {
+        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Plugins));
+        assert_eq!(SidePanelPaneKind::Plugins.as_str(), "plugins");
+        assert_eq!(SidePanelPaneKind::Plugins.label(), "Plugins");
+        assert_eq!(SidePanelPaneKind::parse("plugins"), Some(SidePanelPaneKind::Plugins));
+        assert_eq!(SidePanelPaneKind::parse("插件"), Some(SidePanelPaneKind::Plugins));
+        assert_eq!(SidePanelPaneKind::parse(".fapp"), Some(SidePanelPaneKind::Plugins));
+        let zh = SidePanelPaneKind::Plugins.localized_tab_label(
+            crate::views::openbot::side_panel::SidePanelSettingsTarget::Assistant,
+            true,
+        );
+        let en = SidePanelPaneKind::Plugins.localized_tab_label(
+            crate::views::openbot::side_panel::SidePanelSettingsTarget::Assistant,
+            false,
+        );
+        assert_eq!(zh, "插件");
+        assert_eq!(en, "Plugins");
+        let content = FloatingTabContent::SidePane(SidePanelPaneKind::Plugins);
+        assert_eq!(content.kind_badge(true), "插件");
+        assert_eq!(content.kind_badge(false), "Plugins");
     }
 
     #[std::prelude::v1::test]

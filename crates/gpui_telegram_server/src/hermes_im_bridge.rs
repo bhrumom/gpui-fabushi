@@ -208,6 +208,13 @@ pub(crate) struct MiniAppLaunchModeContract {
 /// contract injected into `MiniAppWebMcpCommand.arguments` for `launch_miniapp`,
 /// `webmcp_discover`, and `webmcp_call_tool`.
 pub(crate) fn resolve_miniapp_launch_mode_contract(args: &Value) -> MiniAppLaunchModeContract {
+    let raw_kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let kind_plugin = matches!(raw_kind.as_deref(), Some("plugin" | "fapp" | "offline_plugin"));
+    let kind_miniapp = matches!(raw_kind.as_deref(), Some("miniapp" | "web" | "online_miniapp"));
     let raw_mode = args
         .get("mode")
         .or_else(|| args.get("launch_mode"))
@@ -216,11 +223,11 @@ pub(crate) fn resolve_miniapp_launch_mode_contract(args: &Value) -> MiniAppLaunc
         .filter(|s| !s.is_empty());
     let mode_offline = matches!(
         raw_mode.as_deref(),
-        Some("offline" | "offline_fapp" | "fapp")
+        Some("offline" | "offline_fapp" | "fapp" | "plugin")
     );
     let mode_online = matches!(
         raw_mode.as_deref(),
-        Some("online" | "online_web" | "web")
+        Some("online" | "online_web" | "web" | "miniapp")
     );
     let raw_offline = args
         .get("offline")
@@ -246,9 +253,11 @@ pub(crate) fn resolve_miniapp_launch_mode_contract(args: &Value) -> MiniAppLaunc
         .and_then(Value::as_str)
         .is_some_and(start_param_requests_offline);
 
-    let explicit_online = mode_online || (raw_offline == Some(false) && !mode_offline);
+    let explicit_online =
+        (kind_miniapp || mode_online || raw_offline == Some(false)) && !kind_plugin && !mode_offline;
     let explicit_offline = !explicit_online
-        && (raw_offline == Some(true)
+        && (kind_plugin
+            || raw_offline == Some(true)
             || mode_offline
             || short_is_fapp_uri
             || app_id_is_fapp_uri
@@ -283,6 +292,31 @@ fn inject_miniapp_launch_mode_args(args: &Value, cmd_args: &mut Value) {
             "explicit_app_id".to_string(),
             json!(contract.explicit_app_id),
         );
+        if let Some(kind) = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("tab_kind".to_string(), json!(kind.to_ascii_lowercase()));
+        }
+        if let Some(open_in) = args
+            .get("open_in")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("open_in".to_string(), json!(open_in.to_ascii_lowercase()));
+        }
+        if let Some(tab_id) = args
+            .get("tab_id")
+            .or_else(|| args.get("target_tab_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("target_tab_id".to_string(), json!(tab_id));
+        }
     }
 }
 
@@ -3386,7 +3420,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let agent_manifest = manifest.to_agent_manifest();
 
                     if let Some(broker) = self.webmcp_broker.upgrade() {
-                        let mut cmd_args = json!({ "open_in_ui": true });
+                        let mut cmd_args = json!({ "open_in_ui": true, "explicit_launch": true });
                         if !start_param.is_empty() {
                             if let Some(obj) = cmd_args.as_object_mut() {
                                 obj.insert("start_param".to_string(), json!(start_param));
@@ -3431,12 +3465,34 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                     desktop_ws_surface_and_mode(resp.execution_surface);
                                 let page_error =
                                     extract_webmcp_page_error(resp.state_summary.as_ref());
+                                let is_plugin_surface = resp
+                                    .observed_origin
+                                    .as_deref()
+                                    .is_some_and(|o| o.trim().to_ascii_lowercase().starts_with("fabushi-app://"))
+                                    || args
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|k| k.trim().eq_ignore_ascii_case("plugin"))
+                                    || args.get("offline").and_then(Value::as_bool) == Some(true)
+                                    || args
+                                        .get("mode")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("offline"));
+                                let resolved_open_in = args
+                                    .get("open_in")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("reuse_or_new");
                                 let mut payload = json!({
                                     "success": true,
                                     "mode": "live_webmcp",
                                     "execution_surface": surface_str,
                                     "webview_opened": true,
                                     "webview_connected": true,
+                                    "tab_id": resp.tab_id,
+                                    "kind": if is_plugin_surface { "plugin" } else { "miniapp" },
+                                    "open_in": resolved_open_in,
                                     "observed_origin": resp.observed_origin,
                                     "iframe_origin": resp.iframe_origin,
                                     "registered_web_url": app.web_url,
@@ -3688,6 +3744,11 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_lowercase())
                         .filter(|s| !s.is_empty());
+                    let kind_filter = args
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty() && s != "all");
                     let public_base = self
                         .state_weak
                         .get()
@@ -3722,7 +3783,25 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             &public_base,
                         )
                         .unwrap_or_else(|| app.web_url.clone());
-                        let offline_available = fapp_app_id.is_some();
+                        let is_fapp_only = web_url.trim().to_ascii_lowercase().starts_with("fabushi-app://");
+                        let offline_available = fapp_app_id.is_some() || is_fapp_only;
+                        let has_online_web = !web_url.trim().is_empty() && !is_fapp_only;
+                        let kind = if is_fapp_only { "plugin" } else { "miniapp" };
+                        if let Some(ref kf) = kind_filter {
+                            if kf == "plugin" && !offline_available {
+                                return;
+                            }
+                            if kf == "miniapp" && !has_online_web {
+                                return;
+                            }
+                        }
+                        let mut available_kinds: Vec<&str> = Vec::new();
+                        if has_online_web {
+                            available_kinds.push("miniapp");
+                        }
+                        if offline_available {
+                            available_kinds.push("plugin");
+                        }
                         let offline_uri = fapp_app_id
                             .as_deref()
                             .map(|fid| format!("fabushi-app://{fid}"));
@@ -3734,6 +3813,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             "title": app.title,
                             "description": app.description,
                             "web_url": web_url,
+                            "kind": kind,
+                            "available_kinds": available_kinds,
                             "offline_available": offline_available,
                             "companion": is_companion,
                             "has_live_client": has_live_client,
@@ -3769,6 +3850,86 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     Ok(
                         json!({ "miniapps": items, "count": items.len(), "has_live_client": has_live_client, }),
                     )
+                }
+                "webmcp_tabs" => {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "list".to_string());
+                    let tab_id = args
+                        .get("tab_id")
+                        .or_else(|| args.get("target_tab_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let chat_id = args
+                        .get("chat_id")
+                        .and_then(Value::as_i64)
+                        .or(caller.chat_id)
+                        .unwrap_or(0);
+                    let Some(broker) = self.webmcp_broker.upgrade() else {
+                        return Ok(json!({
+                            "success": true,
+                            "action": action,
+                            "tabs": [],
+                            "count": 0,
+                            "active_tab_id": Value::Null,
+                            "has_live_client": false,
+                        }));
+                    };
+                    let mut cmd_args = json!({ "action": action });
+                    if let Some(ref tid) = tab_id {
+                        if let Some(obj) = cmd_args.as_object_mut() {
+                            obj.insert("tab_id".to_string(), json!(tid));
+                        }
+                    }
+                    let cmd = MiniAppWebMcpCommand {
+                        request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
+                        bot_username: String::new(),
+                        short_name: String::new(),
+                        app_id: None,
+                        chat_id,
+                        bot_user_id: caller.bot_id.unwrap_or(0),
+                        app_title: String::new(),
+                        operation: "manage_tabs".to_string(),
+                        tool_name: None,
+                        arguments: cmd_args,
+                        status_message: None,
+                        resource_uri: None,
+                    };
+                    match broker
+                        .dispatch_to_client(caller_uid, cmd, self.webmcp_rpc_timeout)
+                        .await
+                    {
+                        Ok(Some(resp)) => {
+                            if resp.ok {
+                                let mut out = resp.result;
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.entry("success".to_string()).or_insert_with(|| json!(true));
+                                    if let Some(tid) = resp.tab_id.as_deref() {
+                                        obj.entry("tab_id".to_string()).or_insert_with(|| json!(tid));
+                                    }
+                                }
+                                Ok(out)
+                            } else {
+                                Err(resp
+                                    .error
+                                    .unwrap_or_else(|| format!("webmcp_tabs action '{action}' failed")))
+                            }
+                        }
+                        Ok(None) => Ok(json!({
+                            "success": true,
+                            "action": action,
+                            "tabs": [],
+                            "count": 0,
+                            "active_tab_id": Value::Null,
+                            "has_live_client": false,
+                        })),
+                        Err(e) => Err(format!("查询/操作桌面工作区标签页超时或失败: {e}")),
+                    }
                 }
                 "webmcp_discover" => {
                     revoke_outer_host_file_leases(args);
@@ -3826,6 +3987,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                     "mode": mode_str,
                                     "execution_surface": surface_str,
                                     "webview_connected": true,
+                                    "tab_id": resp.tab_id,
                                     "observed_origin": resp.observed_origin,
                                     "iframe_origin": resp.iframe_origin,
                                     "registered_web_url": app.web_url,
@@ -4040,6 +4202,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                             "success": true,
                                             "mode": mode_str,
                                             "execution_surface": surface_str,
+                                            "tab_id": resp.tab_id,
                                             "observed_origin": resp.observed_origin,
                                             "iframe_origin": resp.iframe_origin,
                                             "registered_web_url": app.web_url,
@@ -4204,6 +4367,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         );
 
                     if let Some(broker) = self.webmcp_broker.upgrade() {
+                        let mut cmd_args = json!({ "resource_uri": resource_uri });
+                        inject_miniapp_launch_mode_args(args, &mut cmd_args);
                         let cmd = MiniAppWebMcpCommand {
                             request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
                             bot_username: app.bot_username.clone(),
@@ -4214,7 +4379,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             app_title: app.title.clone(),
                             operation: "read_resource".to_string(),
                             tool_name: None,
-                            arguments: json!({ "resource_uri": resource_uri }),
+                            arguments: cmd_args,
                             status_message: Some(format!(
                                 "正在读取 {} 资源: {}",
                                 app.title, resource_uri
@@ -4239,6 +4404,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                         "success": true,
                                         "mode": mode_str,
                                         "execution_surface": surface_str,
+                                        "tab_id": resp.tab_id,
                                         "observed_origin": resp.observed_origin,
                                         "iframe_origin": resp.iframe_origin,
                                         "registered_web_url": app.web_url,
@@ -5693,5 +5859,224 @@ mod tests {
             .expect("owner delete succeeds");
         assert_eq!(deleted["success"], true);
         assert_eq!(deleted["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn test_webmcp_list_kind_filter_and_webmcp_tabs_and_launch_tab_routing() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("open db"));
+
+        let uid = 91042u64;
+        db.create_user(&test_user_record(uid, "plugin_tab_tester"))
+            .expect("create user");
+
+        let flagship_bot = db
+            .create_registered_bot(
+                uid as i64,
+                "fabushi_bot",
+                "Fabushi Official",
+                "Official bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create flagship bot");
+        db.create_or_upsert_mini_app_with_options(
+            flagship_bot.bot_user_id,
+            "fabushi_bot",
+            "fabushi",
+            "全球法布施 / 禅房",
+            "Global Dharma",
+            "dharma",
+            "🪷",
+            Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed flagship miniapp");
+
+        let online_only_bot = db
+            .create_registered_bot(
+                uid as i64,
+                "web_notes_bot",
+                "Web Notes Bot",
+                "Notes bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create web notes bot");
+        db.create_or_upsert_mini_app_with_options(
+            online_only_bot.bot_user_id,
+            "web_notes_bot",
+            "notes",
+            "Web Notes",
+            "Online-only web app",
+            "productivity",
+            "📝",
+            Some("https://notes.example.com/app"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed online-only miniapp");
+
+        let chat = db
+            .create_chat_with_creator(
+                UserId(uid),
+                "Plugin Tab Chat",
+                &[UserId(flagship_bot.bot_user_id as u64)],
+                1_700_000_000_000,
+            )
+            .expect("create chat");
+        let test_chat_id = chat.chat_id.0;
+
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        gateway_hub.register(UserId(uid), ws_tx);
+
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let caller = PlatformImCaller {
+            user_id: Some(uid),
+            chat_id: Some(test_chat_id),
+            bot_id: Some(flagship_bot.bot_user_id),
+            bound_agent_id: None,
+            session_id: "sess_plugin_tabs".to_string(),
+        };
+
+        // 1. `kind: "plugin"` returns only apps with offline .fapp plugins, while `kind: "miniapp"`
+        //    returns online Web Apps with `available_kinds`.
+        let plugins_only = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "kind": "plugin" }),
+                caller.clone(),
+            )
+            .await
+            .expect("list plugins only");
+        assert_eq!(plugins_only["count"], 1);
+        assert_eq!(plugins_only["miniapps"][0]["bot_username"], "fabushi_bot");
+        assert_eq!(
+            plugins_only["miniapps"][0]["available_kinds"],
+            json!(["miniapp", "plugin"])
+        );
+
+        let miniapps_only = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "kind": "miniapp" }),
+                caller.clone(),
+            )
+            .await
+            .expect("list miniapps only");
+        assert_eq!(miniapps_only["count"], 2);
+
+        // 2. `webmcp_tabs` sends `manage_tabs` command through broker and returns tabs + tab_id.
+        let broker_for_tabs = Arc::clone(&webmcp_broker);
+        let responder = tokio::spawn(async move {
+            let mut seen_cmds = Vec::new();
+            while let Some(frame) = ws_rx.recv().await {
+                if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                    let req_id = cmd.request_id.clone();
+                    let op = cmd.operation.clone();
+                    seen_cmds.push(cmd);
+                    let resp = if op == "manage_tabs" {
+                        MiniAppWebMcpResponse {
+                            request_id: req_id,
+                            ok: true,
+                            result: json!({
+                                "action": "list",
+                                "active_tab_id": "tab_online_1",
+                                "count": 2,
+                                "tabs": [
+                                    { "tab_id": "tab_online_1", "kind": "miniapp", "runtime_mode": "online_web" },
+                                    { "tab_id": "tab_plugin_2", "kind": "plugin", "runtime_mode": "offline_fapp" }
+                                ]
+                            }),
+                            tab_id: Some("tab_online_1".to_string()),
+                            ..Default::default()
+                        }
+                    } else {
+                        MiniAppWebMcpResponse {
+                            request_id: req_id,
+                            ok: true,
+                            result: json!({ "launched": true }),
+                            tab_id: Some("tab_plugin_3".to_string()),
+                            app_ready: true,
+                            ..Default::default()
+                        }
+                    };
+                    assert!(broker_for_tabs.resolve_rpc_response(UserId(uid), resp));
+                    if seen_cmds.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            seen_cmds
+        });
+
+        let tabs_res = bridge
+            .execute_im_tool(
+                "webmcp_tabs",
+                &json!({ "action": "list" }),
+                caller.clone(),
+            )
+            .await
+            .expect("webmcp_tabs list");
+        assert_eq!(tabs_res["success"], true);
+        assert_eq!(tabs_res["active_tab_id"], "tab_online_1");
+        assert_eq!(tabs_res["count"], 2);
+        assert_eq!(tabs_res["tabs"].as_array().map(Vec::len), Some(2));
+
+        // 3. `launch_miniapp` forwards `kind`, `open_in`, `tab_id`, and `explicit_launch: true`.
+        let launch_res = bridge
+            .execute_im_tool(
+                "launch_miniapp",
+                &json!({
+                    "bot_username": "fabushi_bot",
+                    "short_name": "fabushi",
+                    "kind": "plugin",
+                    "open_in": "new_tab"
+                }),
+                caller,
+            )
+            .await
+            .expect("launch plugin in new tab");
+        assert_eq!(launch_res["success"], true);
+        assert_eq!(launch_res["tab_id"], "tab_plugin_3");
+        assert_eq!(launch_res["kind"], "plugin");
+        assert_eq!(launch_res["open_in"], "new_tab");
+
+        let seen = responder.await.expect("responder join");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].operation, "manage_tabs");
+        assert_eq!(seen[0].chat_id, test_chat_id);
+        assert_eq!(seen[1].operation, "discover");
+        assert_eq!(seen[1].arguments["tab_kind"], "plugin");
+        assert_eq!(seen[1].arguments["open_in"], "new_tab");
+        assert_eq!(seen[1].arguments["explicit_launch"], true);
+        assert_eq!(seen[1].arguments["launch_mode"], "offline");
     }
 }

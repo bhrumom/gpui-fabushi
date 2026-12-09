@@ -5370,18 +5370,51 @@ pub fn render_marketplace_hub_view(
                 .child(tr_str(&lang, "小程序", "Mini Apps")),
         );
 
-    let miniapp_total_count = ws.remote_fapp_catalog.len()
-        + ws.installed_fapp_records.len()
-        + ws.installed_hosted_records.len();
+    let online_miniapp_count = ws.installed_hosted_records.len()
+        + ws.remote_fapp_catalog
+            .iter()
+            .filter(|i| {
+                i.distribution_kind
+                    == gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind::HostedUrl
+            })
+            .count()
+        + ws.installed_miniapps
+            .iter()
+            .filter(|m| !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url))
+            .count();
+    let plugins_total_count = ws.installed_fapp_records.len()
+        + ws.remote_fapp_catalog
+            .iter()
+            .filter(|i| {
+                i.distribution_kind
+                    == gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind::FappBundle
+                    && !ws
+                        .installed_fapp_records
+                        .iter()
+                        .any(|r| r.app_id == i.id)
+            })
+            .count();
 
     for tab in MarketplaceNavTab::MEDIA_STORE_TABS {
+        let icon = match tab {
+            MarketplaceNavTab::MiniApps => IconName::HubAppStore,
+            MarketplaceNavTab::Plugins => IconName::MarketplacePlug,
+            _ => IconName::HubAppStore,
+        };
         let active = active_tab == tab;
-        let badge = (tab == MarketplaceNavTab::MiniApps && miniapp_total_count > 0)
-            .then(|| miniapp_total_count.to_string());
+        let badge = match tab {
+            MarketplaceNavTab::MiniApps if online_miniapp_count > 0 => {
+                Some(online_miniapp_count.to_string())
+            }
+            MarketplaceNavTab::Plugins if plugins_total_count > 0 => {
+                Some(plugins_total_count.to_string())
+            }
+            _ => None,
+        };
         left_sidebar = left_sidebar.child(
             render_nav_row(
                 SharedString::from(format!("mkt-nav-{}", tab.slug())),
-                IconName::HubAppStore,
+                icon,
                 tab.localized_label(&lang),
                 active,
                 badge,
@@ -5399,7 +5432,7 @@ pub fn render_marketplace_hub_view(
         render_nav_row(
             "mkt-nav-submit-miniapp",
             IconName::HubPublish,
-            tr_str(&lang, "发布小程序", "Submit MiniApp"),
+            tr_str(&lang, "发布小程序 / 插件", "Submit MiniApp / Plugin"),
             false,
             None,
             pal,
@@ -5414,21 +5447,13 @@ pub fn render_marketplace_hub_view(
         ),
     );
 
-    // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` & Mini Apps
+    // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` Plugins + online Mini Apps
+    // Keep online Mini Apps visible even when a paired offline `.fapp` Plugin is installed so users can open both side-by-side.
     let installed_fapps_sidebar: Vec<_> = ws.installed_fapp_records.clone();
     let installed_online_miniapps_sidebar: Vec<_> = ws
         .installed_miniapps
         .iter()
-        .filter(|m| {
-            !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url)
-                && !installed_fapps_sidebar.iter().any(|rec| {
-                    crate::components::bots::fapp_host::fapp_record_matches_miniapp(
-                        rec,
-                        &m.bot_username,
-                        &m.short_name,
-                    )
-                })
-        })
+        .filter(|m| !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url))
         .cloned()
         .collect();
     let total_your_apps =
@@ -5520,8 +5545,7 @@ pub fn render_marketplace_hub_view(
         }
         for rec in &installed_fapps_sidebar {
             let key = format!("fapp:{}", rec.app_id);
-            let active = active_tab == MarketplaceNavTab::MiniApps
-                && ws.active_sub_tab == "installed"
+            let active = active_tab == MarketplaceNavTab::Plugins
                 && ws.selected_your_miniapp_key.as_deref() == Some(key.as_str());
             let hover_bg = ob.bg_control_hover();
             let active_bg = ob.bg_control_active();
@@ -5531,7 +5555,7 @@ pub fn render_marketplace_hub_view(
                 .icon_emoji
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "📦".to_string());
+                .unwrap_or_else(|| "🧩".to_string());
             left_sidebar = left_sidebar.child(
                 div()
                     .id(SharedString::from(format!("mkt-your-fapp-{}", rec.app_id)))
@@ -5549,7 +5573,7 @@ pub fn render_marketplace_hub_view(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.selected_your_miniapp_key = Some(key_click.clone());
-                            this.marketplace.active_tab = MarketplaceNavTab::MiniApps;
+                            this.marketplace.active_tab = MarketplaceNavTab::Plugins;
                             this.active_sub_tab = "installed".to_string();
                             this.selected_creation_id = None;
                             this.selected_catalog_item = None;
@@ -5593,7 +5617,7 @@ pub fn render_marketplace_hub_view(
                             .text_size(px(9.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0x22C55E))
-                            .child(tr_str(&lang, "离线", "Offline")),
+                            .child(tr_str(&lang, "插件", "Plugin")),
                     ),
             );
         }
@@ -5667,7 +5691,7 @@ pub fn render_marketplace_hub_view(
                             .bg(ob.bg_control())
                             .text_size(px(9.5))
                             .text_color(ob.text_muted())
-                            .child(tr_str(&lang, "小程序", "App")),
+                            .child(tr_str(&lang, "小程序", "Mini App")),
                     ),
             );
         }
@@ -5784,6 +5808,7 @@ pub fn render_marketplace_hub_view(
             }
             _ => render_skills_browse(ws, pal, &lang, cx),
         },
+        MarketplaceNavTab::Plugins => app_store_view::render_plugins_embedded_body(ws, cx),
         MarketplaceNavTab::MiniApps
         | MarketplaceNavTab::Books
         | MarketplaceNavTab::Games => app_store_view::render_app_store_embedded_body(ws, cx),

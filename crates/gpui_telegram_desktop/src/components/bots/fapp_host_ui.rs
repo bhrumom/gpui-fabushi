@@ -26,6 +26,9 @@ pub enum FappManageAction {
     LaunchOffline {
         app_id: String,
     },
+    LaunchOfflineNewTab {
+        app_id: String,
+    },
     LaunchOnline {
         bot_username: String,
         short_name: String,
@@ -62,7 +65,7 @@ pub fn trust_tier_badge(tier: AppTrustTier, lang: &str) -> (&'static str, u32) {
 /// Localized label and color for an installed `.fapp`'s lifecycle status badge.
 pub fn status_badge(status: InstalledAppStatus, lang: &str) -> (&'static str, u32) {
     match status {
-        InstalledAppStatus::Active => (tr_str(lang, "离线就绪", "Offline Ready"), 0x22C55E),
+        InstalledAppStatus::Active => (tr_str(lang, "插件就绪", "Plugin Ready"), 0x22C55E),
         InstalledAppStatus::Disabled => (tr_str(lang, "已禁用", "Disabled"), 0x94A3B8),
         InstalledAppStatus::Quarantined => (tr_str(lang, "已隔离", "Quarantined"), 0xEF4444),
         InstalledAppStatus::SafeDisabled => (tr_str(lang, "安全停用", "Safe Disabled"), 0xF59E0B),
@@ -320,12 +323,14 @@ pub fn render_installed_fapp_row<T: 'static>(
     let online_target = super::fapp_host::fapp_record_online_target(rec);
 
     let app_id_launch = rec.app_id.clone();
+    let app_id_new_tab = rec.app_id.clone();
     let app_id_rollback = rec.app_id.clone();
     let app_id_reenable = rec.app_id.clone();
     let app_id_uninstall = rec.app_id.clone();
     let app_id_purge = rec.app_id.clone();
 
     let cb_launch = Arc::clone(&cb);
+    let cb_new_tab = Arc::clone(&cb);
     let cb_online = Arc::clone(&cb);
     let cb_rollback = Arc::clone(&cb);
     let cb_reenable = Arc::clone(&cb);
@@ -398,7 +403,7 @@ pub fn render_installed_fapp_row<T: 'static>(
                 .when(is_active, |row| {
                     row.child(action_chip(
                         format!("fapp-launch-{}", rec.slug),
-                        tr_str(lang, "离线启动", "Launch Offline"),
+                        tr_str(lang, "打开插件", "Open Plugin"),
                         pal.accent,
                         true,
                         pal,
@@ -413,11 +418,28 @@ pub fn render_installed_fapp_row<T: 'static>(
                         },
                         cx,
                     ))
+                    .child(action_chip(
+                        format!("fapp-launch-new-tab-{}", rec.slug),
+                        tr_str(lang, "新标签打开", "New Tab"),
+                        0x22C55E,
+                        false,
+                        pal,
+                        move |this, cx| {
+                            cb_new_tab(
+                                this,
+                                FappManageAction::LaunchOfflineNewTab {
+                                    app_id: app_id_new_tab.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
                 })
                 .when_some(online_target, |row, (bot_un, short_name, web_url)| {
                     row.child(action_chip(
                         format!("fapp-launch-online-{}", rec.slug),
-                        tr_str(lang, "在线打开", "Open Online"),
+                        tr_str(lang, "打开在线小程序", "Open Online Mini App"),
                         pal.accent,
                         false,
                         pal,

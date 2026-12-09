@@ -638,12 +638,61 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
             );
         }
     }
+    if lower == "webmcp_tabs" {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let label = match action {
+            "focus" | "switch" | "select" => {
+                if is_zh {
+                    "正在切换工作区标签页"
+                } else {
+                    "Switching workspace tab"
+                }
+            }
+            "close" => {
+                if is_zh {
+                    "正在关闭工作区标签页"
+                } else {
+                    "Closing workspace tab"
+                }
+            }
+            _ => {
+                if is_zh {
+                    "正在查看已打开的标签页"
+                } else {
+                    "Listing open workspace tabs"
+                }
+            }
+        };
+        return (label.to_string(), "browsing");
+    }
+    if lower == "launch_miniapp" {
+        let is_plugin = arguments
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("plugin"))
+            || arguments.get("offline").and_then(Value::as_bool) == Some(true)
+            || arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("offline"));
+        let label = if is_plugin {
+            if is_zh { "正在打开插件" } else { "Opening Plugin" }
+        } else if is_zh {
+            "正在打开小程序"
+        } else {
+            "Opening Mini App"
+        };
+        return (label.to_string(), "browsing");
+    }
     if lower == "miniapp_request_takeover" {
         return (
             if is_zh {
-                "等待你在小程序中操作".to_string()
+                "等待你在小程序/插件中操作".to_string()
             } else {
-                "Waiting for Mini App takeover".to_string()
+                "Waiting for Mini App / Plugin takeover".to_string()
             },
             "browsing",
         );
@@ -651,9 +700,9 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
     if lower.starts_with("webmcp_") || lower.contains("miniapp") {
         return (
             if is_zh {
-                "正在操作小程序".to_string()
+                "正在操作小程序/插件".to_string()
             } else {
-                "Operating Mini App".to_string()
+                "Operating Mini App / Plugin".to_string()
             },
             "browsing",
         );

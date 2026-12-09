@@ -24,9 +24,10 @@ use crate::views::content_hub::EditableFieldState;
 /// Top-level Marketplace navigation entries in the left `260px` sidebar.
 ///
 /// The primary three (`Apps`, `Agents`, `Skills`) mirror OpenBot's `MARKETPLACE_TABS` 1:1.
-/// Below `Skills`, `MiniApps` (`小程序应用`) is the unified Apps / Mini-Apps storefront (including
-/// `game`-category MiniApps). Legacy `Books` and `Games` variants are kept only for internal
-/// compatibility while standalone media verticals live inside Moments (`动态`).
+/// Below `Skills`, `MiniApps` (`小程序`, online Web Apps including `game`-category MiniApps) and
+/// `Plugins` (`插件`, local offline `.fapp` packages) live as separate top-level categories.
+/// Legacy `Books` and `Games` variants are kept only for internal compatibility while standalone
+/// media verticals live inside Moments (`动态`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MarketplaceNavTab {
     #[default]
@@ -34,13 +35,14 @@ pub enum MarketplaceNavTab {
     Agents,
     Skills,
     MiniApps,
+    Plugins,
     Books,
     Games,
 }
 
 impl MarketplaceNavTab {
     pub const PRIMARY_TABS: [Self; 3] = [Self::Apps, Self::Agents, Self::Skills];
-    pub const MEDIA_STORE_TABS: [Self; 1] = [Self::MiniApps];
+    pub const MEDIA_STORE_TABS: [Self; 2] = [Self::MiniApps, Self::Plugins];
 
     pub const fn slug(self) -> &'static str {
         match self {
@@ -48,6 +50,7 @@ impl MarketplaceNavTab {
             Self::Agents => "agents",
             Self::Skills => "skills",
             Self::MiniApps => "mini_apps",
+            Self::Plugins => "plugins",
             Self::Books => "books",
             Self::Games => "games",
         }
@@ -58,7 +61,8 @@ impl MarketplaceNavTab {
             Self::Apps => tr_str(lang, "应用", "Apps"),
             Self::Agents => tr_str(lang, "助手", "Agents"),
             Self::Skills => tr_str(lang, "技能", "Skills"),
-            Self::MiniApps => tr_str(lang, "小程序应用", "Mini Apps"),
+            Self::MiniApps => tr_str(lang, "小程序", "Mini Apps"),
+            Self::Plugins => tr_str(lang, "插件", "Plugins"),
             Self::Books => tr_str(lang, "图书", "Books"),
             Self::Games => tr_str(lang, "游戏", "Games"),
         }

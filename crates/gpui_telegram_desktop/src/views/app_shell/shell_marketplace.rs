@@ -547,6 +547,10 @@ impl AppShell {
             hcx.notify();
         });
         self.sync_apple_sidebar_to_active_panel(cx);
+        if matches!(tab, MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins) {
+            self.sync_fapp_contributions(cx);
+            self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+        }
         self.refresh_marketplace_from_server(cx);
         cx.notify();
     }

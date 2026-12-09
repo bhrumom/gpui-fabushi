@@ -600,6 +600,9 @@ pub struct BotAttachWebView {
     pub native_initial_load_settled: bool,
     /// Generation fence for the bounded one-shot online load watchdog timer.
     pub(crate) online_load_watchdog_gen: u64,
+    /// Stable host-side tab/window ID assigned by `AppShell` (e.g. docked `SidePanelMiniAppTab.instance_id`
+    /// or floating window ID). Preserved across in-place reloads so bots can address this exact tab via `tab_id`.
+    pub host_tab_id: Option<String>,
     /// `true` while a bounded one-shot online load watchdog timer is armed for the current page.
     pub(crate) online_load_watchdog_armed: bool,
     #[cfg(target_os = "macos")]
@@ -732,6 +735,7 @@ impl BotAttachWebView {
             native_nav_in_flight: false,
             native_initial_load_settled: false,
             online_load_watchdog_gen: 0,
+            host_tab_id: None,
             online_load_watchdog_armed: false,
             #[cfg(target_os = "macos")]
             macos_webview: None,
@@ -2947,7 +2951,22 @@ impl BotAttachWebView {
         };
 
         lines.push(format!("Title: {title}"));
-        if self.hosted_url_mode {
+        if let Some(ref tid) = self.host_tab_id {
+            if !tid.trim().is_empty() {
+                lines.push(format!("TabID: {}", tid.trim()));
+            }
+        }
+        let kind_label = if self.fapp_offline_mode {
+            "Plugin (Offline .fapp)"
+        } else {
+            "Mini App (Online Web)"
+        };
+        lines.push(format!("Kind: {kind_label}"));
+        if self.fapp_offline_mode {
+            if let Some(ref fapp_id) = self.active_fapp_id {
+                lines.push(format!("PluginAppID: {fapp_id}"));
+            }
+        } else if self.hosted_url_mode {
             if let Some(origin) = self.authoritative_hosted_origin() {
                 lines.push(format!("Distribution: hostedUrl (Third-Party Web) | Origin: {origin}"));
             }
@@ -3220,6 +3239,7 @@ impl BotAttachWebView {
                         iframe_origin: self.iframe_origin.clone(),
                         app_ready: self.webmcp_app_ready,
                         execution_surface: None,
+                        tab_id: self.host_tab_id.clone(),
                     },
                 ));
             return;
@@ -3327,6 +3347,7 @@ impl BotAttachWebView {
                             iframe_origin: iframe_origin.clone(),
                             app_ready: self.webmcp_app_ready,
                             execution_surface: None,
+                            tab_id: self.host_tab_id.clone(),
                         },
                     ));
             }
@@ -4849,6 +4870,7 @@ impl BotAttachWebView {
                                             },
                                             app_ready: self.webmcp_app_ready,
                                             execution_surface: None,
+                                            tab_id: self.host_tab_id.clone(),
                                         },
                                     ),
                                 );

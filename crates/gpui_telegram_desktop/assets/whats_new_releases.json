@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.30.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.30.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增独立「插件（Plugins）」入口品类，全面分离离线 `.fapp` 与在线「小程序（Mini Apps）」：在应用市场左侧导航、右侧边栏 `+` 新标签启动页与面板切换器、「你的应用」侧栏列表中新增专属「插件」分区，所有本地离线 `.fapp` 统一归口至「插件」品类，「小程序」聚焦在线 Web App；标签栏与顶部状态胶囊通过绿色「插件 · .fapp」与蓝色「小程序 · 在线」徽章清晰区分。",
+            "支持同款应用的在线小程序与离线 `.fapp` 插件并排同时打开、互不覆盖：彻底移除旧版启动离线 `.fapp` 时自动覆盖复用在线小程序标签页的逻辑，并在「小程序」与「插件」列表及菜单中提供「新标签打开」按钮，用户和 Bot 均可同时运行同一款应用的在线版与离线插件版或多个独立标签页。",
+            "新增 Bot 自主标签页感知与精准选签操控能力（`webmcp_tabs` + `open_in` / `tab_id` / `kind`）：Bot 可通过 `webmcp_tabs(action=\"list\"|\"focus\"|\"close\")` 查看当前会话已打开的所有小程序与插件标签页（含 `tab_id`、品类 `miniapp`/`plugin`、活跃态与任务状态）并按需切换或关闭；调用 `launch_miniapp` 时支持自主选择 `kind`（`miniapp` / `plugin`）与打开策略 `open_in`（默认安全策略 `reuse_or_new` 仅复用同类同应用标签页、绝不跨类覆盖，`new_tab` 强制新开标签页，`current_tab` 替换当前标签页，`tab` + `tab_id` 精确操作指定标签页）；`webmcp_discover` / `webmcp_call_tool` / `webmcp_read_resource` / `miniapp_request_takeover` 均支持按 `tab_id` 精确锁定目标标签页，并强制按 `chat_id` 严格会话隔离。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复在应用市场浏览「插件」分页期间触发目录刷新时 `ContentHubWorkspace::set_section(AppStore)` 将当前分页误重置回「小程序」的问题。",
+            "修复 Bot 触发离线 `.fapp` 工具或打开动作时覆盖用户正在运行的在线 Web App 标签页，以及排队 WebMCP 命令跨在线/离线标签页串味误消费的问题（新增 `_fabushi_bound_tab_id` 与 `_fabushi_target_offline` 双重围栏隔离）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added a dedicated \"Plugins\" entry category separating local offline `.fapp` packages from online \"Mini Apps\": introduced a first-class Plugins section in the Marketplace sidebar, Right Sidebar `+` New Tab launcher, side-panel switcher, and \"Your Apps\" list; offline `.fapp` packages now live exclusively under Plugins while Mini Apps focus on online Web Apps, visually distinguished by emerald \"Plugin · .fapp\" vs \"Mini App · Online\" badges.",
+            "Enabled simultaneous side-by-side execution of online Mini Apps and offline `.fapp` Plugins without overwriting: removed legacy automatic in-place online-to-offline tab clobbering and added \"New Tab\" actions across both Mini Apps and Plugins surfaces so users and Bots can keep online and offline instances (or multiple tabs of the same app) open side-by-side.",
+            "Added autonomous Bot tab inspection, selection, and per-tab targeting (`webmcp_tabs` + `open_in` / `tab_id` / `kind`): Bots can list, focus, or close open Mini App and Plugin tabs in the current chat via `webmcp_tabs`, pick `kind` (`miniapp` / `plugin`) and placement policy `open_in` (`reuse_or_new` safe default that never overwrites across kinds/apps, `new_tab`, `current_tab`, or `tab` + `tab_id`) on `launch_miniapp`, and target any specific open tab by `tab_id` across `webmcp_discover`, `webmcp_call_tool`, `webmcp_read_resource`, and `miniapp_request_takeover` with strict per-chat `chat_id` isolation."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed `ContentHubWorkspace::set_section(AppStore)` snapping the active Marketplace tab from Plugins back to Mini Apps during background catalog refreshes.",
+            "Fixed Bot `.fapp` launches overwriting running online Web App tabs and prevented queued WebMCP commands from leaking across online vs offline tabs via `_fabushi_bound_tab_id` and `_fabushi_target_offline` fences."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.29.1",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.29.1",

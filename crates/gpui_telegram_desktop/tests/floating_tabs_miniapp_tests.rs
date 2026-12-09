@@ -192,6 +192,82 @@ fn miniapp_webview_extracts_live_page_text_snapshot_for_bot_awareness() {
     assert!(summary.contains("https://app.example.com/wallet"));
     assert!(summary.contains("Total balance: 128.50 USDT"));
     assert!(summary.contains("@wallet_bot"));
+    assert!(summary.contains("Kind: Mini App (Online Web)"));
+}
+
+#[test]
+fn plugins_side_panel_category_omnibox_and_simultaneous_tab_context_distinction() {
+    use bot_browser::engine::SearchEngine;
+    use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
+        SidePanelNewTabRoute, classify_side_panel_new_tab_query,
+    };
+
+    // 1. Dedicated `SidePanelPaneKind::Plugins` entry alongside `MiniApps`.
+    assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Plugins));
+    assert_eq!(SidePanelPaneKind::Plugins.as_str(), "plugins");
+    assert_eq!(SidePanelPaneKind::Plugins.label(), "Plugins");
+    assert_eq!(SidePanelPaneKind::parse("plugins"), Some(SidePanelPaneKind::Plugins));
+    assert_eq!(SidePanelPaneKind::parse("plugin"), Some(SidePanelPaneKind::Plugins));
+    assert_eq!(SidePanelPaneKind::parse("插件"), Some(SidePanelPaneKind::Plugins));
+    assert_eq!(SidePanelPaneKind::parse(".fapp"), Some(SidePanelPaneKind::Plugins));
+    assert_eq!(
+        SidePanelPaneKind::Plugins.localized_tab_label(SidePanelSettingsTarget::Assistant, true),
+        "插件"
+    );
+    assert_eq!(
+        SidePanelPaneKind::Plugins.localized_tab_label(SidePanelSettingsTarget::Assistant, false),
+        "Plugins"
+    );
+
+    // 2. Right-sidebar New Tab omnibox routes plugin queries to Plugins and miniapp queries to MiniApps.
+    assert_eq!(
+        classify_side_panel_new_tab_query("插件", SearchEngine::Google, &[]),
+        Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Plugins))
+    );
+    assert_eq!(
+        classify_side_panel_new_tab_query(".fapp", SearchEngine::Google, &[]),
+        Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Plugins))
+    );
+    assert_eq!(
+        classify_side_panel_new_tab_query("小程序", SearchEngine::Google, &[]),
+        Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::MiniApps))
+    );
+
+    // 3. FloatingTabContent badge distinguishes Plugins pane from MiniApps pane.
+    assert_eq!(
+        FloatingTabContent::SidePane(SidePanelPaneKind::Plugins).kind_badge(true),
+        "插件"
+    );
+    assert_eq!(
+        FloatingTabContent::SidePane(SidePanelPaneKind::Plugins).kind_badge(false),
+        "Plugins"
+    );
+
+    // 4. Online Mini App and offline `.fapp` Plugin instances for the same app emit distinct
+    //    `TabID` + `Kind` metadata so Bots can inspect and target either tab without overwriting.
+    let mut online_wv = BotAttachWebView::new();
+    online_wv.host_tab_id = Some("tab_online_1".to_string());
+    online_wv.bot_username = "fabushi_bot".to_string();
+    online_wv.ui_schema.title = "全球法布施 / 禅房".to_string();
+    online_wv.url = "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string();
+    online_wv.fapp_offline_mode = false;
+
+    let mut plugin_wv = BotAttachWebView::new();
+    plugin_wv.host_tab_id = Some("tab_plugin_2".to_string());
+    plugin_wv.bot_username = "fabushi_bot".to_string();
+    plugin_wv.ui_schema.title = "全球法布施 / 禅房".to_string();
+    plugin_wv.url = "fabushi-app://com.fabushi.global-dharma/index.html".to_string();
+    plugin_wv.fapp_offline_mode = true;
+    plugin_wv.active_fapp_id = Some("com.fabushi.global-dharma".to_string());
+
+    let online_ctx = online_wv.extract_bot_context_summary();
+    assert!(online_ctx.contains("TabID: tab_online_1"));
+    assert!(online_ctx.contains("Kind: Mini App (Online Web)"));
+
+    let plugin_ctx = plugin_wv.extract_bot_context_summary();
+    assert!(plugin_ctx.contains("TabID: tab_plugin_2"));
+    assert!(plugin_ctx.contains("Kind: Plugin (Offline .fapp)"));
+    assert!(plugin_ctx.contains("PluginAppID: com.fabushi.global-dharma"));
 }
 
 #[test]

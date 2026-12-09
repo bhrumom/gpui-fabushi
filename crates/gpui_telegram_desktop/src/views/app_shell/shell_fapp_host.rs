@@ -421,15 +421,34 @@ impl AppShell {
         }
     }
 
-    /// Launches a verified installed `.fapp` (or installed `hostedUrl` app) cleanly into a
+    /// Launches a verified installed `.fapp` Plugin (or installed `hostedUrl` app) cleanly into a
     /// right-sidebar `SidePanelMiniAppTab` (draggable into any chat as a `ChatFloatingWindow`),
-    /// reusing an already-open offline floating or docked tab for the same `app_id`.
+    /// reusing an already-open offline Plugin tab for the same `app_id` without ever overwriting
+    /// an open online Web App Mini App tab.
     pub fn launch_installed_fapp_offline(&mut self, app_id: &str, cx: &mut Context<Self>) -> bool {
         self.launch_installed_fapp_offline_with_reload(app_id, false, cx)
     }
 
-    /// Launches or restores an installed `.fapp` (or `hostedUrl` app), optionally force-reloading
-    /// an already-open `BotAttachWebView` so iterative Bot/Studio localDev edits appear immediately.
+    /// Always opens a verified installed `.fapp` Plugin in a brand-new right-sidebar tab,
+    /// leaving all existing Mini App and Plugin tabs untouched.
+    pub fn launch_installed_fapp_offline_new_tab(
+        &mut self,
+        app_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.launch_installed_fapp_offline_with_policy(
+            app_id,
+            None,
+            crate::views::app_shell::shell_state::MiniAppTabOpenPolicy::NewTab,
+            false,
+            cx,
+        )
+        .is_some()
+    }
+
+    /// Launches or restores an installed `.fapp` Plugin (or `hostedUrl` app), optionally
+    /// force-reloading an already-open offline `BotAttachWebView` so iterative Bot/Studio localDev
+    /// edits appear immediately.
     pub fn launch_installed_fapp_offline_with_reload(
         &mut self,
         app_id: &str,
@@ -439,10 +458,9 @@ impl AppShell {
         self.launch_installed_fapp_offline_for_chat(app_id, None, force_reload, cx)
     }
 
-    /// Launches or restores an installed `.fapp` scoped to `target_chat_id` (or the currently
-    /// active chat when `None`). When `target_chat_id` names a background chat different from the
-    /// active chat, the offline tab opens in that chat's isolated right sidebar with its native
-    /// WebView hidden so background WebMCP runs never hijack the user's active chat.
+    /// Launches or restores an installed `.fapp` Plugin scoped to `target_chat_id` (or the
+    /// currently active chat when `None`) using the safe non-overwriting default policy
+    /// (`ReuseSameKindOrNew`).
     pub(crate) fn launch_installed_fapp_offline_for_chat(
         &mut self,
         app_id: &str,
@@ -450,18 +468,49 @@ impl AppShell {
         force_reload: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.launch_installed_fapp_offline_with_policy(
+            app_id,
+            target_chat_id,
+            crate::views::app_shell::shell_state::MiniAppTabOpenPolicy::ReuseSameKindOrNew,
+            force_reload,
+            cx,
+        )
+        .is_some()
+    }
+
+    /// Policy-aware offline `.fapp` Plugin launcher returning the opened/focused/replaced `tab_id`.
+    ///
+    /// Invariants:
+    /// - `ReuseSameKindOrNew`: ONLY reuses an existing OFFLINE `.fapp` Plugin tab (`fapp_offline_mode == true`)
+    ///   for the same `app_id`. NEVER overwrites an open online Web App Mini App tab — if only an
+    ///   online tab exists, a new Plugin tab is spawned alongside it so both run simultaneously.
+    /// - `NewTab`: ALWAYS spawns a fresh Plugin tab alongside existing tabs.
+    /// - `SpecificTab(tid)`: replaces ONLY that exact tab inside `owner_chat_id` (fails closed
+    ///   with `None` if `tid` does not exist in `owner_chat_id`).
+    /// - `CurrentTab`: explicitly replaces the currently active Mini App / Plugin tab in
+    ///   `owner_chat_id` (or spawns a new tab if none is active).
+    pub(crate) fn launch_installed_fapp_offline_with_policy(
+        &mut self,
+        app_id: &str,
+        target_chat_id: Option<u64>,
+        policy: crate::views::app_shell::shell_state::MiniAppTabOpenPolicy,
+        force_reload: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        use crate::views::app_shell::shell_state::MiniAppTabOpenPolicy;
+
         let host = self.ensure_fapp_host();
         self.miniapps.pending_launch_mode_choice = None;
         if host.get_installed(app_id).is_none() && host.get_hosted_installed(app_id).is_some() {
-            return self.launch_installed_hosted_url_app(app_id, cx);
+            return self.launch_installed_hosted_url_app_with_policy(app_id, policy, cx);
         }
         // Fail closed before altering UI panels if the `.fapp` is missing, quarantined, or tampered.
         if let Err(err) = host.prepare_offline_launch(app_id) {
-            let msg = format!("无法启动应用 {app_id}: {err}");
+            let msg = format!("无法启动插件 {app_id}: {err}");
             self.miniapps.fapp_status_notice = Some(msg.clone());
             self.show_toast(msg, 4_000, cx);
             cx.notify();
-            return false;
+            return None;
         }
 
         let captured_active_chat = self.ensure_active_side_panel_chat_bound(cx);
@@ -477,8 +526,6 @@ impl AppShell {
             self.prepare_side_panel_for_standalone_miniapp(cx);
         }
 
-        let mut restored_overlay = None;
-
         let installed_rec = host.get_installed(app_id);
         let slug_hint = installed_rec
             .as_ref()
@@ -488,249 +535,283 @@ impl AppShell {
             .then(|| self.resolve_flagship_companion_bot_id())
             .flatten();
 
-        // 1. Reuse floating window in owner chat if already open in offline mode for this `app_id`.
-        if let Some(cid) = owner_chat_id {
-            if let Some((win_id, ov)) = self
-                .floating_tabs
-                .windows_for_chat(cid)
-                .into_iter()
-                .rev()
-                .find_map(|fw| match &fw.content {
-                    FloatingTabContent::MiniApp(tab)
-                        if tab.webview.read(cx).fapp_offline_mode
-                            && (tab.app_id.as_deref() == Some(app_id)
-                                || tab.webview.read(cx).active_fapp_id.as_deref()
-                                    == Some(app_id)) =>
-                    {
-                        Some((fw.id.clone(), tab.webview.clone()))
-                    }
-                    _ => None,
-                })
-            {
-                if !launch_in_background_chat {
-                    if let Some(fw) = self
-                        .floating_tabs
-                        .windows
-                        .iter_mut()
-                        .find(|w| w.id == win_id)
-                    {
-                        fw.collapsed = false;
-                    }
-                    self.floating_tabs.bring_to_front(&win_id);
-                    self.miniapps.miniapp_overlay = Some(ov.clone());
-                    self.miniapps.is_miniapp_minimized = false;
-                    self.bring_floating_window_native_front(&win_id, cx);
-                }
-                restored_overlay = Some(ov);
-            }
-        }
+        // Policy branch A: `ReuseSameKindOrNew` -> ONLY reuse an already-open OFFLINE `.fapp` tab
+        // for the same `app_id`. Never clobber an open online Mini App tab!
+        if matches!(policy, MiniAppTabOpenPolicy::ReuseSameKindOrNew) {
+            let mut restored_target: Option<(
+                String,
+                gpui::Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>,
+            )> = None;
 
-        // 2. Reuse existing docked right-sidebar tab in owner chat if already running offline for this `app_id`.
-        if restored_overlay.is_none() {
-            let matched_tab = if launch_in_background_chat {
-                owner_chat_id.and_then(|cid| {
-                    self.bot_fusion.side_panel_for_chat(cid).and_then(|sp| {
-                        sp.miniapp_tabs
-                            .iter()
-                            .find(|t| {
-                                t.webview.read(cx).fapp_offline_mode
-                                    && (t.app_id.as_deref() == Some(app_id)
-                                        || t.webview.read(cx).active_fapp_id.as_deref()
-                                            == Some(app_id))
-                            })
-                            .map(|t| (t.instance_id.clone(), t.webview.clone()))
-                    })
-                })
-            } else {
-                self.bot_fusion
-                    .side_panel
-                    .miniapp_tabs
-                    .iter()
-                    .find(|t| {
-                        t.webview.read(cx).fapp_offline_mode
-                            && (t.app_id.as_deref() == Some(app_id)
-                                || t.webview.read(cx).active_fapp_id.as_deref() == Some(app_id))
-                    })
-                    .map(|t| (t.instance_id.clone(), t.webview.clone()))
-            };
-            if let Some((inst_id, ov)) = matched_tab {
-                if !launch_in_background_chat {
-                    self.miniapps.miniapp_overlay = Some(ov.clone());
-                    self.miniapps.is_miniapp_minimized = false;
-                    self.select_side_panel_miniapp_tab(inst_id, cx);
-                }
-                restored_overlay = Some(ov);
-            }
-        }
-
-        if let Some(restored) = restored_overlay {
-            if force_reload {
-                let prev_bot_id = restored.read(cx).bot_id;
-                let reload_res = restored.update(cx, |wv, wv_cx| {
-                    let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
-                    if res.is_ok() {
-                        let companion_bid = if prev_bot_id > 0 {
-                            Some(prev_bot_id as i64)
-                        } else {
-                            flagship_companion_bot_id.map(|id| id as i64)
-                        };
-                        if let Some(bid) = companion_bid {
-                            wv.set_fapp_companion_bot_id(bid);
+            // 1. Reuse floating window in owner chat if already open in offline mode for this `app_id`.
+            if let Some(cid) = owner_chat_id {
+                if let Some((win_id, ov)) = self
+                    .floating_tabs
+                    .windows_for_chat(cid)
+                    .into_iter()
+                    .rev()
+                    .find_map(|fw| match &fw.content {
+                        FloatingTabContent::MiniApp(tab)
+                            if tab.webview.read(cx).fapp_offline_mode
+                                && (tab.app_id.as_deref() == Some(app_id)
+                                    || tab.webview.read(cx).active_fapp_id.as_deref()
+                                        == Some(app_id)) =>
+                        {
+                            Some((fw.id.clone(), tab.webview.clone()))
                         }
-                        wv.reload_webview();
+                        _ => None,
+                    })
+                {
+                    if !launch_in_background_chat {
+                        if let Some(fw) = self
+                            .floating_tabs
+                            .windows
+                            .iter_mut()
+                            .find(|w| w.id == win_id)
+                        {
+                            fw.collapsed = false;
+                        }
+                        self.floating_tabs.bring_to_front(&win_id);
+                        self.miniapps.miniapp_overlay = Some(ov.clone());
+                        self.miniapps.is_miniapp_minimized = false;
+                        self.bring_floating_window_native_front(&win_id, cx);
                     }
-                    wv_cx.notify();
-                    res
-                });
-                if let Ok(spec) = reload_res {
-                    self.bot_fusion.for_each_side_panel_mut(|_cid, sp| {
-                        for tab in &mut sp.miniapp_tabs {
-                            if tab.app_id.as_deref() == Some(app_id) {
-                                tab.app_title = spec.name.clone();
-                                tab.url = spec.entry_uri.clone();
+                    restored_target = Some((win_id, ov));
+                }
+            }
+
+            // 2. Reuse existing docked right-sidebar tab in owner chat if already running offline for this `app_id`.
+            if restored_target.is_none() {
+                let matched_tab = if launch_in_background_chat {
+                    owner_chat_id.and_then(|cid| {
+                        self.bot_fusion.side_panel_for_chat(cid).and_then(|sp| {
+                            sp.miniapp_tabs
+                                .iter()
+                                .find(|t| {
+                                    t.webview.read(cx).fapp_offline_mode
+                                        && (t.app_id.as_deref() == Some(app_id)
+                                            || t.webview.read(cx).active_fapp_id.as_deref()
+                                                == Some(app_id))
+                                })
+                                .map(|t| (t.instance_id.clone(), t.webview.clone()))
+                        })
+                    })
+                } else {
+                    self.bot_fusion
+                        .side_panel
+                        .miniapp_tabs
+                        .iter()
+                        .find(|t| {
+                            t.webview.read(cx).fapp_offline_mode
+                                && (t.app_id.as_deref() == Some(app_id)
+                                    || t.webview.read(cx).active_fapp_id.as_deref() == Some(app_id))
+                        })
+                        .map(|t| (t.instance_id.clone(), t.webview.clone()))
+                };
+                if let Some((inst_id, ov)) = matched_tab {
+                    if !launch_in_background_chat {
+                        self.miniapps.miniapp_overlay = Some(ov.clone());
+                        self.miniapps.is_miniapp_minimized = false;
+                        self.select_side_panel_miniapp_tab(inst_id.clone(), cx);
+                    }
+                    restored_target = Some((inst_id, ov));
+                }
+            }
+
+            if let Some((resolved_tab_id, restored)) = restored_target {
+                if force_reload {
+                    let prev_bot_id = restored.read(cx).bot_id;
+                    let reload_res = restored.update(cx, |wv, wv_cx| {
+                        wv.host_tab_id = Some(resolved_tab_id.clone());
+                        let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
+                        if res.is_ok() {
+                            let companion_bid = if prev_bot_id > 0 {
+                                Some(prev_bot_id as i64)
+                            } else {
+                                flagship_companion_bot_id.map(|id| id as i64)
+                            };
+                            if let Some(bid) = companion_bid {
+                                wv.set_fapp_companion_bot_id(bid);
                             }
+                            wv.reload_webview();
                         }
+                        wv_cx.notify();
+                        res
                     });
-                    for fw in &mut self.floating_tabs.windows {
-                        if let FloatingTabContent::MiniApp(ref mut tab) = fw.content {
-                            if tab.app_id.as_deref() == Some(app_id) {
-                                tab.app_title = spec.name.clone();
-                                tab.url = spec.entry_uri.clone();
+                    if let Ok(spec) = reload_res {
+                        self.bot_fusion.for_each_side_panel_mut(|_cid, sp| {
+                            for tab in &mut sp.miniapp_tabs {
+                                if tab.instance_id == resolved_tab_id
+                                    || tab.app_id.as_deref() == Some(app_id)
+                                {
+                                    tab.app_title = spec.name.clone();
+                                    tab.url = spec.entry_uri.clone();
+                                }
+                            }
+                        });
+                        for fw in &mut self.floating_tabs.windows {
+                            if let FloatingTabContent::MiniApp(ref mut tab) = fw.content {
+                                if fw.id == resolved_tab_id
+                                    || tab.app_id.as_deref() == Some(app_id)
+                                {
+                                    tab.app_title = spec.name.clone();
+                                    tab.url = spec.entry_uri.clone();
+                                }
                             }
                         }
+                        self.miniapps.fapp_status_notice = Some(format!(
+                            "已热重载本地插件 {} v{}",
+                            spec.name, spec.version
+                        ));
                     }
-                    self.miniapps.fapp_status_notice = Some(format!(
-                        "已热重载本地预览 {} v{}",
-                        spec.name, spec.version
-                    ));
                 }
+                let (ov_bot, ov_short) = {
+                    let w = restored.read(cx);
+                    (
+                        w.bot_username.trim().trim_start_matches('@').to_string(),
+                        w.current_short_name(),
+                    )
+                };
+                let queued_cmds = self.take_matching_pending_webmcp_commands_for_fapp_tab(
+                    &ov_bot,
+                    &ov_short,
+                    app_id,
+                    &slug_hint,
+                    Some(&resolved_tab_id),
+                );
+                restored.update(cx, |w, wcx| {
+                    w.host_tab_id = Some(resolved_tab_id.clone());
+                    w.is_open = true;
+                    w.is_floating_pip = false;
+                    w.disclaimer_accepted = true;
+                    if launch_in_background_chat {
+                        w.hide_native_webview();
+                    }
+                    for cmd in queued_cmds {
+                        w.dispatch_webmcp_command(cmd);
+                    }
+                    wcx.notify();
+                });
+                self.sync_local_miniapp_bridge_snapshot(cx);
+                cx.notify();
+                return Some(resolved_tab_id);
             }
-            let (ov_bot, ov_short) = {
-                let w = restored.read(cx);
-                (
-                    w.bot_username.trim().trim_start_matches('@').to_string(),
-                    w.current_short_name(),
-                )
-            };
-            let queued_cmds = self.take_matching_pending_webmcp_commands_for_fapp(
-                &ov_bot,
-                &ov_short,
-                app_id,
-                &slug_hint,
-            );
-            restored.update(cx, |w, wcx| {
-                w.is_open = true;
-                w.is_floating_pip = false;
-                w.disclaimer_accepted = true;
-                if launch_in_background_chat {
-                    w.hide_native_webview();
-                }
-                for cmd in queued_cmds {
-                    w.dispatch_webmcp_command(cmd);
-                }
-                wcx.notify();
-            });
-            self.sync_local_miniapp_bridge_snapshot(cx);
-            cx.notify();
-            return true;
         }
 
-        // 2.5. Transition an existing ONLINE tab (floating or docked in owner chat) matching the
-        // same MiniApp IN-PLACE via `load_fapp_offline` so we never leave a duplicate stale online
-        // tab fighting with the newly opened offline `.fapp` tab and preserve floating attachment.
-        let matches_online_tab = |tab: &SidePanelMiniAppTab, cx: &Context<Self>| -> bool {
-            let w = tab.webview.read(cx);
-            if w.fapp_offline_mode {
-                return false;
+        // Policy branch B: Explicit `SpecificTab(tid)` or `CurrentTab` -> replace ONLY that
+        // caller-selected tab in-place (preserving floating/docked host and `host_tab_id`).
+        let explicit_replace_target: Option<(
+            bool,
+            String,
+            gpui::Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>,
+        )> = match &policy {
+            MiniAppTabOpenPolicy::SpecificTab(target_tid) => {
+                let found = self.find_miniapp_tab_by_id(owner_chat_id, target_tid, cx);
+                if found.is_none() {
+                    let msg = format!("未找到目标标签页 '{target_tid}'，无法在该标签页打开插件");
+                    self.miniapps.fapp_status_notice = Some(msg.clone());
+                    if !launch_in_background_chat {
+                        self.show_toast(msg, 3_500, cx);
+                    }
+                    cx.notify();
+                    return None;
+                }
+                found
             }
-            if tab
-                .app_id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(app_id))
-                || w.paired_fapp_app_id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(app_id))
-                || w.app_id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(app_id))
-            {
-                return true;
+            MiniAppTabOpenPolicy::CurrentTab => {
+                let docked_active = if launch_in_background_chat {
+                    owner_chat_id.and_then(|cid| {
+                        self.bot_fusion
+                            .side_panel_for_chat(cid)
+                            .and_then(|sp| sp.active_miniapp_tab())
+                            .map(|t| (false, t.instance_id.clone(), t.webview.clone()))
+                    })
+                } else {
+                    self.bot_fusion
+                        .side_panel
+                        .active_miniapp_tab()
+                        .map(|t| (false, t.instance_id.clone(), t.webview.clone()))
+                };
+                docked_active.or_else(|| {
+                    owner_chat_id.and_then(|cid| {
+                        self.floating_tabs
+                            .windows_for_chat(cid)
+                            .into_iter()
+                            .rev()
+                            .find_map(|fw| match &fw.content {
+                                FloatingTabContent::MiniApp(tab) => {
+                                    Some((true, fw.id.clone(), tab.webview.clone()))
+                                }
+                                _ => None,
+                            })
+                    })
+                })
             }
-            let eff_bot = if !w.bot_username.trim().is_empty() {
-                w.bot_username.trim().trim_start_matches('@')
-            } else {
-                tab.bot_username.trim().trim_start_matches('@')
-            };
-            let w_short = w.current_short_name();
-            let eff_short = if !w_short.trim().is_empty() {
-                w_short.as_str()
-            } else {
-                tab.short_name.trim()
-            };
-            installed_rec.as_ref().is_some_and(|rec| {
-                crate::components::bots::fapp_host::fapp_record_matches_miniapp(
-                    rec, eff_bot, eff_short,
-                )
-            })
+            MiniAppTabOpenPolicy::ReuseSameKindOrNew | MiniAppTabOpenPolicy::NewTab => None,
         };
 
-        let existing_online_target: Option<(bool, String, gpui::Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>)> =
-            owner_chat_id
-                .and_then(|cid| {
-                    self.floating_tabs
-                        .windows_for_chat(cid)
-                        .into_iter()
-                        .rev()
-                        .find_map(|fw| match &fw.content {
-                            FloatingTabContent::MiniApp(tab) if matches_online_tab(tab, cx) => {
-                                Some((true, fw.id.clone(), tab.webview.clone()))
-                            }
-                            _ => None,
-                        })
-                })
-                .or_else(|| {
-                    if launch_in_background_chat {
-                        owner_chat_id.and_then(|cid| {
-                            self.bot_fusion.side_panel_for_chat(cid).and_then(|sp| {
-                                sp.active_miniapp_tab()
-                                    .filter(|t| matches_online_tab(t, cx))
-                                    .or_else(|| {
-                                        sp.miniapp_tabs
-                                            .iter()
-                                            .rev()
-                                            .find(|t| matches_online_tab(t, cx))
-                                    })
-                                    .map(|t| (false, t.instance_id.clone(), t.webview.clone()))
-                            })
-                        })
-                    } else {
-                        self.bot_fusion
-                            .side_panel
-                            .active_miniapp_tab()
-                            .filter(|t| matches_online_tab(t, cx))
-                            .or_else(|| {
-                                self.bot_fusion
-                                    .side_panel
-                                    .miniapp_tabs
-                                    .iter()
-                                    .rev()
-                                    .find(|t| matches_online_tab(t, cx))
-                            })
-                            .map(|t| (false, t.instance_id.clone(), t.webview.clone()))
-                    }
-                });
-
-        if let Some((is_floating, host_id, existing_ov)) = existing_online_target {
-            let (prev_mode, prev_source_chat, prev_bot_id, prev_bot_un, prev_short) = {
+        if let Some((is_floating, host_id, existing_ov)) = explicit_replace_target {
+            let (prev_mode, prev_source_chat, prev_bot_id, prev_bot_un, prev_short, already_same_offline) = {
                 let w = existing_ov.read(cx);
+                let same_offline = w.fapp_offline_mode
+                    && w.active_fapp_id
+                        .as_deref()
+                        .is_some_and(|aid| aid.eq_ignore_ascii_case(app_id));
                 (
                     w.presentation_mode,
                     w.source_chat_id,
                     w.bot_id,
                     w.bot_username.trim().trim_start_matches('@').to_string(),
                     w.current_short_name(),
+                    same_offline,
                 )
             };
+            if already_same_offline && !force_reload {
+                if !launch_in_background_chat {
+                    if is_floating {
+                        if let Some(fw) = self
+                            .floating_tabs
+                            .windows
+                            .iter_mut()
+                            .find(|w| w.id == host_id)
+                        {
+                            fw.collapsed = false;
+                        }
+                        self.floating_tabs.bring_to_front(&host_id);
+                        self.miniapps.miniapp_overlay = Some(existing_ov.clone());
+                        self.miniapps.is_miniapp_minimized = false;
+                        self.bring_floating_window_native_front(&host_id, cx);
+                    } else {
+                        self.miniapps.miniapp_overlay = Some(existing_ov.clone());
+                        self.miniapps.is_miniapp_minimized = false;
+                        self.select_side_panel_miniapp_tab(host_id.clone(), cx);
+                    }
+                }
+                let queued_cmds = self.take_matching_pending_webmcp_commands_for_fapp_tab(
+                    &prev_bot_un,
+                    &prev_short,
+                    app_id,
+                    &slug_hint,
+                    Some(&host_id),
+                );
+                existing_ov.update(cx, |w, wcx| {
+                    w.host_tab_id = Some(host_id.clone());
+                    w.is_open = true;
+                    w.is_floating_pip = false;
+                    w.disclaimer_accepted = true;
+                    if launch_in_background_chat {
+                        w.hide_native_webview();
+                    }
+                    for cmd in queued_cmds {
+                        w.dispatch_webmcp_command(cmd);
+                    }
+                    wcx.notify();
+                });
+                self.sync_local_miniapp_bridge_snapshot(cx);
+                cx.notify();
+                return Some(host_id);
+            }
+
             let companion_bid = if prev_bot_id > 0 {
                 Some(prev_bot_id as i64)
             } else {
@@ -738,6 +819,7 @@ impl AppShell {
             };
             let (transition_res, prev_queued) = existing_ov.update(cx, |wv, wv_cx| {
                 let prev_cmds = wv.take_pending_webmcp_commands();
+                wv.host_tab_id = Some(host_id.clone());
                 let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
                 if res.is_ok() {
                     wv.presentation_mode = prev_mode;
@@ -806,25 +888,27 @@ impl AppShell {
                         } else {
                             self.miniapps.miniapp_overlay = Some(existing_ov.clone());
                             self.miniapps.is_miniapp_minimized = false;
-                            self.select_side_panel_miniapp_tab(host_id, cx);
+                            self.select_side_panel_miniapp_tab(host_id.clone(), cx);
                         }
                     }
                     let mut queued_cmds = prev_queued;
-                    queued_cmds.extend(self.take_matching_pending_webmcp_commands_for_fapp(
+                    queued_cmds.extend(self.take_matching_pending_webmcp_commands_for_fapp_tab(
                         &spec.compat_bot_username,
                         &spec.compat_short_name,
                         &spec.app_id,
                         &spec.slug,
+                        Some(&host_id),
                     ));
                     if !prev_bot_un.is_empty()
                         && (!prev_bot_un.eq_ignore_ascii_case(&spec.compat_bot_username)
                             || !prev_short.eq_ignore_ascii_case(&spec.compat_short_name))
                     {
-                        queued_cmds.extend(self.take_matching_pending_webmcp_commands_for_fapp(
+                        queued_cmds.extend(self.take_matching_pending_webmcp_commands_for_fapp_tab(
                             &prev_bot_un,
                             &prev_short,
                             &spec.app_id,
                             &spec.slug,
+                            Some(&host_id),
                         ));
                     }
                     if !queued_cmds.is_empty() {
@@ -843,30 +927,33 @@ impl AppShell {
                     }
                     if !launch_in_background_chat {
                         self.miniapps.fapp_status_notice =
-                            Some(format!("已切换至离线版 {} v{}", spec.name, spec.version));
+                            Some(format!("已在当前标签页打开插件 {} v{}", spec.name, spec.version));
                         self.sync_unified_side_panel_flags(cx);
                         self.reconcile_chat_scoped_toasts(cx);
                     }
                     self.sync_floating_counts_to_sidebar(cx);
                     self.sync_local_miniapp_bridge_snapshot(cx);
                     cx.notify();
-                    return true;
+                    return Some(host_id);
                 }
                 Err(err) => {
-                    let msg = format!("无法切换至离线应用 {app_id}: {err}");
+                    let msg = format!("无法打开插件 {app_id}: {err}");
                     self.miniapps.fapp_status_notice = Some(msg.clone());
                     if !launch_in_background_chat {
                         self.show_toast(msg, 4_000, cx);
                     }
                     cx.notify();
-                    return false;
+                    return None;
                 }
             }
         }
 
-        // 3. Spawn a first-class right-sidebar MiniApp tab (`MiniAppPresentationMode::SidePanel`).
+        // 3. Spawn a first-class right-sidebar Plugin tab (`MiniAppPresentationMode::SidePanel`)
+        // alongside any open online Mini App tabs (zero overwriting!).
+        let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
         let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
         let launch_res = fresh.update(cx, |wv, wv_cx| {
+            wv.host_tab_id = Some(instance_id.clone());
             let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
             wv.presentation_mode = MiniAppPresentationMode::SidePanel;
             wv.source_chat_id = owner_chat_id.map(|id| id as i64);
@@ -883,7 +970,6 @@ impl AppShell {
         });
         match launch_res {
             Ok(spec) => {
-                let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
                 let tab = SidePanelMiniAppTab {
                     instance_id: instance_id.clone(),
                     bot_username: spec.compat_bot_username.clone(),
@@ -906,13 +992,14 @@ impl AppShell {
                     }
                 } else {
                     self.bot_fusion.side_panel.open_miniapp_tab(tab);
-                    self.select_side_panel_miniapp_tab(instance_id, cx);
+                    self.select_side_panel_miniapp_tab(instance_id.clone(), cx);
                 }
-                let queued_cmds = self.take_matching_pending_webmcp_commands_for_fapp(
+                let queued_cmds = self.take_matching_pending_webmcp_commands_for_fapp_tab(
                     &spec.compat_bot_username,
                     &spec.compat_short_name,
                     &spec.app_id,
                     &spec.slug,
+                    Some(&instance_id),
                 );
                 if !queued_cmds.is_empty() {
                     fresh.update(cx, |wv, wv_cx| {
@@ -932,23 +1019,23 @@ impl AppShell {
                     self.miniapps.miniapp_overlay = Some(fresh);
                     self.miniapps.is_miniapp_minimized = false;
                     self.miniapps.fapp_status_notice =
-                        Some(format!("离线已启动 {} v{}", spec.name, spec.version));
+                        Some(format!("已打开插件 {} v{}", spec.name, spec.version));
                     self.sync_unified_side_panel_flags(cx);
                     self.reconcile_chat_scoped_toasts(cx);
                 }
                 self.sync_floating_counts_to_sidebar(cx);
                 self.sync_local_miniapp_bridge_snapshot(cx);
                 cx.notify();
-                true
+                Some(instance_id)
             }
             Err(err) => {
-                let msg = format!("无法启动应用 {app_id}: {err}");
+                let msg = format!("无法启动插件 {app_id}: {err}");
                 self.miniapps.fapp_status_notice = Some(msg.clone());
                 if !launch_in_background_chat {
                     self.show_toast(msg, 4_000, cx);
                 }
                 cx.notify();
-                false
+                None
             }
         }
     }
@@ -961,19 +1048,118 @@ impl AppShell {
         plan: &DesktopHostedLaunchPlan,
         cx: &mut Context<Self>,
     ) {
-        if self.try_restore_running_miniapp_by_app_id(&plan.app_id, cx) {
-            return;
+        let _ = self.open_hosted_launch_plan_in_side_panel_with_policy(
+            plan,
+            crate::views::app_shell::shell_state::MiniAppTabOpenPolicy::ReuseSameKindOrNew,
+            cx,
+        );
+    }
+
+    /// Policy-aware variant of [`Self::open_hosted_launch_plan_in_side_panel`] ensuring online
+    /// `hostedUrl` Mini Apps never match or overwrite offline `.fapp` Plugin tabs.
+    pub fn open_hosted_launch_plan_in_side_panel_with_policy(
+        &mut self,
+        plan: &DesktopHostedLaunchPlan,
+        policy: crate::views::app_shell::shell_state::MiniAppTabOpenPolicy,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        use crate::views::app_shell::shell_state::{MiniAppTabOpenPolicy, MiniAppTabRuntimeFilter};
+
+        if matches!(policy, MiniAppTabOpenPolicy::ReuseSameKindOrNew)
+            && self.try_restore_running_miniapp_by_app_id_filtered(
+                &plan.app_id,
+                MiniAppTabRuntimeFilter::OnlineMiniAppOnly,
+                cx,
+            )
+        {
+            return self
+                .find_miniapp_entity_for_app_id_filtered(
+                    self.stage.read(cx).active_chat_id,
+                    &plan.app_id,
+                    MiniAppTabRuntimeFilter::OnlineMiniAppOnly,
+                    cx,
+                )
+                .and_then(|ov| ov.read(cx).host_tab_id.clone());
         }
         self.prepare_side_panel_for_standalone_miniapp(cx);
         let active_chat_id = self.ensure_active_side_panel_chat_bound(cx);
+
+        // Handle explicit tab replacement if requested.
+        let explicit_target = match &policy {
+            MiniAppTabOpenPolicy::SpecificTab(tid) => {
+                let found = self.find_miniapp_tab_by_id(active_chat_id, tid, cx);
+                if found.is_none() {
+                    self.show_toast(format!("未找到目标标签页 '{tid}'"), 3_000, cx);
+                    return None;
+                }
+                found
+            }
+            MiniAppTabOpenPolicy::CurrentTab => self
+                .bot_fusion
+                .side_panel
+                .active_miniapp_tab()
+                .map(|t| (false, t.instance_id.clone(), t.webview.clone())),
+            MiniAppTabOpenPolicy::ReuseSameKindOrNew | MiniAppTabOpenPolicy::NewTab => None,
+        };
+
+        if let Some((is_floating, host_id, existing_ov)) = explicit_target {
+            let prev_mode = existing_ov.read(cx).presentation_mode;
+            existing_ov.update(cx, |wv, wv_cx| {
+                wv.host_tab_id = Some(host_id.clone());
+                wv.load_hosted_url_plan(plan);
+                wv.presentation_mode = prev_mode;
+                wv.source_chat_id = active_chat_id.map(|id| id as i64);
+                wv_cx.notify();
+            });
+            let target_eid = existing_ov.entity_id();
+            if is_floating {
+                for fw in &mut self.floating_tabs.windows {
+                    if fw.id == host_id {
+                        if let FloatingTabContent::MiniApp(ref mut tab) = fw.content {
+                            tab.bot_username.clear();
+                            tab.short_name = plan.slug.clone();
+                            tab.app_title = plan.title.clone();
+                            tab.url = plan.launch_url.clone();
+                            tab.app_id = Some(plan.app_id.clone());
+                        }
+                        fw.collapsed = false;
+                    }
+                }
+                self.floating_tabs.bring_to_front(&host_id);
+                self.bring_floating_window_native_front(&host_id, cx);
+            } else {
+                self.bot_fusion.for_each_side_panel_mut(|_cid, sp| {
+                    for tab in &mut sp.miniapp_tabs {
+                        if tab.webview.entity_id() == target_eid {
+                            tab.bot_username.clear();
+                            tab.short_name = plan.slug.clone();
+                            tab.app_title = plan.title.clone();
+                            tab.url = plan.launch_url.clone();
+                            tab.app_id = Some(plan.app_id.clone());
+                        }
+                    }
+                });
+                self.select_side_panel_miniapp_tab(host_id.clone(), cx);
+            }
+            self.miniapps.miniapp_overlay = Some(existing_ov);
+            self.miniapps.is_miniapp_minimized = false;
+            self.sync_unified_side_panel_flags(cx);
+            self.sync_floating_counts_to_sidebar(cx);
+            self.sync_local_miniapp_bridge_snapshot(cx);
+            self.reconcile_chat_scoped_toasts(cx);
+            cx.notify();
+            return Some(host_id);
+        }
+
+        let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
         let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
         fresh.update(cx, |wv, wv_cx| {
+            wv.host_tab_id = Some(instance_id.clone());
             wv.load_hosted_url_plan(plan);
             wv.presentation_mode = MiniAppPresentationMode::SidePanel;
             wv.source_chat_id = active_chat_id.map(|id| id as i64);
             wv_cx.notify();
         });
-        let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
         let tab = SidePanelMiniAppTab {
             instance_id: instance_id.clone(),
             bot_username: String::new(),
@@ -985,11 +1171,11 @@ impl AppShell {
             webview: fresh.clone(),
         };
         self.bot_fusion.side_panel.open_miniapp_tab(tab);
-        self.select_side_panel_miniapp_tab(instance_id, cx);
+        self.select_side_panel_miniapp_tab(instance_id.clone(), cx);
         self.miniapps.miniapp_overlay = Some(fresh);
         self.miniapps.is_miniapp_minimized = false;
         self.miniapps.fapp_status_notice = Some(format!(
-            "已打开网页小程序 {} ({})",
+            "已打开在线小程序 {} ({})",
             plan.title, plan.canonical_origin
         ));
         self.sync_unified_side_panel_flags(cx);
@@ -997,22 +1183,35 @@ impl AppShell {
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
+        Some(instance_id)
     }
 
     /// Launches an already-installed `hostedUrl` MiniApp by `app_id` into the right sidebar.
     pub fn launch_installed_hosted_url_app(&mut self, app_id: &str, cx: &mut Context<Self>) -> bool {
+        self.launch_installed_hosted_url_app_with_policy(
+            app_id,
+            crate::views::app_shell::shell_state::MiniAppTabOpenPolicy::ReuseSameKindOrNew,
+            cx,
+        )
+        .is_some()
+    }
+
+    /// Policy-aware launcher for an installed `hostedUrl` online Mini App.
+    pub fn launch_installed_hosted_url_app_with_policy(
+        &mut self,
+        app_id: &str,
+        policy: crate::views::app_shell::shell_state::MiniAppTabOpenPolicy,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let host = self.ensure_fapp_host();
         match host.prepare_hosted_launch(app_id) {
-            Ok(plan) => {
-                self.open_hosted_launch_plan_in_side_panel(&plan, cx);
-                true
-            }
+            Ok(plan) => self.open_hosted_launch_plan_in_side_panel_with_policy(&plan, policy, cx),
             Err(err) => {
                 let msg = format!("无法打开网页小程序 {app_id}: {err}");
                 self.miniapps.fapp_status_notice = Some(msg.clone());
                 self.show_toast(msg, 4_000, cx);
                 cx.notify();
-                false
+                None
             }
         }
     }
@@ -1282,6 +1481,9 @@ impl AppShell {
         match action {
             FappManageAction::LaunchOffline { app_id } => {
                 let _ = self.launch_installed_fapp_offline(&app_id, cx);
+            }
+            FappManageAction::LaunchOfflineNewTab { app_id } => {
+                let _ = self.launch_installed_fapp_offline_new_tab(&app_id, cx);
             }
             FappManageAction::LaunchOnline {
                 bot_username,

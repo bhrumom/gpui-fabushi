@@ -490,6 +490,69 @@ pub struct LocalFappStateInvalidation {
 pub type LocalFappStateInvalidatedTx =
     tokio::sync::mpsc::UnboundedSender<LocalFappStateInvalidation>;
 
+/// Snapshot of a single open Mini App (online Web App) or Plugin (offline `.fapp`) tab
+/// inside a chat's right sidebar or floating windows, exposed to chat-bound bots for
+/// autonomous tab selection (`webmcp_tabs`, `open_in`, `tab_id`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenMiniAppTabSnapshot {
+    /// Stable tab identifier (docked `SidePanelMiniAppTab.instance_id` or floating `window_id`).
+    pub tab_id: String,
+    /// Optional floating window ID if detached from the right sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// Where the tab is hosted: `"side_panel"`, `"floating"`, or `"modal"`.
+    pub placement: String,
+    /// Product category: `"miniapp"` (online Web App) or `"plugin"` (offline `.fapp` package).
+    pub kind: String,
+    /// Runtime execution mode: `"online_web"` or `"offline_fapp"`.
+    pub runtime_mode: String,
+    /// `true` if this tab is currently the active tab in its chat's right sidebar (or focused).
+    pub is_active: bool,
+    /// `true` if the tab has active background work (e.g., audio/agent task/dirty state).
+    pub has_active_work: bool,
+    /// Optional reverse-DNS app ID (present for offline `.fapp` plugins and registered hosted apps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// Associated bot username (without leading `@`, if any).
+    pub bot_username: String,
+    /// Associated short name (if any).
+    pub short_name: String,
+    /// Human-readable tab title.
+    pub title: String,
+    /// Live or launch URL (`https://...` or `fabushi-app://...`).
+    pub url: String,
+    /// Observed WebView origin if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_origin: Option<String>,
+}
+
+/// Runtime filter when locating an existing Mini App / Plugin tab so online Web Apps
+/// and offline `.fapp` Plugins never accidentally match or overwrite each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniAppTabRuntimeFilter {
+    #[default]
+    Any,
+    /// Only match online Web App tabs (`!fapp_offline_mode`).
+    OnlineMiniAppOnly,
+    /// Only match offline `.fapp` Plugin tabs (`fapp_offline_mode`).
+    OfflinePluginOnly,
+}
+
+/// Explicit tab placement policy chosen by a user or bot when opening a Mini App or Plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MiniAppTabOpenPolicy {
+    /// Safe default: reuse an existing tab of the SAME app and SAME kind (online vs offline plugin),
+    /// otherwise open a new tab alongside existing tabs (NEVER overwrites another app or another kind).
+    #[default]
+    ReuseSameKindOrNew,
+    /// Always open a fresh, independent tab even if the same app is already open.
+    NewTab,
+    /// Target or replace a specific existing tab (strictly scoped to the caller's chat).
+    SpecificTab(String),
+    /// Explicitly replace the currently active Mini App / Plugin tab in this chat (or open a new tab if none).
+    CurrentTab,
+}
+
 /// Thread-safe snapshot + dispatch channels shared with [`LocalDesktopMiniAppBridge`].
 #[derive(Default)]
 pub struct LocalMiniAppBridgeState {
@@ -500,6 +563,10 @@ pub struct LocalMiniAppBridgeState {
     /// MiniApp cache keys (`bot_username/short_name`) currently open in each chat's isolated right
     /// sidebar or floating windows.
     pub open_miniapps_by_chat: HashMap<u64, HashSet<String>>,
+    /// Per-chat ordered list of open Mini App (online) and Plugin (offline `.fapp`) tabs.
+    pub open_tabs_by_chat: HashMap<u64, Vec<OpenMiniAppTabSnapshot>>,
+    /// Per-chat currently active Mini App / Plugin `tab_id` (if a Mini App or Plugin tab is active).
+    pub active_tab_id_by_chat: HashMap<u64, String>,
     /// MiniApp cache keys (`bot_username/short_name`) explicitly dragged into each chat as floating
     /// windows (granting that chat's bot visibility & WebMCP access).
     pub floating_miniapps_by_chat: HashMap<u64, HashSet<String>>,

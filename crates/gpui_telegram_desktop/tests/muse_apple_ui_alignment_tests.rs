@@ -356,7 +356,7 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     sp.enter_full_view();
     assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 
-    // Opening built-in panes (Browser, Feed, Files, Tasks, MiniApps, Settings) and entering full view
+    // Opening built-in panes (Browser, Feed, Files, Tasks, MiniApps, Plugins, Settings) and entering full view
     // starts in MinimizedIcon across EVERY tab type.
     for pane in [
         SidePanelPaneKind::Browser,
@@ -364,6 +364,7 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
         SidePanelPaneKind::Files,
         SidePanelPaneKind::Tasks,
         SidePanelPaneKind::MiniApps,
+        SidePanelPaneKind::Plugins,
         SidePanelPaneKind::Settings,
     ] {
         sp.open_pane(pane);
@@ -388,6 +389,7 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
         SidePanelPaneKind::Files,
         SidePanelPaneKind::Tasks,
         SidePanelPaneKind::MiniApps,
+        SidePanelPaneKind::Plugins,
         SidePanelPaneKind::Settings,
     ] {
         assert!(sp.close_tab(pane));

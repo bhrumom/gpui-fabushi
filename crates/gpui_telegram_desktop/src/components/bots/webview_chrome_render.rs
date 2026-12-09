@@ -212,8 +212,8 @@ impl Render for BotAttachWebView {
                                                             )
                                                             .child(tr_str(
                                                                 lang,
-                                                                "切换离线版",
-                                                                "Offline (.fapp)",
+                                                                "打开插件 (.fapp)",
+                                                                "Open Plugin (.fapp)",
                                                             )),
                                                     )
                                                 }),
@@ -589,8 +589,8 @@ impl Render for BotAttachWebView {
                                                 )
                                                 .child(tr_str(
                                                     lang,
-                                                    "切换离线版 (.fapp)",
-                                                    "Switch to Offline (.fapp)",
+                                                    "打开插件 (.fapp)",
+                                                    "Open Plugin (.fapp)",
                                                 )),
                                         )
                                     }),
@@ -796,9 +796,32 @@ impl Render for BotAttachWebView {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0x22C55E))
-                                        .child(tr_str(lang, "离线 .fapp", "Offline .fapp")),
+                                        .child(tr_str(lang, "插件 · .fapp", "Plugin · .fapp")),
                                 )
                             })
+                            .when(
+                                !self.fapp_offline_mode
+                                    && !(self.last_load_error.is_none()
+                                        && (self.is_loading
+                                            || (self.native_nav_in_flight
+                                                && !self.native_initial_load_settled
+                                                && !self.webmcp_page_ready))),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(pal.composer_bg))
+                                            .border_1()
+                                            .border_color(rgb(pal.border_fg))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(tr_str(lang, "小程序 · 在线", "Mini App · Online")),
+                                    )
+                                },
+                            )
                             .when(
                                 !self.fapp_offline_mode
                                     && self.last_load_error.is_none()
@@ -1429,7 +1452,11 @@ impl Render for BotAttachWebView {
                         .when_some(switch_online_target, |row, (b_un, s_nm, fallback)| {
                             row.child(overflow_menu_btn(
                                 "miniapp-menu-switch-online",
-                                tr_str(lang, "切换在线版", "Switch to Online"),
+                                tr_str(
+                                    lang,
+                                    "新标签打开在线小程序",
+                                    "Open Online Mini App (New Tab)",
+                                ),
                                 pal.accent,
                                 pal,
                                 move |this, _| {
@@ -1447,9 +1474,13 @@ impl Render for BotAttachWebView {
                         })
                         .when_some(switch_offline_target, |row, (aid, ver, is_inst)| {
                             let label = if is_inst {
-                                tr_str(lang, "切换离线版 (.fapp)", "Switch to Offline (.fapp)")
+                                tr_str(
+                                    lang,
+                                    "新标签打开插件 (.fapp)",
+                                    "Open Plugin (.fapp) in New Tab",
+                                )
                             } else {
-                                tr_str(lang, "安装离线版 (.fapp)", "Install Offline (.fapp)")
+                                tr_str(lang, "安装离线插件 (.fapp)", "Install Plugin (.fapp)")
                             };
                             row.child(overflow_menu_btn(
                                 "miniapp-menu-switch-offline",

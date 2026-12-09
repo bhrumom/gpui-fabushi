@@ -3009,8 +3009,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "launch_miniapp",
             ToolsetId::PlatformIm,
-            "Launch a MiniApp session, open it live in the user's desktop window when connected (online or installed offline .fapp), and retrieve its live WebMCP tools, state & AgentManifest. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to open or switch directly to the local offline `fabushi-app://` `.fapp` version.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID. Passing a reverse-DNS `.fapp` app_id opens the offline `.fapp` version unless `mode: \"online\"` is explicitly set."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to open or switch to the local offline `fabushi-app://` `.fapp` version; set `false` to prefer the online web version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Launch runtime mode: `\"offline\"` opens/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` forces the hosted web version, `\"auto\"` uses default routing."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
+            "Open an online Mini App (`kind: \"miniapp\"` / `mode: \"online\"`) or an installed offline `.fapp` Plugin (`kind: \"plugin\"` / `mode: \"offline\"`) in the user's desktop workspace, returning the opened `tab_id`, open tabs list, live WebMCP tools, state & AgentManifest. Online Mini Apps and offline `.fapp` Plugins are distinct categories and run simultaneously in separate tabs without overwriting each other. Choose which tab to open on via `open_in` (`\"reuse_or_new\"` default — never overwrites a different app or online↔plugin; `\"new_tab\"` — always opens a brand-new tab; `\"current_tab\"` — replaces the currently active tab; `\"tab\"` — targets a specific `tab_id`) or explicit `tab_id`.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, plugin slug, `fabushi-app://<app_id>`, or `.fapp` app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline `.fapp` Plugin reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID. Passing a reverse-DNS `.fapp` app_id opens the offline Plugin unless `kind: \"miniapp\"` or `mode: \"online\"` is explicitly set."}, "kind": {"type": "string", "enum": ["auto", "miniapp", "plugin"], "description": "Target category: `\"plugin\"` opens the local offline `.fapp` Plugin (`fabushi-app://`), `\"miniapp\"` opens the online Web App Mini App, `\"auto\"` infers from `mode`/`offline`/`app_id`. Online Mini Apps and offline Plugins run concurrently in separate tabs."}, "offline": {"type": "boolean", "description": "Legacy alias for `kind`: `true` opens the local offline `.fapp` Plugin; `false` opens the online Web App Mini App."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Launch runtime mode: `\"offline\"` opens the local offline `.fapp` Plugin in its own tab, `\"online\"` opens the hosted Web App Mini App in its own tab, `\"auto\"` uses default routing."}, "open_in": {"type": "string", "enum": ["reuse_or_new", "new_tab", "current_tab", "tab"], "description": "Tab placement strategy: `\"reuse_or_new\"` (default: focuses an existing tab of the SAME app & SAME kind if open, otherwise opens a new tab — NEVER overwrites a different app or online↔plugin), `\"new_tab\"` (always opens a brand-new tab even if the same app is already open), `\"current_tab\"` (explicitly replaces the currently active tab), `\"tab\"` (targets explicit `tab_id`)."}, "tab_id": {"type": "string", "description": "Optional exact tab ID (from `webmcp_tabs` or `webmcp_list_miniapps`) to open/load into, replacing only that chosen tab while keeping all other tabs intact."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3025,32 +3025,40 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "webmcp_list_miniapps",
             ToolsetId::PlatformIm,
-            "List available or published Mini Apps across the platform (not limited to the current bot) with app_id, fapp_app_id, bot_username, short_name, title, web_url, offline_available, and offline_uri.",
-            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional search keyword to filter Mini Apps (matches title, short_name, bot_username, app_id, or fapp_app_id)."}}}),
+            "List available online Mini Apps (`kind: \"miniapp\"`), installed offline `.fapp` Plugins (`kind: \"plugin\"`), and all currently open workspace tabs (`open_tabs` with `tab_id`, `kind`, `runtime_mode`, `is_active`, `has_active_work`, `title`, `url`) in this chat.",
+            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional search keyword to filter Mini Apps and Plugins (matches title, short_name, bot_username, app_id, or fapp_app_id)."}, "kind": {"type": "string", "enum": ["all", "miniapp", "plugin"], "description": "Optional category filter: `\"miniapp\"` (online Web Apps), `\"plugin\"` (offline `.fapp` Plugins), or `\"all\"` (default)."}}}),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "webmcp_tabs",
+            ToolsetId::PlatformIm,
+            "Inspect and manage open Mini App (online Web App) and Plugin (offline `.fapp`) tabs in the current chat workspace: `list` all open tabs with `tab_id`, `kind` (`miniapp`|`plugin`), `runtime_mode`, `is_active`, `has_active_work`, `title`, and `url`; `focus`/`switch` to a specific `tab_id`; or `close` a specific `tab_id`. Call `webmcp_tabs(action: \"list\")` before opening or switching tabs when you want to decide whether to open a new tab or target an existing tab.",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "focus", "switch", "select", "close"], "description": "Tab management operation: `\"list\"` returns all open MiniApp & Plugin tabs in this chat; `\"focus\"`/`\"switch\"`/`\"select\"` activates `tab_id`; `\"close\"` closes `tab_id`."}, "tab_id": {"type": "string", "description": "Target MiniApp/Plugin tab ID (required for `focus`, `switch`, `select`, `close`)."}, "chat_id": {"type": "integer"}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_discover",
             ToolsetId::PlatformIm,
-            "Open or attach any online or installed offline .fapp Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls including page_upload_file), and read its current live state. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to target/switch to the local offline `fabushi-app://` `.fapp` version.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to open/switch to or discover tools on the local offline `fabushi-app://` `.fapp` version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` targets/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` targets the hosted web version, `\"auto\"` uses default routing."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
+            "Open or attach any online Mini App (`kind: \"miniapp\"`) or installed offline `.fapp` Plugin (`kind: \"plugin\"`) in the user's desktop tab/floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls including page_upload_file), and read its current live state. Pass `tab_id` to inspect a specific already-open tab, or `open_in: \"new_tab\"` to open a separate tab without touching existing tabs.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, plugin slug, `fabushi-app://<app_id>`, or `.fapp` app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline `.fapp` Plugin reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "kind": {"type": "string", "enum": ["auto", "miniapp", "plugin"], "description": "Target category: `\"plugin\"` targets the local offline `.fapp` Plugin, `\"miniapp\"` targets the online Web App Mini App, `\"auto\"` infers automatically."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `kind: \"plugin\"` / `mode: \"offline\"`) to discover tools on the local offline `.fapp` Plugin."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` targets the local offline `.fapp` Plugin, `\"online\"` targets the hosted online Web App Mini App, `\"auto\"` uses default routing."}, "open_in": {"type": "string", "enum": ["reuse_or_new", "new_tab", "current_tab", "tab"], "description": "Tab placement when opening in UI: `\"reuse_or_new\"` (default — never overwrites another app or online↔plugin), `\"new_tab\"`, `\"current_tab\"`, or `\"tab\"` (with `tab_id`)."}, "tab_id": {"type": "string", "description": "Optional exact open tab ID (from `webmcp_tabs` / `launch_miniapp`) to inspect or target directly."}, "open_in_ui": {"type": "boolean", "description": "Set `true` to ensure a live visible UI tab is opened rather than Headless WASM discovery."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_call_tool",
             ToolsetId::PlatformIm,
-            "Execute a WebMCP tool in real time on an online or installed offline .fapp Mini App (live floating WebView, local Headless WASM, or server fallback), returning verified execution output and live state. Supports direct local/generated file sending without OS File Picker restrictions: pass `file_path` or `file_name` + `file_text`/`file_base64` inside `arguments`, or invoke the universal `page_upload_file` tool. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to run against or switch to the local offline `fabushi-app://` `.fapp` version.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to execute on or switch to the local offline `fabushi-app://` `.fapp` version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` executes on/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` targets the hosted web version, `\"auto\"` uses default routing."}, "tool_name": {"type": "string", "description": "WebMCP tool name to invoke (declared domain tool such as `fabushi_send_dharma`, or universal DOM builtin such as `get_state`, `page_inspect`, `page_click`, `page_fill`, `page_upload_file`)."}, "arguments": {"type": "object", "description": "Tool arguments object. For file-capable tools or `page_upload_file`, pass `file_path` (host resolves securely without exposing raw paths to JS) or `file_name` + `file_text`/`file_base64` (optional `file_mime_type` or `files` array)."}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
+            "Execute a WebMCP tool in real time on an online Mini App (`kind: \"miniapp\"`) or installed offline `.fapp` Plugin (`kind: \"plugin\"`) — via live WebView tab, local Headless WASM, or server fallback — returning verified execution output, `tab_id`, and live state. Pass `tab_id` to target an exact open tab when multiple tabs (e.g. online Mini App and offline Plugin of the same app) are running concurrently. Supports direct local/generated file sending via `file_path` or `file_name` + `file_text`/`file_base64` inside `arguments`, or `page_upload_file`.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, plugin slug, `fabushi-app://<app_id>`, or `.fapp` app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline `.fapp` Plugin reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "kind": {"type": "string", "enum": ["auto", "miniapp", "plugin"], "description": "Target category: `\"plugin\"` targets the offline `.fapp` Plugin, `\"miniapp\"` targets the online Web App Mini App, `\"auto\"` infers automatically."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `kind: \"plugin\"` / `mode: \"offline\"`) to execute on the local offline `.fapp` Plugin."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` executes on the local offline `.fapp` Plugin, `\"online\"` executes on the hosted online Web App Mini App, `\"auto\"` uses default routing."}, "tab_id": {"type": "string", "description": "Optional exact open tab ID (from `webmcp_tabs` / `launch_miniapp`) to execute this tool on without touching other tabs."}, "open_in": {"type": "string", "enum": ["reuse_or_new", "new_tab", "current_tab", "tab"], "description": "Optional tab placement if a UI tab needs to be opened (default `\"reuse_or_new\"`, never overwrites online↔plugin)."}, "tool_name": {"type": "string", "description": "WebMCP tool name to invoke (declared domain tool such as `fabushi_send_dharma`, or universal DOM builtin such as `get_state`, `page_inspect`, `page_click`, `page_fill`, `page_upload_file`)."}, "arguments": {"type": "object", "description": "Tool arguments object. For file-capable tools or `page_upload_file`, pass `file_path` (host resolves securely without exposing raw paths to JS) or `file_name` + `file_text`/`file_base64` (optional `file_mime_type` or `files` array)."}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App / Plugin window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_read_resource",
             ToolsetId::PlatformIm,
-            "Read a declared or live Mini-App resource (online or installed offline .fapp) by URI (`miniapp://...` or safe relative path) to inspect catalogs, structured metadata, or state without mutating the app.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id or Mini App ID."}, "resource_uri": {"type": "string", "description": "Mini-App resource URI (e.g. `miniapp://fabushi/sutras` or `/catalog`)."}, "chat_id": {"type": "integer"}}, "required": ["resource_uri"]}),
+            "Read a declared or live Mini App (`kind: \"miniapp\"`) or offline `.fapp` Plugin (`kind: \"plugin\"`) resource by URI (`miniapp://...` or safe relative path) to inspect catalogs, structured metadata, or state without mutating the app. Pass `tab_id` to read from a specific open tab.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, plugin slug, or `.fapp` app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline `.fapp` Plugin reverse-DNS app_id or Mini App ID."}, "kind": {"type": "string", "enum": ["auto", "miniapp", "plugin"], "description": "Optional category (`\"plugin\"` for offline `.fapp`, `\"miniapp\"` for online Web App)."}, "tab_id": {"type": "string", "description": "Optional exact open tab ID to read from."}, "resource_uri": {"type": "string", "description": "Mini-App/Plugin resource URI (e.g. `miniapp://fabushi/sutras` or `/catalog`)."}, "chat_id": {"type": "integer"}}, "required": ["resource_uri"]}),
             ToolRiskLevel::Low,
             true,
         )
@@ -3058,8 +3066,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_request_takeover",
             ToolsetId::PlatformIm,
-            "Pause AI control of a Mini App and prompt the user via the floating window to take over manually (e.g. login, payment, manual selection), optionally waiting until the user clicks finish.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id or Mini App ID."}, "reason": {"type": "string"}, "wait_for_finish": {"type": "boolean"}, "chat_id": {"type": "integer"}}, "required": ["reason"]}),
+            "Pause AI control of a Mini App or offline Plugin tab and prompt the user via the desktop window to take over manually (e.g. login, payment, manual selection), optionally waiting until the user clicks finish. Pass `tab_id` to target a specific open tab.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, plugin slug, or `.fapp` app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline `.fapp` Plugin reverse-DNS app_id or Mini App ID."}, "kind": {"type": "string", "enum": ["auto", "miniapp", "plugin"], "description": "Optional target category (`\"plugin\"` or `\"miniapp\"`)."}, "tab_id": {"type": "string", "description": "Optional exact open tab ID to hand over to the user."}, "reason": {"type": "string"}, "wait_for_finish": {"type": "boolean"}, "chat_id": {"type": "integer"}}, "required": ["reason"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -4033,7 +4041,9 @@ const PROGRESSIVE_COMMUNITY_SCENE_TOOLS: &[&str] = &[
 ];
 
 pub const PROGRESSIVE_MINIAPP_SCENE_TOOLS: &[&str] = &[
+    "launch_miniapp",
     "webmcp_list_miniapps",
+    "webmcp_tabs",
     "webmcp_discover",
     "webmcp_call_tool",
     "webmcp_read_resource",
@@ -4443,7 +4453,13 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
     let mentions_miniapp = lower.contains("miniapp")
         || lower.contains("mini app")
         || lower.contains("webmcp")
-        || prompt.contains("小程序");
+        || lower.contains("plugin")
+        || lower.contains(".fapp")
+        || prompt.contains("小程序")
+        || prompt.contains("插件")
+        || prompt.contains("标签页")
+        || prompt.contains("新标签")
+        || prompt.contains("离线版");
     let activate_miniapp_scene = !ctx.bound_miniapps.is_empty()
         || !ctx.projected_miniapp_tools.is_empty()
         || intent_match.should_activate_miniapp_scene
@@ -6024,6 +6040,50 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 );
             }
         }
+        "webmcp_list_miniapps" => {
+            if let Some(kind_val) = obj.get("kind").filter(|v| !v.is_null()) {
+                let valid_kind = kind_val
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|k| matches!(k.as_str(), "all" | "miniapp" | "plugin"));
+                if !valid_kind {
+                    return Err(
+                        "webmcp_list_miniapps 'kind' must be one of 'all', 'miniapp', or 'plugin'"
+                            .into(),
+                    );
+                }
+            }
+        }
+        "webmcp_tabs" => {
+            let Some(action) = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(
+                    "webmcp_tabs requires 'action' ('list', 'focus', 'switch', 'select', or 'close')"
+                        .into(),
+                );
+            };
+            if !matches!(
+                action.as_str(),
+                "list" | "focus" | "switch" | "select" | "close"
+            ) {
+                return Err(format!(
+                    "webmcp_tabs 'action' must be one of 'list', 'focus', 'switch', 'select', or 'close' (got '{action}')"
+                ));
+            }
+            if let Some(tid) = obj.get("tab_id").filter(|v| !v.is_null()) {
+                if !tid.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err("webmcp_tabs 'tab_id' must be a non-empty string".into());
+                }
+            } else if action != "list" {
+                return Err(format!(
+                    "webmcp_tabs action '{action}' requires non-empty 'tab_id'"
+                ));
+            }
+        }
         "launch_miniapp"
         | "webmcp_discover"
         | "webmcp_call_tool"
@@ -6036,11 +6096,22 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                     ));
                 }
             }
-            for key in ["bot_username", "short_name", "app_id"] {
+            for key in ["bot_username", "short_name", "app_id", "tab_id"] {
                 if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                     if !val.as_str().is_some_and(|s| !s.trim().is_empty()) {
                         return Err(format!("{spec_name} '{key}' must be a non-empty string"));
                     }
+                }
+            }
+            if let Some(kind_val) = obj.get("kind").filter(|v| !v.is_null()) {
+                let valid_kind = kind_val
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|k| matches!(k.as_str(), "auto" | "miniapp" | "plugin"));
+                if !valid_kind {
+                    return Err(format!(
+                        "{spec_name} 'kind' must be one of 'auto', 'miniapp', or 'plugin'"
+                    ));
                 }
             }
             if matches!(
@@ -6060,6 +6131,30 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                     if !valid_mode {
                         return Err(format!(
                             "{spec_name} 'mode' must be one of 'auto', 'offline', or 'online'"
+                        ));
+                    }
+                }
+                if let Some(open_in_val) = obj.get("open_in").filter(|v| !v.is_null()) {
+                    let normalized = open_in_val
+                        .as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(
+                        normalized.as_str(),
+                        "reuse_or_new" | "new_tab" | "current_tab" | "tab"
+                    ) {
+                        return Err(format!(
+                            "{spec_name} 'open_in' must be one of 'reuse_or_new', 'new_tab', 'current_tab', or 'tab'"
+                        ));
+                    }
+                    if normalized == "tab"
+                        && !obj
+                            .get("tab_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Err(format!(
+                            "{spec_name} with open_in='tab' requires non-empty 'tab_id'"
                         ));
                     }
                 }
@@ -6163,6 +6258,7 @@ pub fn is_miniapp_platform_tool(spec_name: &str) -> bool {
     matches!(
         spec_name,
         "webmcp_list_miniapps"
+            | "webmcp_tabs"
             | "webmcp_discover"
             | "webmcp_call_tool"
             | "webmcp_read_resource"
@@ -7704,5 +7800,128 @@ mod tests {
                 .unwrap_or("")
                 .contains("Shop goods bridge unavailable")
         );
+    }
+
+    #[test]
+    fn test_webmcp_tabs_and_plugin_tab_targeting_schema_validation_and_progressive_scene() {
+        // 1. `webmcp_tabs` is registered, classified as a miniapp platform tool, and included in
+        //    the progressive miniapp scene alongside `launch_miniapp`.
+        let tabs_spec = find_tool_spec_ref("webmcp_tabs").expect("webmcp_tabs spec exists");
+        assert!(is_miniapp_platform_tool("webmcp_tabs"));
+        assert!(PROGRESSIVE_MINIAPP_SCENE_TOOLS.contains(&"webmcp_tabs"));
+        assert!(PROGRESSIVE_MINIAPP_SCENE_TOOLS.contains(&"launch_miniapp"));
+        let tab_actions: Vec<&str> = tabs_spec.parameters_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(tab_actions, vec!["list", "focus", "switch", "select", "close"]);
+
+        // 2. `launch_miniapp` exposes kind (`miniapp`/`plugin`), open_in, and tab_id.
+        let launch_spec = find_tool_spec_ref("launch_miniapp").expect("launch_miniapp spec");
+        let launch_props = launch_spec.parameters_schema["properties"]
+            .as_object()
+            .expect("properties");
+        assert!(launch_props.contains_key("kind"));
+        assert!(launch_props.contains_key("open_in"));
+        assert!(launch_props.contains_key("tab_id"));
+
+        // 3. Valid invocations succeed.
+        assert!(
+            validate_platform_im_args("webmcp_tabs", &json!({ "action": "list" })).is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "webmcp_tabs",
+                &json!({ "action": "focus", "tab_id": "tab_plugin_1" })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({
+                    "app_id": "com.fabushi.global-dharma",
+                    "kind": "plugin",
+                    "open_in": "new_tab"
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({
+                    "bot_username": "fabushi_bot",
+                    "short_name": "fabushi",
+                    "kind": "miniapp",
+                    "open_in": "tab",
+                    "tab_id": "tab_online_1"
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "webmcp_call_tool",
+                &json!({
+                    "tab_id": "tab_plugin_1",
+                    "tool_name": "fabushi_get_status"
+                })
+            )
+            .is_ok()
+        );
+
+        // 4. Invalid arguments fail closed.
+        assert!(
+            validate_platform_im_args("webmcp_tabs", &json!({ "action": "focus" })).is_err(),
+            "focus without tab_id must fail validation"
+        );
+        assert!(
+            validate_platform_im_args("webmcp_tabs", &json!({ "action": "close" })).is_err(),
+            "close without tab_id must fail validation"
+        );
+        assert!(
+            validate_platform_im_args("webmcp_tabs", &json!({ "action": "explode" })).is_err()
+        );
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({ "kind": "native_binary" })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({ "open_in": "floating_popup" })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({ "open_in": "tab" })
+            )
+            .is_err(),
+            "open_in='tab' without tab_id must fail validation"
+        );
+
+        // 5. Progressive miniapp scene activates for plugin / .fapp / tab prompts.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ctx = HermesToolContext::new(tmp.path());
+        for prompt in [
+            "帮我在新标签页打开离线 .fapp 插件",
+            "看看当前打开了哪些标签页，不要覆盖我在线版小程序",
+            "open the plugin in a new tab",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"miniapp"),
+                "expected miniapp scene for `{prompt}`, got {:?}",
+                scenes
+            );
+        }
     }
 }

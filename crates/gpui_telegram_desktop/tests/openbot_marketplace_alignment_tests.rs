@@ -106,10 +106,14 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
     );
     assert_eq!(
         MarketplaceNavTab::MEDIA_STORE_TABS,
-        [MarketplaceNavTab::MiniApps]
+        [MarketplaceNavTab::MiniApps, MarketplaceNavTab::Plugins]
     );
     assert!(!MarketplaceNavTab::MEDIA_STORE_TABS.contains(&MarketplaceNavTab::Books));
     assert!(!MarketplaceNavTab::MEDIA_STORE_TABS.contains(&MarketplaceNavTab::Games));
+    assert_eq!(MarketplaceNavTab::MiniApps.localized_label("zh-CN"), "小程序");
+    assert_eq!(MarketplaceNavTab::MiniApps.localized_label("en"), "Mini Apps");
+    assert_eq!(MarketplaceNavTab::Plugins.localized_label("zh-CN"), "插件");
+    assert_eq!(MarketplaceNavTab::Plugins.localized_label("en"), "Plugins");
 
     let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
     assert_eq!(ws.active_section, ContentHubSection::Marketplace);
@@ -118,6 +122,13 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
     ws.set_section(ContentHubSection::AppStore);
     assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::MiniApps);
 
+    ws.marketplace.active_tab = MarketplaceNavTab::Plugins;
+    ws.set_section(ContentHubSection::AppStore);
+    assert_eq!(
+        ws.marketplace.active_tab,
+        MarketplaceNavTab::Plugins,
+        "AppStore section refresh must preserve active Plugins tab"
+    );
     let draft = CustomServerFormDraft::default();
     assert_eq!(draft.transport, McpTransport::Http);
     let _kv = McpKeyValue {

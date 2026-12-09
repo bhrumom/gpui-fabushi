@@ -1749,7 +1749,28 @@ impl AppShell {
                         self.client.send_miniapp_capabilities_sync(payload);
                     }
                 }
-                BotWebViewPendingAction::WebMcpResponseReady(resp) => {
+                BotWebViewPendingAction::WebMcpResponseReady(mut resp) => {
+                    if resp.tab_id.is_none() {
+                        let resolved_tid = overlay.read(cx).host_tab_id.clone().or_else(|| {
+                            let eid = overlay.entity_id();
+                            self.bot_fusion
+                                .all_side_panel_miniapp_tabs()
+                                .into_iter()
+                                .find(|t| t.webview.entity_id() == eid)
+                                .map(|t| t.instance_id.clone())
+                                .or_else(|| {
+                                    self.floating_tabs.windows.iter().find_map(|fw| match &fw.content {
+                                        crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(t)
+                                            if t.webview.entity_id() == eid =>
+                                        {
+                                            Some(fw.id.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                })
+                        });
+                        resp.tab_id = resolved_tid;
+                    }
                     if let Some(waiter) = self.miniapps.local_webmcp_waiters.remove(&resp.request_id)
                     {
                         let resp_ok = resp.ok;
@@ -1844,7 +1865,8 @@ impl AppShell {
                     short_name,
                     web_url,
                 } => {
-                    self.close_miniapp_entity(overlay, cx);
+                    // Open the online Web App Mini App in its own tab without closing the
+                    // current offline `.fapp` Plugin tab so both can run side-by-side.
                     self.launch_miniapp_online_explicit(
                         &bot_username,
                         &short_name,
@@ -1856,17 +1878,13 @@ impl AppShell {
                     );
                 }
                 BotWebViewPendingAction::SwitchToOfflineFapp { app_id } => {
-                    // `launch_installed_fapp_offline` transitions any matching online tab (docked
-                    // or floating) in-place, preserving floating window state and chat attachment.
-                    // Only close `overlay` afterwards if a separate tab was activated/spawned so
-                    // we never leave a duplicate online tab behind.
-                    let switched = self.launch_installed_fapp_offline(&app_id, cx);
-                    if switched && !overlay.read(cx).fapp_offline_mode {
-                        self.close_miniapp_entity(overlay, cx);
-                    }
+                    // Open the offline `.fapp` Plugin in its own tab without closing or
+                    // overwriting the current online Mini App tab so both coexist cleanly.
+                    let _ = self.launch_installed_fapp_offline(&app_id, cx);
                 }
                 BotWebViewPendingAction::InstallAndSwitchOfflineFapp { app_id, version } => {
-                    self.close_miniapp_entity(overlay, cx);
+                    // Keep the current online Mini App tab open while installing & opening the
+                    // offline `.fapp` Plugin in an independent tab.
                     self.download_and_install_remote_fapp_with_launch(
                         app_id, version, true, true, cx,
                     );

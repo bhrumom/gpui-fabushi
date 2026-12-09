@@ -2103,7 +2103,7 @@ pub struct MiniAppWebMcpCommand {
     pub bot_user_id: i64,
     #[serde(default)]
     pub app_title: String,
-    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"`
+    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"` | `"manage_tabs"`
     pub operation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -2140,6 +2140,8 @@ pub struct MiniAppWebMcpResponse {
     pub app_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "executionSurface")]
     pub execution_surface: Option<MiniAppExecutionSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "tabId")]
+    pub tab_id: Option<String>,
 }
 
 /// Human takeover / handback lifecycle event emitted by the desktop client for a Mini App.
@@ -2549,6 +2551,7 @@ mod tests {
             iframe_origin: Some("https://fabushi.example.com".to_string()),
             app_ready: true,
             execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
+            tab_id: Some("tab_demo_1".to_string()),
         };
         let encoded_resp = serde_json::to_string(&famap_resp).unwrap();
         assert_eq!(

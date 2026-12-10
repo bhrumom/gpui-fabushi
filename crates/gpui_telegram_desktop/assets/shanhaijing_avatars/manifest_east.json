@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "pack": "east",
+  "shared_assets": {
+    "clouds": "clouds.webp"
+  },
+  "beasts": [
+    {
+      "id": "dragon",
+      "cn": "正统青龙",
+      "en": "Azure Dragon",
+      "preset_wire_id": "plush:nexo",
+      "rig_kind": "serpent",
+      "glow_rgb": [64, 196, 255],
+      "parts": {
+        "bg": "dragon/bg.webp",
+        "body": "dragon/body.webp",
+        "head": "dragon/head.webp",
+        "head_emote": "dragon/head_emote.webp",
+        "claw": "dragon/claw.webp",
+        "thumb": "dragon/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.46,
+        "head": [0.46, 0.36],
+        "claw": [0.65, 0.74]
+      },
+      "eyes": [
+        {
+          "x": 0.352,
+          "y": 0.340,
+          "rx": 0.015,
+          "ry": 0.0135,
+          "iris": "#FFE566",
+          "iris_rgb": [255, 229, 102],
+          "lid": "#3A82A0",
+          "lid_rgb": [58, 130, 160],
+          "slit": true
+        },
+        {
+          "x": 0.430,
+          "y": 0.337,
+          "rx": 0.018,
+          "ry": 0.0145,
+          "iris": "#FFE566",
+          "iris_rgb": [255, 229, 102],
+          "lid": "#3A82A0",
+          "lid_rgb": [58, 130, 160],
+          "slit": true
+        }
+      ]
+    },
+    {
+      "id": "phoenix",
+      "cn": "盛世凤凰",
+      "en": "Imperial Phoenix",
+      "preset_wire_id": "plush:cloe",
+      "rig_kind": "winged",
+      "glow_rgb": [255, 152, 102],
+      "parts": {
+        "bg": "phoenix/bg.webp",
+        "body": "phoenix/body.webp",
+        "body_emote": "phoenix/body_emote.webp",
+        "wing_l": "phoenix/wing_l.webp",
+        "wing_r": "phoenix/wing_r.webp",
+        "tail": "phoenix/tail.webp",
+        "thumb": "phoenix/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.50,
+        "head": [0.50, 0.52],
+        "wing_l": [0.45, 0.44],
+        "wing_r": [0.56, 0.45],
+        "tail": [0.40, 0.62]
+      },
+      "eyes": [
+        {
+          "x": 0.539,
+          "y": 0.276,
+          "rx": 0.0125,
+          "ry": 0.0095,
+          "iris": "#FFB84D",
+          "iris_rgb": [255, 184, 77],
+          "lid": "#C84B36",
+          "lid_rgb": [200, 75, 54],
+          "slit": false
+        }
+      ]
+    },
+    {
+      "id": "qilin",
+      "cn": "瑞兽麒麟",
+      "en": "Jade Qilin",
+      "preset_wire_id": "plush:vita",
+      "rig_kind": "quadruped",
+      "glow_rgb": [88, 232, 162],
+      "parts": {
+        "bg": "qilin/bg.webp",
+        "torso": "qilin/torso.webp",
+        "head": "qilin/head.webp",
+        "leg_l": "qilin/leg_l.webp",
+        "leg_r": "qilin/leg_r.webp",
+        "thumb": "qilin/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.42,
+        "torso": [0.68, 0.72],
+        "head": [0.38, 0.45],
+        "leg_l": [0.33, 0.56],
+        "leg_r": [0.46, 0.56],
+        "tail": [0.72, 0.58]
+      },
+      "eyes": [
+        {
+          "x": 0.441,
+          "y": 0.279,
+          "rx": 0.0145,
+          "ry": 0.0105,
+          "iris": "#B8FF78",
+          "iris_rgb": [184, 255, 120],
+          "lid": "#488668",
+          "lid_rgb": [72, 134, 104],
+          "slit": true
+        },
+        {
+          "x": 0.505,
+          "y": 0.277,
+          "rx": 0.0095,
+          "ry": 0.0092,
+          "iris": "#B8FF78",
+          "iris_rgb": [184, 255, 120],
+          "lid": "#488668",
+          "lid_rgb": [72, 134, 104],
+          "slit": true
+        }
+      ]
+    },
+    {
+      "id": "baihu",
+      "cn": "西方白虎",
+      "en": "White Tiger",
+      "preset_wire_id": "plush:squircle",
+      "rig_kind": "quadruped",
+      "glow_rgb": [168, 224, 255],
+      "parts": {
+        "bg": "baihu/bg.webp",
+        "torso": "baihu/torso.webp",
+        "head": "baihu/head.webp",
+        "leg_l": "baihu/leg_l.webp",
+        "leg_r": "baihu/leg_r.webp",
+        "thumb": "baihu/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.36,
+        "torso": [0.68, 0.74],
+        "head": [0.36, 0.44],
+        "leg_l": [0.30, 0.60],
+        "leg_r": [0.45, 0.60],
+        "tail": [0.76, 0.56]
+      },
+      "eyes": [
+        {
+          "x": 0.283,
+          "y": 0.285,
+          "rx": 0.0110,
+          "ry": 0.0095,
+          "iris": "#70F0FF",
+          "iris_rgb": [112, 240, 255],
+          "lid": "#E8E6DE",
+          "lid_rgb": [232, 230, 222],
+          "slit": false
+        },
+        {
+          "x": 0.356,
+          "y": 0.285,
+          "rx": 0.0135,
+          "ry": 0.0100,
+          "iris": "#70F0FF",
+          "iris_rgb": [112, 240, 255],
+          "lid": "#E8E6DE",
+          "lid_rgb": [232, 230, 222],
+          "slit": false
+        }
+      ]
+    },
+    {
+      "id": "xuanwu",
+      "cn": "北方玄武",
+      "en": "Black Tortoise & Serpent",
+      "preset_wire_id": "plush:nuage",
+      "rig_kind": "serpent",
+      "glow_rgb": [56, 212, 218],
+      "parts": {
+        "bg": "xuanwu/bg.webp",
+        "body": "xuanwu/body.webp",
+        "head": "xuanwu/head.webp",
+        "head_emote": "xuanwu/head_emote.webp",
+        "claw": "xuanwu/claw.webp",
+        "thumb": "xuanwu/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.50,
+        "head": [0.50, 0.20],
+        "claw": [0.53, 0.76]
+      },
+      "eyes": [
+        {
+          "x": 0.467,
+          "y": 0.234,
+          "rx": 0.0135,
+          "ry": 0.0110,
+          "iris": "#FFC947",
+          "iris_rgb": [255, 201, 71],
+          "lid": "#2E868C",
+          "lid_rgb": [46, 134, 140],
+          "slit": true
+        }
+      ]
+    }
+  ]
+}

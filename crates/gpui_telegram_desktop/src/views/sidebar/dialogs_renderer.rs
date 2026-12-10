@@ -636,12 +636,6 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
     let active_bg = if is_dark { rgb(0x272729) } else { rgb(0xE7E7EC) };
     let text_pri = if is_dark { rgb(0xEFEFF2) } else { rgb(0x18181A) };
     let section_muted = if is_dark { rgb(0x787880) } else { rgb(0x82828B) };
-    let medallion_bg = if is_dark { rgb(0x0E0E10) } else { rgb(0xEBEBF0) };
-    let medallion_border = if is_dark {
-        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.06)
-    } else {
-        TdesktopThemePalette::rgba_with_alpha(0x000000, 0.05)
-    };
     let drop_ring_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16);
     let drop_ring_border = rgb(palette.accent);
     let float_badge_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.90);
@@ -725,19 +719,7 @@ pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
                         ctx_cb(this, did, ev.position, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .w(px(avatar_size_px))
-                        .h(px(avatar_size_px))
-                        .rounded_full()
-                        .bg(medallion_bg)
-                        .border_1()
-                        .border_color(medallion_border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(avatar),
-                )
+                .child(avatar)
                 .when(floating_count > 0, |el| {
                     el.child(
                         div()

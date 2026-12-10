@@ -1744,29 +1744,28 @@ impl Render for AppleAppSidebar {
                     .child(if self.is_authenticated {
                         div()
                             .relative()
-                            .w(px(layout.bottom_items.account_tile_px + 2.0))
-                            .h(px(layout.bottom_items.account_tile_px + 2.0))
+                            .w(px(account_logo_tile_px))
+                            .h(px(account_logo_tile_px))
                             .flex_shrink_0()
-                            .rounded_full()
-                            .bg(if is_dark { rgb(0x101012) } else { rgb(0xE8E8EC) })
-                            .border_1()
-                            .border_color(if is_dark {
-                                TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.08)
-                            } else {
-                                TdesktopThemePalette::rgba_with_alpha(0x000000, 0.06)
-                            })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_plush_bot_avatar(
-                                &account_seed,
-                                None,
-                                None,
-                                None,
-                                account_logo_tile_px,
-                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                None,
-                            ))
+                            .child(
+                                div()
+                                    .w(px(account_logo_tile_px))
+                                    .h(px(account_logo_tile_px))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .child(render_plush_bot_avatar(
+                                        &account_seed,
+                                        None,
+                                        None,
+                                        None,
+                                        account_logo_tile_px,
+                                        fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                                        None,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .absolute()

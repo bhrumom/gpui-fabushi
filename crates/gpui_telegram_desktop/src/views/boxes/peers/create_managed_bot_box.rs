@@ -13,7 +13,7 @@ use gpui::*;
 use crate::components::avatar::{
     legacy_shape_to_bloub_shape, parse_fabushi_hex_color, render_plush_bot_avatar,
 };
-use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
+use crate::components::bloub_avatar::AgentAvatarProps;
 use crate::components::openbot_model_picker::{
     OpenBotModelPickerAction, OpenBotModelPickerState, openbot_effort_label,
     render_openbot_provider_model_picker_card, render_provider_icon,
@@ -1228,8 +1228,8 @@ impl CreateManagedBotBoxPeers {
         self.pending_provider_recovery_action.take()
     }
 
-    /// Renders OpenBot's `FirstAgentSetup` avatar studio block: `72x72px` interactive 3D plush
-    /// hero + `9x2` 18 circular color swatches (`#42a0ff` active ring) + 12 `33x33px` plush faces.
+    /// Renders the Fabushi《山海经》avatar studio block: `72x72px` interactive full-bleed
+    /// circular hero + `9x2` 18 circular color swatches + 10 curated《山海经》mythic beasts.
     fn render_studio_avatar_picker(
         &self,
         pal: TdesktopThemePalette,
@@ -1241,8 +1241,21 @@ impl CreateManagedBotBoxPeers {
         let accent_soft = ob.accent_soft();
         let hover_bg = ob.hover();
         let border_dot = ob.border_strong();
+        let text_sec = ob.text_secondary();
+        let text_muted = ob.text_muted();
 
         let (active_shape, active_expr) = resolve_studio_shape_and_expr(&self.avatar_shape);
+        let stripped_shape = self
+            .avatar_shape
+            .trim()
+            .to_ascii_lowercase();
+        let stripped_token = stripped_shape
+            .strip_prefix("plush:")
+            .unwrap_or(stripped_shape.as_str());
+        let active_character =
+            crate::components::bloub_avatar::PlushCharacterId::parse(stripped_token);
+        let active_preset_label =
+            crate::components::avatar::shanhaijing_preset_label(&self.avatar_shape);
         let active_hex = resolve_studio_hex(&self.avatar_color, self.auto_avatar_color);
         let hero_seed = if self.bot_name.trim().is_empty() {
             "new-agent".to_string()
@@ -1265,7 +1278,11 @@ impl CreateManagedBotBoxPeers {
                 .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Hover)
                 .with_follow_pointer(true)
                 .with_allow_hover_face(true);
-            props.shape_override = Some(active_shape);
+            props.shape_override = if active_character.is_some() {
+                None
+            } else {
+                Some(active_shape)
+            };
             if self.hero_wink_toggle {
                 props.expression_override = Some(BloubExpression::Heureux);
             } else if !hero_hovered {
@@ -1279,7 +1296,8 @@ impl CreateManagedBotBoxPeers {
                     "create-managed-bot-hero",
                     props,
                 )
-                .with_hover_group(hero_hover_key),
+                .with_hover_group(hero_hover_key)
+                .with_character(active_character),
             )
             .into_any_element()
         } else {
@@ -1307,8 +1325,8 @@ impl CreateManagedBotBoxPeers {
         let hero_btn = div()
             .id("studio-hero-plush-btn")
             .cursor_pointer()
-            .w(px(76.0))
-            .h(px(76.0))
+            .w(px(72.0))
+            .h(px(72.0))
             .rounded_full()
             .flex()
             .items_center()
@@ -1430,58 +1448,85 @@ impl CreateManagedBotBoxPeers {
                     .children(row_2),
             );
 
-        // Exact 12 selectable 33x33px 3D plush faces (24x24px preview, rainbow in Auto mode)
-        const RAINBOW_AUTO_HEX: [&str; 12] = [
-            "#8b5cf6", "#e8483f", "#3b93f0", "#e152b0", "#5d67ee", "#f08a24", "#38bdf8", "#8b5cf6",
-            "#e8483f", "#f27ba5", "#3b93f0", "#e8483f",
-        ];
-        let mut face_row = div()
+        // 10 curated《山海经》2.5D Living Avatar presets (2 rows x 5 columns, wire tokens unchanged)
+        let mut beast_grid = div()
+            .w_full()
             .flex()
-            .flex_wrap()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(2.0));
-        for (idx, (shape, expr)) in STUDIO_FACE_CHOICES.iter().enumerate() {
-            let is_selected = self.use_dynamic_avatar && *shape == active_shape;
-            let face_color = if self.auto_avatar_color {
-                RAINBOW_AUTO_HEX[idx].to_string()
-            } else {
-                active_hex.clone()
-            };
-            let face_seed = format!("studio-face-{idx}-{}", shape.as_str());
-            let mut fp = AgentAvatarProps::new(&face_seed)
-                .with_size(24.0)
-                .with_hue_and_color(None, Some(face_color));
-            fp.shape_override = Some(*shape);
-            fp.expression_override = Some(*expr);
-            fp.eye_scale = 1.25;
-            fp.transition = PlushTransition::Cut;
-            fp.dark_scheme = dark;
-            let shape_spec = format!("plush:{}", shape.as_str());
-            face_row = face_row.child(
-                div()
-                    .id(SharedString::from(format!("studio-face-choice-{idx}")))
-                    .cursor_pointer()
-                    .w(px(33.0))
-                    .h(px(33.0))
-                    .rounded(px(8.0))
-                    .when(is_selected, |el| {
-                        el.bg(accent_soft).border_1().border_color(accent_ring)
-                    })
-                    .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.avatar_shape = shape_spec.clone();
-                            this.use_dynamic_avatar = true;
-                            cx.notify();
-                        }),
-                    )
-                    .child(render_agent_avatar(&fp, None, 0.0)),
-            );
+            .gap(px(4.0));
+        for (row_idx, row_presets) in crate::components::avatar::OPENBOT_PLUSH_AVATAR_PRESETS
+            .chunks(5)
+            .enumerate()
+        {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0));
+            for (col_idx, &(spec, label)) in row_presets.iter().enumerate() {
+                let idx = row_idx * 5 + col_idx;
+                let preset_tok = spec.strip_prefix("plush:").unwrap_or(spec);
+                let is_selected = self.use_dynamic_avatar
+                    && (self.avatar_shape.trim().eq_ignore_ascii_case(spec)
+                        || stripped_token == preset_tok);
+                let short_name = label.split('·').last().map(str::trim).unwrap_or(label);
+                let shape_spec = spec.to_string();
+                let preview = crate::components::avatar::render_canonical_bot_avatar(
+                    &format!("studio-shanhai-{idx}-{preset_tok}"),
+                    Some(spec),
+                    (!self.auto_avatar_color).then_some(active_hex.as_str()),
+                    28.0,
+                    AvatarMood::Idle,
+                    None,
+                    dark,
+                );
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("studio-face-choice-{idx}")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .py(px(4.0))
+                        .px(px(2.0))
+                        .rounded(px(10.0))
+                        .when(is_selected, |el| {
+                            el.bg(accent_soft).border_1().border_color(accent_ring)
+                        })
+                        .when(!is_selected, |el| {
+                            el.border_1().border_color(gpui::transparent_black())
+                        })
+                        .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.avatar_shape = shape_spec.clone();
+                                this.use_dynamic_avatar = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(preview)
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .line_height(px(12.0))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected { text_sec } else { text_muted })
+                                .whitespace_nowrap()
+                                .child(short_name),
+                        ),
+                );
+            }
+            beast_grid = beast_grid.child(row);
         }
 
         div()
@@ -1489,10 +1534,19 @@ impl CreateManagedBotBoxPeers {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(hero_btn)
+            .when_some(active_preset_label.filter(|_| self.use_dynamic_avatar), |col, lbl| {
+                col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_sec)
+                        .child(lbl),
+                )
+            })
+            .child(beast_grid)
             .child(color_grid)
-            .child(face_row)
     }
 
     fn render_coding_agent_panel(
@@ -2139,21 +2193,20 @@ impl Render for CreateManagedBotBoxPeers {
         let cta_bg = ob.surface_light();
         let cta_fg = ob.text_on_light();
 
-        let (active_shape, _) = resolve_studio_shape_and_expr(&self.avatar_shape);
         let active_hex = resolve_studio_hex(&self.avatar_color, self.auto_avatar_color);
         let header_name = if self.bot_name.trim().is_empty() {
             tr_str(lang, "新助手", "New agent").to_string()
         } else {
             self.bot_name.trim().to_string()
         };
-        let header_plush = render_plush_bot_avatar(
+        let header_plush = crate::components::avatar::render_canonical_bot_avatar(
             &header_name,
-            Some(active_shape),
-            None,
-            Some(&active_hex),
+            Some(&self.avatar_shape),
+            (!self.auto_avatar_color).then_some(active_hex.as_str()),
             18.0,
             AvatarMood::Idle,
             None,
+            pal.mode.is_dark(),
         );
 
         let mode_pill = |id: &'static str, label: &'static str, active: bool| {
@@ -2404,7 +2457,7 @@ impl Render for CreateManagedBotBoxPeers {
                                         }),
                                     )
                                     .child(if self.use_dynamic_avatar {
-                                        tr_str(lang, "3D 玩偶头像", "3D Doll")
+                                        tr_str(lang, "山海经神兽", "Mythic 2.5D")
                                     } else {
                                         tr_str(lang, "经典首字母", "Classic")
                                     }),

@@ -4,9 +4,9 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::components::avatar::{
-    ChannelAgentBrief, ChannelAvatarLayout, FeltStatusBadgeState, legacy_shape_to_bloub_shape,
-    parse_fabushi_hex_color, render_channel_avatar_with_hover, render_felt_status_badge,
-    render_openbot_bot_plush_or_flat_interactive, render_plush_bot_avatar_interactive,
+    ChannelAgentBrief, ChannelAvatarLayout, FeltStatusBadgeState, render_channel_avatar_with_hover,
+    render_felt_status_badge, render_openbot_bot_plush_or_flat_interactive,
+    render_plush_bot_avatar_interactive,
 };
 use crate::components::bloub_avatar::{
     AvatarMotionMode, PlushCharacterId, SidebarPlushRingKind, compute_working_badge_layout,
@@ -30,7 +30,7 @@ use crate::views::sidebar::ui::dialogs_message_view::{
 };
 use crate::views::sidebar::ui::dialogs_pill::DialogsPillUi;
 use crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi;
-use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarMood, BloubShape};
+use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarMood};
 use fabushi_ui_specs::contracts::channels::ChannelMember;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1445,8 +1445,8 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
 
     if palette.is_apple_style() {
         // Muse-inspired calm sidebar row: 62px height, 10px rounded pill (#272729 active),
-        // studio circular medallion framing each collectible doll, crisp typography, and
-        // Muse's signature #1893FF right-edge unread indicator dot.
+        // full-bleed circular Shanhaijing 2.5D avatars & frameless group clusters, crisp
+        // typography, and Muse's signature #1893FF right-edge unread indicator dot.
         let row_layout = compute_openbot_dialog_row_layout(item, meta, sidebar_width_px, lang_id);
         let ob = palette.openbot_palette();
         let is_dark = palette.mode.is_dark();
@@ -1459,12 +1459,6 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             0x181819
         } else {
             0xF5F5F7
-        };
-        let medallion_bg = if is_dark { rgb(0x0E0E10) } else { rgb(0xEBEBF0) };
-        let medallion_border = if is_dark {
-            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.06)
-        } else {
-            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.05)
         };
         let name_fg = if is_dark { rgb(0xF0F0F2) } else { rgb(0x18181A) };
         let sub_fg = if is_dark { rgb(0x7A7A82) } else { rgb(0x787882) };
@@ -1493,18 +1487,6 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
             is_row_hovered,
             true,
         );
-        let framed_avatar = div()
-            .w(px(avatar_size_px))
-            .h(px(avatar_size_px))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(medallion_bg)
-            .border_1()
-            .border_color(medallion_border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(avatar);
 
         let preview_priority = resolve_dialog_preview_priority(item, meta, lang_id);
 
@@ -1861,7 +1843,7 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
                     on_context(this, ev.position, cx);
                 }),
             )
-            .child(framed_avatar)
+            .child(avatar)
             .child(
                 div()
                     .flex_1()

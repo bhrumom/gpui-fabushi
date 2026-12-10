@@ -21,9 +21,23 @@ fn crew_asset_path(rel: &str) -> Option<PathBuf> {
     if manifest_dir.is_file() {
         return Some(manifest_dir);
     }
-    let cwd_candidate = PathBuf::from("crates/gpui_telegram_desktop/assets").join(rel);
-    if cwd_candidate.is_file() {
-        return Some(cwd_candidate);
+    for cwd_base in ["crates/gpui_telegram_desktop/assets", "assets"] {
+        let cwd_candidate = PathBuf::from(cwd_base).join(rel);
+        if cwd_candidate.is_file() {
+            return Some(cwd_candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let mac_bundle = parent.join("../Resources/assets").join(rel);
+            if mac_bundle.is_file() {
+                return Some(mac_bundle);
+            }
+            let sibling_assets = parent.join("assets").join(rel);
+            if sibling_assets.is_file() {
+                return Some(sibling_assets);
+            }
+        }
     }
     None
 }
@@ -34,6 +48,40 @@ fn load_bgra_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
         px.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+fn shanhaijing_beast_for_crew_slug(slug: &str) -> &'static str {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "nexo" | "dragon" => "dragon",
+        "vita" | "qilin" => "qilin",
+        "cloe" | "phoenix" => "phoenix",
+        "malu" | "jiuweihu" => "jiuweihu",
+        "yoshi" | "baize" => "baize",
+        "fred" | "kunpeng" => "kunpeng",
+        "squircle" | "baihu" => "baihu",
+        "nuage" | "xuanwu" => "xuanwu",
+        "fantome" | "qingluan" => "qingluan",
+        "poulpe" | "fuzhu" => "fuzhu",
+        _ => "dragon",
+    }
+}
+
+fn cached_shanhaijing_portrait(slug: &'static str) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>> =
+        OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = map.lock().get(slug).cloned() {
+        return entry;
+    }
+    let beast = shanhaijing_beast_for_crew_slug(slug);
+    let thumb_rel = format!("shanhaijing_avatars/{beast}/thumb.webp");
+    let bg_rel = format!("shanhaijing_avatars/{beast}/bg.webp");
+    let loaded = crew_asset_path(&thumb_rel)
+        .or_else(|| crew_asset_path(&bg_rel))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|raw| load_bgra_render_image(&raw));
+    map.lock().insert(slug, loaded.clone());
+    loaded
 }
 
 fn cached_character_corps(slug: &'static str) -> Option<Arc<RenderImage>> {
@@ -164,8 +212,33 @@ fn render_crew_member_node(
             .w(px(disp_w))
             .h(px(disp_h))
             .rounded_full()
+            .border_2()
+            .border_color(rgb(0x1C1C1E))
             .overflow_hidden()
             .child(img(url).w_full().h_full().object_fit(ObjectFit::Cover));
+    }
+
+    if let Some(portrait) = cached_shanhaijing_portrait(member.slug) {
+        let circle_px = disp_w.min(disp_h).max(4.0);
+        let c_left = left_px + (disp_w - circle_px) * 0.5;
+        let c_top = top_px + (disp_h - circle_px) * 0.5;
+        return div()
+            .absolute()
+            .left(px(c_left))
+            .top(px(c_top))
+            .w(px(circle_px))
+            .h(px(circle_px))
+            .rounded_full()
+            .bg(rgb(0x1C1C1E))
+            .border_2()
+            .border_color(rgb(0x1C1C1E))
+            .overflow_hidden()
+            .child(
+                img(portrait)
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            );
     }
 
     let corps_img = cached_character_corps(member.slug);

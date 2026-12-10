@@ -11,6 +11,7 @@ pub mod eyefit;
 pub mod image_normalizer;
 pub mod live_avatar;
 pub mod plush_felt;
+pub mod shanhaijing_renderer;
 pub mod silhouettes;
 
 pub use bot_engine::*;
@@ -52,15 +53,22 @@ pub use eyefit::*;
 pub use image_normalizer::*;
 pub use live_avatar::*;
 pub use plush_felt::*;
+pub use shanhaijing_renderer::*;
 pub use silhouettes::*;
 
 pub use fabushi_ui_specs::avatar::{
     AvatarClusterEvalReport, AvatarEvalError, AvatarEvalProfileReport, AvatarEvalReport,
     AvatarEvalRequest, AvatarEyeSideReport, AvatarEyesEvalReport, AvatarHorizonCullProbeReport,
     AvatarMidMorphProbeReport, AvatarNormalizedImageEvalReport, AvatarOrnamentsEvalReport,
-    CrewPilePhysicsProbeReport, CrewPileReducedMotionProbeReport, evaluate_avatar_spec,
-    probe_avatar_horizon_cull, probe_avatar_mid_morph, probe_crew_pile_physics,
-    probe_crew_pile_reduced_motion_and_broken_url,
+    CrewPilePhysicsProbeReport, CrewPileReducedMotionProbeReport, SHANHAIJING_BEAST_COUNT,
+    SHANHAIJING_CLOUD_ASSET, SHANHAIJING_EMOTE_DURATION_SEC, SHANHAIJING_SPECS,
+    ShanhaijingBeastId, ShanhaijingBeastParts, ShanhaijingBeastSpec, ShanhaijingEyeSpec,
+    ShanhaijingFramePose, ShanhaijingMotionInput, ShanhaijingQuadrupedPose, ShanhaijingRigKind,
+    ShanhaijingRigPivots, ShanhaijingRigPose, ShanhaijingSerpentPose, ShanhaijingTailedPose,
+    ShanhaijingWingedPose, evaluate_avatar_spec, majestic_wing_curve, probe_avatar_horizon_cull,
+    probe_avatar_mid_morph, probe_crew_pile_physics,
+    probe_crew_pile_reduced_motion_and_broken_url, sample_shanhaijing_pose,
+    shanhaijing_blink_amount, shanhaijing_emote_envelope,
 };
 
 /// Public type alias matching `CrewPilePhysics`.

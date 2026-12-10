@@ -911,74 +911,36 @@ pub fn render_agent_avatar(
         renderer.sample_plush_frame(sample_t, props.reduced_motion || !resolved.animated);
 
     let plush_size = base_size * breathe_scale;
-    let plush_inset = (base_size - plush_size) * 0.5;
-    let extra_top = optical_offset_y;
-    let plush_px = optical_box * resolved.plush_body_scale;
-    let plush_left = (base_size - plush_px) * 0.5;
-    let plush_top = (base_size - plush_px) * 0.5 + optical_offset_y;
     let ring_spec = props.cutout_ring.map(SidebarPlushRingKind::spec);
     let dark_scheme = props.dark_scheme;
-    let shape = resolved.shape;
-    let sil_rot = plush_sample.silhouette.rot;
-    let sil_cx = plush_sample.silhouette.cx;
-    let sil_cy = plush_sample.silhouette.cy;
-    let sil_sx = plush_sample.silhouette.sx;
-    let sil_sy = plush_sample.silhouette.sy;
+    let border_px = if ring_spec.is_some() {
+        if base_size >= 48.0 { 2.0 } else { 1.5 }
+    } else {
+        0.0
+    };
+    let inner_size = (plush_size - 2.0 * border_px).max(8.0);
 
     div()
         .relative()
         .w(px(base_size))
         .h(px(base_size))
         .flex_shrink_0()
+        .rounded_full()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
         .when_some(ring_spec, |el, ring| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(plush_left))
-                    .top(px(plush_top))
-                    .w(px(plush_px))
-                    .h(px(plush_px))
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _cx| {
-                                let center = bounds.center();
-                                let min_dim = f32::from(bounds.size.width.min(bounds.size.height));
-                                let px_per_vb = (min_dim / (VIEW_BOX as f32)).max(0.01);
-                                let ring_rgb = if dark_scheme {
-                                    ring.dark_fallback_rgb
-                                } else {
-                                    ring.light_fallback_rgb
-                                };
-                                let dilate_scale = 1.0
-                                    + f64::from(ring.dilate_radius_px / (min_dim * 0.32).max(1.0));
-                                let ring_sil = Silhouette {
-                                    radii: bloub_shape_radii(shape),
-                                    rot: sil_rot,
-                                    cx: sil_cx,
-                                    cy: sil_cy,
-                                    sx: sil_sx * dilate_scale,
-                                    sy: sil_sy * dilate_scale,
-                                };
-                                if let Some(ring_path) =
-                                    silhouette_gpui_path(&ring_sil, center, px_per_vb)
-                                {
-                                    window.paint_path(ring_path, rgb(ring_rgb));
-                                }
-                            },
-                        )
-                        .w(px(plush_px))
-                        .h(px(plush_px)),
-                    ),
-            )
+            let ring_rgb = if dark_scheme {
+                ring.dark_fallback_rgb
+            } else {
+                ring.light_fallback_rgb
+            };
+            el.bg(rgb(ring_rgb))
+                .border(px(border_px))
+                .border_color(rgb(ring_rgb))
         })
-        .child(
-            div()
-                .absolute()
-                .left(px(plush_inset))
-                .top(px(plush_inset + extra_top))
-                .child(render_plush_avatar_element(&plush_sample, plush_size)),
-        )
+        .child(render_plush_avatar_element(&plush_sample, inner_size))
 }
 
 pub const SIDEBAR_WAIT_TOOLTIP_OPEN_DELAY_MS: u64 = 350;
@@ -2207,15 +2169,15 @@ pub fn render_channel_avatar_with_hover(
         return div()
             .w(px(eval.size_px))
             .h(px(eval.size_px))
-            .rounded(px(tile_radius))
-            .bg(rgb(if dark_scheme { 0x212121 } else { 0xFFFFFF }))
+            .rounded_full()
+            .bg(rgb(if dark_scheme { 0x262629 } else { 0xEAEAEE }))
             .border_1()
-            .border_color(rgb(if dark_scheme { 0x262626 } else { 0xE8E8EB }))
+            .border_color(rgb(if dark_scheme { 0x323236 } else { 0xDCDCE2 }))
             .flex()
             .items_center()
             .justify_center()
             .text_color(rgb(if dark_scheme { 0x979797 } else { 0x6B6B70 }))
-            .text_size(px((eval.size_px * 0.48).clamp(11.0, 24.0)))
+            .text_size(px((eval.size_px * 0.46).clamp(11.0, 24.0)))
             .font_weight(FontWeight::SEMIBOLD)
             .child("#");
     }
@@ -2225,12 +2187,15 @@ pub fn render_channel_avatar_with_hover(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let _ = now_sec;
+    let _ = (now_sec, ring_kind);
+    let cutout_rgb = if dark_scheme { 0x1C1C1E } else { 0xF5F5F7 };
 
-    let resolve_brief_shape_and_seed =
-        |brief: Option<&ChannelAgentBrief>, fallback_id: &str| -> (String, Option<BloubShape>) {
+    let resolve_brief_avatar =
+        |brief: Option<&ChannelAgentBrief>,
+         fallback_id: &str|
+         -> (String, Option<BloubShape>, Option<PlushCharacterId>) {
             let Some(b) = brief else {
-                return (fallback_id.to_string(), None);
+                return (fallback_id.to_string(), None, None);
             };
             let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
             if !raw_seed.is_empty() {
@@ -2239,37 +2204,57 @@ pub fn render_channel_avatar_with_hover(
                     .strip_prefix("plush:")
                     .or_else(|| lower.strip_prefix("bloub:"))
                 {
-                    if let Some((shape_tok, real_seed)) = rest.split_once('|') {
-                        let parsed = BloubShape::parse(shape_tok).or_else(|| {
-                            crate::components::avatar::legacy_shape_to_bloub_shape(shape_tok)
-                        });
+                    let is_plush = lower.starts_with("plush:");
+                    if let Some((tok, real_seed)) = rest.split_once('|') {
                         let seed = if real_seed.trim().is_empty() {
                             b.id.clone()
                         } else {
                             real_seed.trim().to_string()
                         };
-                        return (seed, parsed);
+                        if is_plush {
+                            if let Some(ch) = PlushCharacterId::parse(tok) {
+                                return (seed, None, Some(ch));
+                            }
+                        }
+                        let parsed = BloubShape::parse(tok).or_else(|| {
+                            crate::components::avatar::legacy_shape_to_bloub_shape(tok)
+                        });
+                        return (seed, parsed, None);
+                    }
+                    if is_plush {
+                        if let Some(ch) = PlushCharacterId::parse(rest) {
+                            return (b.id.clone(), None, Some(ch));
+                        }
                     }
                     if let Some(parsed) = BloubShape::parse(rest)
                         .or_else(|| crate::components::avatar::legacy_shape_to_bloub_shape(rest))
                     {
-                        return (b.id.clone(), Some(parsed));
+                        return (b.id.clone(), Some(parsed), None);
                     }
                 }
-                return (raw_seed.to_string(), None);
+                return (raw_seed.to_string(), None, None);
             }
-            (fallback_id.to_string(), None)
+            (fallback_id.to_string(), None, None)
         };
 
     match layout {
         ChannelAvatarLayout::Row => {
-            let visual_overlap = -(eval.size_px * 0.44).clamp(6.0, 16.0);
+            let shown_count = eval.shown_member_ids.len();
+            let use_cutout = shown_count >= 2;
+            let border_px = if use_cutout {
+                if eval.size_px >= 32.0 { 2.0 } else { 1.5 }
+            } else {
+                0.0
+            };
+            let inner_px = (eval.size_px - 2.0 * border_px).max(8.0);
+            let visual_overlap = -(eval.size_px * 0.28).clamp(4.0, 13.0);
             let mut row = div().flex().items_center().h(px(eval.size_px));
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
-                let (resolved_seed, resolved_shape) = resolve_brief_shape_and_seed(brief, agent_id);
+                let (resolved_seed, resolved_shape, resolved_char) =
+                    resolve_brief_avatar(brief, agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
-                    .with_size(eval.size_px)
+                    .with_size(inner_px)
                     .with_hue_and_color(
                         brief.and_then(|b| b.avatar_hue),
                         brief.and_then(|b| b.avatar_color.clone()),
@@ -2277,7 +2262,7 @@ pub fn render_channel_avatar_with_hover(
                     .with_shape_override(resolved_shape)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
-                p.cutout_ring = ring_kind;
+                p.cutout_ring = None;
                 p.dark_scheme = dark_scheme;
                 let cell_key = format!(
                     "channel-row|{}|{}|{}",
@@ -2287,10 +2272,24 @@ pub fn render_channel_avatar_with_hover(
                 );
                 let face_el = super::live_avatar::render_live_agent_avatar(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
-                        .with_optional_hover_group(hover_group_owned.clone()),
+                        .with_optional_hover_group(hover_group_owned.clone())
+                        .with_character(resolved_char),
                 );
                 row = row.child(
                     div()
+                        .w(px(eval.size_px))
+                        .h(px(eval.size_px))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(use_cutout, |el| {
+                            el.bg(rgb(cutout_rgb))
+                                .border(px(border_px))
+                                .border_color(rgb(cutout_rgb))
+                        })
                         .when(idx > 0, |el| el.ml(px(visual_overlap)))
                         .child(face_el),
                 );
@@ -2298,47 +2297,62 @@ pub fn render_channel_avatar_with_hover(
             row
         }
         ChannelAvatarLayout::Cluster => {
-            let origin = (eval.size_px - 2.0 * eval.pitch_px) * 0.5;
+            // Frameless overlapping full-bleed circular group cluster with crisp #1C1C1E cutout borders.
+            let size = eval.size_px;
             let mut container = div()
                 .relative()
-                .w(px(eval.size_px))
-                .h(px(eval.size_px))
+                .w(px(size))
+                .h(px(size))
                 .flex_shrink_0();
 
-            let two_member_diagonal = eval.cells.len() == 2 && eval.plus_pill.is_none();
+            let total_slots = eval.cells.len() + usize::from(eval.plus_pill.is_some());
+            let use_cutout = total_slots >= 2;
+            let border_px = if use_cutout {
+                if size >= 48.0 { 2.0 } else { 1.5 }
+            } else {
+                0.0
+            };
+
+            let slot_rect = |slot_idx: usize| -> (f32, f32, f32) {
+                match total_slots {
+                    0 | 1 => (0.0, 0.0, size),
+                    2 => {
+                        let d = (size * 0.66).round().max(12.0);
+                        if slot_idx == 0 {
+                            (0.0, 0.0, d)
+                        } else {
+                            (size - d, size - d, d)
+                        }
+                    }
+                    3 => {
+                        let d = (size * 0.58).round().max(11.0);
+                        match slot_idx {
+                            0 => (((size - d) * 0.5).round(), 0.0, d),
+                            1 => (0.0, size - d, d),
+                            _ => (size - d, size - d, d),
+                        }
+                    }
+                    _ => {
+                        let d = (size * 0.56).round().max(11.0);
+                        match slot_idx {
+                            0 => (0.0, 0.0, d),
+                            1 => (size - d, 0.0, d),
+                            2 => (0.0, size - d, d),
+                            _ => (size - d, size - d, d),
+                        }
+                    }
+                }
+            };
+
             for (cell_idx, cell) in eval.cells.iter().enumerate() {
                 let brief = find_agent(&cell.agent_id);
-                let has_custom_url = brief
-                    .and_then(|b| b.avatar_url.as_deref())
-                    .is_some_and(is_renderable_avatar_url);
-                let effective_face = if eval.cells.len() == 1 && eval.plus_pill.is_none() {
-                    eval.size_px
-                } else if has_custom_url {
-                    eval.custom_face_px
-                } else {
-                    cell.face_px
-                };
-                let cell_w = (cell.grid_col_span as f32) * eval.pitch_px;
-                let cell_h = (cell.grid_row_span as f32) * eval.pitch_px;
-                let cx = origin + ((cell.grid_col_start - 1) as f32) * eval.pitch_px + cell_w * 0.5;
-                let diag_dy = if two_member_diagonal {
-                    if cell_idx == 0 {
-                        -0.08 * eval.size_px
-                    } else {
-                        0.08 * eval.size_px
-                    }
-                } else {
-                    0.0
-                };
-                let cy = origin
-                    + ((cell.grid_row_start - 1) as f32) * eval.pitch_px
-                    + cell_h * 0.5
-                    + diag_dy;
+                let (left_px, top_px, circle_d) = slot_rect(cell_idx);
+                let inner_px = (circle_d - 2.0 * border_px).max(8.0);
 
-                let (resolved_seed, resolved_shape) =
-                    resolve_brief_shape_and_seed(brief, &cell.agent_id);
+                let (resolved_seed, resolved_shape, resolved_char) =
+                    resolve_brief_avatar(brief, &cell.agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
-                    .with_size(effective_face)
+                    .with_size(inner_px)
                     .with_hue_and_color(
                         brief.and_then(|b| b.avatar_hue),
                         brief.and_then(|b| b.avatar_color.clone()),
@@ -2346,7 +2360,7 @@ pub fn render_channel_avatar_with_hover(
                     .with_shape_override(resolved_shape)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
-                p.cutout_ring = ring_kind;
+                p.cutout_ring = None;
                 p.dark_scheme = dark_scheme;
 
                 let cell_key = format!(
@@ -2357,91 +2371,73 @@ pub fn render_channel_avatar_with_hover(
                 );
                 let face_el = super::live_avatar::render_live_agent_avatar(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
-                        .with_optional_hover_group(hover_group_owned.clone()),
+                        .with_optional_hover_group(hover_group_owned.clone())
+                        .with_character(resolved_char),
                 );
 
                 container = container.child(
                     div()
                         .absolute()
-                        .left(px(cx - effective_face * 0.5))
-                        .top(px(cy - effective_face * 0.5))
+                        .left(px(left_px))
+                        .top(px(top_px))
+                        .w(px(circle_d))
+                        .h(px(circle_d))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(use_cutout, |el| {
+                            el.bg(rgb(cutout_rgb))
+                                .border(px(border_px))
+                                .border_color(rgb(cutout_rgb))
+                        })
                         .child(face_el),
                 );
             }
 
             if let Some(pill_text) = &eval.plus_pill {
-                let total_slots = eval.shown_faces + 1;
-                let (col_start, col_span) = if total_slots == 3 {
-                    (0.0, 2.0)
-                } else {
-                    (1.0, 1.0)
-                };
-                let cx = origin + col_start * eval.pitch_px + (col_span * eval.pitch_px) * 0.5;
-                let cy = origin + 1.5 * eval.pitch_px + 1.5;
-                let ring_px = if eval.size_px <= 40.0 { 2.0 } else { 3.0 };
-                let ring_spec = ring_kind.unwrap_or(SidebarPlushRingKind::Default).spec();
-                let ring_rgb = if dark_scheme {
-                    ring_spec.dark_fallback_rgb
-                } else {
-                    ring_spec.light_fallback_rgb
-                };
-                let pill_h = eval.pill_box_px + 2.0 * ring_px;
-                let pill_w = (eval.pill_box_px
-                    + (pill_text.len().saturating_sub(2) as f32) * 5.5
-                    + 2.0 * ring_px)
-                    .max(pill_h);
+                let (left_px, top_px, circle_d) = slot_rect(eval.cells.len());
                 let use_amber = eval.overflow_pill_tone == ChannelOverflowPillTone::Amber;
                 let pill_bg = if use_amber {
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(rgb(0xFF9511), 0.0),
-                        linear_color_stop(rgb(0xCB680C), 1.0),
-                    )
+                    rgb(0xC97A1A)
+                } else if dark_scheme {
+                    rgb(0x2E2E34)
                 } else {
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(rgb(0x705083), 0.0),
-                        linear_color_stop(rgb(0x4A285C), 1.0),
-                    )
+                    rgb(0xE2E2E8)
                 };
-                let felt_tex = cached_ui_felt_webp(if use_amber {
-                    "openbot_plush/ui/felt-pill-amber.webp"
+                let pill_fg = if use_amber || dark_scheme {
+                    rgb(0xF5F5F7)
                 } else {
-                    "openbot_plush/ui/felt-pill-lilac.webp"
-                });
+                    rgb(0x1C1C1E)
+                };
+                let pill_w = if pill_text.len() > 2 {
+                    (circle_d + 4.0).min(size - left_px)
+                } else {
+                    circle_d
+                };
 
                 container = container.child(
                     div()
                         .absolute()
-                        .left(px(cx - pill_w * 0.5))
-                        .top(px(cy - pill_h * 0.5))
+                        .left(px((size - pill_w).max(0.0).min(left_px)))
+                        .top(px(top_px))
                         .min_w(px(pill_w))
-                        .h(px(pill_h))
-                        .px(px(4.0))
+                        .h(px(circle_d))
+                        .px(px(3.0))
                         .rounded_full()
                         .bg(pill_bg)
-                        .border(px(ring_px))
-                        .border_color(rgb(ring_rgb))
+                        .border(px(border_px))
+                        .border_color(rgb(cutout_rgb))
                         .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when_some(felt_tex, |el, img_arc| {
-                            el.child(
-                                img(img_arc)
-                                    .absolute()
-                                    .inset_0()
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Fill),
-                            )
-                        })
                         .child(
                             div()
-                                .relative()
-                                .text_color(rgb(0xF6EFE2))
-                                .text_size(px((eval.pill_box_px * 0.62).clamp(9.0, 14.0)))
-                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(pill_fg)
+                                .text_size(px((circle_d * 0.42).clamp(8.5, 13.0)))
+                                .font_weight(FontWeight::BOLD)
                                 .child(pill_text.clone()),
                         ),
                 );
@@ -2608,6 +2604,8 @@ impl ChannelActivityIndicatorState {
 
     pub fn render(&self, label_text: &str, dark_scheme: bool, now_sec: f64) -> Div {
         let snap = self.snapshot((now_sec.max(0.0) * 1000.0) as u64);
+        let cutout_rgb = if dark_scheme { 0x1C1C1E } else { 0xF5F5F7 };
+        let use_cutout = self.face_ids.len() >= 2;
         let mut faces_row = div().flex().items_center().flex_shrink_0();
         for (idx, id) in self.face_ids.iter().enumerate() {
             let brief = self
@@ -2616,13 +2614,15 @@ impl ChannelActivityIndicatorState {
                 .find(|w| w.id == *id)
                 .or_else(|| self.last_seen.get(id));
             let is_leaving = self.leaving_ids.contains(id);
-            let face_size = if is_leaving { 14.0 } else { 22.0 };
+            let face_size: f32 = if is_leaving { 14.0 } else { 22.0 };
+            let border_px: f32 = if use_cutout { 1.5 } else { 0.0 };
+            let inner_size = (face_size - 2.0 * border_px).max(8.0);
             let mut p = AgentAvatarProps::new(
                 brief
                     .and_then(|b| b.avatar_seed.clone())
                     .unwrap_or_else(|| id.clone()),
             )
-            .with_size(face_size)
+            .with_size(inner_size)
             .with_mood(AvatarMood::Working)
             .with_hue_and_color(
                 brief.and_then(|b| b.avatar_hue),
@@ -2634,6 +2634,19 @@ impl ChannelActivityIndicatorState {
 
             faces_row = faces_row.child(
                 div()
+                    .w(px(face_size))
+                    .h(px(face_size))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(use_cutout, |el| {
+                        el.bg(rgb(cutout_rgb))
+                            .border(px(border_px))
+                            .border_color(rgb(cutout_rgb))
+                    })
                     .when(idx > 0, |el| el.ml(px(snap.overlap_px)))
                     .when(is_leaving, |el| {
                         el.mr(px(CHANNEL_ACTIVITY_LEAVING_MARGIN_END_PX))
@@ -3361,7 +3374,7 @@ fn render_shape_header(
                     el.bg(rgb(0x3A3A3D)).text_color(rgb(text_pri))
                 })
                 .text_size(px(12.0))
-                .child("Doll"),
+                .child("Mythic"),
         )
         .child(
             div()

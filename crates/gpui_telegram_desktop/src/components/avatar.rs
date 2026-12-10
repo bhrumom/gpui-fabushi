@@ -543,20 +543,38 @@ fn is_usable_custom_avatar_url(url: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-/// Curated Fabushi Plush 3D character & felt-shape avatar specs (`plush:*`) shared by
-/// the Create Bot dialog and Bot Inspector avatar editor.
+/// Curated Fabushi《山海经》2.5D Living Avatar presets (`plush:*` wire tokens preserved for
+/// backward compatibility) shared by the Create Bot dialog and Bot Inspector avatar editor.
 pub const OPENBOT_PLUSH_AVATAR_PRESETS: [(&str, &str); 10] = [
-    ("plush:nexo", "Nexo"),
-    ("plush:vita", "Vita"),
-    ("plush:cloe", "Cloe"),
-    ("plush:malu", "Malu"),
-    ("plush:yoshi", "Yoshi"),
-    ("plush:fred", "Fred"),
-    ("plush:squircle", "Cherry Blossom"),
-    ("plush:nuage", "Clover Bloom"),
-    ("plush:fantome", "Cozy Pear"),
-    ("plush:poulpe", "Pomegranate"),
+    ("plush:nexo", "青龙 · 应龙"),
+    ("plush:vita", "瑞兽 · 麒麟"),
+    ("plush:cloe", "盛世 · 凤凰"),
+    ("plush:malu", "青丘 · 九尾狐"),
+    ("plush:yoshi", "东望 · 白泽"),
+    ("plush:fred", "北冥 · 鲲鹏"),
+    ("plush:squircle", "西方 · 白虎"),
+    ("plush:nuage", "北方 · 玄武"),
+    ("plush:fantome", "瑶池 · 青鸾"),
+    ("plush:poulpe", "白玉 · 夫诸"),
 ];
+
+/// Resolves the canonical《山海经》display label for a `plush:*` wire avatar spec (or bare token).
+pub fn shanhaijing_preset_label(raw_shape: &str) -> Option<&'static str> {
+    let trimmed = raw_shape.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .strip_prefix("plush:")
+        .unwrap_or(trimmed.as_str())
+        .split('.')
+        .next()
+        .unwrap_or("");
+    OPENBOT_PLUSH_AVATAR_PRESETS
+        .iter()
+        .find(|(spec, _)| spec.strip_prefix("plush:").unwrap_or(spec) == normalized)
+        .map(|(_, label)| *label)
+}
 
 /// Curated Fabushi flat parametric avatar specs (`bloub:*`) shared by the Create Bot
 /// dialog and Bot Inspector avatar editor.
@@ -994,5 +1012,28 @@ mod tests {
                 Some(spec.swatch_rgb)
             );
         }
+    }
+
+    #[std::prelude::v1::test]
+    fn shanhaijing_avatar_presets_preserve_wire_tokens_and_labels() {
+        let expected: [(&str, &str); 10] = [
+            ("plush:nexo", "青龙 · 应龙"),
+            ("plush:vita", "瑞兽 · 麒麟"),
+            ("plush:cloe", "盛世 · 凤凰"),
+            ("plush:malu", "青丘 · 九尾狐"),
+            ("plush:yoshi", "东望 · 白泽"),
+            ("plush:fred", "北冥 · 鲲鹏"),
+            ("plush:squircle", "西方 · 白虎"),
+            ("plush:nuage", "北方 · 玄武"),
+            ("plush:fantome", "瑶池 · 青鸾"),
+            ("plush:poulpe", "白玉 · 夫诸"),
+        ];
+        assert_eq!(OPENBOT_PLUSH_AVATAR_PRESETS, expected);
+        for (spec, label) in expected {
+            assert_eq!(shanhaijing_preset_label(spec), Some(label));
+            let bare = spec.strip_prefix("plush:").expect("plush prefix");
+            assert_eq!(shanhaijing_preset_label(bare), Some(label));
+        }
+        assert_eq!(shanhaijing_preset_label(""), None);
     }
 }

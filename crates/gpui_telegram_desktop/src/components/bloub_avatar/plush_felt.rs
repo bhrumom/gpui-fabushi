@@ -883,7 +883,9 @@ fn blit_viewbox_sprite(
     }
 }
 
-/// CPU RGBA8 compositor for `PlushFrameSample` with isolated `plus-lighter` 9-slice pads and 4-band `lid_mask`.
+/// CPU RGBA8 compositor for `PlushFrameSample` using an explicit `BundledPlushAssets` root
+/// (legacy vinyl-porcelain doll fallback; default app rendering routes through
+/// `composite_plush_rgba` and `shanhaijing_renderer`).
 pub fn composite_plush_rgba_with_assets(
     sample: &PlushFrameSample,
     pixel_size: u32,
@@ -1524,14 +1526,76 @@ fn paint_doll_face_overlay(
     }
 }
 
+/// Default CPU RGBA8 bot avatar compositor: routes to the Imperial《山海经》2.5D Live2D
+/// compositor when `assets/shanhaijing_avatars` is present on disk, with clean fallback to
+/// legacy `BundledPlushAssets` in isolated environments.
 pub fn composite_plush_rgba(sample: &PlushFrameSample, pixel_size: u32) -> image::RgbaImage {
+    if let Some(shanhaijing_rgba) =
+        super::shanhaijing_renderer::try_composite_shanhaijing_from_plush(sample, pixel_size, 1.0)
+    {
+        return shanhaijing_rgba;
+    }
     composite_plush_rgba_with_assets(sample, pixel_size, 1.0, BundledPlushAssets::global())
+}
+
+/// Permanently caches static 0-FPS full-bleed circular《山海经》avatar frames keyed by
+/// `(beast, asleep, notify, failed, pixel_size)` so idle sidebar rows consume 0% CPU.
+pub fn cached_static_shanhaijing_render_image(
+    beast: fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId,
+    asleep: bool,
+    notify: bool,
+    failed: bool,
+    pixel_size: u32,
+) -> Option<Arc<gpui::RenderImage>> {
+    static STATIC_SHJ_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
+        OnceLock::new();
+    let cache =
+        STATIC_SHJ_CACHE.get_or_init(|| Mutex::new(BoundedCache::new(MAX_FRAME_CACHE_ENTRIES)));
+    let key = format!(
+        "shj|{}|{}|{}|{}|{}",
+        beast.as_str(),
+        u8::from(asleep),
+        u8::from(notify),
+        u8::from(failed),
+        pixel_size
+    );
+    if let Some(hit) = cache.lock().get(&key) {
+        return Some(hit);
+    }
+    let mut input = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingMotionInput::calm(
+        beast,
+        0.0,
+        pixel_size >= 112,
+    );
+    input.asleep = asleep;
+    input.notify = notify;
+    input.failed = failed;
+    input.reduced_motion = true;
+    let rgba = super::shanhaijing_renderer::composite_shanhaijing_live(&input, pixel_size, 1.0)?;
+    let rendered = rgba_to_gpui_render_image(rgba);
+    cache.lock().insert(key, rendered.clone());
+    Some(rendered)
 }
 
 pub fn cached_static_plush_render_image(
     sample: &PlushFrameSample,
     pixel_size: u32,
 ) -> Arc<gpui::RenderImage> {
+    if super::shanhaijing_renderer::shanhaijing_assets_available() {
+        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
+            sample.character,
+            sample.shape,
+        );
+        if let Some(hit) = cached_static_shanhaijing_render_image(
+            beast,
+            sample.state == PlushState::Asleep,
+            sample.state == PlushState::Notify || sample.notif_ball.is_some(),
+            sample.state == PlushState::Failed,
+            pixel_size,
+        ) {
+            return hit;
+        }
+    }
     static STATIC_PLUSH_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
         OnceLock::new();
     let cache =
@@ -1574,6 +1638,9 @@ fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     sample.apres_body_asset.hash(&mut h);
     sample.notify_color.hash(&mut h);
     pixel_size.hash(&mut h);
+    if super::shanhaijing_renderer::shanhaijing_assets_available() {
+        (((sample.time_sec.max(0.0) % 24.0) * 20.0).round() as i32).hash(&mut h);
+    }
     ((sample.body_alpha * 32.0).round() as i32).hash(&mut h);
     ((sample.breath_sy * 120.0).round() as i32).hash(&mut h);
     ((sample.eye_scale * 50.0).round() as i32).hash(&mut h);
@@ -1688,15 +1755,20 @@ fn cached_plush_render_image(sample: &PlushFrameSample, pixel_size: u32) -> Arc<
     rendered
 }
 
-/// Renders a `PlushFrameSample` into a GPUI `Div` with exact `128% × 1.15` optical framing.
+/// Renders a `PlushFrameSample` into a GPUI `Div`: full-bleed `safe_size × safe_size` circle for
+/// Imperial《山海经》avatars, or legacy `128% × 1.15` optical framing when assets are absent.
 pub fn render_plush_avatar_element(sample: &PlushFrameSample, size_px: f32) -> gpui::Div {
     let safe_size = if size_px.is_finite() && size_px > 0.0 {
         size_px
     } else {
         32.0
     };
-    let inner_px = safe_size * 1.28 * (PLUSH_BODY_SCALE as f32);
-    let offset_px = (safe_size - inner_px) * 0.5;
+    let (inner_px, offset_px) = if super::shanhaijing_renderer::shanhaijing_assets_available() {
+        (safe_size, 0.0)
+    } else {
+        let inflated = safe_size * 1.28 * (PLUSH_BODY_SCALE as f32);
+        (inflated, (safe_size - inflated) * 0.5)
+    };
     let target_pixels = plush_pixels(inner_px, 2.0);
     let render_img = cached_plush_render_image(sample, target_pixels);
 

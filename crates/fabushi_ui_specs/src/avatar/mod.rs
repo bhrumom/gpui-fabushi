@@ -14,6 +14,7 @@ pub mod plush_motion;
 pub mod plush_renderer;
 pub mod plush_tint;
 pub mod probes;
+pub mod shanhaijing;
 pub mod silhouettes;
 
 pub use bot_engine::BloubBotEngine;
@@ -37,6 +38,15 @@ pub use probes::{
     AvatarHorizonCullProbeReport, AvatarMidMorphProbeReport, CrewPilePhysicsProbeReport,
     CrewPileReducedMotionProbeReport, probe_avatar_horizon_cull, probe_avatar_mid_morph,
     probe_crew_pile_physics, probe_crew_pile_reduced_motion_and_broken_url,
+};
+pub use shanhaijing::{
+    SHANHAIJING_BEAST_COUNT, SHANHAIJING_BLINK_DURATION_SEC, SHANHAIJING_CLOUD_ASSET,
+    SHANHAIJING_DEFAULT_DEPTH, SHANHAIJING_EMOTE_DURATION_SEC, SHANHAIJING_SPECS,
+    SHANHAIJING_WING_PERIOD_SEC, ShanhaijingBeastId, ShanhaijingBeastParts, ShanhaijingBeastSpec,
+    ShanhaijingEyeSpec, ShanhaijingFramePose, ShanhaijingMotionInput, ShanhaijingQuadrupedPose,
+    ShanhaijingRigKind, ShanhaijingRigPivots, ShanhaijingRigPose, ShanhaijingSerpentPose,
+    ShanhaijingTailedPose, ShanhaijingWingedPose, majestic_wing_curve, sample_shanhaijing_pose,
+    shanhaijing_blink_amount, shanhaijing_emote_envelope, shanhaijing_smoothstep,
 };
 pub use silhouettes::{
     DEFAULT_PAPER, NOTIF_BLUE, RAYON, Silhouette, VIEW_BOX_STR, bloub_to_engine_shape,

@@ -2,7 +2,7 @@
 ; Invoked by scripts/package_windows.py with /DAppVersion, /DStageDir, /DOutDir, /DOutBaseFilename, /DIconPath
 
 #ifndef AppVersion
-  #define AppVersion "2.37.0"
+  #define AppVersion "2.38.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\windows-stage"
@@ -56,6 +56,7 @@ Name: "addtopath"; Description: "Add Fabushi CLI (fabushi) to PATH"; GroupDescri
 Source: "{#StageDir}\Fabushi.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\bin\fabushi.exe"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\bin\fabushi-remote-daemon.exe"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

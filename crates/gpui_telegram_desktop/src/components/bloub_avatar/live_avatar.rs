@@ -36,11 +36,16 @@ use super::clusters_and_editor::{
     WorkingBadgeLayoutSnapshot, cached_custom_url_render_image, cached_ui_felt_webp_shared,
     compute_working_badge_layout,
 };
+use fabushi_ui_specs::avatar::shanhaijing::{
+    SHANHAIJING_EMOTE_DURATION_SEC, ShanhaijingBeastId, ShanhaijingMotionInput,
+    shanhaijing_emote_envelope,
+};
 use super::plush_felt::{
     PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine, cached_animated_plush_render_image,
-    cached_static_plush_render_image, composite_plush_rgba, plush_pixels,
-    rgba_to_gpui_render_image, small_size_eye_scale,
+    cached_static_plush_render_image, cached_static_shanhaijing_render_image, composite_plush_rgba,
+    plush_pixels, rgba_to_gpui_render_image, small_size_eye_scale,
 };
+use super::shanhaijing_renderer::{composite_shanhaijing_live, shanhaijing_assets_available};
 use super::silhouettes::{
     DEFAULT_PAPER, Silhouette, VIEW_BOX, bloub_shape_radii, silhouette_gpui_path,
 };
@@ -49,6 +54,8 @@ use super::silhouettes::{
 /// avatar continues animating so smooth morphs, shakes, and decor exits complete cleanly before
 /// settling to 0 FPS.
 const MORPH_SETTLE_SEC: f64 = 0.85;
+const SHANHAIJING_INTERACTIVE_FPS: u32 = 24;
+const SHANHAIJING_WORKING_FPS: u32 = 20;
 const MAX_LIVE_AVATAR_INSTANCES: usize = 512;
 const STALE_LIVE_AVATAR_TTL_SEC: f64 = 60.0;
 /// If no live avatar has painted for longer than this gap (e.g. window was backgrounded or
@@ -71,7 +78,7 @@ static NEXT_THROTTLED_TICK_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn throttled_frame_interval_ms(target_fps: u32) -> u64 {
-    let fps = target_fps.clamp(1, AVATAR_FPS);
+    let fps = target_fps.clamp(1, 30);
     (1000 / u64::from(fps)).max(33)
 }
 
@@ -238,6 +245,10 @@ struct LiveAvatarRuntime {
     /// Dynamic animated frame from the previous frame, safely dropped via `window.drop_image`
     /// once superseded so GPUI's GPU sprite atlas never leaks.
     retired_image: Option<Arc<RenderImage>>,
+    /// Timestamp when the sovereign 3.0s《山海经》hover emote began (`NEG_INFINITY` when idle).
+    shj_emote_start_sec: f64,
+    /// Exponentially smoothed normalized pointer coordinates for silky 2.5D parallax & eye gaze.
+    shj_smooth_pointer: (f64, f64),
 }
 
 impl LiveAvatarRuntime {
@@ -261,6 +272,8 @@ impl LiveAvatarRuntime {
             current_image_pixels: 0,
             current_image: None,
             retired_image: None,
+            shj_emote_start_sec: f64::NEG_INFINITY,
+            shj_smooth_pointer: (0.0, 0.0),
         }
     }
 
@@ -654,6 +667,28 @@ fn paint_cutout_ring(
     }
 }
 
+fn paint_circular_cutout_ring(
+    bounds: Bounds<Pixels>,
+    ring_kind: SidebarPlushRingKind,
+    dark_scheme: bool,
+    window: &mut Window,
+) {
+    let ring = ring_kind.spec();
+    let ring_rgb = if dark_scheme {
+        ring.dark_fallback_rgb
+    } else {
+        ring.light_fallback_rgb
+    };
+    let pad = 2.0_f32;
+    let w = f32::from(bounds.size.width) + pad * 2.0;
+    let h = f32::from(bounds.size.height) + pad * 2.0;
+    let ring_bounds = Bounds::new(
+        point(bounds.origin.x - px(pad), bounds.origin.y - px(pad)),
+        size(px(w), px(h)),
+    );
+    window.paint_quad(fill(ring_bounds, rgb(ring_rgb)).corner_radii(px(w.min(h) * 0.5)));
+}
+
 /// Renders an interactive, live-animated OpenBot avatar (`Plush`, `Flat`, or custom photo).
 ///
 /// - Idle avatars render from the permanent static sprite cache at 0% CPU.
@@ -853,6 +888,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             plush_left: f32,
                             plush_top: f32,
                             plush_px: f32,
+                            shanhaijing_circle: bool,
                         },
                         Empty,
                     }
@@ -1006,53 +1042,59 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 base_size,
                                 window_focused,
                             );
+                            let shj_active = shanhaijing_assets_available();
+                            if interacting && interacting_changed {
+                                rt.shj_emote_start_sec = now_sec;
+                            }
+                            if live_props.reduced_motion || !window_focused {
+                                rt.shj_smooth_pointer = (0.0, 0.0);
+                            } else {
+                                let (tpx, tpy) = if live_props.follow_pointer {
+                                    rt.pointer_gaze.unwrap_or((0.0, 0.0))
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                rt.shj_smooth_pointer.0 += (tpx - rt.shj_smooth_pointer.0) * 0.16;
+                                rt.shj_smooth_pointer.1 += (tpy - rt.shj_smooth_pointer.1) * 0.16;
+                            }
+
                             let settling = settling && window_focused;
+                            let hero_ambient_live = shj_active
+                                && live_props.follow_pointer
+                                && window_focused
+                                && !live_props.reduced_motion
+                                && resolved.plush_state != PlushState::Asleep;
                             let is_animating = !live_props.reduced_motion
                                 && window_focused
-                                && (resolved.animated || settling);
+                                && (resolved.animated || settling || hero_ambient_live);
 
-                            let breathe_scale = if resolved.breathe_amount > 0.0 && is_animating {
-                                let wave = ((std::f64::consts::TAU * now_sec)
-                                    / AVATAR_BREATHE_PERIOD_SEC)
-                                    .cos();
-                                (1.0 - resolved.breathe_amount * wave) as f32
-                            } else {
-                                1.0
-                            };
-                            let optical_box = live_props.optical_box_px() * breathe_scale;
-                            let optical_offset_y = live_props.optical_offset_px();
-                            let plush_px = optical_box * resolved.plush_body_scale;
-                            let target_pixels = plush_pixels(plush_px, scale_factor);
-
-                            if let Some(ref mut renderer) = rt.plush {
-                                if !is_animating {
-                                    let sample = renderer.sample_plush_frame(
+                            let anim_t = now_sec + resolved.initial_phase;
+                            let sample_opt = rt.plush.as_mut().map(|renderer| {
+                                if is_animating {
+                                    renderer.sample_plush_frame(anim_t, false)
+                                } else {
+                                    renderer.sample_plush_frame(
                                         resolved.frozen_at.unwrap_or(0.0),
                                         true,
+                                    )
+                                }
+                            });
+
+                            if let Some(sample) = sample_opt {
+                                if shj_active {
+                                    let beast = ShanhaijingBeastId::resolve(
+                                        spec_arc.character,
+                                        bloub_shape_to_engine(resolved.shape),
                                     );
-                                    let static_img = if live_props.follow_pointer
-                                        && window_focused
-                                        && rt.pointer_gaze.is_some()
-                                    {
-                                        // Preserve the settled gaze frame at 0% CPU without resetting
-                                        // eyes back to center or re-compositing on static repaints.
-                                        if !changed
-                                            && rt.current_image_pixels == target_pixels
-                                            && let Some(ref cached) = rt.current_image
-                                        {
-                                            cached.clone()
-                                        } else {
-                                            let rgba = composite_plush_rgba(&sample, target_pixels);
-                                            let fresh = rgba_to_gpui_render_image(rgba);
-                                            if let Some(old) = rt.retired_image.take() {
-                                                to_drop.push(old);
-                                            }
-                                            rt.retired_image =
-                                                rt.current_image.replace(fresh.clone());
-                                            rt.current_image_pixels = target_pixels;
-                                            fresh
-                                        }
-                                    } else {
+                                    let asleep = resolved.plush_state == PlushState::Asleep;
+                                    let thinking = resolved.plush_state == PlushState::Thinking
+                                        || resolved.busy;
+                                    let notify = resolved.plush_state == PlushState::Notify
+                                        || sample.notif_ball.is_some();
+                                    let failed = resolved.plush_state == PlushState::Failed;
+                                    let target_pixels = plush_pixels(base_size, scale_factor);
+
+                                    if !is_animating {
                                         if let Some(old) = rt.retired_image.take() {
                                             to_drop.push(old);
                                         }
@@ -1060,75 +1102,241 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             rt.retired_image = Some(prev);
                                         }
                                         rt.current_image_pixels = 0;
-                                        cached_static_plush_render_image(&sample, target_pixels)
-                                    };
-                                    let plush_left = (base_size - plush_px) * 0.5;
-                                    let plush_top = (base_size - plush_px) * 0.5 + optical_offset_y;
-                                    PaintPlan::Plush {
-                                        image: static_img,
-                                        ring_kind: live_props.cutout_ring,
-                                        shape: resolved.shape,
-                                        silhouette: sample.silhouette,
-                                        dark_scheme: live_props.dark_scheme,
-                                        plush_left,
-                                        plush_top,
-                                        plush_px,
-                                    }
-                                } else {
-                                    let target_fps = if settling
-                                        || interacting
-                                        || pointer_anim_active
-                                        || !live_props.motion.is_static()
-                                    {
-                                        AVATAR_FPS
-                                    } else {
-                                        resolved.fps.min(BACKGROUND_AVATAR_FPS).max(1)
-                                    };
-                                    requested_fps = Some(target_fps);
-                                    let min_dt = 1.0 / f64::from(target_fps.max(1));
-                                    let need_fresh = rt.current_image.is_none()
-                                        || rt.current_image_pixels != target_pixels
-                                        || changed
-                                        || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
-                                    let anim_t = now_sec + resolved.initial_phase;
-                                    let sample = renderer.sample_plush_frame(anim_t, false);
-                                    let img_to_paint = if need_fresh {
-                                        let (fresh, evicted) = cached_animated_plush_render_image(
-                                            &sample,
+                                        let static_img = cached_static_shanhaijing_render_image(
+                                            beast,
+                                            asleep,
+                                            notify,
+                                            failed,
                                             target_pixels,
+                                        )
+                                        .unwrap_or_else(|| {
+                                            cached_static_plush_render_image(&sample, target_pixels)
+                                        });
+                                        PaintPlan::Plush {
+                                            image: static_img,
+                                            ring_kind: live_props.cutout_ring,
+                                            shape: resolved.shape,
+                                            silhouette: sample.silhouette,
+                                            dark_scheme: live_props.dark_scheme,
+                                            plush_left: 0.0,
+                                            plush_top: 0.0,
+                                            plush_px: base_size,
+                                            shanhaijing_circle: true,
+                                        }
+                                    } else {
+                                        let target_fps = if settling
+                                            || interacting
+                                            || pointer_anim_active
+                                            || live_props.follow_pointer
+                                            || !live_props.motion.is_static()
+                                        {
+                                            SHANHAIJING_INTERACTIVE_FPS
+                                        } else {
+                                            SHANHAIJING_WORKING_FPS
+                                        };
+                                        requested_fps = Some(target_fps);
+                                        let min_dt = 1.0 / f64::from(target_fps.max(1));
+                                        let need_fresh = rt.current_image.is_none()
+                                            || rt.current_image_pixels != target_pixels
+                                            || changed
+                                            || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
+
+                                        let hover_env = shanhaijing_emote_envelope(
+                                            now_sec - rt.shj_emote_start_sec,
+                                            SHANHAIJING_EMOTE_DURATION_SEC,
                                         );
-                                        to_drop.extend(evicted);
-                                        let same_frame = rt
-                                            .current_image
-                                            .as_ref()
-                                            .is_some_and(|cur| Arc::ptr_eq(cur, &fresh));
-                                        if !same_frame {
+                                        let emote_k = if interacting {
+                                            hover_env
+                                        } else if settling {
+                                            let fade = ((rt.morph_settle_until_sec - now_sec)
+                                                / MORPH_SETTLE_SEC)
+                                                .clamp(0.0, 1.0);
+                                            hover_env * fade
+                                        } else if thinking {
+                                            0.18 + 0.16 * (anim_t * 0.65).sin().max(0.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let pointer_xy = if live_props.follow_pointer
+                                            && window_focused
+                                            && rt.pointer_gaze.is_some()
+                                        {
+                                            Some(rt.shj_smooth_pointer)
+                                        } else {
+                                            None
+                                        };
+
+                                        let img_to_paint = if need_fresh {
+                                            let mut shj_in = ShanhaijingMotionInput::calm(
+                                                beast,
+                                                anim_t,
+                                                base_size >= 64.0,
+                                            );
+                                            shj_in.emote_k = emote_k;
+                                            shj_in.pointer_xy = pointer_xy;
+                                            shj_in.asleep = asleep;
+                                            shj_in.thinking = thinking;
+                                            shj_in.notify = notify;
+                                            shj_in.failed = failed;
+                                            let fresh = composite_shanhaijing_live(
+                                                &shj_in,
+                                                target_pixels,
+                                                1.0,
+                                            )
+                                            .map(rgba_to_gpui_render_image)
+                                            .unwrap_or_else(|| {
+                                                let (fallback, ev) =
+                                                    cached_animated_plush_render_image(
+                                                        &sample,
+                                                        target_pixels,
+                                                    );
+                                                to_drop.extend(ev);
+                                                fallback
+                                            });
                                             if let Some(old) = rt.retired_image.take() {
                                                 to_drop.push(old);
                                             }
                                             rt.retired_image =
                                                 rt.current_image.replace(fresh.clone());
+                                            rt.current_image_pixels = target_pixels;
+                                            rt.last_frame_sec = now_sec;
+                                            fresh
+                                        } else {
+                                            rt.current_image
+                                                .clone()
+                                                .expect("current_image present when !need_fresh")
+                                        };
+                                        let shake_dx = (sample.shake_deg * 0.12) as f32;
+                                        PaintPlan::Plush {
+                                            image: img_to_paint,
+                                            ring_kind: live_props.cutout_ring,
+                                            shape: resolved.shape,
+                                            silhouette: sample.silhouette,
+                                            dark_scheme: live_props.dark_scheme,
+                                            plush_left: shake_dx,
+                                            plush_top: 0.0,
+                                            plush_px: base_size,
+                                            shanhaijing_circle: true,
                                         }
-                                        rt.current_image_pixels = target_pixels;
-                                        rt.last_frame_sec = now_sec;
-                                        fresh
+                                    }
+                                } else {
+                                    let breathe_scale =
+                                        if resolved.breathe_amount > 0.0 && is_animating {
+                                            let wave = ((std::f64::consts::TAU * now_sec)
+                                                / AVATAR_BREATHE_PERIOD_SEC)
+                                                .cos();
+                                            (1.0 - resolved.breathe_amount * wave) as f32
+                                        } else {
+                                            1.0
+                                        };
+                                    let optical_box = live_props.optical_box_px() * breathe_scale;
+                                    let optical_offset_y = live_props.optical_offset_px();
+                                    let plush_px = optical_box * resolved.plush_body_scale;
+                                    let target_pixels = plush_pixels(plush_px, scale_factor);
+
+                                    if !is_animating {
+                                        let static_img = if live_props.follow_pointer
+                                            && window_focused
+                                            && rt.pointer_gaze.is_some()
+                                        {
+                                            if !changed
+                                                && rt.current_image_pixels == target_pixels
+                                                && let Some(ref cached) = rt.current_image
+                                            {
+                                                cached.clone()
+                                            } else {
+                                                let rgba =
+                                                    composite_plush_rgba(&sample, target_pixels);
+                                                let fresh = rgba_to_gpui_render_image(rgba);
+                                                if let Some(old) = rt.retired_image.take() {
+                                                    to_drop.push(old);
+                                                }
+                                                rt.retired_image =
+                                                    rt.current_image.replace(fresh.clone());
+                                                rt.current_image_pixels = target_pixels;
+                                                fresh
+                                            }
+                                        } else {
+                                            if let Some(old) = rt.retired_image.take() {
+                                                to_drop.push(old);
+                                            }
+                                            if let Some(prev) = rt.current_image.take() {
+                                                rt.retired_image = Some(prev);
+                                            }
+                                            rt.current_image_pixels = 0;
+                                            cached_static_plush_render_image(&sample, target_pixels)
+                                        };
+                                        let plush_left = (base_size - plush_px) * 0.5;
+                                        let plush_top =
+                                            (base_size - plush_px) * 0.5 + optical_offset_y;
+                                        PaintPlan::Plush {
+                                            image: static_img,
+                                            ring_kind: live_props.cutout_ring,
+                                            shape: resolved.shape,
+                                            silhouette: sample.silhouette,
+                                            dark_scheme: live_props.dark_scheme,
+                                            plush_left,
+                                            plush_top,
+                                            plush_px,
+                                            shanhaijing_circle: false,
+                                        }
                                     } else {
-                                        rt.current_image
-                                            .clone()
-                                            .expect("current_image present when !need_fresh")
-                                    };
-                                    let shake_dx = (sample.shake_deg * 0.14) as f32;
-                                    let plush_left = (base_size - plush_px) * 0.5 + shake_dx;
-                                    let plush_top = (base_size - plush_px) * 0.5 + optical_offset_y;
-                                    PaintPlan::Plush {
-                                        image: img_to_paint,
-                                        ring_kind: live_props.cutout_ring,
-                                        shape: resolved.shape,
-                                        silhouette: sample.silhouette,
-                                        dark_scheme: live_props.dark_scheme,
-                                        plush_left,
-                                        plush_top,
-                                        plush_px,
+                                        let target_fps = if settling
+                                            || interacting
+                                            || pointer_anim_active
+                                            || !live_props.motion.is_static()
+                                        {
+                                            AVATAR_FPS
+                                        } else {
+                                            resolved.fps.min(BACKGROUND_AVATAR_FPS).max(1)
+                                        };
+                                        requested_fps = Some(target_fps);
+                                        let min_dt = 1.0 / f64::from(target_fps.max(1));
+                                        let need_fresh = rt.current_image.is_none()
+                                            || rt.current_image_pixels != target_pixels
+                                            || changed
+                                            || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
+                                        let img_to_paint = if need_fresh {
+                                            let (fresh, evicted) =
+                                                cached_animated_plush_render_image(
+                                                    &sample,
+                                                    target_pixels,
+                                                );
+                                            to_drop.extend(evicted);
+                                            let same_frame = rt
+                                                .current_image
+                                                .as_ref()
+                                                .is_some_and(|cur| Arc::ptr_eq(cur, &fresh));
+                                            if !same_frame {
+                                                if let Some(old) = rt.retired_image.take() {
+                                                    to_drop.push(old);
+                                                }
+                                                rt.retired_image =
+                                                    rt.current_image.replace(fresh.clone());
+                                            }
+                                            rt.current_image_pixels = target_pixels;
+                                            rt.last_frame_sec = now_sec;
+                                            fresh
+                                        } else {
+                                            rt.current_image
+                                                .clone()
+                                                .expect("current_image present when !need_fresh")
+                                        };
+                                        let shake_dx = (sample.shake_deg * 0.14) as f32;
+                                        let plush_left = (base_size - plush_px) * 0.5 + shake_dx;
+                                        let plush_top =
+                                            (base_size - plush_px) * 0.5 + optical_offset_y;
+                                        PaintPlan::Plush {
+                                            image: img_to_paint,
+                                            ring_kind: live_props.cutout_ring,
+                                            shape: resolved.shape,
+                                            silhouette: sample.silhouette,
+                                            dark_scheme: live_props.dark_scheme,
+                                            plush_left,
+                                            plush_top,
+                                            plush_px,
+                                            shanhaijing_circle: false,
+                                        }
                                     }
                                 }
                             } else {
@@ -1227,6 +1435,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             plush_left,
                             plush_top,
                             plush_px,
+                            shanhaijing_circle,
                         } => {
                             if publish_dock_mirror {
                                 crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
@@ -1238,7 +1447,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         offset_y: plush_top,
                                         draw_size: plush_px,
                                         base_size,
-                                        clip_circle: false,
+                                        clip_circle: shanhaijing_circle,
                                     },
                                 );
                             }
@@ -1250,14 +1459,23 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 size(px(plush_px), px(plush_px)),
                             );
                             if let Some(rk) = ring_kind {
-                                paint_cutout_ring(
-                                    plush_bounds,
-                                    rk,
-                                    shape,
-                                    &silhouette,
-                                    dark_scheme,
-                                    window,
-                                );
+                                if shanhaijing_circle {
+                                    paint_circular_cutout_ring(
+                                        plush_bounds,
+                                        rk,
+                                        dark_scheme,
+                                        window,
+                                    );
+                                } else {
+                                    paint_cutout_ring(
+                                        plush_bounds,
+                                        rk,
+                                        shape,
+                                        &silhouette,
+                                        dark_scheme,
+                                        window,
+                                    );
+                                }
                             }
                             let _ = window.paint_image(
                                 plush_bounds,

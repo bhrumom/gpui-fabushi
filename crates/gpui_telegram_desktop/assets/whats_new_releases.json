@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.38.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.38.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线 10 款中国传统皇家绘卷 × 灵动光影《山海经》Live2D 2.5D 活态神兽头像（正统青龙、盛世凤凰、瑞兽麒麟、西方白虎、北方玄武、东望白泽、青丘九尾狐、北冥鲲鹏、瑶池青鸾、白玉夫诸），覆盖全部 10 组预设与确定性默认分配（完全保留既有 `plush:*` 协议标识向后兼容），内置 60 份高清分层 WebP 关节与云雾贴图，彻底告别单调同质配色。",
+            "打造原生 Rust/GPUI 2.5D 骨骼与柔丝网格动画引擎（`fabushi_ui_specs::avatar::shanhaijing` + `shanhaijing_renderer`）：支持沉稳大气的四类东方神兽骨骼律动（蛇龙盘云颈锁波浪、羽禽 4.6 秒舒缓振翼与翼尖柔滞、瑞兽稳健呼吸与抬蹄微礼、九尾狐灵尾柔波）、3.4–5.8 秒自然眨眼与悬停目光追踪、悬停/思考轻缓神态形变、三层前景祥云 2.5D 视差、克制微光虹彩折光与精准轮廓光环，闲置自动回落 0 FPS 静态缓存以保持超低能耗。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面升级头像为铺满整圆的无框极简构图：移除侧边栏会话、置顶瓷贴、账户头像与对话顶部居中的厚重深色圆框外衬，让《山海经》神兽边缘干净贴合圆廓；同步重构多助手群组头像与 `CrewPile` 为无外框重叠圆像（配 `#1C1C1E` / `#F5F5F7` 精细裁切描边），并更新创建助手与右侧检查器的《山海经》神兽选卡与 macOS / Windows 打包资源。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched 10 Imperial《山海经》(Classic of Mountains and Seas) Live2D 2.5D Living Avatars — Azure Dragon, Imperial Phoenix, Jade Qilin, White Tiger, Black Tortoise & Serpent, Celestial Bai Ze, Nine-Tailed Spirit Fox, Celestial Kunpeng, Jade Qingluan, and Four-Horned Divine Stag Fuzhu — backed by 60 layered painterly WebP rig & cloud assets with 1-to-1 coverage across all 10 bot presets and deterministic seeded chats (preserving 100% `plush:*` wire compatibility).",
+            "Built a native Rust/GPUI 2.5D skeletal & silk-mesh avatar compositor (`fabushi_ui_specs::avatar::shanhaijing` + `shanhaijing_renderer`): calm, stately animation across 4 rig families (neck-locked serpentine cloud wave, asymmetric 4.6s winged glide with aerodynamic tip lag, poised quadruped breath & ceremonial hoof raise, and radiating nine-tail silk wave), organic 3.4–5.8s eye blinking & hover gaze tracking, 3-plane 2.5D foreground cloud parallax, restrained holographic foil sheen, crisp directional contour glow rim, and 0-FPS idle static caching for energy efficiency."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded desktop avatars to clean edge-to-edge full-bleed circular framing by removing redundant thick dark studio medallion wrappers across sidebar rows, pinned tiles, account rail, and stage headers; redesigned multi-bot group clusters and `CrewPile` into frameless overlapping circular portraits with crisp `#1C1C1E` / `#F5F5F7` cutout rings, updated bot creator & inspector pickers with《山海经》labels, and bundled `assets/shanhaijing_avatars` across macOS and Windows release packages."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.37.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.37.0",

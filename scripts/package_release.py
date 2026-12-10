@@ -661,7 +661,7 @@ def build_macos_app_bundle(
     icns_path = resources_dir / "AppIcon.icns"
     generate_icns(repo_root, icns_path)
 
-    # 4b. Bundle desktop assets/themes/icons/wallpapers into Contents/Resources/assets
+    # 4b. Bundle desktop assets/themes/icons/wallpapers/avatars into Contents/Resources/assets
     src_assets = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
     if src_assets.is_dir():
         dest_assets = resources_dir / "assets"
@@ -671,6 +671,18 @@ def build_macos_app_bundle(
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png"),
         )
+        for avatar_subdir in ("openbot_plush", "shanhaijing_avatars"):
+            src_sub = src_assets / avatar_subdir
+            dest_sub = dest_assets / avatar_subdir
+            if src_sub.is_dir():
+                shutil.copytree(
+                    src_sub,
+                    dest_sub,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".DS_Store", "._*"),
+                )
+                webp_count = sum(1 for p in dest_sub.rglob("*.webp") if p.is_file())
+                log(f"Bundled {avatar_subdir} into {dest_sub} ({webp_count} .webp assets)")
         log(f"Bundled desktop assets into {dest_assets}")
 
     # 4c. Bundle launchd plists into Contents/Resources/

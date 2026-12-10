@@ -161,6 +161,33 @@ def main() -> int:
         log(f"Staged {dst} ({dst.stat().st_size:,} bytes)")
         verify_windows_binary_version(dst, version)
 
+    # Stage desktop runtime assets (including assets/openbot_plush and assets/shanhaijing_avatars)
+    src_assets = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
+    if src_assets.is_dir():
+        dest_assets = stage_dir / "assets"
+        shutil.copytree(
+            src_assets,
+            dest_assets,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png"),
+        )
+        for avatar_subdir in ("openbot_plush", "shanhaijing_avatars"):
+            src_sub = src_assets / avatar_subdir
+            dest_sub = dest_assets / avatar_subdir
+            if src_sub.is_dir():
+                shutil.copytree(
+                    src_sub,
+                    dest_sub,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".DS_Store", "._*"),
+                )
+                webp_count = sum(1 for p in dest_sub.rglob("*.webp") if p.is_file())
+                log(f"Staged {avatar_subdir} into {dest_sub} ({webp_count} .webp assets)")
+        for asset_file in sorted(dest_assets.rglob("*")):
+            if asset_file.is_file():
+                staged_files.append(asset_file)
+        log(f"Staged desktop assets directory into {dest_assets}")
+
     readme_path = stage_dir / "README.txt"
     readme_path.write_text(
         f"Fabushi Desktop {tag_name} (Windows {arch})\r\n"

@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "pack": "west",
+  "shared_assets": {
+    "clouds": "clouds.webp"
+  },
+  "beasts": [
+    {
+      "id": "baize",
+      "cn": "东望白泽",
+      "en": "Celestial Bai Ze",
+      "preset_wire_id": "plush:yoshi",
+      "rig_kind": "quadruped",
+      "glow_rgb": [132, 236, 198],
+      "parts": {
+        "bg": "baize/bg.webp",
+        "torso": "baize/torso.webp",
+        "head": "baize/head.webp",
+        "leg_l": "baize/leg_l.webp",
+        "leg_r": "baize/leg_r.webp",
+        "thumb": "baize/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.38,
+        "torso": [0.68, 0.72],
+        "head": [0.38, 0.44],
+        "leg_l": [0.35, 0.56],
+        "leg_r": [0.45, 0.57],
+        "tail": [0.76, 0.55]
+      },
+      "eyes": [
+        {
+          "x": 0.379,
+          "y": 0.314,
+          "rx": 0.0140,
+          "ry": 0.0095,
+          "iris": "#9CF2A8",
+          "iris_rgb": [156, 242, 168],
+          "lid": "#ECEEE8",
+          "lid_rgb": [236, 238, 232],
+          "slit": true
+        },
+        {
+          "x": 0.438,
+          "y": 0.314,
+          "rx": 0.0110,
+          "ry": 0.0095,
+          "iris": "#9CF2A8",
+          "iris_rgb": [156, 242, 168],
+          "lid": "#ECEEE8",
+          "lid_rgb": [236, 238, 232],
+          "slit": true
+        }
+      ]
+    },
+    {
+      "id": "jiuweihu",
+      "cn": "青丘九尾狐",
+      "en": "Nine-Tailed Spirit Fox",
+      "preset_wire_id": "plush:malu",
+      "rig_kind": "tailed",
+      "glow_rgb": [255, 162, 196],
+      "parts": {
+        "bg": "jiuweihu/bg.webp",
+        "body": "jiuweihu/body.webp",
+        "head": "jiuweihu/head.webp",
+        "tail": "jiuweihu/tail.webp",
+        "thumb": "jiuweihu/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.45,
+        "torso": [0.48, 0.65],
+        "head": [0.45, 0.48],
+        "tail": [0.49, 0.68]
+      },
+      "eyes": [
+        {
+          "x": 0.450,
+          "y": 0.413,
+          "rx": 0.0145,
+          "ry": 0.0095,
+          "iris": "#FFC24A",
+          "iris_rgb": [255, 194, 74],
+          "lid": "#F0E4E0",
+          "lid_rgb": [240, 228, 224],
+          "slit": true
+        },
+        {
+          "x": 0.509,
+          "y": 0.417,
+          "rx": 0.0110,
+          "ry": 0.0090,
+          "iris": "#FFC24A",
+          "iris_rgb": [255, 194, 74],
+          "lid": "#F0E4E0",
+          "lid_rgb": [240, 228, 224],
+          "slit": true
+        }
+      ]
+    },
+    {
+      "id": "kunpeng",
+      "cn": "北冥鲲鹏",
+      "en": "Celestial Kunpeng",
+      "preset_wire_id": "plush:fred",
+      "rig_kind": "winged",
+      "glow_rgb": [110, 186, 255],
+      "parts": {
+        "bg": "kunpeng/bg.webp",
+        "body": "kunpeng/body.webp",
+        "wing_l": "kunpeng/wing_l.webp",
+        "wing_r": "kunpeng/wing_r.webp",
+        "thumb": "kunpeng/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.50,
+        "head": [0.50, 0.48],
+        "wing_l": [0.42, 0.39],
+        "wing_r": [0.62, 0.42],
+        "tail": [0.46, 0.72]
+      },
+      "eyes": [
+        {
+          "x": 0.520,
+          "y": 0.314,
+          "rx": 0.0115,
+          "ry": 0.0085,
+          "iris": "#FFC84A",
+          "iris_rgb": [255, 200, 74],
+          "lid": "#28548A",
+          "lid_rgb": [40, 84, 138],
+          "slit": false
+        }
+      ]
+    },
+    {
+      "id": "qingluan",
+      "cn": "瑶池青鸾",
+      "en": "Jade Qingluan",
+      "preset_wire_id": "plush:fantome",
+      "rig_kind": "winged",
+      "glow_rgb": [76, 224, 192],
+      "parts": {
+        "bg": "qingluan/bg.webp",
+        "body": "qingluan/body.webp",
+        "wing_l": "qingluan/wing_l.webp",
+        "wing_r": "qingluan/wing_r.webp",
+        "tail": "qingluan/tail.webp",
+        "thumb": "qingluan/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.51,
+        "head": [0.51, 0.48],
+        "wing_l": [0.46, 0.45],
+        "wing_r": [0.57, 0.45],
+        "tail": [0.40, 0.62]
+      },
+      "eyes": [
+        {
+          "x": 0.540,
+          "y": 0.281,
+          "rx": 0.0115,
+          "ry": 0.0085,
+          "iris": "#A6F07C",
+          "iris_rgb": [166, 240, 124],
+          "lid": "#3C968A",
+          "lid_rgb": [60, 150, 138],
+          "slit": false
+        }
+      ]
+    },
+    {
+      "id": "fuzhu",
+      "cn": "白玉夫诸",
+      "en": "Four-Horned Divine Stag Fuzhu",
+      "preset_wire_id": "plush:poulpe",
+      "rig_kind": "quadruped",
+      "glow_rgb": [164, 218, 255],
+      "parts": {
+        "bg": "fuzhu/bg.webp",
+        "torso": "fuzhu/torso.webp",
+        "head": "fuzhu/head.webp",
+        "leg_l": "fuzhu/leg_l.webp",
+        "leg_r": "fuzhu/leg_r.webp",
+        "thumb": "fuzhu/thumb.webp"
+      },
+      "pivots": {
+        "neck_x": 0.41,
+        "torso": [0.66, 0.70],
+        "head": [0.40, 0.44],
+        "leg_l": [0.39, 0.56],
+        "leg_r": [0.47, 0.57],
+        "tail": [0.73, 0.46]
+      },
+      "eyes": [
+        {
+          "x": 0.394,
+          "y": 0.354,
+          "rx": 0.0125,
+          "ry": 0.0095,
+          "iris": "#5CD8FF",
+          "iris_rgb": [92, 216, 255],
+          "lid": "#EEF0F4",
+          "lid_rgb": [238, 240, 244],
+          "slit": false
+        },
+        {
+          "x": 0.453,
+          "y": 0.354,
+          "rx": 0.0085,
+          "ry": 0.0090,
+          "iris": "#5CD8FF",
+          "iris_rgb": [92, 216, 255],
+          "lid": "#EEF0F4",
+          "lid_rgb": [238, 240, 244],
+          "slit": false
+        }
+      ]
+    }
+  ]
+}

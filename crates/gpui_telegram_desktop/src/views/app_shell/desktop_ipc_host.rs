@@ -3,9 +3,22 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::Engine as _;
+use bot_browser::browser_run::{BrowserRunEngine, NoopBrowserRunGuard};
+use bot_browser::code_runner::{BrowserCodeRequest, BrowserCodeRunner};
+use bot_browser::engine::CefEngineHost;
+use bot_browser::extension_hub::ExtensionHub;
+use bot_browser::orchestrator::BotBrowserOrchestrator;
+use fabushi_harness::browser_service::{
+    BrowserRpcContext, BrowserRpcError, BrowserSpaceAction, FabushiBrowserRpcHandler,
+    LiveBrowserRpcConfig, LiveBrowserRpcService, is_browser_rpc_method,
+    parse_emergency_stop_params, parse_js_params, parse_run_params, parse_snapshot_params,
+    parse_spaces_params, sanitize_browser_rpc_params,
+};
 use fabushi_remote_engine::ipc::{BoxFuture, LocalIpcHandler};
 use fabushi_remote_engine::terminal::handle_terminal_ipc_method;
+use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_client::net::{LocalRemoteEngine, shared_remote_engine};
 use gpui_telegram_proto::computer_contracts::{
@@ -19,11 +32,331 @@ use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
 
 use crate::app::cli_installer::detect_cli_install_status;
 
+/// Desktop adapter bridging Layer 1 [`LiveBrowserRpcService`] with the running Desktop
+/// [`BrowserSessionRegistry`] and [`CefEngineHost`] so CLI / Local IPC calls drive live
+/// built-in CEF tabs, TaskSpaces UI, `PageLedgerStore`, and emergency stop seamlessly.
+pub struct DesktopBrowserRpcAdapter {
+    live: Arc<LiveBrowserRpcService>,
+    registry: Arc<BrowserSessionRegistry>,
+    cef_host: Option<Arc<CefEngineHost>>,
+}
+
+impl DesktopBrowserRpcAdapter {
+    pub fn new(
+        data_dir: std::path::PathBuf,
+        default_member_id: impl Into<String>,
+        registry: Arc<BrowserSessionRegistry>,
+        cef_host: Option<Arc<CefEngineHost>>,
+        orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+        extension_hub: Option<Arc<ExtensionHub>>,
+    ) -> Self {
+        let mut live = LiveBrowserRpcService::new(
+            LiveBrowserRpcConfig::new(data_dir).with_default_member_id(default_member_id),
+        );
+        if let Some(hub) = extension_hub {
+            live = live.with_extension_hub(hub);
+        }
+        if let Some(orch) = orchestrator {
+            live = live.with_orchestrator(orch);
+        }
+        Self {
+            live: Arc::new(live),
+            registry,
+            cef_host,
+        }
+    }
+
+    pub fn from_parts(
+        live: Arc<LiveBrowserRpcService>,
+        registry: Arc<BrowserSessionRegistry>,
+        cef_host: Option<Arc<CefEngineHost>>,
+    ) -> Self {
+        Self {
+            live,
+            registry,
+            cef_host,
+        }
+    }
+
+    fn set_cef_agent_driven_for_sessions(&self, session_ids: &[String], agent_driven: bool) {
+        for sid in session_ids {
+            if let Some(sess) = self.registry.get_session(sid) {
+                if let Some((host, cef_tid)) = sess.backend().cef_surface_target() {
+                    host.set_agent_driven(cef_tid, agent_driven);
+                }
+            }
+        }
+    }
+
+    fn resolve_live_registry_backend(
+        &self,
+        tab_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<(String, Arc<dyn bot_browser::BrowserSessionBackend>)> {
+        let candidate = session_id
+            .or(tab_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.registry.active_session_id())
+            .or_else(|| self.registry.list_session_ids().into_iter().next())?;
+        let sess = self.registry.get_session(&candidate)?;
+        Some((candidate, sess.backend()))
+    }
+
+    fn sync_desktop_space_transition(
+        &self,
+        action: BrowserSpaceAction,
+        space_val: &serde_json::Value,
+    ) {
+        let Some(sid) = space_val.get("space_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let name = space_val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(sid);
+        match action {
+            BrowserSpaceAction::Create => {
+                if self.registry.get_task_space(sid).is_none() {
+                    let _ = self
+                        .registry
+                        .create_task_space(Some(sid), name, None, None);
+                }
+            }
+            BrowserSpaceAction::HandOff | BrowserSpaceAction::TakeOver => {
+                let _ = self
+                    .registry
+                    .hand_off_task_space(sid, Some("user_control"));
+                let tabs = self.registry.tab_ids_for_task_space(sid);
+                self.set_cef_agent_driven_for_sessions(&tabs, false);
+            }
+            BrowserSpaceAction::Claim => {
+                let _ = self.registry.take_over_task_space(sid);
+                let tabs = self.registry.tab_ids_for_task_space(sid);
+                self.set_cef_agent_driven_for_sessions(&tabs, true);
+            }
+            BrowserSpaceAction::Finish => {
+                let keep = if space_val
+                    .get("kept_tabs")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    "all"
+                } else {
+                    "none"
+                };
+                if let Ok(summary) = self
+                    .registry
+                    .plan_and_persist_task_space_finish(sid, keep, &[])
+                {
+                    self.set_cef_agent_driven_for_sessions(&summary.plan.retain_targets, false);
+                    self.set_cef_agent_driven_for_sessions(
+                        &summary.plan.preserved_user_targets,
+                        false,
+                    );
+                }
+            }
+            BrowserSpaceAction::List => {}
+        }
+    }
+}
+
+#[async_trait]
+impl FabushiBrowserRpcHandler for DesktopBrowserRpcAdapter {
+    async fn handle_browser_rpc(
+        &self,
+        ctx: &BrowserRpcContext,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, BrowserRpcError> {
+        let clean = sanitize_browser_rpc_params(method, &params)?;
+
+        if method == "browser.emergency_stop" {
+            let parsed = parse_emergency_stop_params(&clean)?;
+            let mut stopped_desktop_sessions = 0usize;
+            let all_sids = self.registry.list_session_ids();
+            for sid in &all_sids {
+                if let Some(sess) = self.registry.get_session(sid) {
+                    sess.user_cancel_ai();
+                    stopped_desktop_sessions += 1;
+                }
+            }
+            self.set_cef_agent_driven_for_sessions(&all_sids, false);
+            for space in self.registry.list_task_spaces(None) {
+                let _ = self
+                    .registry
+                    .hand_off_task_space(&space.space_id, Some(&parsed.reason));
+            }
+            let mut out = self.live.handle_browser_rpc(ctx, method, clean).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "stopped_desktop_sessions".to_string(),
+                    serde_json::json!(stopped_desktop_sessions),
+                );
+            }
+            return Ok(out);
+        }
+
+        if method == "browser.status" {
+            let mut out = self.live.handle_browser_rpc(ctx, method, clean).await?;
+            let desktop_sessions = self.registry.list_session_ids();
+            let desktop_spaces = self.registry.list_task_spaces(None);
+            let cef_installed = self.cef_host.as_ref().is_some_and(|h| h.is_installed());
+            let cef_connected = self.cef_host.as_ref().is_some_and(|h| h.is_connected());
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "desktop_session_count".to_string(),
+                    serde_json::json!(desktop_sessions.len()),
+                );
+                obj.insert(
+                    "desktop_space_count".to_string(),
+                    serde_json::json!(desktop_spaces.len()),
+                );
+                obj.insert(
+                    "cef_installed".to_string(),
+                    serde_json::json!(cef_installed),
+                );
+                obj.insert(
+                    "cef_connected".to_string(),
+                    serde_json::json!(cef_connected),
+                );
+                if cef_installed || cef_connected || !desktop_sessions.is_empty() {
+                    obj.insert("cef_available".to_string(), serde_json::json!(true));
+                    obj.insert("connected".to_string(), serde_json::json!(true));
+                    if obj.get("backend").and_then(|v| v.as_str()) == Some("unavailable") {
+                        obj.insert("backend".to_string(), serde_json::json!("desktop_cef"));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        if method == "browser.spaces" {
+            let parsed = parse_spaces_params(&clean)?;
+            let out = self.live.handle_browser_rpc(ctx, method, clean).await?;
+            if let Some(space_val) = out.get("space") {
+                self.sync_desktop_space_transition(parsed.action, space_val);
+            }
+            return Ok(out);
+        }
+
+        match self.live.handle_browser_rpc(ctx, method, clean.clone()).await {
+            Ok(val) => Ok(val),
+            Err(BrowserRpcError::Unavailable { .. })
+                if matches!(
+                    method,
+                    "browser.snapshot" | "browser.run" | "browser.js" | "browser.code"
+                ) =>
+            {
+                // Fallback onto an already-open live Desktop BrowserSessionRegistry tab when
+                // the user has a built-in tab open without a standalone orchestrator session.
+                match method {
+                    "browser.snapshot" => {
+                        let parsed = parse_snapshot_params(&clean)?;
+                        let Some((sid, backend)) = self.resolve_live_registry_backend(
+                            parsed.tab_id.as_deref(),
+                            parsed.session_id.as_deref(),
+                        ) else {
+                            return Err(BrowserRpcError::unavailable(
+                                "No live Desktop browser tab is open.",
+                                "Open a tab in Fabushi Desktop's built-in browser or connect the Chrome extension.",
+                            ));
+                        };
+                        let snap = backend
+                            .snapshot_dom_with_options(&parsed.options)
+                            .await
+                            .map_err(|e| BrowserRpcError::Internal(e.to_string()))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "source": "desktop_cef",
+                            "session_id": sid,
+                            "scope": parsed.scope_name,
+                            "snapshot": snap,
+                        }))
+                    }
+                    "browser.run" => {
+                        let parsed = parse_run_params(&clean)?;
+                        let Some((sid, backend)) = self.resolve_live_registry_backend(
+                            parsed.tab_id.as_deref(),
+                            parsed.session_id.as_deref(),
+                        ) else {
+                            return Err(BrowserRpcError::unavailable(
+                                "No live Desktop browser tab is open.",
+                                "Open a tab in Fabushi Desktop's built-in browser or connect the Chrome extension.",
+                            ));
+                        };
+                        let result = BrowserRunEngine::execute(
+                            backend.as_ref(),
+                            &parsed.request,
+                            &NoopBrowserRunGuard,
+                        )
+                        .await
+                        .map_err(|e| BrowserRpcError::Internal(e.to_string()))?;
+                        Ok(serde_json::json!({
+                            "ok": result.ok,
+                            "source": "desktop_cef",
+                            "session_id": sid,
+                            "round_status_line": result.round_status_line,
+                            "result": result,
+                        }))
+                    }
+                    "browser.js" | "browser.code" => {
+                        let parsed = parse_js_params(&clean, 256 * 1024)?;
+                        let Some((sid, backend)) = self.resolve_live_registry_backend(
+                            parsed.tab_id.as_deref(),
+                            parsed.session_id.as_deref(),
+                        ) else {
+                            return Err(BrowserRpcError::unavailable(
+                                "No live Desktop browser tab is open.",
+                                "Open a tab in Fabushi Desktop's built-in browser or connect the Chrome extension.",
+                            ));
+                        };
+                        let req = BrowserCodeRequest {
+                            code: parsed.code,
+                            timeout_ms: parsed.timeout_ms,
+                            space_id: parsed.space_id,
+                            space_name: None,
+                            tab_label: None,
+                            session_id: Some(sid.clone()),
+                            record_trace: parsed.distill,
+                            max_rpc_calls: None,
+                        };
+                        let runner = BrowserCodeRunner::new();
+                        let result = runner
+                            .execute(backend.as_ref(), &req, &NoopBrowserRunGuard)
+                            .await
+                            .map_err(|e| match e {
+                                bot_browser::BotBrowserError::Unavailable(m) => {
+                                    BrowserRpcError::unavailable(
+                                        m,
+                                        "Ensure Node.js (>=18) is installed on PATH.",
+                                    )
+                                }
+                                other => BrowserRpcError::Internal(other.to_string()),
+                            })?;
+                        Ok(serde_json::json!({
+                            "ok": result.ok,
+                            "source": "desktop_cef",
+                            "session_id": sid,
+                            "round_status_line": result.round_status_line,
+                            "result": result,
+                        }))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Handles local JSON-RPC 2.0 requests from `fabushi` CLI and local automation clients.
 pub struct DesktopLocalIpcHandler {
     client: parking_lot::RwLock<Arc<TelegramClient>>,
     pub engine: &'static LocalRemoteEngine,
     pub local_node_id: parking_lot::RwLock<Option<String>>,
+    browser_rpc: parking_lot::RwLock<Option<Arc<dyn FabushiBrowserRpcHandler>>>,
 }
 
 impl DesktopLocalIpcHandler {
@@ -36,7 +369,16 @@ impl DesktopLocalIpcHandler {
             client: parking_lot::RwLock::new(client),
             engine,
             local_node_id: parking_lot::RwLock::new(None),
+            browser_rpc: parking_lot::RwLock::new(None),
         }
+    }
+
+    pub fn set_browser_rpc(&self, handler: Option<Arc<dyn FabushiBrowserRpcHandler>>) {
+        *self.browser_rpc.write() = handler;
+    }
+
+    pub fn browser_rpc(&self) -> Option<Arc<dyn FabushiBrowserRpcHandler>> {
+        self.browser_rpc.read().clone()
     }
 
     pub fn client(&self) -> Arc<TelegramClient> {
@@ -1105,7 +1447,10 @@ impl DesktopLocalIpcHandler {
                             "devices.list", "devices.exec", "screen.capture", "gui.input",
                             "terminal.new", "terminal.exec", "terminal.read",
                             "files.list", "files.read", "files.write",
-                            "chats.list", "messages.list", "messages.send"
+                            "chats.list", "messages.list", "messages.send",
+                            "browser.status", "browser.spaces", "browser.tabs",
+                            "browser.snapshot", "browser.run", "browser.js",
+                            "browser.emergency_stop"
                         ]
                     }),
                 ),
@@ -1114,6 +1459,27 @@ impl DesktopLocalIpcHandler {
                     "method_not_found",
                     format!("unknown method: {method}"),
                 ),
+            };
+        }
+
+        // Canonical Fabushi Browser RPC domain (`browser.status`, `browser.spaces`, `browser.tabs`,
+        // `browser.snapshot`, `browser.run`, `browser.js`/`browser.code`, `browser.emergency_stop`)
+        if is_browser_rpc_method(method) {
+            let member_id = client
+                .current_user_id()
+                .map(|uid| uid.to_string())
+                .unwrap_or_else(|| "local".to_string());
+            let rpc_ctx = BrowserRpcContext::new(member_id, "desktop_ipc");
+            let Some(handler) = self.browser_rpc.read().clone() else {
+                let err = BrowserRpcError::unavailable(
+                    "Fabushi Desktop browser RPC runtime is not attached yet.",
+                    "Open or initialize Fabushi Desktop's built-in browser (or connect the Chrome extension) and retry.",
+                );
+                return LocalIpcResponse::err(id, err.code(), err.to_string());
+            };
+            return match handler.handle_browser_rpc(&rpc_ctx, method, p.clone()).await {
+                Ok(val) => LocalIpcResponse::ok(id, val),
+                Err(err) => LocalIpcResponse::err(id, err.code(), err.to_string()),
             };
         }
 

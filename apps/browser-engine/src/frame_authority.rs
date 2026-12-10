@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 const MAX_FRAMES: usize = 1024;
 /// Remote objects from the engine's own verified `DOM.resolveNode` replies.
 const MAX_OBJECTS: usize = 512;
+/// Engine-verified isolated worlds returned by `Page.createIsolatedWorld` on non-extension frames.
+const MAX_ISOLATED_CONTEXTS: usize = 256;
 /// Engine-sent message ids start here, far above the app's ids (CEF refuses negative ids).
 pub const INTERNAL_ID_BASE: i32 = 1_600_000_000;
 
@@ -35,6 +37,9 @@ pub enum Post {
     Frame(String),
     /// As `Frame`, and the returned `objectId` becomes usable on this session.
     Resolve(String),
+    /// `Page.createIsolatedWorld`: re-verify frame at reply time and register the returned
+    /// `executionContextId` as an engine-verified isolated world on this session.
+    IsolatedWorld(String),
     /// `DOM.getNodeForLocation`: the hit frame must be usable.
     Hit,
     /// `Page.getFrameTree`: ingest, then remove excluded subtrees before the app sees it.
@@ -124,6 +129,9 @@ pub struct EngineCdpLedger {
     extension_targets: HashMap<String, String>,
     extension_contexts: HashSet<String>,
     contexts: HashMap<(i64, Option<String>), String>,
+    /// Execution contexts returned by engine-verified `Page.createIsolatedWorld` calls on clean
+    /// non-extension web frames (strictly distinct from extension content-script isolated worlds).
+    isolated_contexts: HashMap<(i64, Option<String>), String>,
     /// Each frame's main-world context origin as V8 reported it, by frame id (`on_context`).
     context_origins: HashMap<String, String>,
     objects: HashMap<String, (Option<String>, String)>,
@@ -320,7 +328,13 @@ impl EngineCdpLedger {
         frames.extend(params.get("frameId").and_then(Value::as_str).map(str::to_owned));
         for key in ["contextId", "executionContextId"] {
             if let Some(cid) = params.get(key).and_then(Value::as_i64) {
-                let Some(fid) = self.contexts.get(&(cid, sess.clone())) else { return Reach::WholeTab };
+                let Some(fid) = self
+                    .contexts
+                    .get(&(cid, sess.clone()))
+                    .or_else(|| self.isolated_contexts.get(&(cid, sess.clone())))
+                else {
+                    return Reach::WholeTab;
+                };
                 frames.push(fid.clone());
             }
         }
@@ -543,6 +557,56 @@ impl EngineCdpLedger {
         }
     }
 
+    /// Verifies that `session` is an engine-known, announced, non-extension web OOPIF session
+    /// whose root frame and ancestor chain satisfy `Access::Frame` (fail-closed on unprepared /
+    /// overflowed tabs, `chrome-extension://` targets, extension iframes, or unknown session IDs).
+    /// Returns the verified web OOPIF root frame ID.
+    pub fn verify_web_session(&self, session: &str) -> Result<String, String> {
+        if self.state != ArmState::Armed {
+            return Err(UNPREPARED.into());
+        }
+        if self.overflow {
+            return Err(UNAVAILABLE_FRAME.into());
+        }
+        if self.extension_targets.contains_key(session) {
+            return Err(EXTENSION_FRAME.into());
+        }
+        let Some(wt) = self.web_sessions.get(session) else {
+            return Err(
+                "Cross-session DevTools targeting requires an engine-verified non-extension web iframe session."
+                    .into(),
+            );
+        };
+        if !wt.announced {
+            return Err(
+                "Cross-session DevTools target has not committed a verified web origin yet.".into(),
+            );
+        }
+        self.check_frame(&wt.target, Some(session))?;
+        if self.frames.iter().any(|(id, f)| {
+            f.session.as_deref() == Some(session)
+                && (f.extension || self.extension_contexts.contains(id))
+        }) {
+            return Err(EXTENSION_FRAME.into());
+        }
+        Ok(wt.target.clone())
+    }
+
+    /// Verifies that the tab's root main frame (when known) is a verified non-extension web frame.
+    pub fn verify_root_web_frame(&self) -> Result<String, String> {
+        if self.state != ArmState::Armed {
+            return Err(UNPREPARED.into());
+        }
+        if self.overflow {
+            return Err(UNAVAILABLE_FRAME.into());
+        }
+        let Some(mf) = self.main_frame.as_deref() else {
+            return Err(UNAVAILABLE_FRAME.into());
+        };
+        self.check_frame(mf, None)?;
+        Ok(mf.to_owned())
+    }
+
     /// Verifies one typed call. `frame_id` is the app's claim for a ref's frame; it must belong to
     /// the call's session. Without it, a node call names the session's own root frame.
     pub fn verify_typed_call(
@@ -556,10 +620,8 @@ impl EngineCdpLedger {
         if self.state != ArmState::Armed {
             return Err(UNPREPARED.into());
         }
-        if let Some(s) = session
-            && !self.web_sessions.contains_key(s)
-        {
-            return Err("TypedCdpCall sessionId is not an engine-verified non-extension iframe session.".into());
+        if let Some(s) = session {
+            self.verify_web_session(s)?;
         }
         let node_frame = || frame_id.map(str::to_owned).or_else(|| self.session_root(session));
         match method {
@@ -573,6 +635,17 @@ impl EngineCdpLedger {
             "Page.enable" if session.is_none() => Ok(Dispatch::ReplayWebTargets {
                 replay: self.ordered_web_targets(),
             }),
+            "Page.createIsolatedWorld" => {
+                let fid = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(node_frame)
+                    .ok_or(UNAVAILABLE_FRAME)?;
+                self.check_frame(&fid, session)?;
+                params["frameId"] = json!(fid);
+                Ok(Dispatch::Send(Post::IsolatedWorld(fid)))
+            }
             "Runtime.enable" => {
                 self.runtime_requested = true;
                 self.runtime_suppressed = false;
@@ -583,6 +656,21 @@ impl EngineCdpLedger {
                     self.runtime_enabled.insert(key);
                     Ok(Dispatch::Send(Post::None))
                 }
+            }
+            "DOM.enable" => {
+                if let Some(fid) = node_frame() {
+                    self.check_frame(&fid, session)?;
+                    Ok(Dispatch::Send(Post::Frame(fid)))
+                } else if session.is_none() && !self.has_excluded() {
+                    Ok(Dispatch::Send(Post::None))
+                } else {
+                    Err(UNAVAILABLE_FRAME.into())
+                }
+            }
+            "DOM.getDocument" => {
+                let fid = node_frame().ok_or(UNAVAILABLE_FRAME)?;
+                self.check_frame(&fid, session)?;
+                Ok(Dispatch::Send(Post::Frame(fid)))
             }
             "Accessibility.getFullAXTree" => {
                 let fid = params
@@ -653,8 +741,14 @@ impl EngineCdpLedger {
                 let Some(cid) = params.get("contextId").and_then(Value::as_i64) else {
                     return Err("TypedCdpCall Runtime.evaluate requires a verified integer contextId.".into());
                 };
-                let Some(fid) = self.contexts.get(&(cid, session.map(str::to_owned))).cloned() else {
-                    return Err("TypedCdpCall contextId is not an engine-verified main-world execution context.".into());
+                let key = (cid, session.map(str::to_owned));
+                let Some(fid) = self
+                    .contexts
+                    .get(&key)
+                    .or_else(|| self.isolated_contexts.get(&key))
+                    .cloned()
+                else {
+                    return Err("TypedCdpCall contextId is not an engine-verified execution context.".into());
                 };
                 self.post_check(&fid)?;
                 Ok(Dispatch::Send(Post::Frame(fid)))
@@ -670,6 +764,19 @@ impl EngineCdpLedger {
         match post {
             Post::None => Ok(()),
             Post::Frame(fid) => self.post_check(fid),
+            Post::IsolatedWorld(fid) => {
+                self.post_check(fid)?;
+                if let Some(cid) = result.get("executionContextId").and_then(Value::as_i64)
+                    && cid > 0
+                {
+                    if self.isolated_contexts.len() >= MAX_ISOLATED_CONTEXTS {
+                        self.isolated_contexts.clear();
+                    }
+                    self.isolated_contexts
+                        .insert((cid, session.map(str::to_owned)), fid.clone());
+                }
+                Ok(())
+            }
             Post::Resolve(fid) => {
                 let oid = result.get("object").and_then(|o| o.get("objectId")).and_then(Value::as_str);
                 if let Err(err) = self.post_check(fid) {
@@ -822,6 +929,7 @@ impl EngineCdpLedger {
     fn drop_session_state(&mut self, sid: &str) {
         self.runtime_enabled.remove(&Some(sid.to_owned()));
         self.contexts.retain(|(_, s), _| s.as_deref() != Some(sid));
+        self.isolated_contexts.retain(|(_, s), _| s.as_deref() != Some(sid));
         self.objects.retain(|_, (s, _)| s.as_deref() != Some(sid));
     }
 
@@ -914,6 +1022,7 @@ impl EngineCdpLedger {
                             self.frames.remove(id);
                         }
                         self.contexts.retain(|_, f| f != id);
+                        self.isolated_contexts.retain(|_, f| f != id);
                         self.context_origins.remove(id);
                     }
                 }
@@ -924,11 +1033,14 @@ impl EngineCdpLedger {
             }
             "Runtime.executionContextDestroyed" => {
                 if let Some(cid) = params.get("executionContextId").and_then(Value::as_i64) {
-                    self.contexts.remove(&(cid, session.map(str::to_owned)));
+                    let key = (cid, session.map(str::to_owned));
+                    self.contexts.remove(&key);
+                    self.isolated_contexts.remove(&key);
                 }
             }
             "Runtime.executionContextsCleared" => {
                 self.contexts.retain(|(_, s), _| s.as_deref() != session);
+                self.isolated_contexts.retain(|(_, s), _| s.as_deref() != session);
                 self.objects.retain(|_, (s, _)| s.as_deref() != session);
             }
             "Runtime.consoleAPICalled" => {
@@ -1046,6 +1158,7 @@ impl EngineCdpLedger {
         self.frames.remove(&target);
         self.upsert(&target, parent_frame, Some(child), page_url, String::new(), extension);
         self.contexts.retain(|_, f| *f != target);
+        self.isolated_contexts.retain(|_, f| *f != target);
         let prepare = Some(Internal::Prepare { session: Some(child.to_owned()) });
         obs.send.push(self.msg("Target.setAutoAttach", auto_attach(true), Some(child), prepare));
         if extension {
@@ -1084,9 +1197,10 @@ impl EngineCdpLedger {
         let url = frame.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()).map(str::to_owned);
         if session.is_none() && parent.is_none() {
             // The main frame committed: a fresh document, so drop stale root-owned frames and
-            // root-owned extension contexts; re-arm if needed, refetch tree if the first fetch failed.
+            // root-owned extension/isolated contexts; re-arm if needed, refetch tree if the first fetch failed.
             self.exclusion_revision = self.exclusion_revision.wrapping_add(1);
             self.extension_contexts.retain(|fid| self.frames.get(fid).is_some_and(|f| f.session.is_some()));
+            self.isolated_contexts.retain(|(_, s), _| s.is_some());
             self.frames.retain(|_, f| f.session.is_some());
             self.overflow = false;
             self.main_frame = Some(id.to_owned());
@@ -1099,6 +1213,7 @@ impl EngineCdpLedger {
                 obs.send.push(self.msg("Page.getFrameTree", json!({}), None, tree));
             }
         }
+        self.isolated_contexts.retain(|_, f| f != id);
         let origin = frame.get("securityOrigin").and_then(Value::as_str).unwrap_or("").to_owned();
         // A document with its own origin replaces the last one's context origin; a blank or
         // `srcdoc` document keeps it until its own context reports (`on_context`).
@@ -1135,6 +1250,7 @@ impl EngineCdpLedger {
         if extension_origin(ctx.get("origin").and_then(Value::as_str).unwrap_or("")) {
             // A frame that becomes an extension's document is no target (`chromium.ts:1112-1126`).
             self.contexts.retain(|_, f| f != fid);
+            self.isolated_contexts.retain(|_, f| f != fid);
             if self.extension_contexts.insert(fid.to_owned()) {
                 self.exclusion_revision = self.exclusion_revision.wrapping_add(1);
             }
@@ -1218,6 +1334,7 @@ impl EngineCdpLedger {
         self.internal.clear();
         self.guarded_ext_frames.clear();
         self.guard_waiters.clear();
+        self.isolated_contexts.clear();
         let sessions: Vec<String> = self.web_sessions.keys().chain(self.extension_targets.keys()).cloned().collect();
         let mut out: Vec<String> = sessions
             .iter()
@@ -1768,5 +1885,192 @@ mod tests {
         assert_ne!(ledger.frame_chain_rev("main-1"), Some(rev_before));
         assert!(ledger.exclusion_revision > excl_before);
         assert!(matches!(ledger.access("main-1"), Access::Extension));
+    }
+
+    #[test]
+    fn verify_web_session_allows_announced_web_oopif_and_rejects_extension_or_unknown() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://app.example.com/",
+                    "securityOrigin": "https://app.example.com"
+                }
+            }),
+            None,
+        );
+
+        // Unknown session must fail closed.
+        assert!(ledger.verify_web_session("sid-unknown").is_err());
+
+        // Pre-commit empty-URL web OOPIF is unannounced -> fail closed until URL commits.
+        let _ = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-pending",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-pending",
+                    "parentFrameId": "main-1",
+                    "url": ""
+                }
+            }),
+            None,
+        );
+        assert!(ledger.verify_web_session("sid-pending").is_err());
+
+        // Announced non-extension web OOPIF succeeds.
+        let _ = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-web",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-web",
+                    "parentFrameId": "main-1",
+                    "url": "https://widget.example.org/panel"
+                }
+            }),
+            None,
+        );
+        assert_eq!(
+            ledger.verify_web_session("sid-web").as_deref(),
+            Ok("frame-web")
+        );
+
+        // Extension OOPIF must fail closed even when attached.
+        let _ = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-ext",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-ext",
+                    "parentFrameId": "main-1",
+                    "url": "chrome-extension://abcdefghijklmnop/frame.html"
+                }
+            }),
+            None,
+        );
+        assert!(ledger.verify_web_session("sid-ext").is_err());
+
+        // DOM.getDocument / Accessibility.getFullAXTree succeed on verified web OOPIF even while
+        // a sibling extension OOPIF exists on the tab.
+        let mut dom_params = json!({ "depth": 2 });
+        assert!(
+            ledger
+                .verify_typed_call("DOM.getDocument", &mut dom_params, Some("sid-web"), None)
+                .is_ok()
+        );
+        let mut ax_params = json!({});
+        assert!(
+            ledger
+                .verify_typed_call("Accessibility.getFullAXTree", &mut ax_params, Some("sid-web"), None)
+                .is_ok()
+        );
+        assert_eq!(ax_params["frameId"], "frame-web");
+        assert!(
+            ledger
+                .verify_typed_call("DOM.getDocument", &mut dom_params, Some("sid-ext"), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn isolated_world_typed_cdp_tracks_verified_context_and_rejects_extension_or_forged_ids() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://app.example.com/",
+                    "securityOrigin": "https://app.example.com"
+                }
+            }),
+            None,
+        );
+        let _ = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-ext",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-ext",
+                    "parentFrameId": "main-1",
+                    "url": "chrome-extension://abcdefghijklmnop/ui.html"
+                }
+            }),
+            None,
+        );
+
+        // Creating an isolated world on an extension frame fails closed.
+        let mut bad_create = json!({
+            "frameId": "frame-ext",
+            "worldName": "fabushi_observer",
+            "grantUniveralAccess": false
+        });
+        assert!(
+            ledger
+                .verify_typed_call("Page.createIsolatedWorld", &mut bad_create, None, None)
+                .is_err()
+        );
+
+        // Creating an isolated world on the clean web main frame succeeds and registers contextId.
+        let mut create = json!({
+            "frameId": "main-1",
+            "worldName": "fabushi_observer",
+            "grantUniveralAccess": false
+        });
+        let dispatch = ledger
+            .verify_typed_call("Page.createIsolatedWorld", &mut create, None, None)
+            .expect("createIsolatedWorld permitted on clean web frame");
+        let post = match dispatch {
+            Dispatch::Send(p) => p,
+            _ => panic!("expected Dispatch::Send(Post::IsolatedWorld)"),
+        };
+        let mut reply = json!({ "executionContextId": 77 });
+        ledger
+            .finish_typed(&post, None, &mut reply)
+            .expect("isolated world registered");
+
+        // Verified isolated contextId works for Runtime.evaluate without eager Runtime.enable!
+        assert!(!ledger.is_runtime_enabled(None));
+        let mut eval_ok = json!({ "expression": "1+1", "contextId": 77, "returnByValue": true });
+        assert!(
+            ledger
+                .verify_typed_call("Runtime.evaluate", &mut eval_ok, None, None)
+                .is_ok()
+        );
+
+        // Forged/untracked contextId (e.g. extension content-script isolated world) fails closed!
+        let mut eval_forged = json!({ "expression": "1+1", "contextId": 999, "returnByValue": true });
+        assert!(
+            ledger
+                .verify_typed_call("Runtime.evaluate", &mut eval_forged, None, None)
+                .is_err()
+        );
+
+        // Navigating the frame invalidates the old isolated world contextId.
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://app.example.com/next",
+                    "securityOrigin": "https://app.example.com"
+                }
+            }),
+            None,
+        );
+        assert!(
+            ledger
+                .verify_typed_call("Runtime.evaluate", &mut eval_ok, None, None)
+                .is_err()
+        );
     }
 }

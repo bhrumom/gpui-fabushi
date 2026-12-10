@@ -1176,5 +1176,147 @@ async fn test_idle_reaper_protects_pinned_sessions_and_ui_attached_or_active_cef
     let _ = orch.close_all_sessions().await;
 }
 
+#[tokio::test]
+async fn orchestrator_execute_browser_code_runs_multi_page_promise_all_and_cleans_up_subprocesses() {
+    use bot_browser::browser_run::NoopBrowserRunGuard;
+    use bot_browser::code_runner::BrowserCodeRequest;
+
+    struct PerSessionCodeTransport {
+        url: SyncMutex<String>,
+        title: SyncMutex<String>,
+    }
+
+    #[async_trait]
+    impl CdpTransport for PerSessionCodeTransport {
+        async fn send_command(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, BotBrowserError> {
+            match method {
+                "Page.navigate" => {
+                    if let Some(u) = params.get("url").and_then(Value::as_str) {
+                        *self.url.lock() = u.to_string();
+                        let t = if u.contains("orders") {
+                            "Orders"
+                        } else if u.contains("invoices") {
+                            "Invoices"
+                        } else {
+                            "App"
+                        };
+                        *self.title.lock() = t.to_string();
+                    }
+                    Ok(json!({ "frameId": "main" }))
+                }
+                "Page.getFrameTree" => {
+                    let cur = self.url.lock().clone();
+                    Ok(json!({ "frameTree": { "frame": { "id": "main", "url": cur } } }))
+                }
+                "Runtime.evaluate" => {
+                    let expr = params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if expr.contains("readyState") {
+                        return Ok(json!({ "result": { "value": "complete" } }));
+                    }
+                    if expr.contains("document.title") {
+                        return Ok(json!({ "result": { "value": self.title.lock().clone() } }));
+                    }
+                    if expr.contains("location.href") {
+                        return Ok(json!({ "result": { "value": self.url.lock().clone() } }));
+                    }
+                    Ok(json!({ "result": { "value": true } }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("mock://per-session-code".to_string())
+        }
+    }
+
+    struct PerSessionFactory;
+
+    #[async_trait]
+    impl SessionTransportFactory for PerSessionFactory {
+        async fn create_transport(
+            &self,
+            _session_id: &str,
+            _data_dir: &Path,
+            _origin_hint: Option<&NormalizedOrigin>,
+            _event_tx: &broadcast::Sender<BotBrowserEvent>,
+        ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+            Ok(Arc::new(PerSessionCodeTransport {
+                url: SyncMutex::new("https://app.example.com/home".to_string()),
+                title: SyncMutex::new("Home".to_string()),
+            }))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let vault = Arc::new(
+        CredentialVault::open_in_memory(&MemoryMasterKeyStore::new()).expect("memory vault"),
+    );
+    let orch = BotBrowserOrchestrator::with_transport_factory(
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            idle_session_ttl: Duration::ZERO,
+            ..Default::default()
+        },
+        vault,
+        Arc::new(PerSessionFactory),
+    );
+
+    let req = BrowserCodeRequest {
+        code: r#"
+            const t = await createTaskSpace("multi");
+            const p1 = t.page("p1");
+            const p2 = await t.newPage();
+            await Promise.all([
+              p1.goto("https://app.example.com/orders"),
+              p2.goto("https://app.example.com/invoices"),
+            ]);
+            const [u1, u2] = await Promise.all([p1.url(), p2.url()]);
+            console.log("urls:", u1, u2);
+            await t.finish({ keep: ["p1"] });
+            return { u1, u2 };
+        "#
+        .to_string(),
+        session_id: Some("sess-code-orch".to_string()),
+        ..Default::default()
+    };
+
+    let res = orch
+        .execute_browser_code("sess-code-orch", &req, &NoopBrowserRunGuard)
+        .await
+        .expect("execute_browser_code succeeds");
+    assert!(res.ok, "unexpected error: {:?}", res.error);
+    assert_eq!(
+        res.return_value,
+        Some(json!({
+            "u1": "https://app.example.com/orders",
+            "u2": "https://app.example.com/invoices"
+        })),
+        "each newPage() must resolve to an isolated session backend"
+    );
+    assert!(res.host_facts.is_some());
+    assert!(
+        res.round_status_line
+            .as_deref()
+            .is_some_and(|l| l.contains(r#""multi" finished"#))
+    );
+    assert_eq!(
+        orch.code_runner_process_tracker().active_count(),
+        0,
+        "code runner child processes must be cleaned up on completion"
+    );
+
+    let closed = orch.close_all_sessions().await;
+    assert!(closed >= 1);
+    assert!(orch.active_session_ids().await.is_empty());
+}
+
 
 

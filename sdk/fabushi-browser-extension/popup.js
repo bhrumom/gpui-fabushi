@@ -17,6 +17,8 @@ const els = {
   approvalsList: document.getElementById("approvalsList"),
   sharedTabsList: document.getElementById("sharedTabsList"),
   reconnectNativeBtn: document.getElementById("reconnectNativeBtn"),
+  enableDebuggerBtn: document.getElementById("enableDebuggerBtn"),
+  debuggerHint: document.getElementById("debuggerHint"),
   manualPairingForm: document.getElementById("manualPairingForm"),
   pairingMode: document.getElementById("pairingMode"),
   pairingWsUrl: document.getElementById("pairingWsUrl"),
@@ -204,6 +206,15 @@ function renderState(state) {
     els.pairingMode.value = state.transportMode;
   }
 
+  if (els.enableDebuggerBtn && els.debuggerHint) {
+    const granted = Boolean(state.debuggerGranted);
+    els.enableDebuggerBtn.textContent = granted ? "Debugger Enabled" : "Enable Debugger";
+    els.enableDebuggerBtn.disabled = granted;
+    els.debuggerHint.textContent = granted
+      ? "Active — using isTrusted CDP input, silent background screenshots, JS dialog handling, and AXTree snapshots."
+      : "Optional: enables isTrusted CDP input, silent background screenshots, JS dialog handling, and AXTree snapshots.";
+  }
+
   renderApprovals(state.pendingApprovals);
   renderSharedTabs(state);
 }
@@ -215,6 +226,20 @@ els.shareToggle.addEventListener("change", async () => {
   });
   if (resp.state) renderState(resp.state);
 });
+
+if (els.enableDebuggerBtn) {
+  els.enableDebuggerBtn.addEventListener("click", async () => {
+    els.enableDebuggerBtn.disabled = true;
+    try {
+      const resp = await sendBg({ type: "popup:request_debugger" });
+      if (resp.state) renderState(resp.state);
+    } finally {
+      if (!els.enableDebuggerBtn.textContent.includes("Enabled")) {
+        els.enableDebuggerBtn.disabled = false;
+      }
+    }
+  });
+}
 
 els.reconnectNativeBtn.addEventListener("click", async () => {
   els.reconnectNativeBtn.disabled = true;

@@ -1,7 +1,7 @@
 {
   "name": "fabushi-browser",
-  "version": "2.20.0",
-  "description": "Browser automation and co-browsing with Fabushi Browser v2 via the two-layer fabushi-browser Skill",
+  "version": "2.41.0",
+  "description": "Browser automation and co-browsing with Fabushi Browser v3 (Code-Mode JS, Hierarchical Snapshot v3, isolated TaskSpaces, and Chrome MV3 bridge) via the two-layer fabushi-browser Skill",
   "author": {
     "name": "Fabushi",
     "email": "support@fabushi.ai",
@@ -21,11 +21,13 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Fabushi Browser",
-    "shortDescription": "Automate and co-browse safely with Fabushi Browser v2",
-    "longDescription": "Operate Fabushi Browser v2 TaskSpaces, Snapshot v2 (AXTree + DOM), sandboxed multi-step browser_run workflows, and authenticated Chrome MV3 tabs while keeping user tabs isolated and protected by HardStop Human Takeover.",
+    "shortDescription": "Automate and co-browse safely with Fabushi Browser v3",
+    "longDescription": "Operate Fabushi Browser v3 TaskSpaces, single-round Code-Mode JS (`fabushi browser js`), hierarchical Snapshot v3 (cross-OOPIF AXTree + Shadow DOM), sandboxed browser_run workflows, and authenticated Chrome MV3 tabs while keeping user tabs isolated and protected by HardStop Human Takeover.",
     "developerName": "Fabushi",
     "websiteURL": "https://github.com/bhrumom/gpui-fabushi",
     "supportURL": "https://github.com/bhrumom/gpui-fabushi/issues",
+    "privacyPolicyURL": "https://github.com/bhrumom/gpui-fabushi/blob/main/sdk/fabushi-browser-skill/references/security.md",
+    "termsOfServiceURL": "https://github.com/bhrumom/gpui-fabushi/blob/main/LICENSE",
     "category": "Developer Tools",
     "capabilities": [
       "Interactive",

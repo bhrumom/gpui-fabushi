@@ -1,0 +1,20 @@
+{
+  "name": "fabushi-agent-skills",
+  "interface": {
+    "displayName": "Fabushi Agent Skills"
+  },
+  "plugins": [
+    {
+      "name": "fabushi-browser",
+      "source": {
+        "source": "local",
+        "path": "./sdk/fabushi-browser-skill"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

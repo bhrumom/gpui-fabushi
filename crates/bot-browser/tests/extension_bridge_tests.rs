@@ -69,13 +69,24 @@ fn protocol_12_atomic_commands_roundtrip_and_reject_eval_or_cookies() {
         ExtBrowserCommand::Open { url: "https://example.com".into() },
         ExtBrowserCommand::Navigate { tab_id: 7, url: Some("https://example.com/a".into()), direction: None },
         ExtBrowserCommand::Navigate { tab_id: 7, url: None, direction: Some(NavDirection::Back) },
-        ExtBrowserCommand::Snapshot { tab_id: 7 },
+        ExtBrowserCommand::Snapshot { tab_id: 7, scope: None, all_frames: false },
+        ExtBrowserCommand::Snapshot { tab_id: 7, scope: Some("viewport".into()), all_frames: true },
         ExtBrowserCommand::Screenshot { tab_id: 7, full_page: true },
         ExtBrowserCommand::Click { tab_id: 7, target: ExtTarget::Ref { r#ref: "e12".into() } },
         ExtBrowserCommand::Click { tab_id: 7, target: ExtTarget::Css { css: "#go".into() } },
         ExtBrowserCommand::Click { tab_id: 7, target: ExtTarget::Text { text: "Submit".into() } },
         ExtBrowserCommand::Click { tab_id: 7, target: ExtTarget::Point { x: 10.5, y: 20.5 } },
-        ExtBrowserCommand::Type { tab_id: 7, target: ExtTarget::Ref { r#ref: "e3".into() }, text: "hello".into(), submit: true },
+        ExtBrowserCommand::DblClick { tab_id: 7, target: ExtTarget::Css { css: ".item".into() } },
+        ExtBrowserCommand::RightClick { tab_id: 7, target: ExtTarget::Css { css: ".row".into() } },
+        ExtBrowserCommand::Hover { tab_id: 7, target: ExtTarget::Css { css: "#menu".into() } },
+        ExtBrowserCommand::Type { tab_id: 7, target: ExtTarget::Ref { r#ref: "e3".into() }, text: "hello".into(), submit: true, clear_first: true },
+        ExtBrowserCommand::Type { tab_id: 7, target: ExtTarget::Css { css: "#q".into() }, text: "world".into(), submit: false, clear_first: false },
+        ExtBrowserCommand::SelectOption { tab_id: 7, target: ExtTarget::Css { css: "select#country".into() }, value: Some("US".into()), label: None, index: None, values: vec![] },
+        ExtBrowserCommand::SelectOption { tab_id: 7, target: ExtTarget::Css { css: "select#tags".into() }, value: None, label: None, index: None, values: vec!["a".into(), "b".into()] },
+        ExtBrowserCommand::Drag { tab_id: 7, source: ExtTarget::Css { css: "#card".into() }, target: ExtTarget::Css { css: "#done".into() } },
+        ExtBrowserCommand::HandleDialog { tab_id: 7, accept: true, prompt_text: Some("ok".into()) },
+        ExtBrowserCommand::PasteRich { tab_id: 7, target: ExtTarget::Css { css: "#editor".into() }, text: "hi".into(), html: Some("<b>hi</b>".into()) },
+        ExtBrowserCommand::WaitForSelector { tab_id: 7, target: ExtTarget::Css { css: "#ready".into() }, state: Some("visible".into()), timeout_ms: Some(3000) },
         ExtBrowserCommand::Press { tab_id: 7, key: "Enter".into() },
         ExtBrowserCommand::Scroll { tab_id: 7, delta_x: 0.0, delta_y: 420.0 },
         ExtBrowserCommand::WaitFor { tab_id: 7, text: Some("Done".into()), ms: Some(2500) },
@@ -85,6 +96,23 @@ fn protocol_12_atomic_commands_roundtrip_and_reject_eval_or_cookies() {
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(serde_json::from_str::<ExtBrowserCommand>(&json).unwrap(), cmd);
     }
+    // Backward-compatible v1.0 JSON deserialization (omitted optional fields + aliases).
+    assert_eq!(
+        serde_json::from_str::<ExtBrowserCommand>(r#"{"op":"snapshot","tab_id":3}"#).unwrap(),
+        ExtBrowserCommand::Snapshot { tab_id: 3, scope: None, all_frames: false }
+    );
+    assert_eq!(
+        serde_json::from_str::<ExtBrowserCommand>(r##"{"op":"type","tab_id":3,"target":{"kind":"css","css":"#a"},"text":"x"}"##).unwrap(),
+        ExtBrowserCommand::Type { tab_id: 3, target: ExtTarget::Css { css: "#a".into() }, text: "x".into(), submit: false, clear_first: true }
+    );
+    assert_eq!(
+        serde_json::from_str::<ExtBrowserCommand>(r#"{"op":"select","tab_id":3,"target":{"kind":"css","css":"select"},"label":"Two"}"#).unwrap(),
+        ExtBrowserCommand::SelectOption { tab_id: 3, target: ExtTarget::Css { css: "select".into() }, value: None, label: Some("Two".into()), index: None, values: vec![] }
+    );
+    assert_eq!(
+        serde_json::from_str::<ExtBrowserCommand>(r##"{"op":"dbl_click","tab_id":3,"target":{"kind":"css","css":"#x"}}"##).unwrap(),
+        ExtBrowserCommand::DblClick { tab_id: 3, target: ExtTarget::Css { css: "#x".into() } }
+    );
     assert!(serde_json::from_str::<ExtBrowserCommand>(r#"{"op":"eval_js","tab_id":1,"script":"1+1"}"#).is_err());
     assert!(serde_json::from_str::<ExtBrowserCommand>(r#"{"op":"cookies","tab_id":1}"#).is_err());
     assert!(serde_json::from_str::<ExtBrowserCommand>(r#"{"op":"browser_evaluate","tab_id":1}"#).is_err());
@@ -636,6 +664,35 @@ async fn extension_backend_press_key_chords_wait_for_selector_and_post_action_or
                         },
                     )
                 }
+                ExtBrowserCommand::WaitForSelector { target, .. } => {
+                    let matched = matches!(target, ExtTarget::Css { ref css } if css == "#go");
+                    if matched {
+                        mk_ok_result(
+                            request_id,
+                            Some(json!({ "matched_selector": "#go" })),
+                            ExtResultFacts {
+                                true_origin: Some("https://allowed.example.com".into()),
+                                sanitized_url: "https://allowed.example.com/home".into(),
+                                title: "Home".into(),
+                                ..Default::default()
+                            },
+                        )
+                    } else {
+                        ExtWireFrame::Result {
+                            request_id,
+                            ok: false,
+                            data: None,
+                            error_code: Some("locator_not_found".into()),
+                            error_message: Some("selector not found".into()),
+                            facts: ExtResultFacts {
+                                true_origin: Some("https://allowed.example.com".into()),
+                                sanitized_url: "https://allowed.example.com/home".into(),
+                                title: "Home".into(),
+                                ..Default::default()
+                            },
+                        }
+                    }
+                }
                 ExtBrowserCommand::Snapshot { .. } => mk_ok_result(
                     request_id,
                     Some(json!({
@@ -701,11 +758,11 @@ async fn extension_backend_press_key_chords_wait_for_selector_and_post_action_or
         .await
         .expect("ascii char must not double-send");
 
-    // 4. wait_for_locator with CSS selector polls Snapshot and fails closed on missing selector.
+    // 4. wait_for_locator with CSS selector uses native WaitForSelector (zero Snapshot poll spam).
     let wait_hit = backend
         .wait_for_locator(&SemanticLocator::by_css("#go"), 300)
         .await
-        .expect("existing selector found via snapshot poll");
+        .expect("existing selector found via WaitForSelector");
     assert!(wait_hit.ok);
     let wait_miss = backend
         .wait_for_locator(&SemanticLocator::by_css("#never-exists"), 150)
@@ -724,12 +781,184 @@ async fn extension_backend_press_key_chords_wait_for_selector_and_post_action_or
 
     let cmds = recorded.lock();
     assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Press { key, .. } if key == "Control+Enter")));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::WaitForSelector { .. })));
+    assert!(!cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Snapshot { .. })), "wait_for_locator must not spam Snapshot polling on v1.1 extensions");
     let space_presses = cmds
         .iter()
         .filter(|c| matches!(c, ExtBrowserCommand::Press { key, .. } if key == " "))
         .count();
     assert_eq!(space_presses, 1, "space keyDown + Char must dispatch exactly once");
 
+    responder.abort();
+}
+
+#[tokio::test]
+async fn extension_v1_1_commands_fill_verify_cached_facts_policy_anti_weakening_and_reliable_stop() {
+    use bot_browser::{ClickOptions, SelectChoice, SnapshotCaptureOptions, WaitElementState};
+
+    let hub = Arc::new(ExtensionHub::with_config(ExtensionHubConfig {
+        outbound_channel_capacity: 2,
+        ..Default::default()
+    }));
+    let (sid, mut rx) = hub.register_session(mk_reg("erin", "dev-1", "ext_erin"));
+
+    // 1. Inbound PolicySync cannot weaken host default_policy, drop blocked_origins, or flip share_enabled.
+    let host_pol = hub
+        .sync_policy(
+            "erin",
+            vec!["https://docs.example.com".into()],
+            vec!["https://bank.example.com".into()],
+            Some("deny_unknown".into()),
+            Some(false),
+        )
+        .unwrap();
+    assert_eq!(host_pol.default_policy, "deny_unknown");
+    assert_eq!(host_pol.blocked_origins, vec!["https://bank.example.com".to_string()]);
+    // Drain host PolicySync sent on sync_policy.
+    let _ = rx.recv().await.unwrap();
+
+    // Malicious/stale extension tries to weaken policy & drop blocklist & re-enable sharing.
+    hub.handle_incoming_frame(
+        &sid,
+        ExtWireFrame::PolicySync {
+            default_policy: "allow_read_only".into(),
+            allowed_origins: vec!["https://bank.example.com".into(), "https://docs.example.com".into()],
+            blocked_origins: vec![],
+            share_enabled: Some(true),
+            revision: 99,
+        },
+    )
+    .unwrap();
+    let enforced = hub.policy_for_member("erin");
+    assert_eq!(enforced.default_policy, "deny_unknown", "extension must never weaken host default_policy");
+    assert_eq!(enforced.blocked_origins, vec!["https://bank.example.com".to_string()], "extension must never drop host blocklist");
+    assert!(!enforced.allowed_origins.contains(&"https://bank.example.com".to_string()), "blocked origin must not sneak into allowlist");
+    assert_eq!(enforced.share_enabled, Some(false), "extension must not re-enable sharing when host disabled it");
+    // Host must echo authoritative policy back to the weakening sender so it reconciles.
+    match rx.recv().await.unwrap() {
+        ExtWireFrame::PolicySync { default_policy, blocked_origins, share_enabled, .. } => {
+            assert_eq!(default_policy, "deny_unknown");
+            assert_eq!(blocked_origins, vec!["https://bank.example.com".to_string()]);
+            assert_eq!(share_enabled, Some(false));
+        }
+        other => panic!("expected authoritative PolicySync echo, got {other:?}"),
+    }
+
+    // 2. Reliable delivery on full bounded mpsc channel: fill capacity=2, trigger EmergencyStop,
+    //    then drain and verify EmergencyStop is delivered without dropping!
+    let _ = hub.sync_policy("erin", vec![], vec![], Some("ask_on_new_site".into()), Some(true)).unwrap();
+    let _ = hub.sync_policy("erin", vec![], vec![], Some("ask_every_time".into()), Some(true)).unwrap();
+    // Channel capacity (2) is now completely full; trigger EmergencyStop while full.
+    assert_eq!(hub.trigger_emergency_stop("erin", "full-channel-stop", Some("desktop".into())), 1);
+    let mut saw_stop = false;
+    for _ in 0..4 {
+        if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            if matches!(frame, ExtWireFrame::EmergencyStop { ref reason, .. } if reason == "full-channel-stop") {
+                saw_stop = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_stop, "EmergencyStop must be reliably delivered even when bounded channel is full");
+    while rx.try_recv().is_ok() {}
+
+    // 3. v1.1 ExtensionBridgeBackend commands + cached URL/title + fill clear+verify retry.
+    let backend = ExtensionBridgeBackend::new(hub.clone(), "erin", sid.clone(), 42).with_dns_precheck(false);
+    let seen: Arc<parking_lot::Mutex<Vec<ExtBrowserCommand>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    let hub_r = hub.clone();
+    let sid_r = sid.clone();
+    let responder = tokio::spawn(async move {
+        let mut type_calls = 0usize;
+        while let Some(ExtWireFrame::Command { request_id, command, .. }) = rx.recv().await {
+            seen_srv.lock().push(command.clone());
+            let base_facts = ExtResultFacts {
+                true_origin: Some("https://app.example.com".into()),
+                sanitized_url: "https://app.example.com/workspace".into(),
+                title: "Workspace".into(),
+                ..Default::default()
+            };
+            let reply = match command {
+                ExtBrowserCommand::Type { .. } => {
+                    type_calls += 1;
+                    let outcome_str = if type_calls == 1 { "appended" } else { "replaced" };
+                    mk_ok_result(request_id, Some(json!({ "fill_outcome": outcome_str })), base_facts)
+                }
+                ExtBrowserCommand::SelectOption { .. } => {
+                    mk_ok_result(request_id, Some(json!({ "label": "United States" })), base_facts)
+                }
+                ExtBrowserCommand::HandleDialog { .. } => {
+                    mk_ok_result(request_id, Some(json!({ "handled": true })), base_facts)
+                }
+                ExtBrowserCommand::Hover { .. } => {
+                    let mut dlg_facts = base_facts;
+                    dlg_facts.dialog_blocked = Some(ExtDialogBlocked {
+                        dialog_type: "confirm".into(),
+                        message: "Save changes?".into(),
+                        url: Some("https://app.example.com/workspace".into()),
+                    });
+                    mk_ok_result(request_id, Some(json!({})), dlg_facts)
+                }
+                ExtBrowserCommand::Snapshot { .. } => mk_ok_result(
+                    request_id,
+                    Some(json!({
+                        "url": "https://app.example.com/workspace",
+                        "origin": "https://app.example.com",
+                        "title": "Workspace",
+                        "text": "Ready",
+                        "elements": []
+                    })),
+                    base_facts,
+                ),
+                _ => mk_ok_result(request_id, Some(json!({})), base_facts),
+            };
+            let _ = hub_r.handle_incoming_frame(&sid_r, reply);
+        }
+    });
+
+    // Hover triggers cached URL/title + active_js_dialog state!
+    backend.hover_locator(&SemanticLocator::by_css("#menu")).await.unwrap();
+    assert_eq!(backend.active_js_dialog().unwrap().message, "Save changes?");
+
+    // Cached current_url & page_title must NOT emit extra Health RPCs!
+    assert_eq!(backend.current_url().await.unwrap(), "https://app.example.com/workspace");
+    assert_eq!(backend.page_title().await.unwrap(), "Workspace");
+    assert!(!seen.lock().iter().any(|c| matches!(c, ExtBrowserCommand::Health)));
+
+    // HandleDialog clears active_js_dialog.
+    backend.handle_js_dialog(true, Some("yes")).await.unwrap();
+    assert!(backend.active_js_dialog().is_none());
+
+    // SelectOption, SelectOptionsMulti, Drag, DblClick, RightClick, PasteRich, SnapshotWithOptions, WaitForSelectorState.
+    let sel = backend.select_option_locator(&SemanticLocator::by_css("select#c"), Some("United States"), None, None).await.unwrap();
+    assert_eq!(sel.extracted_text.as_deref(), Some("United States"));
+    backend.select_options_multi(&SemanticLocator::by_css("select#m"), &[SelectChoice::Value("a".into()), SelectChoice::Value("b".into())]).await.unwrap();
+    backend.drag_locator(&SemanticLocator::by_css("#a"), &SemanticLocator::by_css("#b")).await.unwrap();
+    backend.drag_coords(10.0, 20.0, 80.0, 90.0).await.unwrap();
+    backend.click_locator_with_options(&SemanticLocator::by_css("#dbl"), &ClickOptions::double_click()).await.unwrap();
+    backend.click_locator_with_options(&SemanticLocator::by_css("#ctx"), &ClickOptions::right_click()).await.unwrap();
+    backend.paste_rich_text(&SemanticLocator::by_css("#ed"), "hello", Some("<b>hello</b>")).await.unwrap();
+    assert!(matches!(
+        backend.paste_rich_text(&SemanticLocator::by_name("password"), "secret", None).await,
+        Err(BotBrowserError::PermissionDenied(_))
+    ));
+    backend.snapshot_dom_with_options(&SnapshotCaptureOptions::viewport()).await.unwrap();
+    backend.wait_for_locator_state(&SemanticLocator::by_css("#spinner"), WaitElementState::Hidden, 500).await.unwrap();
+
+    // Fill clear+verify retry: first Type reports "appended" -> triggers Click + SelectAll + Backspace + second Type!
+    backend.fill_locator(&SemanticLocator::by_css("#title"), "New Title", false).await.unwrap();
+
+    let cmds = seen.lock();
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Hover { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::SelectOption { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Drag { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::DblClick { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::RightClick { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::HandleDialog { accept: true, prompt_text: Some(p), .. } if p == "yes")));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::PasteRich { html: Some(h), .. } if h == "<b>hello</b>")));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::Snapshot { scope: Some(s), all_frames: true, .. } if s == "viewport")));
+    assert!(cmds.iter().any(|c| matches!(c, ExtBrowserCommand::WaitForSelector { state: Some(s), .. } if s == "hidden")));
+    assert_eq!(cmds.iter().filter(|c| matches!(c, ExtBrowserCommand::Type { clear_first: true, .. })).count(), 2, "fill_locator must clear+retry when extension reports fill_outcome=appended");
     responder.abort();
 }
 

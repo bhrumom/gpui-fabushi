@@ -183,6 +183,7 @@ pub(crate) fn handle_typed_cdp_call(
             for (params, session_id) in replay {
                 let _ = out_tx.send(EngineMsg::CdpEvent { tab_id, method: "Target.attachedToTarget".into(), params, session_id });
             }
+            t.prompts.replay_agent_js_dialogs(tab_id, out_tx);
             return reply(true, json!({}));
         }
         Ok(Dispatch::ReEnable) => {
@@ -1212,12 +1213,14 @@ impl TabCdpObserver {
         let (Some(origin), Some(top), true) = (origin, top, ok) else {
             return Some(ask.deny_msg);
         };
+        let reason = Some(crate::prompts::classify_media_permission_reason(&ask.kinds));
         let prompt = crate::wire::PermissionPrompt {
             id: self.prompt_shared.next_id(),
             origin,
             top_origin: top,
             kinds: ask.kinds,
             is_media: true,
+            reason,
         };
         self.prompts.hold_media_gate(self.tab_id, prompt, ask.allow_msg, ask.deny_msg, &self.out_tx)
     }

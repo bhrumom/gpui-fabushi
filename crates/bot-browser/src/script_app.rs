@@ -70,6 +70,10 @@ pub enum ScriptStep {
         reason: String,
     },
     SelectOption {
+        #[serde(
+            alias = "locator",
+            deserialize_with = "deserialize_selector_or_locator_string"
+        )]
         selector: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
@@ -77,7 +81,40 @@ pub enum ScriptStep {
         label: Option<String>,
     },
     Hover {
+        #[serde(
+            alias = "locator",
+            deserialize_with = "deserialize_selector_or_locator_string"
+        )]
         selector: String,
+    },
+    Drag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SemanticLocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SemanticLocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_y: Option<f64>,
+    },
+    PasteRich {
+        locator: SemanticLocator,
+        text_template: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html_template: Option<String>,
+    },
+    HandleDialog {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_text_template: Option<String>,
+    },
+    UploadFiles {
+        locator: SemanticLocator,
+        paths: Vec<String>,
     },
     WaitMs {
         ms: u64,
@@ -178,6 +215,77 @@ pub enum RecordedActionKind {
     },
     HumanCheckpoint {
         reason: String,
+    },
+    SelectOption {
+        #[serde(
+            alias = "selector",
+            deserialize_with = "deserialize_semantic_locator_compat"
+        )]
+        locator: SemanticLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    Hover {
+        #[serde(
+            alias = "selector",
+            deserialize_with = "deserialize_semantic_locator_compat"
+        )]
+        locator: SemanticLocator,
+    },
+    Drag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SemanticLocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SemanticLocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_y: Option<f64>,
+    },
+    PasteRich {
+        #[serde(
+            alias = "selector",
+            deserialize_with = "deserialize_semantic_locator_compat"
+        )]
+        locator: SemanticLocator,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+    },
+    HandleDialog {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_text: Option<String>,
+    },
+    UploadFiles {
+        #[serde(
+            alias = "selector",
+            deserialize_with = "deserialize_semantic_locator_compat"
+        )]
+        locator: SemanticLocator,
+        paths: Vec<String>,
+    },
+    WaitMs {
+        ms: u64,
+    },
+    WaitForUrl {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_page: Option<bool>,
     },
 }
 
@@ -1191,6 +1299,181 @@ impl ScriptCompiler {
                         reason: reason.trim().to_string(),
                     });
                 }
+                RecordedActionKind::SelectOption {
+                    locator,
+                    value,
+                    label,
+                    index,
+                } => {
+                    if locator.is_empty() {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "empty SelectOption locator at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    let rendered_val = value.as_deref().map(|v| {
+                        apply_non_secret_bindings(v, &trace.parameter_bindings, &mut parameters)
+                    });
+                    let rendered_label = label
+                        .as_deref()
+                        .map(|l| {
+                            apply_non_secret_bindings(
+                                l,
+                                &trace.parameter_bindings,
+                                &mut parameters,
+                            )
+                        })
+                        .or_else(|| {
+                            (rendered_val.is_none())
+                                .then(|| index.map(|i| i.to_string()))
+                                .flatten()
+                        });
+                    if rendered_val.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && rendered_label
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "SelectOption requires value, label, or index at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    steps.push(ScriptStep::SelectOption {
+                        selector: encode_locator_as_selector(locator),
+                        value: rendered_val,
+                        label: rendered_label,
+                    });
+                }
+                RecordedActionKind::Hover { locator } => {
+                    if locator.is_empty() {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "empty Hover locator at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    steps.push(ScriptStep::Hover {
+                        selector: encode_locator_as_selector(locator),
+                    });
+                }
+                RecordedActionKind::Drag {
+                    source,
+                    target,
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                } => {
+                    let has_locators = source.as_ref().is_some_and(|l| !l.is_empty())
+                        && target.as_ref().is_some_and(|l| !l.is_empty());
+                    let has_coords =
+                        from_x.is_some() && from_y.is_some() && to_x.is_some() && to_y.is_some();
+                    if !has_locators && !has_coords {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "Drag requires source+target locators or coordinates at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    steps.push(ScriptStep::Drag {
+                        source: source.clone(),
+                        target: target.clone(),
+                        from_x: *from_x,
+                        from_y: *from_y,
+                        to_x: *to_x,
+                        to_y: *to_y,
+                    });
+                }
+                RecordedActionKind::PasteRich {
+                    locator,
+                    text,
+                    html,
+                } => {
+                    if locator.is_empty() {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "empty PasteRich locator at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    if locator.is_sensitive_hint()
+                        || contains_secret_material(text)
+                        || html.as_deref().is_some_and(contains_secret_material)
+                    {
+                        return Err(BotBrowserError::SecretLeakDetected(format!(
+                            "refusing to compile sensitive PasteRich content at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    let text_template =
+                        apply_non_secret_bindings(text, &trace.parameter_bindings, &mut parameters);
+                    let html_template = html.as_deref().map(|h| {
+                        apply_non_secret_bindings(h, &trace.parameter_bindings, &mut parameters)
+                    });
+                    steps.push(ScriptStep::PasteRich {
+                        locator: locator.clone(),
+                        text_template,
+                        html_template,
+                    });
+                }
+                RecordedActionKind::HandleDialog {
+                    accept,
+                    prompt_text,
+                } => {
+                    if prompt_text.as_deref().is_some_and(contains_secret_material) {
+                        return Err(BotBrowserError::SecretLeakDetected(format!(
+                            "refusing to compile sensitive HandleDialog prompt_text at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    let prompt_text_template = prompt_text.as_deref().map(|p| {
+                        apply_non_secret_bindings(p, &trace.parameter_bindings, &mut parameters)
+                    });
+                    steps.push(ScriptStep::HandleDialog {
+                        accept: *accept,
+                        prompt_text_template,
+                    });
+                }
+                RecordedActionKind::UploadFiles { locator, paths } => {
+                    if locator.is_empty() || paths.is_empty() {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "invalid UploadFiles locator or empty paths at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    steps.push(ScriptStep::UploadFiles {
+                        locator: locator.clone(),
+                        paths: paths.clone(),
+                    });
+                }
+                RecordedActionKind::WaitMs { ms } => {
+                    steps.push(ScriptStep::WaitMs {
+                        ms: (*ms).min(MAX_SCRIPT_WAIT_MS),
+                    });
+                }
+                RecordedActionKind::WaitForUrl {
+                    pattern,
+                    timeout_ms,
+                } => {
+                    if pattern.trim().is_empty() {
+                        return Err(BotBrowserError::ScriptCompilation(format!(
+                            "empty WaitForUrl pattern at seq {}",
+                            recorded.seq
+                        )));
+                    }
+                    let rendered = apply_non_secret_bindings(
+                        pattern,
+                        &trace.parameter_bindings,
+                        &mut parameters,
+                    );
+                    steps.push(ScriptStep::WaitForUrl {
+                        pattern: rendered,
+                        timeout_ms: *timeout_ms,
+                    });
+                }
+                RecordedActionKind::Screenshot { name, full_page } => {
+                    steps.push(ScriptStep::Screenshot {
+                        name: name.clone(),
+                        full_page: *full_page,
+                    });
+                }
             }
         }
 
@@ -1336,17 +1619,11 @@ pub fn validate_script_app_safe_for_publish(
         match step {
             ScriptStep::Navigate { url_template } => {
                 let dummy_url = replace_placeholders_with(url_template, "example");
-                let origin = NormalizedOrigin::parse(&dummy_url).map_err(|e| {
+                crate::backend::validate_navigation_url(&dummy_url).map_err(|e| {
                     BotBrowserError::ScriptValidation(format!(
-                        "step[{idx}] invalid navigate url_template: {e}"
+                        "step[{idx}] blocked or invalid navigate url_template: {e}"
                     ))
                 })?;
-                if origin.host() == "169.254.169.254" || origin.host() == "metadata.google.internal"
-                {
-                    return Err(BotBrowserError::ScriptValidation(format!(
-                        "step[{idx}] blocked metadata URL"
-                    )));
-                }
             }
             ScriptStep::WaitFor {
                 locator,
@@ -1442,12 +1719,65 @@ pub fn validate_script_app_safe_for_publish(
                     )));
                 }
             }
+            ScriptStep::Drag {
+                source,
+                target,
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => {
+                let has_locs = source.as_ref().is_some_and(|l| !l.is_empty())
+                    && target.as_ref().is_some_and(|l| !l.is_empty());
+                let has_coords =
+                    from_x.is_some() && from_y.is_some() && to_x.is_some() && to_y.is_some();
+                if !has_locs && !has_coords {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] Drag requires source/target locators or coordinates"
+                    )));
+                }
+            }
+            ScriptStep::PasteRich {
+                locator,
+                text_template,
+                ..
+            } => {
+                validate_step_locator_non_empty(locator, idx)?;
+                if locator.is_sensitive_hint()
+                    || template_uses_secret_param(text_template, &app.parameters)
+                {
+                    return Err(BotBrowserError::SecretLeakDetected(format!(
+                        "step[{idx}] PasteRich cannot target sensitive credential fields"
+                    )));
+                }
+            }
+            ScriptStep::HandleDialog { .. } => {}
+            ScriptStep::UploadFiles { locator, paths } => {
+                validate_step_locator_non_empty(locator, idx)?;
+                if paths.is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] UploadFiles requires at least one file path"
+                    )));
+                }
+                for raw in paths {
+                    if raw.trim().is_empty()
+                        || raw.contains("..")
+                        || raw.starts_with('/')
+                        || raw.starts_with('\\')
+                    {
+                        return Err(BotBrowserError::ScriptValidation(format!(
+                            "step[{idx}] UploadFiles path '{raw}' must be a relative sandbox filename"
+                        )));
+                    }
+                }
+            }
             ScriptStep::WaitMs { .. } => {}
             ScriptStep::WaitForUrl {
                 pattern,
                 timeout_ms,
             } => {
-                if pattern.trim().is_empty() {
+                let trimmed = pattern.trim();
+                if trimmed.is_empty() {
                     return Err(BotBrowserError::ScriptValidation(format!(
                         "step[{idx}] WaitForUrl pattern cannot be empty"
                     )));
@@ -1456,6 +1786,25 @@ pub fn validate_script_app_safe_for_publish(
                     return Err(BotBrowserError::ScriptValidation(format!(
                         "step[{idx}] WaitForUrl timeout_ms must be > 0"
                     )));
+                }
+                let dummy = replace_placeholders_with(trimmed, "example");
+                let lower = dummy.to_ascii_lowercase();
+                if lower.starts_with("javascript:")
+                    || lower.starts_with("file:")
+                    || lower.starts_with("chrome-extension:")
+                    || lower.starts_with("chrome:")
+                    || lower.starts_with("data:")
+                {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] WaitForUrl uses blocked scheme"
+                    )));
+                }
+                if dummy.contains("://") && !dummy.contains('*') {
+                    crate::backend::validate_navigation_url(&dummy).map_err(|e| {
+                        BotBrowserError::ScriptValidation(format!(
+                            "step[{idx}] WaitForUrl literal URL blocked by navigation policy: {e}"
+                        ))
+                    })?;
                 }
             }
             ScriptStep::Screenshot { name, .. } => {
@@ -1660,8 +2009,13 @@ impl DeterministicScriptRunner {
             let step_res: Result<StepExecResult, BotBrowserError> = async {
                 match step {
                     ScriptStep::Navigate { url_template } => {
-                        let rendered =
-                            render_template(url_template, &effective_params, &app.parameters)?;
+                        let rendered = render_template_with_extracted(
+                            url_template,
+                            &effective_params,
+                            &extracted_outputs,
+                            &extracted_values,
+                            &app.parameters,
+                        )?;
                         let (canonical_url, _) = validate_script_navigation_url(
                             &rendered,
                             options.origin_policy.as_ref(),
@@ -1752,10 +2106,15 @@ impl DeterministicScriptRunner {
                         ))
                     }
                     ScriptStep::Click { locator } => {
-                        if options.dry_run && is_mutating_submit_locator(locator) {
+                        if options.dry_run {
+                            let reason = if is_mutating_submit_locator(locator) {
+                                "mutating_submit_click_skipped_in_dry_run"
+                            } else {
+                                "mutating_click_skipped_in_dry_run"
+                            };
                             return Ok(StepExecResult::skipped_dry_run(json!({
                                 "dry_run_skipped": true,
-                                "reason": "mutating_submit_click_skipped_in_dry_run",
+                                "reason": reason,
                                 "locator": locator.display_label(),
                             })));
                         }
@@ -1777,6 +2136,24 @@ impl DeterministicScriptRunner {
                         let is_secret = secret_vault_key.is_some()
                             || locator.is_sensitive_hint()
                             || template_uses_secret_param(value_template, &app.parameters);
+
+                        if options.dry_run {
+                            if !is_secret {
+                                let _ = render_template_with_extracted(
+                                    value_template,
+                                    &effective_params,
+                                    &extracted_outputs,
+                                    &extracted_values,
+                                    &app.parameters,
+                                )?;
+                            }
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_fill_skipped_in_dry_run",
+                                "locator": locator.display_label(),
+                                "redacted": is_secret,
+                            })));
+                        }
 
                         let resolved_value: Zeroizing<String> = if let Some(vault_key) =
                             secret_vault_key
@@ -1824,9 +2201,11 @@ impl DeterministicScriptRunner {
                                 },
                             }
                         } else {
-                            Zeroizing::new(render_template(
+                            Zeroizing::new(render_template_with_extracted(
                                 value_template,
                                 &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
                                 &app.parameters,
                             )?)
                         };
@@ -1845,10 +2224,15 @@ impl DeterministicScriptRunner {
                     ScriptStep::PressKey { key } => {
                         let is_enter_key = crate::backend::resolve_key_chord(key, 0)
                             .is_ok_and(|spec| spec.is_enter);
-                        if options.dry_run && is_enter_key {
+                        if options.dry_run {
+                            let reason = if is_enter_key {
+                                "enter_submit_skipped_in_dry_run"
+                            } else {
+                                "mutating_press_key_skipped_in_dry_run"
+                            };
                             return Ok(StepExecResult::skipped_dry_run(json!({
                                 "dry_run_skipped": true,
-                                "reason": "enter_submit_skipped_in_dry_run",
+                                "reason": reason,
                                 "key": key,
                             })));
                         }
@@ -1891,9 +2275,11 @@ impl DeterministicScriptRunner {
                         locator,
                         expected_template,
                     } => {
-                        let expected = render_template(
+                        let expected = render_template_with_extracted(
                             expected_template,
                             &effective_params,
+                            &extracted_outputs,
+                            &extracted_values,
                             &app.parameters,
                         )?;
                         let actual = backend.extract_text_locator(locator).await?;
@@ -1966,19 +2352,34 @@ impl DeterministicScriptRunner {
                         value,
                         label: opt_label,
                     } => {
-                        let locator = SemanticLocator::from_css(selector.trim());
+                        let locator = parse_selector_or_locator(selector);
                         let rendered_val = match value.as_deref() {
-                            Some(v) => {
-                                Some(render_template(v, &effective_params, &app.parameters)?)
-                            }
+                            Some(v) => Some(render_template_with_extracted(
+                                v,
+                                &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
+                                &app.parameters,
+                            )?),
                             None => None,
                         };
                         let rendered_label = match opt_label.as_deref() {
-                            Some(l) => {
-                                Some(render_template(l, &effective_params, &app.parameters)?)
-                            }
+                            Some(l) => Some(render_template_with_extracted(
+                                l,
+                                &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
+                                &app.parameters,
+                            )?),
                             None => None,
                         };
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_select_option_skipped_in_dry_run",
+                                "selector": selector,
+                            })));
+                        }
                         let outcome = backend
                             .select_option_locator(
                                 &locator,
@@ -1997,7 +2398,7 @@ impl DeterministicScriptRunner {
                         ))
                     }
                     ScriptStep::Hover { selector } => {
-                        let locator = SemanticLocator::from_css(selector.trim());
+                        let locator = parse_selector_or_locator(selector);
                         let outcome = backend.hover_locator(&locator).await?;
                         Ok(StepExecResult::completed(
                             Some(json!({
@@ -2005,6 +2406,136 @@ impl DeterministicScriptRunner {
                                 "x": outcome.x,
                                 "y": outcome.y,
                                 "matched_strategy": outcome.matched_strategy,
+                            })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::Drag {
+                        source,
+                        target,
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                    } => {
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_drag_skipped_in_dry_run",
+                            })));
+                        }
+                        let outcome = match (source, target) {
+                            (Some(s), Some(t)) => backend.drag_locator(s, t).await?,
+                            _ => match (from_x, from_y, to_x, to_y) {
+                                (Some(fx), Some(fy), Some(tx), Some(ty)) => {
+                                    backend.drag_coords(*fx, *fy, *tx, *ty).await?
+                                }
+                                _ => {
+                                    return Err(BotBrowserError::ScriptReplay(
+                                        "Drag step missing source/target or coordinates"
+                                            .to_string(),
+                                    ));
+                                }
+                            },
+                        };
+                        Ok(StepExecResult::completed(
+                            Some(json!({ "x": outcome.x, "y": outcome.y })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::PasteRich {
+                        locator,
+                        text_template,
+                        html_template,
+                    } => {
+                        let text = render_template_with_extracted(
+                            text_template,
+                            &effective_params,
+                            &extracted_outputs,
+                            &extracted_values,
+                            &app.parameters,
+                        )?;
+                        let html = match html_template.as_deref() {
+                            Some(h) => Some(render_template_with_extracted(
+                                h,
+                                &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
+                                &app.parameters,
+                            )?),
+                            None => None,
+                        };
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_paste_rich_skipped_in_dry_run",
+                                "locator": locator.display_label(),
+                            })));
+                        }
+                        let outcome = backend
+                            .paste_rich_text(locator, &text, html.as_deref())
+                            .await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({ "x": outcome.x, "y": outcome.y })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::HandleDialog {
+                        accept,
+                        prompt_text_template,
+                    } => {
+                        let prompt = match prompt_text_template.as_deref() {
+                            Some(p) => Some(render_template_with_extracted(
+                                p,
+                                &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
+                                &app.parameters,
+                            )?),
+                            None => None,
+                        };
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_handle_dialog_skipped_in_dry_run",
+                                "accept": accept,
+                            })));
+                        }
+                        let _ = backend
+                            .handle_js_dialog(*accept, prompt.as_deref())
+                            .await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({ "accept": accept })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::UploadFiles { locator, paths } => {
+                        let mut resolved = Vec::with_capacity(paths.len());
+                        for p in paths {
+                            let rendered = render_template_with_extracted(
+                                p,
+                                &effective_params,
+                                &extracted_outputs,
+                                &extracted_values,
+                                &app.parameters,
+                            )?;
+                            resolved.push(PathBuf::from(rendered));
+                        }
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_upload_files_skipped_in_dry_run",
+                                "locator": locator.display_label(),
+                                "count": resolved.len(),
+                            })));
+                        }
+                        let outcome = backend
+                            .upload_sandboxed_files(locator, &resolved)
+                            .await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "count": resolved.len(),
+                                "matched_selector": outcome.matched_selector,
                             })),
                             false,
                         ))
@@ -2031,8 +2562,13 @@ impl DeterministicScriptRunner {
                         pattern,
                         timeout_ms,
                     } => {
-                        let rendered_pattern =
-                            render_template(pattern, &effective_params, &app.parameters)?;
+                        let rendered_pattern = render_template_with_extracted(
+                            pattern,
+                            &effective_params,
+                            &extracted_outputs,
+                            &extracted_values,
+                            &app.parameters,
+                        )?;
                         let effective_timeout = timeout_ms
                             .unwrap_or(DEFAULT_WAIT_FOR_URL_TIMEOUT_MS)
                             .clamp(1, MAX_SCRIPT_WAIT_MS);
@@ -2110,8 +2646,20 @@ impl DeterministicScriptRunner {
                         expression,
                         save_as,
                     } => {
-                        let rendered_expr =
-                            render_js_template(expression, &effective_params, &app.parameters)?;
+                        let rendered_expr = render_js_template_with_extracted(
+                            expression,
+                            &effective_params,
+                            &extracted_outputs,
+                            &extracted_values,
+                            &app.parameters,
+                        )?;
+                        if options.dry_run {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "eval_js_skipped_in_dry_run",
+                                "save_as": save_as,
+                            })));
+                        }
                         let val = backend.eval_observer_js(&rendered_expr).await?;
                         if let Some(key) = save_as
                             .as_deref()
@@ -2483,11 +3031,14 @@ fn url_matches_pattern(url: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// Renders `{{param_name}}` placeholders inside JS expressions ONLY when the identifier matches
-/// a supplied or declared script parameter, preserving ordinary JavaScript object literals.
-fn render_js_template(
+/// Renders `{{param_name}}` placeholders inside JS expressions when the identifier (or dotted path)
+/// matches an extracted step output/value, supplied parameter, or declared script parameter,
+/// preserving ordinary JavaScript object literals.
+fn render_js_template_with_extracted(
     expression: &str,
     supplied: &BTreeMap<String, String>,
+    extracted_outputs: &BTreeMap<String, String>,
+    extracted_values: &BTreeMap<String, Value>,
     declared: &[ScriptParameter],
 ) -> Result<String, BotBrowserError> {
     let mut out = String::with_capacity(expression.len());
@@ -2501,11 +3052,18 @@ fn render_js_template(
             break;
         };
         let key = after_start[..end].trim();
-        let is_ident = !key.is_empty()
+        let is_ident_path = !key.is_empty()
             && key
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if is_ident {
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if is_ident_path {
+            if let Some(resolved) =
+                resolve_extracted_placeholder(key, extracted_outputs, extracted_values)
+            {
+                out.push_str(&resolved);
+                rest = &after_start[end + 2..];
+                continue;
+            }
             if let Some(v) = supplied.get(key) {
                 out.push_str(v);
                 rest = &after_start[end + 2..];
@@ -2527,6 +3085,143 @@ fn render_js_template(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn resolve_extracted_placeholder(
+    key: &str,
+    extracted_outputs: &BTreeMap<String, String>,
+    extracted_values: &BTreeMap<String, Value>,
+) -> Option<String> {
+    if let Some(s) = extracted_outputs.get(key) {
+        return Some(s.clone());
+    }
+    if let Some(val) = extracted_values.get(key) {
+        return Some(match val {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    }
+    if key.contains('.') {
+        let mut parts = key.split('.');
+        let root = parts.next()?;
+        let mut cur = extracted_values.get(root)?;
+        for seg in parts {
+            cur = match cur {
+                Value::Object(map) => map.get(seg)?,
+                Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        return Some(match cur {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    }
+    None
+}
+
+fn encode_locator_as_selector(locator: &SemanticLocator) -> String {
+    if let Some(css) = locator.css_selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if locator.test_id.is_none()
+            && locator.aria_label.is_none()
+            && locator.role.is_none()
+            && locator.text_anchor.is_none()
+            && locator.name_attr.is_none()
+            && locator.ref_id.is_none()
+        {
+            return css.to_string();
+        }
+    }
+    if let Some(tid) = locator.test_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("testid:{tid}");
+    }
+    if let Some(aria) = locator.aria_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("aria:{aria}");
+    }
+    if let (Some(role), Some(text)) = (
+        locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let quoted = serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""));
+        return format!("loc=role:{role}[name={quoted}]");
+    }
+    if let Some(nm) = locator.name_attr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("name:{nm}");
+    }
+    if let Some(rid) = locator.ref_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("ref:{rid}");
+    }
+    if let Some(css) = locator.css_selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return css.to_string();
+    }
+    if let Some(txt) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("text:{txt}");
+    }
+    if let Some(role) = locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("loc=role:{role}");
+    }
+    String::new()
+}
+
+fn parse_selector_or_locator(raw: &str) -> SemanticLocator {
+    let trimmed = raw.trim();
+    if let Some(tid) = trimmed.strip_prefix("testid:") {
+        return SemanticLocator::by_test_id(tid.trim());
+    }
+    if let Some(aria) = trimmed.strip_prefix("aria:") {
+        return SemanticLocator::by_aria_label(aria.trim());
+    }
+    if let Some(nm) = trimmed.strip_prefix("name:") {
+        return SemanticLocator::by_name(nm.trim());
+    }
+    if let Some(rid) = trimmed.strip_prefix("ref:") {
+        return SemanticLocator::by_ref_id(rid.trim());
+    }
+    if let Some(txt) = trimmed.strip_prefix("text:") {
+        return SemanticLocator::by_text(txt.trim());
+    }
+    if trimmed.starts_with("loc=")
+        || trimmed.starts_with("xpath=")
+        || trimmed.starts_with("el_")
+        || trimmed.starts_with('@')
+    {
+        return SemanticLocator::from_stable_locator(trimmed);
+    }
+    SemanticLocator::from_css(trimmed)
+}
+
+fn deserialize_semantic_locator_compat<'de, D>(
+    deserializer: D,
+) -> Result<SemanticLocator, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => Ok(parse_selector_or_locator(&s)),
+        Value::Object(_) => serde_json::from_value(val).map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected SemanticLocator object or selector string, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_selector_or_locator_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => Ok(s),
+        Value::Object(_) => {
+            let loc: SemanticLocator =
+                serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+            Ok(encode_locator_as_selector(&loc))
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "expected selector string or SemanticLocator object, got {other}"
+        ))),
+    }
 }
 
 fn is_mutating_submit_locator(locator: &SemanticLocator) -> bool {
@@ -2976,9 +3671,11 @@ fn apply_non_secret_bindings(
     out
 }
 
-fn render_template(
+fn render_template_with_extracted(
     template: &str,
     supplied: &BTreeMap<String, String>,
+    extracted_outputs: &BTreeMap<String, String>,
+    extracted_values: &BTreeMap<String, Value>,
     declared: &[ScriptParameter],
 ) -> Result<String, BotBrowserError> {
     let mut out = String::with_capacity(template.len());
@@ -2992,11 +3689,15 @@ fn render_template(
             break;
         };
         let key = after_start[..end].trim();
-        let val = if let Some(v) = supplied.get(key) {
-            v.as_str()
+        let val = if let Some(extracted) =
+            resolve_extracted_placeholder(key, extracted_outputs, extracted_values)
+        {
+            extracted
+        } else if let Some(v) = supplied.get(key) {
+            v.clone()
         } else if let Some(param) = declared.iter().find(|p| p.name == key) {
             if let Some(def) = param.default_value.as_deref() {
-                def
+                def.to_string()
             } else {
                 return Err(BotBrowserError::ScriptReplay(format!(
                     "missing value for template parameter '{key}'"
@@ -3007,7 +3708,7 @@ fn render_template(
                 "missing value for template parameter '{key}'"
             )));
         };
-        out.push_str(val);
+        out.push_str(&val);
         rest = &after_start[end + 2..];
     }
     out.push_str(rest);
@@ -4254,6 +4955,10 @@ fn step_kind_name(step: &ScriptStep) -> &'static str {
         ScriptStep::HumanCheckpoint { .. } => "human_checkpoint",
         ScriptStep::SelectOption { .. } => "select_option",
         ScriptStep::Hover { .. } => "hover",
+        ScriptStep::Drag { .. } => "drag",
+        ScriptStep::PasteRich { .. } => "paste_rich",
+        ScriptStep::HandleDialog { .. } => "handle_dialog",
+        ScriptStep::UploadFiles { .. } => "upload_files",
         ScriptStep::WaitMs { .. } => "wait_ms",
         ScriptStep::WaitForUrl { .. } => "wait_for_url",
         ScriptStep::Screenshot { .. } => "screenshot",
@@ -4292,6 +4997,22 @@ fn step_label(step: &ScriptStep) -> String {
                 .unwrap_or("unspecified")
         ),
         ScriptStep::Hover { selector } => format!("hover {selector}"),
+        ScriptStep::Drag { .. } => "drag".to_string(),
+        ScriptStep::PasteRich { locator, .. } => format!("paste_rich {}", locator.display_label()),
+        ScriptStep::HandleDialog { accept, .. } => {
+            if *accept {
+                "handle_dialog accept".to_string()
+            } else {
+                "handle_dialog dismiss".to_string()
+            }
+        }
+        ScriptStep::UploadFiles { locator, paths } => {
+            format!(
+                "upload_files {} ({} file(s))",
+                locator.display_label(),
+                paths.len()
+            )
+        }
         ScriptStep::WaitMs { ms } => format!("wait_ms {ms}ms"),
         ScriptStep::WaitForUrl { pattern, .. } => format!("wait_for_url {pattern}"),
         ScriptStep::Screenshot { name, .. } => {

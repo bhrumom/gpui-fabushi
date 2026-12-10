@@ -122,6 +122,22 @@ pub enum BotBrowserError {
     #[error("browser automation cancelled by user: {0}")]
     ControlCancelled(String),
 
+    #[error("javascript dialog blocking tab ({dialog_type}): {message}")]
+    DialogBlocked {
+        dialog_type: String,
+        message: String,
+    },
+
+    #[error("ambiguous locator ({locator}) matched {match_count} elements")]
+    AmbiguousLocator {
+        locator: String,
+        match_count: usize,
+        samples: Vec<String>,
+    },
+
+    #[error("browser feature unavailable: {0}")]
+    Unavailable(String),
+
     #[error("io error: {0}")]
     Io(String),
 }
@@ -673,6 +689,8 @@ pub struct DomNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_locator: Option<String>,
 }
 
@@ -1185,6 +1203,109 @@ impl SemanticLocator {
         }
     }
 
+    /// Creates a locator targeting an XPath expression (`xpath=...`).
+    pub fn by_xpath(expr: impl Into<String>) -> Self {
+        let raw = expr.into();
+        let trimmed = raw.trim();
+        let normalized = if trimmed.starts_with("xpath=") {
+            trimmed.to_string()
+        } else {
+            format!("xpath={trimmed}")
+        };
+        Self {
+            css_selector: Some(normalized),
+            ..Default::default()
+        }
+    }
+
+    /// Creates a locator using Playwright-style `:has-text("...")` matching, optionally scoped
+    /// to a base CSS selector.
+    pub fn by_has_text(base_css: Option<&str>, text: impl Into<String>) -> Self {
+        let quoted = serde_json::to_string(&text.into()).unwrap_or_else(|_| "\"\"".to_string());
+        let base = base_css.map(str::trim).unwrap_or("");
+        Self::from_css(format!("{base}:has-text({quoted})"))
+    }
+
+    /// Creates a locator using exact case-sensitive `:text-is("...")` matching, optionally scoped
+    /// to a base CSS selector.
+    pub fn by_text_is(base_css: Option<&str>, text: impl Into<String>) -> Self {
+        let quoted = serde_json::to_string(&text.into()).unwrap_or_else(|_| "\"\"".to_string());
+        let base = base_css.map(str::trim).unwrap_or("");
+        Self::from_css(format!("{base}:text-is({quoted})"))
+    }
+
+    /// Creates a locator matching ARIA/implicit `role` whose accessible name contains `substring`
+    /// (`role:<role>[name*="..."]`).
+    pub fn by_role_and_name_substring(
+        role: impl Into<String>,
+        substring: impl Into<String>,
+    ) -> Self {
+        let role_str = role.into();
+        let quoted =
+            serde_json::to_string(&substring.into()).unwrap_or_else(|_| "\"\"".to_string());
+        Self::from_css(format!("role:{}[name*={quoted}]", role_str.trim()))
+    }
+
+    /// Appends or replaces a `>> nth=<index>` disambiguator (supporting negative indices like `-1`
+    /// for the last match).
+    pub fn with_nth(mut self, nth: i32) -> Self {
+        if let Some(ref mut css) = self.css_selector {
+            let (base, _) = Self::parse_nth_suffix(css);
+            *css = format!("{base} >> nth={nth}");
+            return self;
+        }
+        if let (Some(role), Some(text)) = (self.role.as_deref(), self.text_anchor.as_deref()) {
+            let (base_text, _) = Self::parse_nth_suffix(text);
+            let quoted =
+                serde_json::to_string(base_text).unwrap_or_else(|_| "\"\"".to_string());
+            self.css_selector = Some(format!("role:{}[name={quoted}] >> nth={nth}", role.trim()));
+            self.role = None;
+            self.text_anchor = None;
+            return self;
+        }
+        for slot in [
+            &mut self.text_anchor,
+            &mut self.aria_label,
+            &mut self.test_id,
+            &mut self.name_attr,
+            &mut self.role,
+        ] {
+            if let Some(val) = slot {
+                let (base, _) = Self::parse_nth_suffix(val);
+                *val = format!("{base} >> nth={nth}");
+                break;
+            }
+        }
+        self
+    }
+
+    /// Extracts an optional trailing `>> nth=<N>` (including negative indices) from a locator string.
+    pub fn parse_nth_suffix(raw: &str) -> (&str, Option<i32>) {
+        let trimmed = raw.trim();
+        if let Some((head, tail)) = trimmed.rsplit_once(">>") {
+            let tail_trim = tail.trim();
+            if let Some(num_str) = tail_trim
+                .strip_prefix("nth=")
+                .or_else(|| tail_trim.strip_prefix("NTH="))
+            {
+                if let Ok(n) = num_str.trim().parse::<i32>() {
+                    return (head.trim(), Some(n));
+                }
+            }
+        }
+        (trimmed, None)
+    }
+
+    /// Returns the XPath expression when this locator encodes an `xpath=...` target.
+    pub fn xpath(&self) -> Option<&str> {
+        let raw = self.css_selector.as_deref()?.trim();
+        let (base, _) = Self::parse_nth_suffix(raw);
+        base.strip_prefix("xpath=")
+            .or_else(|| base.strip_prefix("xpath:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Pins a `ref_id`-based locator to an expected snapshot revision (`el_N@rev=R`) so stale
     /// cross-snapshot references fail closed with [`BotBrowserError::StaleRef`].
     pub fn with_expected_rev(mut self, rev: u64) -> Self {
@@ -1199,40 +1320,74 @@ impl SemanticLocator {
         self
     }
 
-    /// Parses a validated `stable_locator` string (`loc=css:...`, `loc=role:...`, `loc=href:...`)
+    /// Parses a validated `stable_locator` or extended locator string (`loc=css:...`,
+    /// `loc=role:button[name="..."]`, `loc=role:button[name*="..."]`, `loc=href:...`,
+    /// `xpath=...`, `:has-text("...")`, `:text-is("...")`, `text="..."`, `... >> nth=N`)
     /// into a [`SemanticLocator`].
     pub fn from_stable_locator(raw: &str) -> Self {
         let trimmed = raw.trim();
-        let body = trimmed.strip_prefix("loc=").unwrap_or(trimmed).trim();
-        if let Some(css) = body.strip_prefix("css:") {
-            return Self::from_css(css.trim());
-        }
-        if let Some(href) = body.strip_prefix("href:") {
+        let (without_nth, nth_opt) = Self::parse_nth_suffix(trimmed);
+        let body = without_nth.strip_prefix("loc=").unwrap_or(without_nth).trim();
+
+        let base_loc = if let Some(xpath_expr) = body
+            .strip_prefix("xpath=")
+            .or_else(|| body.strip_prefix("xpath:"))
+        {
+            Self::by_xpath(xpath_expr.trim())
+        } else if let Some(css) = body.strip_prefix("css:") {
+            Self::from_css(css.trim())
+        } else if let Some(href) = body.strip_prefix("href:") {
             let escaped = escape_css_attr(href.trim());
-            return Self::from_css(format!(r#"a[href="{escaped}"]"#));
-        }
-        if let Some(role_spec) = body.strip_prefix("role:") {
+            Self::from_css(format!(r#"a[href="{escaped}"]"#))
+        } else if let Some(role_spec) = body.strip_prefix("role:") {
             let spec = role_spec.trim();
-            if let Some((role_part, rest)) = spec.split_once("[name=") {
+            if let Some((role_part, rest)) = spec.split_once("[name*=") {
                 let role = role_part.trim();
                 let name_raw = rest.trim().trim_end_matches(']').trim();
                 let unquoted = serde_json::from_str::<String>(name_raw)
                     .unwrap_or_else(|_| name_raw.trim_matches('"').to_string());
                 if !role.is_empty() && !unquoted.is_empty() {
-                    return Self::by_role_and_text(role, unquoted);
+                    Self::by_role_and_name_substring(role, unquoted)
+                } else {
+                    Self::from_css(body)
                 }
-            }
-            if !spec.is_empty() {
-                return Self {
+            } else if let Some((role_part, rest)) = spec.split_once("[name=") {
+                let role = role_part.trim();
+                let name_raw = rest.trim().trim_end_matches(']').trim();
+                let unquoted = serde_json::from_str::<String>(name_raw)
+                    .unwrap_or_else(|_| name_raw.trim_matches('"').to_string());
+                if !role.is_empty() && !unquoted.is_empty() {
+                    Self::by_role_and_text(role, unquoted)
+                } else {
+                    Self::from_css(body)
+                }
+            } else if !spec.is_empty() {
+                Self {
                     role: Some(spec.to_string()),
                     ..Default::default()
-                };
+                }
+            } else {
+                Self::default()
             }
+        } else if let Some(text_spec) = body.strip_prefix("text=") {
+            let t = text_spec.trim();
+            if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+                let unquoted = serde_json::from_str::<String>(t)
+                    .unwrap_or_else(|_| t[1..t.len() - 1].to_string());
+                Self::by_text_is(None, unquoted)
+            } else {
+                Self::by_text(t)
+            }
+        } else if body.starts_with('@') || body.starts_with("el_") {
+            Self::by_ref_id(body)
+        } else {
+            Self::from_css(body)
+        };
+
+        match nth_opt {
+            Some(n) => base_loc.with_nth(n),
+            None => base_loc,
         }
-        if body.starts_with('@') || body.starts_with("el_") {
-            return Self::by_ref_id(body);
-        }
-        Self::from_css(body)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1269,7 +1424,11 @@ impl SemanticLocator {
             return format!("name={nm}");
         }
         if let Some(css) = self.css_selector.as_deref().filter(|s| !s.trim().is_empty()) {
-            return format!("css={css}");
+            let trimmed = css.trim();
+            if trimmed.starts_with("xpath=") || trimmed.starts_with("role:") {
+                return trimmed.to_string();
+            }
+            return format!("css={trimmed}");
         }
         if let Some(role) = self.role.as_deref().filter(|s| !s.trim().is_empty()) {
             return format!("role={role}");
@@ -1284,19 +1443,31 @@ impl SemanticLocator {
     pub fn to_css_candidates(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(tid) = self.test_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(format!(r#"[data-testid="{}"]"#, escape_css_attr(tid)));
+            let (base, _) = Self::parse_nth_suffix(tid);
+            out.push(format!(r#"[data-testid="{}"]"#, escape_css_attr(base)));
         }
         if let Some(aria) = self.aria_label.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(format!(r#"[aria-label="{}"]"#, escape_css_attr(aria)));
+            let (base, _) = Self::parse_nth_suffix(aria);
+            out.push(format!(r#"[aria-label="{}"]"#, escape_css_attr(base)));
         }
         if let Some(nm) = self.name_attr.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(format!(r#"[name="{}"]"#, escape_css_attr(nm)));
+            let (base, _) = Self::parse_nth_suffix(nm);
+            out.push(format!(r#"[name="{}"]"#, escape_css_attr(base)));
         }
         if let Some(css) = self.css_selector.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(css.trim().to_string());
+            let (base, _) = Self::parse_nth_suffix(css);
+            let is_extended = base.starts_with("xpath=")
+                || base.starts_with("xpath:")
+                || base.starts_with("role:")
+                || base.contains(":has-text(")
+                || base.contains(":text-is(");
+            if !is_extended && !base.is_empty() {
+                out.push(base.to_string());
+            }
         }
         if let Some(role) = self.role.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(format!(r#"[role="{}"]"#, escape_css_attr(role)));
+            let (base, _) = Self::parse_nth_suffix(role);
+            out.push(format!(r#"[role="{}"]"#, escape_css_attr(base)));
         }
         out
     }
@@ -1730,4 +1901,226 @@ pub struct PageFetchResponse {
     #[serde(default)]
     pub truncated: bool,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    None,
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+impl PointerButton {
+    pub fn as_cdp_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn as_cdp_buttons_mask(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 4,
+        }
+    }
+}
+
+/// Optional offset `(x, y)` relative to the target element's top-left corner for clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClickPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+fn default_click_count() -> u8 {
+    1
+}
+
+/// Fine-grained options for clicking locators or coordinates (supports double-click, right-click,
+/// hold delay, element-relative offset, and forced click bypassing obstruction checks).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClickOptions {
+    #[serde(default)]
+    pub button: PointerButton,
+    #[serde(default = "default_click_count")]
+    pub click_count: u8,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<ClickPosition>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl Default for ClickOptions {
+    fn default() -> Self {
+        Self {
+            button: PointerButton::Left,
+            click_count: 1,
+            delay_ms: 0,
+            position: None,
+            force: false,
+        }
+    }
+}
+
+impl ClickOptions {
+    pub fn left() -> Self {
+        Self::default()
+    }
+
+    pub fn double_click() -> Self {
+        Self {
+            click_count: 2,
+            ..Self::default()
+        }
+    }
+
+    pub fn right_click() -> Self {
+        Self {
+            button: PointerButton::Right,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    pub fn with_position(mut self, x: f64, y: f64) -> Self {
+        self.position = Some(ClickPosition { x, y });
+        self
+    }
+
+    pub fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Options controlling [`BrowserSessionBackend::fill_locator_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillOptions {
+    #[serde(default)]
+    pub is_secret: bool,
+    #[serde(default = "default_true_bool")]
+    pub clear_first: bool,
+}
+
+impl Default for FillOptions {
+    fn default() -> Self {
+        Self {
+            is_secret: false,
+            clear_first: true,
+        }
+    }
+}
+
+/// Option selection descriptor for multi-select and native `<select>` controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectChoice {
+    Value(String),
+    Label(String),
+    Index(usize),
+}
+
+/// Target DOM/visibility state awaited by [`BrowserSessionBackend::wait_for_locator_state`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitElementState {
+    Attached,
+    Detached,
+    #[default]
+    Visible,
+    Hidden,
+}
+
+/// Active page-authored JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsDialogState {
+    pub dialog_type: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_prompt: Option<String>,
+    #[serde(default)]
+    pub has_browser_handler: bool,
+    #[serde(default)]
+    pub opened_at_ms: i64,
+}
+
+impl JsDialogState {
+    /// Formats a compact human/LLM-readable dialog summary (e.g. `"alert: Continue?"`).
+    pub fn summary(&self) -> String {
+        if self.message.trim().is_empty() {
+            self.dialog_type.clone()
+        } else {
+            format!("{}: {}", self.dialog_type, self.message)
+        }
+    }
+}
+
+/// Host-observed popup or newly opened child page target event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupEvent {
+    pub target_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener_target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener_frame_id: Option<String>,
+    #[serde(default)]
+    pub opened_at_ms: i64,
+}
+
+/// Host-intercepted `Page.fileChooserOpened` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooserEvent {
+    #[serde(default)]
+    pub frame_id: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub opened_at_ms: i64,
+}
+
+/// Host-observed CDP download lifecycle event (`Page.downloadWillBegin` / `Page.downloadProgress`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdpDownloadEvent {
+    pub guid: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub suggested_filename: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub received_bytes: u64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
 

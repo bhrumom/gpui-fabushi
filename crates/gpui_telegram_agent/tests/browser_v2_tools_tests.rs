@@ -41,6 +41,16 @@ struct RecordedCalls {
     rich_pastes: Mutex<Vec<(String, Option<String>)>>,
     readonly_evals: Mutex<Vec<String>>,
     snapshot_opts: Mutex<Vec<SnapshotCaptureOptions>>,
+    click_options: Mutex<Vec<bot_browser::ClickOptions>>,
+    multi_selects: Mutex<Vec<Vec<bot_browser::SelectChoice>>>,
+    wait_states: Mutex<Vec<bot_browser::WaitElementState>>,
+    url_matches: Mutex<Vec<String>>,
+    fn_waits: Mutex<Vec<String>>,
+    drop_uploads: AtomicUsize,
+    chooser_uploads: AtomicUsize,
+    back_calls: AtomicUsize,
+    forward_calls: AtomicUsize,
+    reload_calls: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -117,14 +127,17 @@ impl BrowserSessionBackend for MockV2BrowserBackend {
     }
 
     async fn go_back(&self) -> Result<(), BotBrowserError> {
+        self.calls.back_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     async fn go_forward(&self) -> Result<(), BotBrowserError> {
+        self.calls.forward_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     async fn reload(&self) -> Result<(), BotBrowserError> {
+        self.calls.reload_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -342,6 +355,149 @@ impl BrowserSessionBackend for MockV2BrowserBackend {
         Ok(())
     }
 
+    async fn click_locator_with_options(
+        &self,
+        _locator: &SemanticLocator,
+        options: &bot_browser::ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.calls.clicks.fetch_add(1, Ordering::SeqCst);
+        self.calls.click_options.lock().unwrap().push(options.clone());
+        if self.flip_payment_on_click.swap(false, Ordering::SeqCst) {
+            *self.has_card_input.lock().unwrap() = true;
+            *self.url.lock().unwrap() = "https://checkout.example.com/pay".to_string();
+            *self.title.lock().unwrap() = "Checkout Payment".to_string();
+        }
+        Ok(Self::ok_outcome("click_options", Some(320.0), Some(180.0)))
+    }
+
+    async fn select_options_multi(
+        &self,
+        _locator: &SemanticLocator,
+        selections: &[bot_browser::SelectChoice],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.calls
+            .multi_selects
+            .lock()
+            .unwrap()
+            .push(selections.to_vec());
+        Ok(Self::ok_outcome("select_options_multi", Some(260.0), Some(160.0)))
+    }
+
+    async fn wait_for_locator_state(
+        &self,
+        _locator: &SemanticLocator,
+        state: bot_browser::WaitElementState,
+        _timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.calls.wait_states.lock().unwrap().push(state);
+        Ok(Self::ok_outcome("wait_for_locator_state", None, None))
+    }
+
+    async fn wait_for_url_match(
+        &self,
+        pattern: &str,
+        _timeout_ms: u64,
+    ) -> Result<String, BotBrowserError> {
+        self.calls.url_matches.lock().unwrap().push(pattern.to_string());
+        Ok(self.url.lock().unwrap().clone())
+    }
+
+    async fn wait_for_function(
+        &self,
+        expression: &str,
+        _timeout_ms: u64,
+        _polling_ms: u64,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        self.calls.fn_waits.lock().unwrap().push(expression.to_string());
+        Ok(ReadOnlyEvalResult {
+            value: json!(true),
+            text: "true".to_string(),
+            truncated: false,
+            redacted_count: 0,
+        })
+    }
+
+    async fn wait_for_popup(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<bot_browser::PopupEvent, BotBrowserError> {
+        Ok(bot_browser::PopupEvent {
+            target_id: "popup_tab_1".to_string(),
+            url: "https://app.example.com/popup".to_string(),
+            title: "Popup Details".to_string(),
+            opener_target_id: Some("atab_main".to_string()),
+            opener_frame_id: None,
+            opened_at_ms: 1_700_000_000_000,
+        })
+    }
+
+    async fn wait_for_download(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<bot_browser::SandboxDownloadRecord, BotBrowserError> {
+        Ok(bot_browser::SandboxDownloadRecord {
+            file_name: "invoice.pdf".to_string(),
+            sandbox_path: std::path::PathBuf::from("/tmp/fabushi-sandbox/downloads/invoice.pdf"),
+            size_bytes: 2048,
+            sha256: "abc123def456".to_string(),
+            source_origin: Some("https://app.example.com".to_string()),
+            downloaded_at_ms: 1_700_000_000_000,
+        })
+    }
+
+    async fn wait_for_file_chooser(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<bot_browser::FileChooserEvent, BotBrowserError> {
+        Ok(bot_browser::FileChooserEvent {
+            frame_id: "frame_main".to_string(),
+            mode: "selectSingle".to_string(),
+            backend_node_id: Some(777),
+            session_id: None,
+            opened_at_ms: 1_700_000_000_000,
+        })
+    }
+
+    async fn set_file_chooser_files(
+        &self,
+        _backend_node_id: i64,
+        _verified_paths: &[std::path::PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.calls.chooser_uploads.fetch_add(1, Ordering::SeqCst);
+        Ok(Self::ok_outcome("set_file_chooser_files", None, None))
+    }
+
+    async fn drop_sandboxed_files(
+        &self,
+        _locator: &SemanticLocator,
+        _verified_paths: &[std::path::PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.calls.drop_uploads.fetch_add(1, Ordering::SeqCst);
+        Ok(Self::ok_outcome("drop_sandboxed_files", Some(300.0), Some(200.0)))
+    }
+
+    fn active_js_dialog(&self) -> Option<bot_browser::JsDialogState> {
+        Some(bot_browser::JsDialogState {
+            dialog_type: "confirm".to_string(),
+            message: "Proceed with action?".to_string(),
+            url: Some("https://app.example.com/data".to_string()),
+            default_prompt: None,
+            has_browser_handler: true,
+            opened_at_ms: 1_700_000_000_000,
+        })
+    }
+
+    fn take_recent_popups(&self) -> Vec<bot_browser::PopupEvent> {
+        vec![bot_browser::PopupEvent {
+            target_id: "popup_recent_1".to_string(),
+            url: "https://app.example.com/recent-popup".to_string(),
+            title: "Recent Popup".to_string(),
+            opener_target_id: Some("atab_main".to_string()),
+            opener_frame_id: None,
+            opened_at_ms: 1_700_000_000_000,
+        }]
+    }
+
     async fn inspect_page_protection_signals(
         &self,
     ) -> Result<PageProtectionSignals, BotBrowserError> {
@@ -399,7 +555,9 @@ fn build_v2_ctx(
 async fn browser_subagent_allowlist_and_progressive_scene_policy_invariants() {
     let all_specs = all_builtin_tool_specs();
     for promoted in [
+        "browser_code",
         "browser_run",
+        "browser_evaluate",
         "browser_batch",
         "browser_press_key",
         "browser_scroll",
@@ -436,7 +594,9 @@ async fn browser_subagent_allowlist_and_progressive_scene_policy_invariants() {
     assert_eq!(policy.max_delegation_depth, Some(0));
 
     for allowed in [
+        "browser_code",
         "browser_run",
+        "browser_evaluate",
         "browser_batch",
         "browser_hover",
         "browser_health",
@@ -467,7 +627,6 @@ async fn browser_subagent_allowlist_and_progressive_scene_policy_invariants() {
     locked_ctx.toolsets = Arc::new(RwLock::new(ToolsetRegistry::new_locked(policy.clone())));
 
     for denied in [
-        "browser_evaluate",
         "eval_js",
         "vault_list",
         "vault_fill",
@@ -1371,6 +1530,309 @@ async fn ungranted_reverse_mcp_browser_ghosts_hidden_and_builtin_browser_downloa
             .blocked_origins
             .iter()
             .any(|b| b.attempted_url.contains("blocked.example.com"))
+    );
+}
+
+#[tokio::test]
+async fn browser_v3_atomic_tools_cover_click_options_multi_select_waits_dialog_status_and_events() {
+    let backend = Arc::new(MockV2BrowserBackend::new(
+        "https://app.example.com/dashboard",
+        "Dashboard",
+    ));
+    let calls = Arc::clone(&backend.calls);
+    let (_tmp, mut ctx, _reg, facts, _rx) =
+        build_v2_ctx(backend, vec!["app.example.com".to_string()]);
+
+    // 1. browser_click with dblclick + right_click + force + position routes via click_locator_with_options.
+    let dbl = execute_web_media_tool(
+        "browser_click",
+        json!({ "ref_id": "el_1", "dblclick": true, "force": true, "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(dbl.success, "dblclick failed: {}", dbl.output);
+    let rclick = execute_web_media_tool(
+        "browser_click",
+        json!({ "ref_id": "el_1", "right_click": true, "position": { "x": 12.0, "y": 8.0 }, "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(rclick.success, "right_click failed: {}", rclick.output);
+    {
+        let opts = calls.click_options.lock().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].click_count, 2);
+        assert!(opts[0].force);
+        assert_eq!(opts[1].button, bot_browser::PointerButton::Right);
+        assert_eq!(
+            opts[1].position,
+            Some(bot_browser::ClickPosition { x: 12.0, y: 8.0 })
+        );
+    }
+
+    // 2. browser_select_option multi-select + empty [] clear routes via select_options_multi.
+    let multi = execute_web_media_tool(
+        "browser_select_option",
+        json!({ "ref_id": "el_1", "values": ["us", "eu"], "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(multi.success, "multi select failed: {}", multi.output);
+    let cleared = execute_web_media_tool(
+        "browser_select_option",
+        json!({ "ref_id": "el_1", "values": [], "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(cleared.success, "clear multi select failed: {}", cleared.output);
+    {
+        let sels = calls.multi_selects.lock().unwrap();
+        assert_eq!(sels.len(), 2);
+        assert_eq!(sels[0].len(), 2);
+        assert!(sels[1].is_empty());
+    }
+
+    // 3. browser_wait_for v3 states, url_pattern, isolated function, popup & download events.
+    let hidden = execute_web_media_tool(
+        "browser_wait_for",
+        json!({ "selector": ".spinner", "state": "hidden", "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(hidden.success, "wait hidden failed: {}", hidden.output);
+    assert_eq!(
+        calls.wait_states.lock().unwrap().as_slice(),
+        &[bot_browser::WaitElementState::Hidden]
+    );
+
+    let url_wait = execute_web_media_tool(
+        "browser_wait_for",
+        json!({ "url_pattern": "**/dashboard*", "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(url_wait.success, "url_pattern wait failed: {}", url_wait.output);
+    assert_eq!(
+        calls.url_matches.lock().unwrap().as_slice(),
+        &["**/dashboard*"]
+    );
+
+    let fn_wait = execute_web_media_tool(
+        "browser_wait_for",
+        json!({ "function": "document.readyState === 'complete'", "include_snapshot": false }),
+        &ctx,
+    )
+    .await;
+    assert!(fn_wait.success, "function wait failed: {}", fn_wait.output);
+
+    // Unsafe JS predicate must be rejected before reaching backend.
+    let unsafe_fn = execute_web_media_tool(
+        "browser_wait_for",
+        json!({ "function": "document.cookie.length > 0" }),
+        &ctx,
+    )
+    .await;
+    assert!(!unsafe_fn.success);
+
+    let popup_ev = execute_web_media_tool(
+        "browser_wait_for",
+        json!({ "event": "popup", "timeout_ms": 500 }),
+        &ctx,
+    )
+    .await;
+    assert!(popup_ev.success, "popup wait failed: {}", popup_ev.output);
+    assert!(popup_ev.output.contains("popup_tab_1"));
+
+    // 4. browser_dialog action="status" inspects active_js_dialog without dismissing.
+    let dlg_status = execute_web_media_tool(
+        "browser_dialog",
+        json!({ "action": "status" }),
+        &ctx,
+    )
+    .await;
+    assert!(dlg_status.success, "dialog status failed: {}", dlg_status.output);
+    assert!(dlg_status.output.contains("Proceed with action?"));
+    assert!(calls.dialogs.lock().unwrap().is_empty());
+
+    // 5. browser_tabs action="popups" returns recent popups.
+    let popups = execute_web_media_tool(
+        "browser_tabs",
+        json!({ "action": "popups" }),
+        &ctx,
+    )
+    .await;
+    assert!(popups.success, "tabs popups failed: {}", popups.output);
+    assert!(popups.output.contains("popup_recent_1"));
+
+    // 6. browser_upload_file supports HTML5 drop & dynamic FileChooser (with sandbox staging).
+    let sb = Arc::new(bot_browser::SessionSandbox::new(_tmp.path(), "v3_upload").expect("sandbox"));
+    sb.stage_upload_bytes("report.pdf", b"%PDF-1.4 demo")
+        .expect("stage upload");
+    ctx.browser_sandbox = Some(sb);
+
+    let drop_res = execute_web_media_tool(
+        "browser_upload_file",
+        json!({ "selector": "#dropzone", "filename": "report.pdf", "drop": true }),
+        &ctx,
+    )
+    .await;
+    assert!(drop_res.success, "drop upload failed: {}", drop_res.output);
+    assert_eq!(calls.drop_uploads.load(Ordering::SeqCst), 1);
+
+    let chooser_res = execute_web_media_tool(
+        "browser_upload_file",
+        json!({ "selector": "#choose-btn", "filename": "report.pdf", "use_file_chooser": true }),
+        &ctx,
+    )
+    .await;
+    assert!(chooser_res.success, "file_chooser upload failed: {}", chooser_res.output);
+    assert_eq!(calls.chooser_uploads.load(Ordering::SeqCst), 1);
+
+    // 7. browser_download wait_for_browser_download=true records verified download in HostFacts.
+    let dl_wait = execute_web_media_tool(
+        "browser_download",
+        json!({ "wait_for_browser_download": true, "timeout_ms": 500 }),
+        &ctx,
+    )
+    .await;
+    assert!(dl_wait.success, "wait_for_browser_download failed: {}", dl_wait.output);
+    assert!(dl_wait.output.contains("invoice.pdf"));
+    assert!(
+        facts
+            .snapshot()
+            .downloads
+            .iter()
+            .any(|d| d.file_name == "invoice.pdf")
+    );
+}
+
+#[tokio::test]
+async fn browser_run_v3_steps_for_each_if_var_and_round_status_line() {
+    let backend = Arc::new(MockV2BrowserBackend::new(
+        "https://app.example.com/list",
+        "Orders",
+    ));
+    let calls = Arc::clone(&backend.calls);
+    let (_tmp, ctx, _reg, _facts, _rx) =
+        build_v2_ctx(backend, vec!["app.example.com".to_string()]);
+
+    let run_res = execute_web_media_tool(
+        "browser_run",
+        json!({
+            "steps": [
+                { "action": "dblclick", "ref_id": "el_1" },
+                { "action": "right_click", "ref_id": "el_1" },
+                { "action": "wait_for_selector_state", "selector": ".loader", "state": "detached" },
+                { "action": "eval_readonly", "expression": "document.title", "save_as": "page_title" },
+                {
+                    "action": "if_var",
+                    "var": "page_title",
+                    "contains": "mock",
+                    "then_steps": [
+                        { "action": "reload" }
+                    ],
+                    "else_steps": [
+                        { "action": "go_back" }
+                    ]
+                }
+            ],
+            "include_final_snapshot": false
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(run_res.success, "browser_run v3 failed: {}", run_res.output);
+    assert_eq!(calls.wait_states.lock().unwrap().as_slice(), &[bot_browser::WaitElementState::Detached]);
+    assert!(
+        calls.reload_calls.load(Ordering::SeqCst) + calls.back_calls.load(Ordering::SeqCst) >= 1,
+        "if_var branch must execute either then_steps or else_steps"
+    );
+    assert!(
+        run_res
+            .structured
+            .as_ref()
+            .and_then(|v| v.get("round_status_line"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "browser_run v3 must populate trailing round_status_line"
+    );
+}
+
+#[tokio::test]
+async fn browser_code_executes_sandboxed_js_and_quarantines_hard_stop() {
+    // 1. Happy path: single-round JS loop driving mock backend + returning buffered log & round status.
+    let backend = Arc::new(MockV2BrowserBackend::new(
+        "https://app.example.com/orders",
+        "Orders",
+    ));
+    let calls = Arc::clone(&backend.calls);
+    let (_tmp, ctx, _reg, _facts, _rx) =
+        build_v2_ctx(backend, vec!["app.example.com".to_string()]);
+
+    let code_res = execute_web_media_tool(
+        "browser_code",
+        json!({
+            "code": r#"
+                for (let i = 0; i < 2; i++) {
+                    await page.click('el_1');
+                }
+                console.log('loop_done=2');
+                return { clicks: 2 };
+            "#,
+            "record_trace": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(code_res.success, "browser_code failed: {}", code_res.output);
+    assert!(code_res.output.contains("loop_done=2"));
+    assert_eq!(calls.clicks.load(Ordering::SeqCst), 2);
+    assert!(
+        code_res
+            .structured
+            .as_ref()
+            .and_then(|v| v.get("round_status_line"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        "browser_code must include trailing round_status_line"
+    );
+
+    // 2. HardStopQuarantine: mid-script payment page wipes earlier console.log and returns canonical HARD_STOP.
+    let pay_backend = Arc::new(
+        MockV2BrowserBackend::new("https://shop.example.com/cart", "Cart")
+            .with_payment_after_first_click(),
+    );
+    let pay_calls = Arc::clone(&pay_backend.calls);
+    let (_tmp2, ctx2, _reg2, _facts2, _rx2) = build_v2_ctx(
+        pay_backend,
+        vec![
+            "shop.example.com".to_string(),
+            "checkout.example.com".to_string(),
+        ],
+    );
+    let hs_res = execute_web_media_tool(
+        "browser_code",
+        json!({
+            "wait_for_takeover": false,
+            "code": r#"
+                console.log('SENSITIVE_PARTIAL_STEP_LOG');
+                await page.click('#go-checkout');
+                await page.click('#charge-card');
+            "#
+        }),
+        &ctx2,
+    )
+    .await;
+    assert_eq!(
+        pay_calls.clicks.load(Ordering::SeqCst),
+        1,
+        "second click on checkout payment page must be halted by HardStopQuarantine"
+    );
+    assert!(hs_res.output.contains("HARD_STOP: PAYMENT_REQUIRED"));
+    assert!(
+        !hs_res.output.contains("SENSITIVE_PARTIAL_STEP_LOG"),
+        "HardStopQuarantine must discard earlier console.log output: {}",
+        hs_res.output
     );
 }
 

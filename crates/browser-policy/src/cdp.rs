@@ -191,3 +191,100 @@ fn check_key_params(params: &serde_json::Value) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Validates parameters for host-internal `Page.createIsolatedWorld` calls (admitted only on
+/// typed/host-internal CDP paths, never on raw `check_cdp`).
+///
+/// Strictly enforces:
+/// - `params` is a JSON object with only `{ frameId, worldName, grantUniveralAccess?, grantUniversalAccess? }`.
+/// - `frameId` is a non-empty bounded string and never an extension origin/scheme.
+/// - `worldName` is a non-empty bounded (`<= 128` chars) control-char-free string.
+/// - `grantUniveralAccess` (Chromium CDP's actual spelling) and `grantUniversalAccess` must be
+///   omitted, `null`, or `false` (`true` or any other value is rejected fail-closed).
+pub fn check_create_isolated_world_params(params: &serde_json::Value) -> Result<(), String> {
+    let Some(obj) = params.as_object() else {
+        return Err(
+            "DevTools method 'Page.createIsolatedWorld' requires a JSON object with 'frameId' and 'worldName'."
+                .into(),
+        );
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "frameId" | "worldName" | "grantUniveralAccess" | "grantUniversalAccess"
+        ) {
+            return Err(format!(
+                "DevTools method 'Page.createIsolatedWorld' does not permit parameter '{key}'."
+            ));
+        }
+    }
+    let Some(frame_id) = obj.get("frameId").and_then(serde_json::Value::as_str) else {
+        return Err("DevTools method 'Page.createIsolatedWorld' requires a string 'frameId'.".into());
+    };
+    let trimmed_frame = frame_id.trim();
+    if trimmed_frame.is_empty()
+        || trimmed_frame.len() > 256
+        || trimmed_frame.chars().any(char::is_control)
+    {
+        return Err(
+            "DevTools method 'Page.createIsolatedWorld' requires a non-empty, control-free 'frameId'."
+                .into(),
+        );
+    }
+    if crate::extension_origin(trimmed_frame) {
+        return Err(
+            "DevTools method 'Page.createIsolatedWorld' cannot target an extension frame.".into(),
+        );
+    }
+
+    let Some(world_name) = obj.get("worldName").and_then(serde_json::Value::as_str) else {
+        return Err("DevTools method 'Page.createIsolatedWorld' requires a non-empty 'worldName'.".into());
+    };
+    let trimmed_world = world_name.trim();
+    if trimmed_world.is_empty()
+        || trimmed_world.chars().count() > 128
+        || trimmed_world.chars().any(char::is_control)
+    {
+        return Err(
+            "DevTools method 'Page.createIsolatedWorld' requires a non-empty 'worldName' (<= 128 chars, no control chars)."
+                .into(),
+        );
+    }
+
+    for grant_key in ["grantUniveralAccess", "grantUniversalAccess"] {
+        if let Some(val) = obj.get(grant_key)
+            && !val.is_null()
+            && val != &serde_json::Value::Bool(false)
+        {
+            return Err(format!(
+                "DevTools method 'Page.createIsolatedWorld' cannot enable '{grant_key}'."
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a host-internal `Page.createIsolatedWorld` request together with the target frame's
+/// authoritative URL (when known by the host), rejecting extension frames and `file://` frames
+/// fail-closed.
+pub fn check_host_create_isolated_world(
+    params: &serde_json::Value,
+    frame_url: Option<&str>,
+) -> Result<(), String> {
+    if let Some(url) = frame_url {
+        let trimmed = url.trim();
+        if crate::extension_origin(trimmed) {
+            return Err(
+                "DevTools method 'Page.createIsolatedWorld' cannot target an extension frame.".into(),
+            );
+        }
+        if crate::is_file_scheme(trimmed) {
+            return Err(
+                "DevTools method 'Page.createIsolatedWorld' cannot target a file:// frame.".into(),
+            );
+        }
+    }
+    check_create_isolated_world_params(params)
+}
+

@@ -34,14 +34,14 @@ pub use find::{FindEvent, FindState};
 pub use frame::{BgraFrame, FrameWaker, SurfaceMap, TabSurfaceFrame};
 pub use history::{HighlightSpan, HistoryStore, HistoryVisit, highlight_matches};
 pub use host::{
-    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot, PasskeyRefusedInfo,
-    PendingDownloadSave, RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, UnsupportedVideoInfo,
-    compute_responsive_narrow_zoom,
+    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot, OpenTabOptions,
+    PasskeyRefusedInfo, PendingDownloadSave, RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT,
+    UnsupportedVideoInfo, compute_responsive_narrow_zoom,
 };
 pub use import_sources::{
     DetectedBrowserProfile, DetectedBrowserSource, ExternalBrowserEngine,
-    discover_external_browsers, import_history_from_profile, parse_cookie_file_to_wire,
-    read_history_from_profile,
+    discover_external_browsers, import_history_from_profile, import_login_from_detected_profile,
+    parse_cookie_file_to_wire, read_history_from_profile,
 };
 pub use installer::{
     CEF_VERSION, DEFAULT_ENGINE_INDEX_URL, ENGINE_DOWNLOAD_MB, ENGINE_REVISION, ENV_ENGINE_APP,

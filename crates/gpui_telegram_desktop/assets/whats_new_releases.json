@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.41.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.41.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新升级 Fabushi Browser v3「Code-Mode JS 单轮执行引擎」：新增 `browser_code` 工具与 `fabushi browser js`（别名 `exec`）CLI，支持在沙箱隔离的 Node.js 环境中单轮执行包含循环、条件分支、多页 `Promise.all` 与数据清洗的完整脚本；每次浏览器操作均经由 Rust 侧 `BrowserRunGuard`、`HardStopQuarantine`、`HostFactsCollector` 与 `browser-policy` 安全护栏校验并自动录制 0-Token 蒸馏轨迹，回合末尾自动附加紧凑多空间状态摘要行；同步扩展 `browser_run` 与原子工具支持双击（`dblclick`）、右键（`right_click`）、`force` 绕过遮挡、`hidden`/`detached`/`function`/`popup`/`download` 等待原语、多选下拉、`ForEach`/`IfVar` 步骤，并开放子代理隔离世界只读 `browser_evaluate`。",
+            "全栈打通实时 CLI / Local IPC / HTTP RPC / 官方 MCP 浏览器控制链路：桌面端 Local IPC、守护进程与服务端 `/api/v1/fabushi/rpc` 全面接入统一的 `FabushiBrowserRpcHandler`（`browser.status`、`browser.spaces`、`browser.tabs`、`browser.snapshot`、`browser.run`、`browser.js`/`browser.code`、`browser.emergency_stop`），官方 MCP Server 同步暴露 7 项规范浏览器工具，外部 Claude Code / Codex / Cursor 等 10 大 Agent 宿主插件可直接零配置驱动运行中的 Fabushi 桌面端 CEF 浏览器与并行 TaskSpaces。",
+            "推出层级化 Snapshot v3、跨源 OOPIF 自动化与 18 类精细化权限/设备选择器接管横幅：基于真实 `ax.child_ids` 重建父子语义树并保留关键正文与分组容器、原生打通跨进程 OOPIF 多 Session AXTree 与 `backendNodeId` 精确路由，在 CEF 引擎上落地真隔离世界（`Page.createIsolatedWorld`）；桌面端新增 18 类精细化站点权限与外设选择（位置、摄像头、麦克风、蓝牙、WebUSB、串口、HID、局域网访问、存储访问等）接管横幅，并将顶部标签栏按当前活动 TaskSpace（我的空间 vs 并行 Agent 任务空间）精准隔离显示。",
+            "全面升级跨平台、跨浏览器本机登录态迁移与统一 Chrome MV3 扩展（`v0.3.0` / `v2.41.0`）：本机零云端上传导入现支持 macOS（按浏览器精确匹配 Chrome / Arc / Edge / Brave / Vivaldi 钥匙串）、Windows（`Local State` DPAPI + AES-256-GCM 与 Chrome 127+ `v20` App-Bound 清晰引导）、Linux（Secret Service + `peanuts`）及 Firefox `cookies.sqlite`，并同步迁移 Chromium `localStorage` 会话原点；两套 Chrome 扩展全面统一至 `fabushi-client-browser-v1` v1.1，内置引用计数 `chrome.debugger` 受信输入（`isTrusted: true`）与后台零打扰截图、Shadow DOM / 全帧支持、故障关闭值绑定审批，以及 10 大外部 Agent 宿主插件生态（Claude Code、Codex、Cursor、GitHub Copilot、Grok Build、WorkBuddy、QwenWork Desktop、DeepSeek Harness、Pi 等）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复桌面端 TaskSpaces 与底层状态机脑裂及默认内核一致性：点击「接管」「交回 Agent」「结束空间」现双向同步更新 `BrowserSessionRegistry` / `PageLedgerStore` 并动态切换 CEF `set_agent_driven` 标志（解锁人工文件选择器与 Passkey）；升级平台默认引擎优先启用 Fabushi Chromium CEF（仅在 CEF 二进制不可用或手动指定时回落 WebKit），确保 macOS/Windows/Linux 开箱即享实时 Agent 光标浮层、Snapshot v3、隔离世界与并行 TaskSpaces。",
+            "修复 CEF 弹窗恢复（统一支持 `tab.prompts.dialog` 与 `tab.agent_dialog`）、`WsCdpTransport` 后台事件泵与断线自动恢复、`validate_navigation_dns_ips` 故障关闭策略以及 macOS CEF 引擎签名/钥匙串标识，彻底消除静默退化与隐身痕迹。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Fabushi Browser v3 Code-Mode JS execution: added the `browser_code` agent tool and `fabushi browser js` (`exec`) CLI to run multi-step sandboxed JavaScript (loops, branches, multi-tab `Promise.all`, and in-script data filtering) in a single turn while routing every browser call through Rust's `BrowserRunGuard`, `HardStopQuarantine`, `HostFactsCollector`, `browser-policy`, and 0-Token trace recording with a compact trailing round status line; expanded `browser_run` and atomic tools with `dblclick`, `right_click`, `force`, `hidden`/`detached`/`function`/`popup`/`download` waits, multi-select, `ForEach`/`IfVar` steps, and isolated read-only `browser_evaluate` in the browser subagent.",
+            "Wired live end-to-end CLI / Local IPC / HTTP RPC / Official MCP browser control: Desktop Local IPC, local daemon, and server `/api/v1/fabushi/rpc` now share one canonical `FabushiBrowserRpcHandler` (`browser.status`, `browser.spaces`, `browser.tabs`, `browser.snapshot`, `browser.run`, `browser.js`/`browser.code`, `browser.emergency_stop`), with 7 matching tools exposed on the Official MCP Server so external agents across 10 host plugins can drive the live Desktop CEF browser and parallel TaskSpaces zero-config.",
+            "Shipped Hierarchical Snapshot v3, cross-origin OOPIF automation, and 18-reason Permission/Device Chooser takeover banners: reconstructed true parent-child semantic trees via `ax.child_ids` with meaningful non-interactive text and grouped iframe subtrees, wired multi-session OOPIF AXTree + `backendNodeId` routing and true CEF Isolated World execution (`Page.createIsolatedWorld`), added fine-grained 18-reason site permission and device-chooser banners (location, camera, microphone, Bluetooth, WebUSB, Serial, HID, local network access, storage access, and more), and scoped the Desktop top tab bar cleanly to the active TaskSpace.",
+            "Upgraded cross-platform local-only login migration and unified the MV3 Chrome Extension (`v0.3.0` / `v2.41.0`): local import now supports per-browser macOS Keychain (Chrome, Arc, Edge, Brave, Vivaldi), Windows DPAPI + AES-256-GCM with explicit Chrome 127+ `v20` App-Bound guidance, Linux Secret Service + `peanuts`, Firefox `cookies.sqlite`, and Chromium `localStorage` origins (100% local, zero cloud upload); unified Chrome extensions onto `fabushi-client-browser-v1` v1.1 with refcounted `chrome.debugger` `isTrusted: true` input, non-disruptive background screenshots, Shadow DOM / all-frames routing, fail-closed value-bound approvals, and packaged plugins for 10 agent hosts (Claude Code, Codex, Cursor, GitHub Copilot, Grok Build, WorkBuddy, QwenWork Desktop, DeepSeek Harness, Pi, and more)."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Resolved Desktop TaskSpaces split-brain and default engine consistency: Take Over, Hand Back, and Finish Space now synchronize bidirectionally with `BrowserSessionRegistry` / `PageLedgerStore` and toggle CEF `set_agent_driven` (unlocking human file choosers and passkeys during takeover); upgraded platform engine selection to default to Fabushi Chromium CEF whenever available (falling back cleanly to WebKit only if CEF is unavailable or explicitly chosen) so users get live Agent Cursor Overlay, Snapshot v3, Isolated World, and TaskSpaces out of the box.",
+            "Fixed CEF JS dialog recovery (`tab.agent_dialog` + `tab.prompts.dialog`), `WsCdpTransport` continuous background event draining and reconnect re-hydration, fail-closed DNS navigation validation, and macOS CEF signing/Keychain identity."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.40.1",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.40.1",

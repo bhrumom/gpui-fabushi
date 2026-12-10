@@ -368,6 +368,27 @@ fn detect_payment_signal(
         return Some("dom:card_input".to_owned());
     }
 
+    const PAYMENT_IFRAME_HOSTS: &[&str] = &[
+        "js.stripe.com", "checkout.stripe.com", "hooks.stripe.com", "elements.stripe.com",
+        "paypal.com", "alipay.com", "pay.weixin.qq.com", "pay.google.com",
+        "checkoutshopper-live.adyen.com", "js.braintreegateway.com", "assets.braintreegateway.com",
+    ];
+    for iframe in input.iframe_origins {
+        if let Some(iframe_host) = extract_origin_or_host(iframe)
+            && !is_passive_content_host(&iframe_host)
+            && let Some(matched) = match_any_domain(&iframe_host, PAYMENT_IFRAME_HOSTS)
+        {
+            return Some(format!("iframe:{matched}"));
+        }
+    }
+
+    // Documentation, blog, wiki, and developer portals (e.g. `docs.stripe.com/payments/checkout`,
+    // `developer.paypal.com/docs/checkout`, `example.com/docs/checkout`) must not false-positive
+    // when no card input or payment iframe is present.
+    if is_passive_content_url(url_host, url_path) {
+        return None;
+    }
+
     if let Some(host) = url_host {
         const PAYMENT_HOSTS: &[&str] = &[
             "checkout.stripe.com", "buy.stripe.com", "billing.stripe.com", "invoice.stripe.com",
@@ -385,19 +406,6 @@ fn detect_payment_signal(
                 .any(|p| path_has_segment_prefix(url_path, p))
         {
             return Some(format!("host:{host}{url_path}"));
-        }
-    }
-
-    const PAYMENT_IFRAME_HOSTS: &[&str] = &[
-        "js.stripe.com", "checkout.stripe.com", "hooks.stripe.com", "elements.stripe.com",
-        "paypal.com", "alipay.com", "pay.weixin.qq.com", "pay.google.com",
-        "checkoutshopper-live.adyen.com", "js.braintreegateway.com", "assets.braintreegateway.com",
-    ];
-    for iframe in input.iframe_origins {
-        if let Some(iframe_host) = extract_origin_or_host(iframe)
-            && let Some(matched) = match_any_domain(&iframe_host, PAYMENT_IFRAME_HOSTS)
-        {
-            return Some(format!("iframe:{matched}"));
         }
     }
 
@@ -427,9 +435,24 @@ fn detect_captcha_signal(
     text_lower: &str,
 ) -> Option<String> {
     const CAPTCHA_IFRAME_HOSTS: &[&str] = &[
-        "challenges.cloudflare.com", "recaptcha.net", "hcaptcha.com", "arkoselabs.com",
-        "funcaptcha.com", "perimeterx.net", "captcha-delivery.com", "geetest.com",
-        "turing.captcha.qcloud.com", "ssl.captcha.qq.com",
+        "challenges.cloudflare.com",
+        "recaptcha.net",
+        "hcaptcha.com",
+        "arkoselabs.com",
+        "funcaptcha.com",
+        "perimeterx.net",
+        "datadome.co",
+        "captcha-delivery.com",
+        "edge.sdk.awswaf.com",
+        "awswaf.com",
+        "cf.aliyun.com",
+        "g.alicdn.com",
+        "aeis.alicdn.com",
+        "sec-cdn.static.xiaomi.net",
+        "bnc.akamaihd.net",
+        "geetest.com",
+        "turing.captcha.qcloud.com",
+        "ssl.captcha.qq.com",
     ];
     for iframe in input.iframe_origins {
         let (iframe_host, iframe_path) = extract_url_host_and_path(iframe);
@@ -456,9 +479,12 @@ fn detect_captcha_signal(
         }
     }
 
-    if url_path.starts_with("/cdn-cgi/challenge-platform")
-        || path_contains_segment_chain(url_path, "/captcha")
-    {
+    if url_path.starts_with("/cdn-cgi/challenge-platform") {
+        return Some(format!("path:{url_path}"));
+    }
+
+    let passive_url = is_passive_content_url(url_host, url_path);
+    if !passive_url && path_contains_segment_chain(url_path, "/captcha") {
         return Some(format!("path:{url_path}"));
     }
 
@@ -470,6 +496,22 @@ fn detect_captcha_signal(
             || text_lower.contains("verify you are human"))
     {
         return Some("text:cloudflare_interstitial".to_owned());
+    }
+
+    // Passive documentation/blog articles frequently quote phrases like "Verify you are human",
+    // "I am not a robot", or "人机验证". When no challenge host/iframe/interstitial-platform path
+    // is present, suppress text-only triggers on passive documentation/article pages unless the
+    // page itself presents an active challenge title or terse challenge interstitial.
+    let challenge_title = has_challenge_interstitial_title(title_lower, input.title);
+    let suppress_text_only = if challenge_title {
+        false
+    } else if passive_url {
+        true
+    } else {
+        is_passive_article_prose(title_lower, input.title, text_lower, input.visible_text_excerpt)
+    };
+    if suppress_text_only {
+        return None;
     }
 
     const ENGLISH_CAPTCHA_MARKERS: &[&str] = &[
@@ -517,6 +559,12 @@ fn detect_auth_signal(
         return Some("dom:otp_input".to_owned());
     }
 
+    // Documentation, blog, wiki, and tutorial URLs discussing login/OAuth/2FA must not
+    // false-positive on URL keywords or apex host rules when no password/OTP input is present.
+    if is_passive_content_url(url_host, url_path) {
+        return None;
+    }
+
     if let Some(host) = url_host {
         const AUTH_HOSTS: &[&str] = &[
             "accounts.google.com", "login.microsoftonline.com", "login.live.com",
@@ -547,6 +595,118 @@ fn detect_auth_signal(
         }
     }
     None
+}
+
+fn is_passive_content_host(host: &str) -> bool {
+    const PASSIVE_HOST_PREFIXES: &[&str] = &[
+        "docs.",
+        "blog.",
+        "wiki.",
+        "developer.",
+        "developers.",
+        "learn.",
+        "reference.",
+        "help.",
+    ];
+    PASSIVE_HOST_PREFIXES.iter().any(|p| host.starts_with(p))
+}
+
+/// Whether `url_host` or `url_path` identifies passive documentation, blog, wiki, or article
+/// content (where keyword URLs like `/docs/checkout` or `/blog/login` discuss those topics
+/// passively rather than presenting a live checkout/auth/challenge gate).
+fn is_passive_content_url(url_host: Option<&str>, url_path: &str) -> bool {
+    const PASSIVE_PATH_SEGMENTS: &[&str] = &[
+        "/docs",
+        "/doc",
+        "/documentation",
+        "/blog",
+        "/blogs",
+        "/article",
+        "/articles",
+        "/wiki",
+        "/guide",
+        "/guides",
+        "/tutorial",
+        "/tutorials",
+        "/reference",
+        "/learn",
+        "/handbook",
+        "/manual",
+        "/faq",
+        "/kb",
+        "/posts",
+        "/post",
+        "/changelog",
+        "/release-notes",
+        "/news",
+        "/stories",
+    ];
+    if PASSIVE_PATH_SEGMENTS
+        .iter()
+        .any(|seg| path_contains_segment_chain(url_path, seg))
+    {
+        return true;
+    }
+    url_host.is_some_and(is_passive_content_host)
+}
+
+fn has_challenge_interstitial_title(title_lower: &str, raw_title: &str) -> bool {
+    const EN_TITLES: &[&str] = &[
+        "just a moment",
+        "attention required",
+        "human verification",
+        "security check",
+        "security verification",
+        "robot or human",
+        "verify you are human",
+        "pardon our interruption",
+        "access denied",
+        "are you a robot",
+        "bot verification",
+    ];
+    if EN_TITLES.iter().any(|t| title_lower.contains(t)) {
+        return true;
+    }
+    const ZH_TITLES: &[&str] = &["安全验证", "人机验证", "请完成安全验证", "访问验证", "滑动验证"];
+    ZH_TITLES.iter().any(|t| raw_title.contains(t))
+}
+
+fn is_passive_article_prose(
+    title_lower: &str,
+    raw_title: &str,
+    text_lower: &str,
+    raw_text: &str,
+) -> bool {
+    const EN_ARTICLE_TITLE_HINTS: &[&str] = &[
+        "documentation",
+        "docs",
+        "guide",
+        "tutorial",
+        "blog",
+        "article",
+        "overview",
+        "how to",
+        "wikipedia",
+        "reference",
+        "faq",
+        "handbook",
+        "explained",
+        "architecture",
+    ];
+    const ZH_ARTICLE_TITLE_HINTS: &[&str] = &[
+        "文档", "指南", "教程", "博客", "原理", "介绍", "架构", "百科", "参考", "说明",
+    ];
+    let looks_like_article_title = EN_ARTICLE_TITLE_HINTS.iter().any(|h| title_lower.contains(h))
+        || ZH_ARTICLE_TITLE_HINTS.iter().any(|h| raw_title.contains(h));
+    if looks_like_article_title {
+        return true;
+    }
+    // Long-form prose (> 600 chars) with a non-empty non-challenge title discussing CAPTCHA in
+    // narrative text (not a terse interstitial challenge screen).
+    !raw_title.trim().is_empty()
+        && raw_text.chars().count() > 600
+        && !text_lower.contains("ray id")
+        && !text_lower.contains("checking if the site connection is secure")
 }
 
 fn format_origin(scheme: &str, host: &str, effective_port: u16) -> String {

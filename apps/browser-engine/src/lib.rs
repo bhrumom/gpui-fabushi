@@ -182,7 +182,12 @@ pub fn run_browser(
 ) -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--print-cef-dir") {
-        if let Some(dir) = option_env!("OPENCODE_CEF_DIR") {
+        if let Some(dir) = std::env::var_os("FABUSHI_CEF_DIR")
+            .or_else(|| std::env::var_os("OPENCODE_CEF_DIR"))
+            .filter(|v| !v.is_empty())
+        {
+            println!("{}", PathBuf::from(dir).display());
+        } else if let Some(dir) = option_env!("FABUSHI_CEF_DIR").or(option_env!("OPENCODE_CEF_DIR")) {
             println!("{dir}");
         } else if let Some(dir) = cef_dll_sys::get_cef_dir() {
             println!("{}", dir.display());
@@ -203,10 +208,15 @@ pub fn run_browser(
         return 0;
     }
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
-    // `--trace-startup` (or OPENCODE_BROWSER_ENGINE_TRACE in the environment, which reaches an
-    // engine the app starts): each start step's µs since main and its wall time, on stderr.
+    // `--trace-startup` (or FABUSHI_BROWSER_ENGINE_TRACE / legacy OPENCODE_BROWSER_ENGINE_TRACE):
+    // each start step's µs since main and its wall time, on stderr.
     let entered = Instant::now();
-    let trace = args.iter().any(|a| a == "--trace-startup") || std::env::var_os("OPENCODE_BROWSER_ENGINE_TRACE").is_some();
+    let trace = args.iter().any(|a| a == "--trace-startup")
+        || std::env::var_os("FABUSHI_BROWSER_ENGINE_TRACE").is_some()
+        || std::env::var_os("OPENCODE_BROWSER_ENGINE_TRACE").is_some();
+    let daily_driver = args.iter().any(|a| a == "--daily-driver")
+        || std::env::var_os("FABUSHI_BROWSER_DAILY_DRIVER")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let step = |name: &str| {
         if trace {
             let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -353,12 +363,22 @@ pub fn run_browser(
         stub_root.clone(),
         stub_lock,
         io_pipes_switch,
+        daily_driver,
         events.clone(),
         sandbox_info,
         main_args_override,
     );
     context::lockdown_global_native_messaging();
-    let menu_storage_dir = _cef.download_roots().profile.join("opencode-ext-menus");
+    let menu_storage_dir = {
+        let root = _cef.download_roots().profile;
+        let fabushi_menus = root.join("fabushi-ext-menus");
+        let legacy_menus = root.join("opencode-ext-menus");
+        if !fabushi_menus.exists() && legacy_menus.exists() {
+            legacy_menus
+        } else {
+            fabushi_menus
+        }
+    };
     let ext_host = ext_pipe_bundle.map(|(pipe, rx_in, wake)| {
         pipe.mark_adopted_by_cef();
         extensions::ExtensionHost::new(
@@ -412,6 +432,7 @@ pub fn run_browser(
         gpu.join().ok().flatten(),
         ext_host,
         pre_rejected,
+        daily_driver,
     );
     #[cfg(target_os = "linux")]
     let mut manager = EngineManager::new(
@@ -422,6 +443,7 @@ pub fn run_browser(
         linux_gpu::transport(gpu.join().ok().flatten()),
         ext_host,
         pre_rejected,
+        daily_driver,
     );
     #[cfg(target_os = "macos")]
     let mut manager = EngineManager::new(
@@ -431,6 +453,7 @@ pub fn run_browser(
         previews,
         ext_host,
         pre_rejected,
+        daily_driver,
     );
     step("manager");
     let mut first_message = true;
@@ -754,7 +777,7 @@ fn default_socket_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(home)
-        .join("Library/Caches/co.anomaly.opencode")
+        .join("Library/Caches/com.fabushi.browser")
         .join(format!("browser-{uid}.sock"))
 }
 
@@ -853,5 +876,5 @@ impl Drop for HighResTimer {
 /// The app always passes `--socket`; this is for running the engine by hand.
 #[cfg(windows)]
 fn default_socket_path() -> PathBuf {
-    std::env::temp_dir().join("co.anomaly.opencode").join("browser.sock")
+    std::env::temp_dir().join("Fabushi").join("browser.sock")
 }

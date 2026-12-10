@@ -387,6 +387,15 @@ pub fn lock_chrome_services(ctx: &RequestContext) -> bool {
     ok
 }
 
+/// Opt-in daily-driver mode on the global `Default` human context ONLY: enables local profile/form
+/// autofill (`autofill.enabled`, `autofill.profile_enabled`) while keeping cloud upload
+/// (`AutofillServerCommunication`), leak-check telemetry, credit-card autofill, and isolated /
+/// preview contexts strictly hardened (`false`).
+pub fn set_default_local_autofill(ctx: &RequestContext, enabled: bool) {
+    let _ = set_optional_bool_pref(ctx, "autofill.enabled", enabled);
+    let _ = set_optional_bool_pref(ctx, "autofill.profile_enabled", enabled);
+}
+
 /// Outcome produced once a deferred context finishes `on_request_context_initialized`.
 pub enum DeferredOutcome {
     Load { tab_id: u64, generation: u64, url: String },

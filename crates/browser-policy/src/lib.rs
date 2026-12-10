@@ -23,6 +23,7 @@ mod local_fs;
 mod local_path;
 mod origin_policy;
 mod osc8_display;
+mod permission_reasons;
 pub mod preview;
 mod sandbox;
 mod workspace_root;
@@ -53,6 +54,7 @@ pub use origin_policy::{
     normalize_origin_rule,
 };
 pub use osc8_display::{Osc8Display, format_osc8_target, osc8_needs_confirm};
+pub use permission_reasons::BrowserPermissionPromptReason;
 pub use sandbox::{
     MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, SandboxPathError,
     SandboxRole, resolve_sandbox_file, validate_single_segment_filename,
@@ -296,7 +298,10 @@ mod agent;
 mod cdp;
 
 pub use agent::{check_typed_cdp, extension_origin, extension_page_refusal, matches_url};
-pub use cdp::{ALLOWED_CDP_METHODS, check_cdp};
+pub use cdp::{
+    ALLOWED_CDP_METHODS, check_cdp, check_create_isolated_world_params,
+    check_host_create_isolated_world,
+};
 
 /// Whether the user's address field treats `input` as a web search rather than an address (`address.ts:23-38`).
 pub fn searches(input: &str) -> bool {

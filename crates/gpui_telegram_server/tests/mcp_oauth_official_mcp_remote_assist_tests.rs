@@ -1236,8 +1236,8 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
     let tools = tl_val["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        33,
-        "expected all 33 built-in MCP tools (31 device/workspace + list_connectors + call_connector_tool)"
+        40,
+        "expected all 40 built-in MCP tools (31 device/workspace + 2 connector + 7 fabushi_browser_*)"
     );
 
     // 2. list_devices respects allowed_node_ids allowlist (only node_allowed returned!)

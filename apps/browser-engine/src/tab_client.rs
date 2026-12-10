@@ -87,27 +87,67 @@ pub fn print_gate_info(gated: bool) -> Option<DictionaryValue> {
     Some(dict)
 }
 
-/// Chrome's own browser commands a key can reach (`cef_command_ids.h`). Official's Electron has none
-/// of them, so a key the pane passes to the page (Ctrl+P / S / U / O / H / J / D / T / W / R,
-/// Ctrl+1..9, F1, F5, F11, F12, Ctrl+Shift+I / J / C / M, Shift+Esc) reaches the page and nothing
-/// else: print (whose native dialog stops the whole engine), save page, view source, DevTools, help,
-/// fullscreen, reload, open file, history, downloads, bookmark, task manager, tab and location commands.
-const REFUSED_COMMANDS: [i32; 36] = [
-    33002, 33007, 33009, // IDC_RELOAD, _BYPASSING_CACHE, _CLEARING_CACHE
+/// Chrome's own browser commands that remain refused even in opt-in daily-driver mode because
+/// the host app owns tab strip, window chrome, fullscreen, omnibox, and task management in OSR mode.
+const ALWAYS_REFUSED_COMMANDS: [i32; 20] = [
     34014, 34015, 34016, 34017, // IDC_NEW_TAB, IDC_CLOSE_TAB, IDC_SELECT_NEXT_TAB, IDC_SELECT_PREVIOUS_TAB
     34018, 34019, 34020, 34021, 34022, 34023, 34024, 34025, 34026, // IDC_SELECT_TAB_0..7, IDC_SELECT_LAST_TAB
     34030, // IDC_FULLSCREEN
-    35000, 35002, 35003, 35004, 35007, // IDC_BOOKMARK_THIS_TAB, IDC_VIEW_SOURCE, IDC_PRINT, IDC_SAVE_PAGE, IDC_BASIC_PRINT
     39001, // IDC_FOCUS_LOCATION
-    40000, 40004, 40005, 40006, 40007, // IDC_OPEN_FILE, IDC_DEV_TOOLS, _CONSOLE, IDC_TASK_MANAGER, IDC_DEV_TOOLS_DEVICES
-    40010, 40012, 40019, 40023, 40237, // IDC_SHOW_HISTORY, IDC_SHOW_DOWNLOADS, IDC_HELP_PAGE_VIA_KEYBOARD, IDC_DEV_TOOLS_INSPECT, _TOGGLE
+    40006, // IDC_TASK_MANAGER
+    40019, // IDC_HELP_PAGE_VIA_KEYBOARD
     40286, 40287, 40288, // IDC_TASK_MANAGER_SHORTCUT, _CONTEXT_MENU, _MAIN_MENU
 ];
 
-// Refuses `REFUSED_COMMANDS` on every tab (WS-6, #681: the pane keeps those chords with the page, as
-// official does). A page's own `window.print()` is not a command: it is gated per tab kind (#662).
+/// Chrome browser commands refused in hardened mode (default) and on ALL agent-driven / preview
+/// tabs, but permitted on non-agent, non-preview human tabs when opt-in daily-driver mode is active:
+/// reload, bookmarks, view-source, print (only when `!print_gated`), save page, open file,
+/// history, downloads, and DevTools.
+const DAILY_DRIVER_ALLOWED_COMMANDS: [i32; 16] = [
+    33002, 33007, 33009, // IDC_RELOAD, _BYPASSING_CACHE, _CLEARING_CACHE
+    35000, 35002, 35003, 35004, 35007, // IDC_BOOKMARK_THIS_TAB, IDC_VIEW_SOURCE, IDC_PRINT, IDC_SAVE_PAGE, IDC_BASIC_PRINT
+    40000, 40004, 40005, 40007, // IDC_OPEN_FILE, IDC_DEV_TOOLS, _CONSOLE, IDC_DEV_TOOLS_DEVICES
+    40010, 40012, 40023, 40237, // IDC_SHOW_HISTORY, IDC_SHOW_DOWNLOADS, IDC_DEV_TOOLS_INSPECT, _TOGGLE
+];
+
+/// Decides whether CEF's `on_chrome_command` should refuse `command_id`.
+///
+/// - Default (`daily_driver == false`): refuses all 36 commands (hardened baseline).
+/// - Agent-driven or preview tabs (`agent_driven || is_preview`): ALWAYS refuses all 36 commands
+///   even when `daily_driver == true`.
+/// - Print commands (`35003` / `35007`): ALWAYS refused whenever `print_gated == true` (including
+///   tabs that were ever agent-driven or preview).
+/// - Non-agent, non-preview human tabs with `daily_driver == true`: permits
+///   `DAILY_DRIVER_ALLOWED_COMMANDS` (bookmarks, DevTools, print, save page, view source, reload,
+///   history, downloads, open file) while still refusing `ALWAYS_REFUSED_COMMANDS`.
+pub fn should_refuse_chrome_command(
+    command_id: i32,
+    daily_driver: bool,
+    is_preview: bool,
+    agent_driven: bool,
+    print_gated: bool,
+) -> bool {
+    if ALWAYS_REFUSED_COMMANDS.contains(&command_id) {
+        return true;
+    }
+    if !DAILY_DRIVER_ALLOWED_COMMANDS.contains(&command_id) {
+        return false;
+    }
+    if !daily_driver || is_preview || agent_driven {
+        return true;
+    }
+    if matches!(command_id, 35003 | 35007) && print_gated {
+        return true;
+    }
+    false
+}
+
 wrap_command_handler! {
-    pub struct TabCommandHandler;
+    pub struct TabCommandHandler {
+        daily_driver: Arc<std::sync::atomic::AtomicBool>,
+        is_preview: bool,
+        prompts: Arc<crate::prompts::TabPrompts>,
+    }
 
     impl CommandHandler {
         fn on_chrome_command(
@@ -116,7 +156,14 @@ wrap_command_handler! {
             command_id: ::std::os::raw::c_int,
             _disposition: WindowOpenDisposition,
         ) -> ::std::os::raw::c_int {
-            i32::from(REFUSED_COMMANDS.contains(&command_id))
+            use std::sync::atomic::Ordering;
+            i32::from(should_refuse_chrome_command(
+                command_id,
+                self.daily_driver.load(Ordering::Acquire),
+                self.is_preview,
+                self.prompts.agent_driven.load(Ordering::Acquire),
+                self.prompts.print_gated.load(Ordering::Acquire),
+            ))
         }
     }
 }
@@ -136,6 +183,8 @@ wrap_client! {
         context_menu: ContextMenuHandler,
         frame_handler: FrameHandler,
         prompts: Arc<crate::prompts::TabPrompts>,
+        daily_driver: Arc<std::sync::atomic::AtomicBool>,
+        is_preview: bool,
     }
 
     impl Client {
@@ -176,7 +225,11 @@ wrap_client! {
             Some(self.frame_handler.clone())
         }
         fn command_handler(&self) -> Option<CommandHandler> {
-            Some(TabCommandHandler::new())
+            Some(TabCommandHandler::new(
+                self.daily_driver.clone(),
+                self.is_preview,
+                self.prompts.clone(),
+            ))
         }
         fn on_process_message_received(
             &self,
@@ -209,5 +262,54 @@ wrap_client! {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardened_mode_refuses_all_36_commands_and_daily_driver_allows_only_human_subset() {
+        // Default hardened mode refuses all 36 commands.
+        for cmd in ALWAYS_REFUSED_COMMANDS.iter().chain(DAILY_DRIVER_ALLOWED_COMMANDS.iter()) {
+            assert!(
+                should_refuse_chrome_command(*cmd, false, false, false, false),
+                "hardened mode must refuse command {cmd}"
+            );
+        }
+
+        // Daily-driver human tab allows bookmarks, DevTools, print, save, view-source, reload, etc.
+        for cmd in [35000, 35002, 35003, 35004, 35007, 40004, 40005, 40023, 40237, 33002, 40010, 40012] {
+            assert!(
+                !should_refuse_chrome_command(cmd, true, false, false, false),
+                "daily-driver human tab must permit command {cmd}"
+            );
+        }
+
+        // Host-managed window/tab commands stay refused even in daily-driver mode.
+        for cmd in ALWAYS_REFUSED_COMMANDS {
+            assert!(
+                should_refuse_chrome_command(cmd, true, false, false, false),
+                "always-refused command {cmd} must stay blocked in daily-driver mode"
+            );
+        }
+
+        // Agent-driven and preview tabs stay 100% hardened even when daily_driver is enabled.
+        for cmd in DAILY_DRIVER_ALLOWED_COMMANDS {
+            assert!(
+                should_refuse_chrome_command(cmd, true, false, true, true),
+                "agent-driven tab must stay hardened for command {cmd}"
+            );
+            assert!(
+                should_refuse_chrome_command(cmd, true, true, false, true),
+                "preview tab must stay hardened for command {cmd}"
+            );
+        }
+
+        // A tab that was previously agent-driven (`print_gated == true`) still blocks print.
+        assert!(should_refuse_chrome_command(35003, true, false, false, true));
+        assert!(should_refuse_chrome_command(35007, true, false, false, true));
+        assert!(!should_refuse_chrome_command(40004, true, false, false, true));
     }
 }

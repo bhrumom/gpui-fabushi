@@ -12,8 +12,8 @@ use crate::types::SnapshotScope;
 
 mod ax_fusion;
 pub use ax_fusion::{
-    AxNodeSummary, fuse_ax_tree_with_snapshot, parse_cdp_ax_tree,
-    validate_candidate_stable_locators,
+    AxNodeSummary, css_escape_identifier, fuse_ax_tree_with_snapshot, parse_cdp_ax_tree,
+    parse_cdp_ax_tree_for_session, validate_candidate_stable_locators,
 };
 
 fn default_true_bool() -> bool {

@@ -18,11 +18,18 @@ use crate::backend::{
     discover_chrome_binary, spawn_chrome_cdp_process, validate_and_canonicalize_navigation_url,
     validate_navigation_dns_ips,
 };
+use crate::browser_run::BrowserRunGuard;
 use crate::cdp::{
     CdpBridge, CdpTransport, FillSubmitResult, LoginFormSelectors, WsCdpTransport,
 };
+use crate::code_runner::{
+    BrowserCodeHost, BrowserCodeRequest, BrowserCodeResult, BrowserCodeRunner,
+    CodeRunnerProcessTracker, CodeRunnerTabSummary, CodeRunnerTaskSpaceInfo,
+};
 use crate::engine::CefEngineSessionFactory;
 use crate::host_facts::{HostFactsCollector, redact_sensitive_url};
+use crate::page_ledger::PageOrigin;
+use crate::round_status::{RoundSpaceState, RoundStatusPage};
 use crate::sandbox::SessionSandbox;
 use crate::script_app::{
     AutomationScriptApp, BrowserControlGate, CredentialVaultSecretResolver,
@@ -109,7 +116,7 @@ pub struct PreferredBrowserSessionFactory {
     cef: CefEngineSessionFactory,
     command_timeout: Duration,
     startup_timeout: Duration,
-    chrome_children: Mutex<HashMap<String, Child>>,
+    chrome_children: parking_lot::Mutex<HashMap<String, Child>>,
 }
 
 impl Default for PreferredBrowserSessionFactory {
@@ -124,7 +131,7 @@ impl PreferredBrowserSessionFactory {
             cef: CefEngineSessionFactory::new(),
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(15),
-            chrome_children: Mutex::new(HashMap::new()),
+            chrome_children: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -133,7 +140,16 @@ impl PreferredBrowserSessionFactory {
             cef: CefEngineSessionFactory::with_shared_host(host),
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(15),
-            chrome_children: Mutex::new(HashMap::new()),
+            chrome_children: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Drop for PreferredBrowserSessionFactory {
+    fn drop(&mut self) {
+        let mut children = self.chrome_children.lock();
+        for (_, mut child) in children.drain() {
+            crate::backend::terminate_chrome_child_now(&mut child);
         }
     }
 }
@@ -185,12 +201,12 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
             init_bridge
                 .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
                 .await;
-            let prior = {
-                let mut guard = self.chrome_children.lock().await;
-                guard.insert(session_id.to_string(), child)
-            };
+            let prior = self
+                .chrome_children
+                .lock()
+                .insert(session_id.to_string(), child);
             if let Some(mut old_child) = prior {
-                let _ = old_child.start_kill();
+                crate::backend::terminate_chrome_child_now(&mut old_child);
             }
             return Ok(transport);
         }
@@ -205,10 +221,7 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
         session_id: &str,
         transport: Arc<dyn CdpTransport>,
     ) -> Result<(), BotBrowserError> {
-        let removed_chrome = {
-            let mut guard = self.chrome_children.lock().await;
-            guard.remove(session_id)
-        };
+        let removed_chrome = self.chrome_children.lock().remove(session_id);
         if let Some(mut child) = removed_chrome {
             let _ = tokio::time::timeout(Duration::from_millis(250), transport.host_close()).await;
             crate::backend::terminate_chrome_child_now(&mut child);
@@ -386,6 +399,7 @@ pub struct BotBrowserOrchestrator {
     host_facts: Arc<RwLock<HashMap<String, Arc<HostFactsCollector>>>>,
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
     reaper_notify: Arc<Notify>,
+    code_runner_tracker: Arc<CodeRunnerProcessTracker>,
     event_tx: broadcast::Sender<BotBrowserEvent>,
     wakeup_tx: broadcast::Sender<TaskWakeup>,
 }
@@ -438,9 +452,15 @@ impl BotBrowserOrchestrator {
             host_facts: Arc::new(RwLock::new(HashMap::new())),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reaper_notify: Arc::new(Notify::new()),
+            code_runner_tracker: Arc::new(CodeRunnerProcessTracker::new()),
             event_tx,
             wakeup_tx,
         }
+    }
+
+    /// Returns the shared process tracker monitoring active [`BrowserCodeRunner`] subprocesses.
+    pub fn code_runner_process_tracker(&self) -> Arc<CodeRunnerProcessTracker> {
+        Arc::clone(&self.code_runner_tracker)
     }
 
     /// Sets or clears the orchestrator-wide origin access policy enforced during navigation and
@@ -1045,6 +1065,7 @@ impl BotBrowserOrchestrator {
     /// Closes all active (and any in-flight initializing) browser sessions and terminates their
     /// underlying browser processes without racing with concurrent `ensure_session_backend` calls.
     pub async fn close_all_sessions(&self) -> usize {
+        self.code_runner_tracker.kill_all();
         let mut sids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
         {
             let locks = self.session_init_locks.read();
@@ -1321,6 +1342,47 @@ impl BotBrowserOrchestrator {
             cookies_restored,
             cookies_persisted,
         ))
+    }
+
+    /// Executes a sandboxed Code-Mode JavaScript snippet (`BrowserCodeRequest`) against
+    /// `session_id` using [`BrowserCodeRunner`], with real multi-page orchestration (`newPage()`
+    /// opens isolated session tabs for concurrent `Promise.all`), `BrowserRunGuard`,
+    /// `SessionSandbox`, `HostFactsCollector`, and automatic child-process cleanup on close/drop.
+    pub async fn execute_browser_code(
+        &self,
+        session_id: &str,
+        request: &BrowserCodeRequest,
+        guard: &dyn BrowserRunGuard,
+    ) -> Result<BrowserCodeResult, BotBrowserError> {
+        let runner = BrowserCodeRunner::new();
+        self.execute_browser_code_with_runner(session_id, &runner, request, guard)
+            .await
+    }
+
+    /// Same as [`Self::execute_browser_code`], using a caller-configured [`BrowserCodeRunner`].
+    pub async fn execute_browser_code_with_runner(
+        &self,
+        session_id: &str,
+        runner: &BrowserCodeRunner,
+        request: &BrowserCodeRequest,
+        guard: &dyn BrowserRunGuard,
+    ) -> Result<BrowserCodeResult, BotBrowserError> {
+        let _ = self.ensure_session_backend(session_id, None).await?;
+        let facts = self.ensure_host_facts(session_id, format!("browser_code:{session_id}"));
+        let sandbox = self.session_sandbox(session_id);
+
+        let mut bound_runner = runner
+            .clone()
+            .with_process_tracker(Arc::clone(&self.code_runner_tracker))
+            .with_host_facts(Arc::clone(&facts));
+        if let Some(sb) = sandbox.clone() {
+            bound_runner = bound_runner.with_sandbox(sb);
+        }
+
+        let host = OrchestratorCodeHost::new(self, session_id, sandbox, facts);
+        let result = bound_runner.execute_with_host(&host, request, guard).await;
+        host.cleanup_closed_secondary_sessions().await;
+        result
     }
 
     /// Closes and removes a browser session, serializing with any in-flight
@@ -3254,6 +3316,7 @@ impl BotBrowserOrchestrator {
 
 impl Drop for BotBrowserOrchestrator {
     fn drop(&mut self) {
+        self.code_runner_tracker.kill_all();
         self.reaper_notify.notify_waiters();
     }
 }
@@ -3709,6 +3772,478 @@ impl Drop for SessionInitLockPruneGuard<'_> {
                 self.held_lock,
             );
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OrchPageEntry {
+    label: String,
+    session_id: String,
+    opened_by: PageOrigin,
+    created_in_task: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrchSpaceEntry {
+    space_id: u64,
+    name: String,
+    ownership: String,
+    state: RoundSpaceState,
+    created_by_user: bool,
+    next_page_num: u64,
+    pages: Vec<OrchPageEntry>,
+}
+
+struct OrchestratorCodeHost<'a> {
+    orchestrator: &'a BotBrowserOrchestrator,
+    root_session_id: String,
+    sandbox: Option<Arc<SessionSandbox>>,
+    host_facts: Arc<HostFactsCollector>,
+    spaces: parking_lot::Mutex<BTreeMap<u64, OrchSpaceEntry>>,
+    next_space_id: parking_lot::Mutex<u64>,
+    closed_secondary_sessions: parking_lot::Mutex<Vec<String>>,
+}
+
+impl<'a> OrchestratorCodeHost<'a> {
+    fn new(
+        orchestrator: &'a BotBrowserOrchestrator,
+        root_session_id: &str,
+        sandbox: Option<Arc<SessionSandbox>>,
+        host_facts: Arc<HostFactsCollector>,
+    ) -> Self {
+        let mut spaces = BTreeMap::new();
+        spaces.insert(
+            1,
+            OrchSpaceEntry {
+                space_id: 1,
+                name: root_session_id.to_string(),
+                ownership: "agent".to_string(),
+                state: RoundSpaceState::Ready,
+                created_by_user: false,
+                next_page_num: 2,
+                pages: vec![OrchPageEntry {
+                    label: "p1".to_string(),
+                    session_id: root_session_id.to_string(),
+                    opened_by: PageOrigin::Agent,
+                    created_in_task: true,
+                }],
+            },
+        );
+        Self {
+            orchestrator,
+            root_session_id: root_session_id.to_string(),
+            sandbox,
+            host_facts,
+            spaces: parking_lot::Mutex::new(spaces),
+            next_space_id: parking_lot::Mutex::new(2),
+            closed_secondary_sessions: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn cleanup_closed_secondary_sessions(&self) {
+        let to_close: Vec<String> = {
+            let mut guard = self.closed_secondary_sessions.lock();
+            std::mem::take(&mut *guard)
+        };
+        for sid in to_close {
+            if sid != self.root_session_id {
+                let _ = self.orchestrator.close_session(&sid).await;
+            }
+        }
+    }
+
+    async fn build_space_info(&self, entry: &OrchSpaceEntry) -> CodeRunnerTaskSpaceInfo {
+        let mut pages = Vec::with_capacity(entry.pages.len());
+        for p in &entry.pages {
+            let title = match self.orchestrator.ensure_session_backend(&p.session_id, None).await {
+                Ok(b) => b.page_title().await.unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            pages.push(RoundStatusPage {
+                label: p.label.clone(),
+                title,
+                target_id: p.session_id.clone(),
+                opened_by: p.opened_by,
+                created_in_task: p.created_in_task,
+            });
+        }
+        CodeRunnerTaskSpaceInfo {
+            space_id: entry.space_id,
+            name: entry.name.clone(),
+            ownership: entry.ownership.clone(),
+            state: entry.state,
+            created_by_user: entry.created_by_user,
+            pages,
+        }
+    }
+
+    fn find_space_id(spaces: &BTreeMap<u64, OrchSpaceEntry>, key: &Value) -> Option<u64> {
+        if let Some(id) = key.as_u64() {
+            return spaces.contains_key(&id).then_some(id);
+        }
+        if let Some(s) = key.as_str() {
+            let trimmed = s.trim();
+            if let Ok(id) = trimmed.parse::<u64>() {
+                if spaces.contains_key(&id) {
+                    return Some(id);
+                }
+            }
+            return spaces
+                .values()
+                .find(|sp| sp.name.eq_ignore_ascii_case(trimmed))
+                .map(|sp| sp.space_id);
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl BrowserCodeHost for OrchestratorCodeHost<'_> {
+    async fn default_space(
+        &self,
+        preferred_space_id: Option<u64>,
+        preferred_space_name: Option<&str>,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let snapshot = {
+            let mut spaces = self.spaces.lock();
+            let id = preferred_space_id.unwrap_or(1);
+            let entry = spaces.entry(id).or_insert_with(|| OrchSpaceEntry {
+                space_id: id,
+                name: preferred_space_name
+                    .unwrap_or(&self.root_session_id)
+                    .to_string(),
+                ownership: "agent".to_string(),
+                state: RoundSpaceState::Ready,
+                created_by_user: false,
+                next_page_num: 2,
+                pages: vec![OrchPageEntry {
+                    label: "p1".to_string(),
+                    session_id: self.root_session_id.clone(),
+                    opened_by: PageOrigin::Agent,
+                    created_in_task: true,
+                }],
+            });
+            if let Some(name) = preferred_space_name.filter(|s| !s.trim().is_empty()) {
+                entry.name = name.trim().to_string();
+            }
+            entry.clone()
+        };
+        Ok(self.build_space_info(&snapshot).await)
+    }
+
+    async fn list_task_spaces(&self) -> Result<Vec<CodeRunnerTaskSpaceInfo>, BotBrowserError> {
+        let entries: Vec<OrchSpaceEntry> = self.spaces.lock().values().cloned().collect();
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            out.push(self.build_space_info(entry).await);
+        }
+        Ok(out)
+    }
+
+    async fn create_task_space(
+        &self,
+        name: &str,
+        _profile_id: Option<&str>,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(BotBrowserError::ScriptValidation(
+                "createTaskSpace requires a non-empty name".to_string(),
+            ));
+        }
+        let created = {
+            let mut spaces = self.spaces.lock();
+            if spaces
+                .values()
+                .any(|s| s.name.eq_ignore_ascii_case(trimmed) && s.state != RoundSpaceState::Closed)
+            {
+                return Err(BotBrowserError::ScriptValidation(format!(
+                    "task space '{trimmed}' already exists"
+                )));
+            }
+            let mut next_id = self.next_space_id.lock();
+            let space_id = *next_id;
+            *next_id += 1;
+            let page_sid = format!("{}::s{space_id}::p1", self.root_session_id);
+            let entry = OrchSpaceEntry {
+                space_id,
+                name: trimmed.to_string(),
+                ownership: "agent".to_string(),
+                state: RoundSpaceState::Ready,
+                created_by_user: false,
+                next_page_num: 2,
+                pages: vec![OrchPageEntry {
+                    label: "p1".to_string(),
+                    session_id: page_sid,
+                    opened_by: PageOrigin::Agent,
+                    created_in_task: true,
+                }],
+            };
+            spaces.insert(space_id, entry.clone());
+            entry
+        };
+        let first_sid = created.pages[0].session_id.clone();
+        let _ = self.orchestrator.ensure_session_backend(&first_sid, None).await?;
+        Ok(self.build_space_info(&created).await)
+    }
+
+    async fn use_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let entry = {
+            let spaces = self.spaces.lock();
+            let Some(id) = Self::find_space_id(&spaces, name_or_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "task space not found: {name_or_id}"
+                )));
+            };
+            let sp = &spaces[&id];
+            if sp.state != RoundSpaceState::Ready {
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "task space '{}' ({id}) is '{}'",
+                    sp.name,
+                    sp.state.as_str()
+                )));
+            }
+            sp.clone()
+        };
+        Ok(self.build_space_info(&entry).await)
+    }
+
+    async fn claim_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let entry = {
+            let mut spaces = self.spaces.lock();
+            let Some(id) = Self::find_space_id(&spaces, name_or_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "task space not found: {name_or_id}"
+                )));
+            };
+            let sp = spaces.get_mut(&id).expect("exists");
+            sp.ownership = "agent".to_string();
+            sp.state = RoundSpaceState::Ready;
+            sp.clone()
+        };
+        Ok(self.build_space_info(&entry).await)
+    }
+
+    async fn take_over_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        self.claim_task_space(name_or_id).await
+    }
+
+    async fn list_pages(&self, space_id: u64) -> Result<Vec<CodeRunnerTabSummary>, BotBrowserError> {
+        let pages = {
+            let spaces = self.spaces.lock();
+            let Some(sp) = spaces.get(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            sp.pages.clone()
+        };
+        let mut out = Vec::with_capacity(pages.len());
+        for (i, p) in pages.into_iter().enumerate() {
+            let (url, title) = match self.orchestrator.ensure_session_backend(&p.session_id, None).await {
+                Ok(b) => (
+                    b.current_url().await.unwrap_or_default(),
+                    b.page_title().await.unwrap_or_default(),
+                ),
+                Err(_) => (String::new(), String::new()),
+            };
+            out.push(CodeRunnerTabSummary {
+                label: p.label,
+                title,
+                target_id: p.session_id,
+                opened_by: p.opened_by,
+                url,
+                active: i == 0,
+                created_in_task: p.created_in_task,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn new_page(
+        &self,
+        space_id: u64,
+        initial_url: Option<&str>,
+    ) -> Result<CodeRunnerTabSummary, BotBrowserError> {
+        let page = {
+            let mut spaces = self.spaces.lock();
+            let Some(sp) = spaces.get_mut(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            let n = sp.next_page_num;
+            sp.next_page_num += 1;
+            let label = format!("p{n}");
+            let session_id = format!("{}::s{space_id}::{label}", self.root_session_id);
+            let entry = OrchPageEntry {
+                label,
+                session_id,
+                opened_by: PageOrigin::Agent,
+                created_in_task: true,
+            };
+            sp.pages.push(entry.clone());
+            entry
+        };
+        let backend = self
+            .orchestrator
+            .ensure_session_backend(&page.session_id, None)
+            .await?;
+        if let Some(sb) = self.sandbox.as_ref() {
+            backend.set_sandbox(Some(Arc::clone(sb)));
+        }
+        backend.set_host_facts(Some(Arc::clone(&self.host_facts)));
+        if let Some(u) = initial_url.filter(|s| !s.trim().is_empty()) {
+            let _ = backend.navigate(u).await?;
+        }
+        let url = backend.current_url().await.unwrap_or_default();
+        let title = backend.page_title().await.unwrap_or_default();
+        Ok(CodeRunnerTabSummary {
+            label: page.label,
+            title,
+            target_id: page.session_id,
+            opened_by: PageOrigin::Agent,
+            url,
+            active: true,
+            created_in_task: true,
+        })
+    }
+
+    async fn close_page(&self, space_id: u64, label: &str) -> Result<(), BotBrowserError> {
+        let removed_sid = {
+            let mut spaces = self.spaces.lock();
+            let Some(sp) = spaces.get_mut(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            let pos = sp.pages.iter().position(|p| p.label == label).ok_or_else(|| {
+                BotBrowserError::ScriptReplay(format!("page '{label}' not found in space {space_id}"))
+            })?;
+            sp.pages.remove(pos).session_id
+        };
+        if removed_sid != self.root_session_id {
+            let _ = self.orchestrator.close_session(&removed_sid).await;
+        }
+        Ok(())
+    }
+
+    async fn hand_off_space(
+        &self,
+        space_id: u64,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let entry = {
+            let mut spaces = self.spaces.lock();
+            let Some(sp) = spaces.get_mut(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            sp.ownership = "user".to_string();
+            sp.state = RoundSpaceState::UserControl;
+            sp.clone()
+        };
+        Ok(CodeRunnerTaskSpaceInfo {
+            space_id: entry.space_id,
+            name: entry.name,
+            ownership: entry.ownership,
+            state: entry.state,
+            created_by_user: entry.created_by_user,
+            pages: Vec::new(),
+        })
+    }
+
+    async fn finish_space(
+        &self,
+        space_id: u64,
+        keep: &Value,
+    ) -> Result<CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let keep_all = keep.as_str().is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        let keep_set: std::collections::HashSet<String> = keep
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (entry, to_close) = {
+            let mut spaces = self.spaces.lock();
+            let Some(sp) = spaces.get_mut(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            let mut closed = Vec::new();
+            if !keep_all {
+                sp.pages.retain(|p| {
+                    let retain = p.opened_by != PageOrigin::Agent || keep_set.contains(&p.label);
+                    if !retain {
+                        closed.push(p.session_id.clone());
+                    }
+                    retain
+                });
+            }
+            if sp.pages.is_empty() {
+                sp.state = RoundSpaceState::Closed;
+                sp.ownership = "closed".to_string();
+            } else {
+                sp.state = RoundSpaceState::Finished;
+                sp.ownership = "user".to_string();
+            }
+            (sp.clone(), closed)
+        };
+        {
+            let mut queue = self.closed_secondary_sessions.lock();
+            queue.extend(to_close);
+        }
+        Ok(self.build_space_info(&entry).await)
+    }
+
+    async fn resolve_page_backend(
+        &self,
+        space_id: u64,
+        label: &str,
+    ) -> Result<Arc<dyn BrowserSessionBackend>, BotBrowserError> {
+        let session_id = {
+            let spaces = self.spaces.lock();
+            let Some(sp) = spaces.get(&space_id) else {
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "unknown space {space_id}"
+                )));
+            };
+            sp.pages
+                .iter()
+                .find(|p| p.label == label)
+                .map(|p| p.session_id.clone())
+                .ok_or_else(|| {
+                    BotBrowserError::ScriptReplay(format!(
+                        "page '{label}' not found in space {space_id}"
+                    ))
+                })?
+        };
+        let backend = self
+            .orchestrator
+            .ensure_session_backend(&session_id, None)
+            .await?;
+        Ok(backend as Arc<dyn BrowserSessionBackend>)
+    }
+
+    fn sandbox_for_page(&self, _space_id: u64, _label: &str) -> Option<Arc<SessionSandbox>> {
+        self.sandbox.clone()
+    }
+
+    fn host_facts(&self) -> Option<Arc<HostFactsCollector>> {
+        Some(Arc::clone(&self.host_facts))
     }
 }
 

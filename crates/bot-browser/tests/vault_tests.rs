@@ -439,3 +439,56 @@ fn update_policy_delete_and_type_helpers() {
     assert_eq!(pt.norm_x, 0.0);
     assert_eq!(pt.norm_y, 1.0);
 }
+
+#[test]
+fn canonical_fabushi_keyring_service_and_unix_0600_nofollow_hardening() {
+    use bot_browser::{
+        DEFAULT_KEYRING_SERVICE, LEGACY_KEYRING_SERVICE, SystemKeyringMasterKeyStore,
+    };
+
+    assert_eq!(DEFAULT_KEYRING_SERVICE, "com.fabushi.bot-browser");
+    assert_eq!(LEGACY_KEYRING_SERVICE, "com.gpui-telegram.bot-browser");
+    let default_store = SystemKeyringMasterKeyStore::default();
+    assert_eq!(default_store.service(), "com.fabushi.bot-browser");
+    assert_eq!(
+        default_store.fallback_service(),
+        Some("com.gpui-telegram.bot-browser")
+    );
+    let custom_store = SystemKeyringMasterKeyStore::new("com.custom.service", "user");
+    assert_eq!(custom_store.fallback_service(), None);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new().expect("tempdir");
+        let (vault, db_path) = test_vault_on_disk(&dir);
+        let _ = vault
+            .store_credential("https://example.com", "u", "p", None, None, None)
+            .expect("store");
+        let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "CredentialVault SQLite DB must enforce 0o600 mode");
+
+        // Symlink at master key path MUST be rejected fail-closed.
+        let real_key = dir.path().join("real.key");
+        fs::write(&real_key, [0x22u8; 32]).unwrap();
+        let sym_key = dir.path().join("sym.key");
+        symlink(&real_key, &sym_key).unwrap();
+        let sym_store = FileMasterKeyStore::new(&sym_key);
+        assert!(
+            matches!(sym_store.load_or_create_key(), Err(BotBrowserError::Keyring(_))),
+            "FileMasterKeyStore must refuse symlink master keys"
+        );
+
+        // Symlink at vault DB path MUST be rejected fail-closed.
+        let real_db = dir.path().join("real.sqlite");
+        fs::write(&real_db, b"").unwrap();
+        let sym_db = dir.path().join("sym.sqlite");
+        symlink(&real_db, &sym_db).unwrap();
+        let mem_key = MemoryMasterKeyStore::new();
+        assert!(
+            matches!(CredentialVault::open(&sym_db, &mem_key), Err(BotBrowserError::Storage(_))),
+            "CredentialVault::open must refuse symlink DB paths"
+        );
+    }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "@fabushi/opencode-plugin",
+  "version": "2.41.0",
+  "type": "module",
+  "description": "Fabushi Browser v3 Agent Skill plugin for OpenCode 1 & OpenCode 2",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/bhrumom/gpui-fabushi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bhrumom/gpui-fabushi.git",
+    "directory": "sdk/fabushi-browser-skill"
+  },
+  "keywords": [
+    "opencode",
+    "fabushi",
+    "browser",
+    "automation",
+    "skill"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./server": "./index.js"
+  },
+  "files": [
+    "README.md",
+    "index.js",
+    "skills"
+  ]
+}

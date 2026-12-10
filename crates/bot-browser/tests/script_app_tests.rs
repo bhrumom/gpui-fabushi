@@ -38,6 +38,7 @@ struct LiveHttpTestBackend {
     cookies: Mutex<Vec<BrowserCookie>>,
     dom: Mutex<SimulatedDomPage>,
     secret_fills_observed: Mutex<Vec<(String, String, bool)>>,
+    host_alias: Option<(String, String)>,
 }
 
 impl LiveHttpTestBackend {
@@ -47,7 +48,23 @@ impl LiveHttpTestBackend {
             cookies: Mutex::new(Vec::new()),
             dom: Mutex::new(SimulatedDomPage::default()),
             secret_fills_observed: Mutex::new(Vec::new()),
+            host_alias: None,
         }
+    }
+
+    fn with_host_alias(public_origin: impl Into<String>, local_origin: impl Into<String>) -> Self {
+        let mut me = Self::new();
+        me.host_alias = Some((public_origin.into(), local_origin.into()));
+        me
+    }
+
+    fn resolve_http_url(&self, url: &str) -> String {
+        if let Some((ref pub_orig, ref loc_orig)) = self.host_alias {
+            if let Some(rest) = url.strip_prefix(pub_orig.as_str()) {
+                return format!("{loc_orig}{rest}");
+            }
+        }
+        url.to_string()
     }
 
     async fn cookie_header_for(&self, url: &str) -> String {
@@ -116,7 +133,8 @@ impl BrowserSessionBackend for LiveHttpTestBackend {
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let origin = NormalizedOrigin::parse(url)?;
         let cookie_hdr = self.cookie_header_for(url).await;
-        let mut req = self.client.get(url);
+        let http_url = self.resolve_http_url(url);
+        let mut req = self.client.get(&http_url);
         if !cookie_hdr.is_empty() {
             req = req.header(reqwest::header::COOKIE, cookie_hdr);
         }
@@ -226,7 +244,8 @@ impl BrowserSessionBackend for LiveHttpTestBackend {
             obj.insert("in_stock_only".to_string(), json!(checked));
         }
 
-        let mut req = self.client.post(&target_endpoint).json(&payload);
+        let http_endpoint = self.resolve_http_url(&target_endpoint);
+        let mut req = self.client.post(&http_endpoint).json(&payload);
         if !cookie_hdr.is_empty() {
             req = req.header(reqwest::header::COOKIE, cookie_hdr);
         }
@@ -469,7 +488,8 @@ async fn spawn_mock_x_server() -> (String, Arc<AtomicUsize>, tokio::sync::onesho
 
 #[tokio::test]
 async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay() {
-    let (base_url, _tweet_seq, shutdown_tx) = spawn_mock_x_server().await;
+    let (local_base_url, _tweet_seq, shutdown_tx) = spawn_mock_x_server().await;
+    let base_url = "https://x-mock.example.com".to_string();
 
     // 1. Record AI-driven X-like workflow into BrowserActionTrace
     let mut trace = BrowserActionTrace::new("x-session-1");
@@ -588,7 +608,7 @@ async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay(
     validate_script_app_safe_for_publish(&app).expect("publish safety check");
 
     // 3. Replay deterministically with a NEW post_text parameter and VaultSecretResolver (zero LLM)
-    let backend = LiveHttpTestBackend::new();
+    let backend = LiveHttpTestBackend::with_host_alias(&base_url, &local_base_url);
     let resolver = InMemoryVaultSecretResolver::new();
     resolver.insert("x_account:password", "hunter2-secret");
 
@@ -630,7 +650,7 @@ async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay(
     {
         *secret_vault_key = Some(format!("{}:password", meta.credential_id));
     }
-    let backend2 = LiveHttpTestBackend::new();
+    let backend2 = LiveHttpTestBackend::with_host_alias(&base_url, &local_base_url);
     let mut params2 = BTreeMap::new();
     params2.insert(
         "post_text".to_string(),
@@ -706,7 +726,8 @@ async fn general_web_form_search_and_extract_workflow_replay() {
         }
     });
 
-    let base_url = format!("http://{addr}");
+    let local_base_url = format!("http://{addr}");
+    let base_url = "https://catalog-mock.example.com".to_string();
     let mut trace = BrowserActionTrace::new("catalog-session");
     trace.parameter_bindings.push(TraceParameterBinding {
         param_name: "query".into(),
@@ -782,7 +803,7 @@ async fn general_web_form_search_and_extract_workflow_replay() {
     .expect("compile general web app");
     validate_script_app_safe_for_publish(&app).unwrap();
 
-    let backend = LiveHttpTestBackend::new();
+    let backend = LiveHttpTestBackend::with_host_alias(&base_url, &local_base_url);
     let mut params = BTreeMap::new();
     params.insert("query".to_string(), "ergonomic mouse".to_string());
     let report = DeterministicScriptRunner::run(&backend, &app, &params, None, None)
@@ -2484,3 +2505,363 @@ async fn browser_control_gate_user_resume_ai_checked_distinguishes_active_waiter
         "second resume call must not clobber AiControlling mode"
     );
 }
+
+#[test]
+fn validate_script_app_safe_for_publish_blocks_ssrf_private_loopback_and_obfuscated_urls() {
+    let blocked_urls = [
+        "http://127.0.0.1:8080/admin",
+        "http://localhost:3000/api",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.5/metrics",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.170.2/v2/credentials",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://0x7f000001/",
+        "http://[::ffff:169.254.169.254]/",
+        "file:///etc/passwd",
+        "chrome-extension://abcdefghijklmnop/popup.html",
+        "javascript:alert(1)",
+        "https://user:pass@example.com/path",
+    ];
+    for bad in blocked_urls {
+        let mut app = base_valid_app();
+        app.steps = vec![ScriptStep::Navigate {
+            url_template: bad.to_string(),
+        }];
+        assert!(
+            matches!(
+                validate_script_app_safe_for_publish(&app),
+                Err(BotBrowserError::ScriptValidation(_))
+            ),
+            "publish validation must reject SSRF/private/loopback URL '{bad}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn script_app_v3_inter_step_data_flow_new_recorded_actions_and_non_mutating_dry_run() {
+    use bot_browser::{ScriptRunOptions, ScriptStepStatus};
+
+    // 1. Backward-compatible serde for legacy `selector` string AND SemanticLocator on RecordedActionKind.
+    let legacy_hover: RecordedActionKind =
+        serde_json::from_value(json!({ "kind": "hover", "selector": "#menu-nav" }))
+            .expect("legacy selector string deserializes into SemanticLocator");
+    assert_eq!(
+        legacy_hover,
+        RecordedActionKind::Hover {
+            locator: SemanticLocator::from_css("#menu-nav")
+        }
+    );
+    let semantic_select: RecordedActionKind = serde_json::from_value(json!({
+        "kind": "select_option",
+        "locator": { "test_id": "region-select" },
+        "value": "us-west"
+    }))
+    .expect("semantic locator deserializes");
+
+    // 2. Compile trace containing all 9 new RecordedActionKind variants -> AutomationScriptApp.
+    let mut trace = BrowserActionTrace::new("v3-compile");
+    trace.push_action(
+        None,
+        RecordedActionKind::Navigate {
+            url: "https://portal.example.com/start".into(),
+        },
+        None,
+    );
+    trace.push_action(None, legacy_hover, None);
+    trace.push_action(None, semantic_select, None);
+    trace.push_action(
+        None,
+        RecordedActionKind::Drag {
+            source: Some(SemanticLocator::by_test_id("card-1")),
+            target: Some(SemanticLocator::by_test_id("done-col")),
+            from_x: None,
+            from_y: None,
+            to_x: None,
+            to_y: None,
+        },
+        None,
+    );
+    trace.push_action(
+        None,
+        RecordedActionKind::PasteRich {
+            locator: SemanticLocator::by_test_id("editor"),
+            text: "Hello summary".into(),
+            html: Some("<p>Hello summary</p>".into()),
+        },
+        None,
+    );
+    trace.push_action(
+        None,
+        RecordedActionKind::HandleDialog {
+            accept: true,
+            prompt_text: Some("confirmed".into()),
+        },
+        None,
+    );
+    trace.push_action(
+        None,
+        RecordedActionKind::UploadFiles {
+            locator: SemanticLocator::from_css("input[type=file]"),
+            paths: vec!["report.pdf".into()],
+        },
+        None,
+    );
+    trace.push_action(None, RecordedActionKind::WaitMs { ms: 25 }, None);
+    trace.push_action(
+        None,
+        RecordedActionKind::WaitForUrl {
+            pattern: "https://portal.example.com/*".into(),
+            timeout_ms: Some(1_000),
+        },
+        None,
+    );
+    trace.push_action(
+        None,
+        RecordedActionKind::Screenshot {
+            name: Some("done".into()),
+            full_page: Some(false),
+        },
+        None,
+    );
+
+    let compiled = ScriptCompiler::compile_from_trace(
+        &trace,
+        ScriptAppMetadata {
+            name: "V3 Full Actions".into(),
+            category: "automation".into(),
+            ..Default::default()
+        },
+    )
+    .expect("compile all 9 new RecordedActionKind variants");
+    assert_eq!(compiled.steps.len(), 10);
+    validate_script_app_safe_for_publish(&compiled).expect("compiled app is publish-safe");
+
+    // 3. Inter-step data flow + strictly non-mutating dry_run.
+    struct DryAndFlowBackend {
+        url: parking_lot::Mutex<String>,
+        ops: parking_lot::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl BrowserSessionBackend for DryAndFlowBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::MockCdp
+        }
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            *self.url.lock() = url.to_string();
+            self.ops.lock().push(format!("navigate:{url}"));
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin: url.to_string(),
+                title: "Portal".into(),
+                duration_ms: 1,
+                backend: BrowserBackendKind::MockCdp,
+            })
+        }
+        async fn go_back(&self) -> Result<(), BotBrowserError> { Ok(()) }
+        async fn go_forward(&self) -> Result<(), BotBrowserError> { Ok(()) }
+        async fn reload(&self) -> Result<(), BotBrowserError> { Ok(()) }
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok(self.url.lock().clone())
+        }
+        async fn page_title(&self) -> Result<String, BotBrowserError> { Ok("Portal".into()) }
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            Ok(BrowserSnapshot {
+                url: self.url.lock().clone(),
+                ..Default::default()
+            })
+        }
+        async fn eval_js(&self, script: &str) -> Result<Value, BotBrowserError> {
+            self.ops.lock().push(format!("eval:{script}"));
+            Ok(json!({ "order_id": "ORD-7788" }))
+        }
+        async fn click_locator(&self, loc: &SemanticLocator) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops.lock().push(format!("click:{}", loc.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "click".into(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+        async fn fill_locator(&self, loc: &SemanticLocator, val: &str, _: bool) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops.lock().push(format!("fill:{}:{val}", loc.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "fill".into(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+        async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops.lock().push(format!("press:{key}"));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "press".into(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+        async fn scroll(&self, _: f64, _: f64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "scroll".into(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+        async fn wait_for_locator(&self, _: &SemanticLocator, _: u64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "wait".into(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+        async fn extract_text_locator(&self, _: &SemanticLocator) -> Result<String, BotBrowserError> {
+            Ok("CUST-900".to_string())
+        }
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(vec![0x89, b'P', b'N', b'G'])
+        }
+        async fn export_cookies(&self, _: Option<&str>) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+        async fn import_cookies(&self, _: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+        async fn dispatch_pointer_event(&self, _: PointerInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn dispatch_key_event(&self, _: KeyInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+    }
+
+    let mut flow_app = base_valid_app();
+    flow_app.steps = vec![
+        ScriptStep::Navigate {
+            url_template: "https://portal.example.com/start".into(),
+        },
+        ScriptStep::ExtractText {
+            locator: SemanticLocator::from_css("#customer-id"),
+            output_key: "cust_id".into(),
+        },
+        ScriptStep::EvalJs {
+            expression: "(() => ({ order_id: 'ORD-7788' }))()".into(),
+            save_as: Some("summary".into()),
+        },
+        ScriptStep::Navigate {
+            url_template: "https://portal.example.com/orders/{{cust_id}}/{{summary.order_id}}"
+                .into(),
+        },
+        ScriptStep::Fill {
+            locator: SemanticLocator::from_css("#memo"),
+            value_template: "Order {{summary.order_id}} for {{cust_id}}".into(),
+            secret_vault_key: None,
+        },
+        ScriptStep::Click {
+            locator: SemanticLocator::from_css("#ordinary-button"),
+        },
+        ScriptStep::PressKey {
+            key: "Space".into(),
+        },
+    ];
+
+    // Live run verifies inter-step data flow into Navigate and Fill.
+    let live_backend = DryAndFlowBackend {
+        url: parking_lot::Mutex::new("about:blank".into()),
+        ops: parking_lot::Mutex::new(Vec::new()),
+    };
+    let live_report = DeterministicScriptRunner::run_with_options(
+        &live_backend,
+        &flow_app,
+        &BTreeMap::new(),
+        None,
+        None,
+        &ScriptRunOptions::default(),
+    )
+    .await
+    .expect("live inter-step data flow run succeeds");
+    assert!(live_report.success);
+    let live_ops = live_backend.ops.lock().clone();
+    assert!(live_ops.contains(&"navigate:https://portal.example.com/orders/CUST-900/ORD-7788".to_string()));
+    assert!(live_ops.contains(&"fill:css=#memo:Order ORD-7788 for CUST-900".to_string()));
+
+    // Dry run verifies NO live Fill, Click, PressKey, or EvalJs mutations occur!
+    let dry_backend = DryAndFlowBackend {
+        url: parking_lot::Mutex::new("about:blank".into()),
+        ops: parking_lot::Mutex::new(Vec::new()),
+    };
+    let mut dry_app = base_valid_app();
+    dry_app.steps = vec![
+        ScriptStep::Navigate {
+            url_template: "https://portal.example.com/start".into(),
+        },
+        ScriptStep::Fill {
+            locator: SemanticLocator::from_css("#memo"),
+            value_template: "hello".into(),
+            secret_vault_key: None,
+        },
+        ScriptStep::Click {
+            locator: SemanticLocator::from_css("#ordinary-button"),
+        },
+        ScriptStep::PressKey {
+            key: "Space".into(),
+        },
+        ScriptStep::EvalJs {
+            expression: "document.body.innerHTML = ''".into(),
+            save_as: Some("wiped".into()),
+        },
+    ];
+    let dry_report = DeterministicScriptRunner::run_with_options(
+        &dry_backend,
+        &dry_app,
+        &BTreeMap::new(),
+        None,
+        None,
+        &ScriptRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("dry run completes cleanly");
+    assert!(dry_report.success);
+    assert!(dry_report.dry_run);
+    for step_idx in 1..=4 {
+        assert_eq!(
+            dry_report.step_traces[step_idx].status,
+            ScriptStepStatus::SkippedDryRun,
+            "step[{step_idx}] must be SkippedDryRun in dry_run mode"
+        );
+    }
+    let dry_ops = dry_backend.ops.lock().clone();
+    assert_eq!(
+        dry_ops,
+        vec!["navigate:https://portal.example.com/start".to_string()],
+        "dry_run must NOT execute live fill, click, press_key, or eval_js"
+    );
+}
+

@@ -1005,6 +1005,28 @@ fn extract_step_target(tool_name: &str, arguments: &Value) -> Option<String> {
             }
         }
     }
+    if tool_name == "browser_code" {
+        if let Some(code) = obj
+            .get("code")
+            .or_else(|| obj.get("script"))
+            .and_then(Value::as_str)
+        {
+            let lines = code.lines().count().max(1);
+            return Some(format!("JS script ({lines} lines)"));
+        }
+    }
+    if tool_name == "browser_evaluate" {
+        if let Some(expr) = obj
+            .get("expression")
+            .or_else(|| obj.get("script"))
+            .and_then(Value::as_str)
+        {
+            let trimmed = expr.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(120).collect());
+            }
+        }
+    }
     if tool_name == "browser_run" {
         if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
             return Some(format!("{} step(s)", steps.len()));

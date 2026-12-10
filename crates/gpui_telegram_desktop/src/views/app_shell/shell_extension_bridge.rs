@@ -345,6 +345,7 @@ impl AppShell {
         self.bot_browser.browser_registry.set_extension_hub(Arc::clone(&hub));
         self.bot_browser.browser_registry.set_default_extension_member_id(Some(member_id.clone()));
         self.sync_desktop_origin_policy_to_extension();
+        self.sync_desktop_ipc_browser_rpc();
 
         if self.bot_browser.extension_bridge.server.is_some()
             || self.bot_browser.extension_bridge.starting

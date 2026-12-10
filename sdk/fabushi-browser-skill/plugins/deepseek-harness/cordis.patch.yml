@@ -1,0 +1,3 @@
+- insert:
+    - id: fabushi-browser
+      name: '@fabushi/dsh-plugin/dsh'

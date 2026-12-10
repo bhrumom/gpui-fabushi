@@ -24,11 +24,12 @@ pub enum FrameProvenance {
 }
 
 /// Input descriptor for registering a single element into [`PageRefRegistry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotRefInput {
     pub raw_ref_id: Option<String>,
     pub backend_node_id: i64,
     pub frame_id: Option<String>,
+    pub session_id: Option<String>,
     pub frame_provenance: FrameProvenance,
     pub document_id: Option<String>,
     pub role: Option<String>,
@@ -43,6 +44,8 @@ pub struct StoredPageRef {
     pub backend_node_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub frame_provenance: FrameProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +282,10 @@ impl PageRefRegistry {
                 let existing = &mut state.refs[idx];
                 existing.active = true;
                 existing.snapshot_rev = new_rev;
+                existing.session_id = input
+                    .session_id
+                    .clone()
+                    .or_else(|| existing.session_id.clone());
                 existing.role = input.role.clone().or_else(|| existing.role.clone());
                 existing.name = input.name.clone().or_else(|| existing.name.clone());
                 existing.stable_locator = input
@@ -296,6 +303,7 @@ impl PageRefRegistry {
                     ref_id: ref_id.clone(),
                     backend_node_id: input.backend_node_id,
                     frame_id: input.frame_id.clone(),
+                    session_id: input.session_id.clone(),
                     frame_provenance: input.frame_provenance,
                     document_id: input.document_id.clone(),
                     role: input.role.clone(),

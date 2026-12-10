@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod browser_run;
 pub mod cdp;
+pub mod code_runner;
 pub mod design_mode;
 pub mod e2ee_sync;
 pub mod engine;
@@ -14,6 +15,7 @@ pub mod orchestrator;
 pub mod page_ledger;
 pub mod readonly_eval;
 pub mod ref_registry;
+pub mod round_status;
 pub mod sandbox;
 pub mod script_app;
 pub mod session_import;
@@ -23,29 +25,37 @@ pub mod totp;
 pub mod types;
 pub mod vault;
 
+pub use browser_policy::BrowserPermissionPromptReason;
 pub use backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig, KeyEventKind, KeyInputEvent,
-    NavigationResult, OffscreenFrameBuffer, PointerButton, PointerEventKind, PointerInputEvent,
-    ResolvedKeySpec, build_in_page_fetch_js, build_install_trusted_click_probe_js,
+    NavigationResult, OffscreenFrameBuffer, PointerEventKind, PointerInputEvent, ResolvedKeySpec,
+    build_in_page_fetch_js, build_install_trusted_click_probe_js,
     build_read_trusted_click_probe_js, build_scrollable_ancestor_request_js,
     build_synthetic_paste_rich_text_js, canonicalize_navigation_url, discover_chrome_binary,
     evaluate_navigation_url_policy, format_key_chord_with_modifiers,
-    is_desktop_tun_fake_ip_allowed, is_safe_resolved_ip_for_host, is_tun_fake_ip_v4,
-    origin_deny_code_str, parse_modifier_names, plan_eased_wheel_steps, resolve_key_chord,
-    set_desktop_tun_fake_ip_allowed, validate_and_canonicalize_navigation_url,
-    validate_navigation_dns_ips, validate_navigation_url, validate_navigation_url_with_policy,
-    validate_resolved_ips,
+    is_allow_offline_dns_resolution, is_desktop_tun_fake_ip_allowed, is_safe_resolved_ip_for_host,
+    is_tun_fake_ip_v4, origin_deny_code_str, parse_modifier_names, plan_eased_wheel_steps,
+    resolve_key_chord, set_allow_offline_dns_resolution, set_desktop_tun_fake_ip_allowed,
+    url_matches_pattern, validate_and_canonicalize_navigation_url, validate_navigation_dns_ips,
+    validate_navigation_dns_ips_with_offline_opt_in, validate_navigation_url,
+    validate_navigation_url_with_policy, validate_resolved_ips,
 };
 pub use browser_run::{
     ActionReceipt, BrowserRunEngine, BrowserRunGuard, BrowserRunRequest, BrowserRunResult,
     BrowserRunStep, BrowserRunStepAction, BrowserRunStepErrorPolicy, GuardDecision, HardStopKind,
-    HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS, NoopBrowserRunGuard,
-    QuarantineOutput,
+    HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS, MAX_CONTROL_FLOW_DEPTH,
+    MAX_FOR_EACH_ITERATIONS, NoopBrowserRunGuard, QuarantineOutput,
 };
 pub use cdp::{
     NetworkInflightTracker, ScreenshotViewportMetrics, build_capture_snapshot_js_with_options,
     compute_css_pixel_screenshot_clip, is_excluded_inflight_resource_type, validate_cdp_command,
+};
+pub use code_runner::{
+    BrowserCodeHost, BrowserCodeRequest, BrowserCodeResult, BrowserCodeRunner,
+    CodeRunnerProcessTracker, CodeRunnerTabSummary, CodeRunnerTaskSpaceInfo,
+    DEFAULT_CODE_RUNNER_TIMEOUT_MS, MAX_CODE_RUNNER_OUTPUT_BYTES, MAX_CODE_RUNNER_RPC_CALLS,
+    MAX_CODE_RUNNER_SCRIPT_BYTES, MAX_CODE_RUNNER_TIMEOUT_MS, SingleBackendCodeHost,
 };
 pub use engine::*;
 pub use host_facts::{
@@ -67,11 +77,17 @@ pub use ref_registry::{
     FrameProvenance, PageRefRegistry, PageRefState, SnapshotRefInput, StoredPageRef,
     normalize_public_ref_id, page_ref_document_id, parse_ref_id_and_rev, validate_page_ref_state,
 };
+pub use round_status::{
+    FormattedRoundStatus, REUSE_HINT_PAGE_COUNT, RoundSpaceState, RoundSpaceStatus,
+    RoundStatusPage, RoundStatusTracker, UnhandledPageNotice, format_round_status,
+    format_unhandled_page_notices, sort_round_status_pages,
+};
 pub use sandbox::{SandboxCleanupReport, SandboxDownloadRecord, SessionSandbox, sha256_prefix};
 pub use snapshot_v2::{
     AxNodeSummary, SnapshotCaptureOptions, ViewportScrollMetrics, compact_snapshot_tree,
-    format_viewport_overflow_hint, fuse_ax_tree_with_snapshot, omit_invalid_snapshot_locators,
-    parse_cdp_ax_tree, rewrite_snapshot_ref_ids, validate_candidate_stable_locators,
+    css_escape_identifier, format_viewport_overflow_hint, fuse_ax_tree_with_snapshot,
+    omit_invalid_snapshot_locators, parse_cdp_ax_tree, parse_cdp_ax_tree_for_session,
+    rewrite_snapshot_ref_ids, validate_candidate_stable_locators,
 };
 pub use observer::{
     FABUSHI_OBSERVER_BOOT_JS, FABUSHI_OBSERVER_ISOLATED_WORLD_NAME, PostActionProbe,
@@ -100,12 +116,16 @@ pub use script_app::{
     validate_script_app_safe_for_publish,
 };
 pub use session_import::{
-    BrowserProfileData, BrowserProfileStore, ChromeImportOptions, ChromeImportProbe,
-    ChromeImportReport, ChromeKeyProvider, LocalStorageMap, NoopChromeKeyProvider,
-    StaticChromeKeyProvider, SystemChromeKeyProvider, classify_probe_io_error,
-    default_chrome_cookie_candidates, import_cookies_from_chrome_sqlite, import_cookies_from_json,
-    import_cookies_from_netscape, import_cookies_from_text, probe_chrome_cookies_at,
-    probe_local_chrome_cookies,
+    BrowserProfileData, BrowserProfileStore, BrowserSystemKeyProvider, ChromeImportOptions,
+    ChromeImportProbe, ChromeImportReport, ChromeKeyProvider, FullBrowserImportReport,
+    LocalStorageMap, NoopChromeKeyProvider, StaticChromeKeyProvider, StaticWindowsKeyProvider,
+    SystemChromeKeyProvider, classify_probe_io_error, default_chrome_cookie_candidates,
+    extract_windows_os_crypt_key_from_local_state_with, import_browser_profile_full,
+    import_cookies_from_chrome_sqlite, import_cookies_from_chromium_profile,
+    import_cookies_from_firefox_sqlite, import_cookies_from_json, import_cookies_from_netscape,
+    import_cookies_from_text, import_local_storage_from_chromium_profile,
+    infer_browser_id_from_cookie_path, macos_safe_storage_candidates_for_browser,
+    probe_chrome_cookies_at, probe_local_chrome_cookies,
 };
 pub use sidecar::ProfileNamespace;
 pub use totp::{generate_totp_at, generate_totp_now, generate_totp_with_defaults_at};
@@ -137,6 +157,7 @@ pub use extension_protocol::{
 };
 pub use types::*;
 pub use vault::{
-    CredentialVault, FileMasterKeyStore, MasterKeyStore, MemoryMasterKeyStore,
-    SystemKeyringMasterKeyStore, VaultSyncCredentialPayload, mask_account_hint,
+    CredentialVault, DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_USER, FileMasterKeyStore,
+    LEGACY_KEYRING_SERVICE, MasterKeyStore, MemoryMasterKeyStore, SystemKeyringMasterKeyStore,
+    VaultSyncCredentialPayload, mask_account_hint,
 };

@@ -18,7 +18,8 @@ use crate::types::{
     BotBrowserError, CredentialMeta, DecryptedSecret, NormalizedOrigin, ReusePolicy,
 };
 
-pub const DEFAULT_KEYRING_SERVICE: &str = "com.gpui-telegram.bot-browser";
+pub const DEFAULT_KEYRING_SERVICE: &str = "com.fabushi.bot-browser";
+pub const LEGACY_KEYRING_SERVICE: &str = "com.gpui-telegram.bot-browser";
 pub const DEFAULT_KEYRING_USER: &str = "vault-master-key-v1";
 const VAULT_HKDF_SALT: &[u8] = b"bot-browser-vault-hkdf-v1";
 
@@ -26,20 +27,52 @@ pub trait MasterKeyStore: Send + Sync {
     fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, BotBrowserError>;
 }
 
+fn decode_keyring_hex_key(encoded: String) -> Result<Zeroizing<[u8; 32]>, BotBrowserError> {
+    let encoded = Zeroizing::new(encoded);
+    let decoded = Zeroizing::new(hex::decode(encoded.trim()).map_err(|e| {
+        BotBrowserError::Keyring(format!("corrupt keyring master key encoding: {e}"))
+    })?);
+    if decoded.len() != 32 {
+        return Err(BotBrowserError::Keyring(format!(
+            "unexpected keyring master key length: {} bytes",
+            decoded.len()
+        )));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
 /// OS Keychain / Credential Manager backed 256-bit master key store.
 pub struct SystemKeyringMasterKeyStore {
     service: String,
+    fallback_service: Option<String>,
     user: String,
     lock: Mutex<()>,
 }
 
 impl SystemKeyringMasterKeyStore {
     pub fn new(service: impl Into<String>, user: impl Into<String>) -> Self {
+        let service = service.into();
+        let fallback_service = if service == DEFAULT_KEYRING_SERVICE {
+            Some(LEGACY_KEYRING_SERVICE.to_string())
+        } else {
+            None
+        };
         Self {
-            service: service.into(),
+            service,
+            fallback_service,
             user: user.into(),
             lock: Mutex::new(()),
         }
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn fallback_service(&self) -> Option<&str> {
+        self.fallback_service.as_deref()
     }
 
     /// Creates an account-scoped keyring master key store keyed by `(server_url, user_id)` slug
@@ -68,22 +101,28 @@ impl MasterKeyStore for SystemKeyringMasterKeyStore {
             .map_err(|e| BotBrowserError::Keyring(format!("failed to open keyring entry: {e}")))?;
 
         match entry.get_password() {
-            Ok(encoded) => {
-                let encoded = Zeroizing::new(encoded);
-                let decoded = Zeroizing::new(hex::decode(encoded.trim()).map_err(|e| {
-                    BotBrowserError::Keyring(format!("corrupt keyring master key encoding: {e}"))
-                })?);
-                if decoded.len() != 32 {
-                    return Err(BotBrowserError::Keyring(format!(
-                        "unexpected keyring master key length: {} bytes",
-                        decoded.len()
-                    )));
-                }
-                let mut key = Zeroizing::new([0u8; 32]);
-                key.copy_from_slice(&decoded);
-                Ok(key)
-            }
+            Ok(encoded) => decode_keyring_hex_key(encoded),
             Err(keyring::Error::NoEntry) => {
+                if let Some(ref legacy_service) = self.fallback_service {
+                    if let Ok(legacy_entry) = keyring::Entry::new(legacy_service, &self.user) {
+                        match legacy_entry.get_password() {
+                            Ok(encoded) => {
+                                let key = decode_keyring_hex_key(encoded)?;
+                                // Non-destructive migration: mirror key into canonical service while
+                                // leaving legacy entry untouched for downgrade safety.
+                                let encoded_primary = Zeroizing::new(hex::encode(&*key));
+                                let _ = entry.set_password(&encoded_primary);
+                                return Ok(key);
+                            }
+                            Err(keyring::Error::NoEntry) => {}
+                            Err(e) => {
+                                return Err(BotBrowserError::Keyring(format!(
+                                    "failed to read legacy keyring master key: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
                 let mut key = Zeroizing::new([0u8; 32]);
                 getrandom::getrandom(&mut *key).map_err(|e| {
                     BotBrowserError::Crypto(format!("failed to generate master key entropy: {e}"))
@@ -101,7 +140,23 @@ impl MasterKeyStore for SystemKeyringMasterKeyStore {
     }
 }
 
-/// File-backed 256-bit master key store with strict `0o600` permissions on Unix.
+#[cfg(unix)]
+fn enforce_private_file_permissions(path: &Path) -> Result<(), BotBrowserError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(BotBrowserError::Storage(format!(
+            "refusing symlink at sensitive path {}",
+            path.display()
+        )));
+    }
+    if meta.is_file() && (meta.permissions().mode() & 0o777) != 0o600 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// File-backed 256-bit master key store with strict `0o600` permissions and `O_NOFOLLOW` on Unix.
 pub struct FileMasterKeyStore {
     path: PathBuf,
     lock: Mutex<()>,
@@ -123,9 +178,42 @@ impl FileMasterKeyStore {
 impl MasterKeyStore for FileMasterKeyStore {
     fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, BotBrowserError> {
         let _guard = self.lock.lock();
-        if self.path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_symlink() {
+                return Err(BotBrowserError::Keyring(format!(
+                    "refusing to read master key from symlink at {}",
+                    self.path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(BotBrowserError::Keyring(format!(
+                    "master key path {} is not a regular file",
+                    self.path.display()
+                )));
+            }
             const MAX_KEY_FILE_BYTES: u64 = 1024;
-            let file = OpenOptions::new().read(true).open(&self.path)?;
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = open_opts.open(&self.path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let fmeta = file.metadata()?;
+                if !fmeta.is_file() {
+                    return Err(BotBrowserError::Keyring(format!(
+                        "master key path {} is not a regular file",
+                        self.path.display()
+                    )));
+                }
+                if (fmeta.permissions().mode() & 0o777) != 0o600 {
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                }
+            }
             let mut raw = Zeroizing::new(Vec::new());
             file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut raw)?;
             if raw.len() as u64 > MAX_KEY_FILE_BYTES {
@@ -160,8 +248,13 @@ impl MasterKeyStore for FileMasterKeyStore {
         }
 
         if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
 
@@ -190,7 +283,7 @@ impl MasterKeyStore for FileMasterKeyStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = opts.open(&tmp_path)?;
             file.write_all(&*key)?;
@@ -198,14 +291,20 @@ impl MasterKeyStore for FileMasterKeyStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            drop(file);
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if meta.file_type().is_symlink() {
+                    return Err(BotBrowserError::Keyring(format!(
+                        "refusing to overwrite symlink master key at {}",
+                        self.path.display()
+                    )));
+                }
             }
             fs::rename(&tmp_path, &self.path)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
-            }
+            enforce_private_file_permissions(&self.path)?;
             Ok(())
         })();
 
@@ -312,13 +411,64 @@ impl CredentialVault {
     ) -> Result<Self, BotBrowserError> {
         let db_path = db_path.as_ref();
         if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
+        }
+        if let Ok(meta) = fs::symlink_metadata(db_path) {
+            if meta.file_type().is_symlink() {
+                return Err(BotBrowserError::Storage(format!(
+                    "refusing to open symlink vault db at {}",
+                    db_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(BotBrowserError::Storage(format!(
+                    "vault db path {} is not a regular file",
+                    db_path.display()
+                )));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(db_path)?;
+            if !file.metadata()?.is_file() {
+                return Err(BotBrowserError::Storage(format!(
+                    "vault db path {} is not a regular file",
+                    db_path.display()
+                )));
+            }
+            drop(file);
+            enforce_private_file_permissions(db_path)?;
         }
         let conn = Connection::open(db_path)
             .map_err(|e| BotBrowserError::Storage(format!("failed to open vault db: {e}")))?;
-        Self::init_with_connection(conn, key_store)
+        let vault = Self::init_with_connection(conn, key_store)?;
+        #[cfg(unix)]
+        {
+            let _ = enforce_private_file_permissions(db_path);
+            for suffix in ["-wal", "-shm"] {
+                let mut side = db_path.as_os_str().to_os_string();
+                side.push(suffix);
+                let side_path = PathBuf::from(side);
+                if side_path.exists() {
+                    let _ = enforce_private_file_permissions(&side_path);
+                }
+            }
+        }
+        Ok(vault)
     }
 
     pub fn open_in_memory(key_store: &dyn MasterKeyStore) -> Result<Self, BotBrowserError> {

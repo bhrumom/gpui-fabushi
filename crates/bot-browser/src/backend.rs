@@ -22,16 +22,19 @@ use crate::readonly_eval::ReadOnlyEvalResult;
 use crate::ref_registry::{
     FrameProvenance, PageRefRegistry, PageRefState, SnapshotRefInput, parse_ref_id_and_rev,
 };
-use crate::sandbox::SessionSandbox;
+use crate::sandbox::{SandboxDownloadRecord, SessionSandbox};
+use crate::session_import::LocalStorageMap;
 use crate::snapshot_v2::SnapshotCaptureOptions;
 use crate::types::{
-    BotBrowserError, BrowserSnapshot, BrowserTransientEvent, ElementRect, NavigationRecoveryReport,
-    NormalizedOrigin, PageFetchResponse, PageProtectionSignals, SnapshotScope,
-    classify_fill_outcome,
+    BotBrowserError, BrowserSnapshot, BrowserTransientEvent, ClickOptions, ElementRect,
+    FileChooserEvent, FillOptions, JsDialogState, NavigationRecoveryReport, NormalizedOrigin,
+    PageFetchResponse, PageProtectionSignals, PopupEvent, SelectChoice, SnapshotScope,
+    WaitElementState, classify_fill_outcome,
 };
 
 pub use crate::types::{
-    BrowserBackendKind, BrowserCookie, SameSitePolicy, SemanticLocator, StepTimingMetric,
+    BrowserBackendKind, BrowserCookie, PointerButton, SameSitePolicy, SemanticLocator,
+    StepTimingMetric,
 };
 
 const MAX_RECENT_STEP_METRICS: usize = 256;
@@ -90,26 +93,6 @@ pub enum PointerEventKind {
     Down,
     Up,
     Wheel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PointerButton {
-    None,
-    Left,
-    Middle,
-    Right,
-}
-
-impl PointerButton {
-    fn as_cdp_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Left => "left",
-            Self::Middle => "middle",
-            Self::Right => "right",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -774,6 +757,530 @@ pub trait BrowserSessionBackend: Send + Sync {
         crate::readonly_eval::parse_and_sanitize_readonly_eval(raw)
     }
 
+    /// Clicks a locator with fine-grained [`ClickOptions`] (button, click_count, hold delay,
+    /// element-relative position offset, and `force` obstruction bypass).
+    async fn click_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if options.button == PointerButton::Left
+            && options.click_count <= 1
+            && options.delay_ms == 0
+            && options.position.is_none()
+            && !options.force
+        {
+            return self.click_locator(locator).await;
+        }
+        Err(BotBrowserError::Unsupported(format!(
+            "click_locator_with_options is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Clicks CSS viewport coordinates `(x, y)` honoring [`ClickOptions`].
+    async fn click_coords_with_options(
+        &self,
+        x: f64,
+        y: f64,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "click_coords_with_options requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        if options.button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        let started = Instant::now();
+        let clicks = options.click_count.clamp(1, 3);
+        let delay = Duration::from_millis(options.delay_ms.min(5_000));
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Move,
+            x,
+            y,
+            button: PointerButton::None,
+            click_count: 0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifiers: 0,
+        })
+        .await?;
+        for count in 1..=clicks {
+            self.dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Down,
+                x,
+                y,
+                button: options.button,
+                click_count: count,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers: 0,
+            })
+            .await?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Up,
+                x,
+                y,
+                button: options.button,
+                click_count: count,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers: 0,
+            })
+            .await?;
+        }
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "click_coords".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    /// Smoothly moves the pointer to `(x, y)` over `steps.clamp(1, 64)` incremental `Move` events.
+    async fn mouse_move_steps(
+        &self,
+        x: f64,
+        y: f64,
+        steps: u32,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_move_steps requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        let started = Instant::now();
+        let n = steps.clamp(1, 64);
+        for i in 1..=n {
+            let t = (i as f64) / (n as f64);
+            self.dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Move,
+                x: x * t,
+                y: y * t,
+                button: PointerButton::None,
+                click_count: 0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers: 0,
+            })
+            .await?;
+        }
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_move_steps".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    /// Dispatches a pointer `Down` event at `(x, y)` with `button` and `click_count`.
+    async fn mouse_down(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_down requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        if button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        let started = Instant::now();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Down,
+            x,
+            y,
+            button,
+            click_count: click_count.max(1),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifiers: 0,
+        })
+        .await?;
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_down".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    /// Dispatches a pointer `Up` event at `(x, y)` with `button` and `click_count`.
+    async fn mouse_up(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_up requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        if button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        let started = Instant::now();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Up,
+            x,
+            y,
+            button,
+            click_count: click_count.max(1),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifiers: 0,
+        })
+        .await?;
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_up".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    /// Dispatches a pointer wheel scroll at explicit viewport coordinates `(x, y)`.
+    async fn mouse_wheel_at(
+        &self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_wheel_at requires finite coordinates and deltas, got ({x}, {y}, {delta_x}, {delta_y})"
+            )));
+        }
+        let started = Instant::now();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Wheel,
+            x,
+            y,
+            button: PointerButton::None,
+            click_count: 0,
+            delta_x,
+            delta_y,
+            modifiers: 0,
+        })
+        .await?;
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_wheel_at".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    /// Fills a locator honoring [`FillOptions`] (`is_secret`, `clear_first`, plus HTML5
+    /// `date`/`time`/`datetime-local`/`month`/`week`/`color`/`range`/`number` inputs).
+    async fn fill_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        value: &str,
+        options: &FillOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if options.clear_first {
+            return self.fill_locator(locator, value, options.is_secret).await;
+        }
+        Err(BotBrowserError::Unsupported(format!(
+            "fill_locator_with_options(clear_first=false) is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Presses and holds `key` (supports `ControlOrMeta`, modifier keys, and named/printable keys).
+    async fn keyboard_down(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let spec = resolve_key_chord(key, 0)?;
+        let kind = if spec.is_printable && spec.text.is_some() {
+            KeyEventKind::KeyDown
+        } else {
+            KeyEventKind::RawKeyDown
+        };
+        self.dispatch_key_event(KeyInputEvent {
+            kind,
+            key: spec.key.clone(),
+            code: Some(spec.code.clone()),
+            text: spec.text.clone(),
+            unmodified_text: spec.unmodified_text.clone(),
+            windows_virtual_key_code: spec.windows_virtual_key_code,
+            native_virtual_key_code: spec.windows_virtual_key_code,
+            modifiers: spec.modifiers,
+        })
+        .await?;
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_down".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    /// Releases a previously held `key`.
+    async fn keyboard_up(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let spec = resolve_key_chord(key, 0)?;
+        self.dispatch_key_event(KeyInputEvent {
+            kind: KeyEventKind::KeyUp,
+            key: spec.key.clone(),
+            code: Some(spec.code.clone()),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: spec.windows_virtual_key_code,
+            native_virtual_key_code: spec.windows_virtual_key_code,
+            modifiers: spec.modifiers,
+        })
+        .await?;
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_up".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    /// Types `text` character-by-character with an optional per-keystroke `delay_ms`.
+    async fn keyboard_type(
+        &self,
+        text: &str,
+        delay_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let delay = Duration::from_millis(delay_ms.min(1_000));
+        let mut buf = [0u8; 4];
+        for ch in text.chars() {
+            let s = ch.encode_utf8(&mut buf);
+            self.press_key(s).await?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_type".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    /// Selects zero (clears selection), one, or multiple options on a `<select>` (including
+    /// `<select multiple>`) or custom dropdown trigger.
+    async fn select_options_multi(
+        &self,
+        locator: &SemanticLocator,
+        selections: &[SelectChoice],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if selections.len() == 1 {
+            return match &selections[0] {
+                SelectChoice::Label(l) => {
+                    self.select_option_locator(locator, Some(l.as_str()), None, None)
+                        .await
+                }
+                SelectChoice::Value(v) => {
+                    self.select_option_locator(locator, None, Some(v.as_str()), None)
+                        .await
+                }
+                SelectChoice::Index(idx) => {
+                    self.select_option_locator(locator, None, None, Some(*idx))
+                        .await
+                }
+            };
+        }
+        Err(BotBrowserError::Unsupported(format!(
+            "select_options_multi is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Waits for `locator` to reach `state` (`Attached`, `Detached`, `Visible`, or `Hidden`).
+    async fn wait_for_locator_state(
+        &self,
+        locator: &SemanticLocator,
+        state: WaitElementState,
+        timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if state == WaitElementState::Visible {
+            return self.wait_for_locator(locator, timeout_ms).await;
+        }
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_locator_state({state:?}) is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Polls a read-only JS predicate via [`Self::evaluate_readonly_isolated`] until truthy or
+    /// `timeout_ms` expires.
+    async fn wait_for_function(
+        &self,
+        expression: &str,
+        timeout_ms: u64,
+        polling_ms: u64,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        let _ = (expression, timeout_ms, polling_ms);
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_function is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Waits until the authoritative page URL matches `pattern` (exact, glob `*`/`**`, or
+    /// `regex:...`) and returns the matching URL.
+    async fn wait_for_url_match(
+        &self,
+        pattern: &str,
+        timeout_ms: u64,
+    ) -> Result<String, BotBrowserError> {
+        let _ = (pattern, timeout_ms);
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_url_match is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Waits for an intercepted `Page.fileChooserOpened` event.
+    async fn wait_for_file_chooser(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<FileChooserEvent, BotBrowserError> {
+        let _ = timeout_ms;
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_file_chooser is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Supplies physically verified sandbox paths to an intercepted file chooser's `backend_node_id`.
+    async fn set_file_chooser_files(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let _ = (backend_node_id, verified_paths);
+        Err(BotBrowserError::Unsupported(format!(
+            "set_file_chooser_files is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Waits for a sandboxed download to complete, verifies SHA-256 & dangerous-extension checks,
+    /// and returns the resulting [`SandboxDownloadRecord`].
+    async fn wait_for_download(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<SandboxDownloadRecord, BotBrowserError> {
+        let _ = timeout_ms;
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_download is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Waits for a newly opened child popup page target event.
+    async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
+        let _ = timeout_ms;
+        Err(BotBrowserError::Unsupported(format!(
+            "wait_for_popup is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Returns the currently active blocking JavaScript dialog, if any.
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.cdp_bridge().and_then(|b| b.active_js_dialog())
+    }
+
+    /// Drains and returns recently observed popup / child-page target events.
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        self.cdp_bridge()
+            .map(|b| b.take_recent_popups())
+            .unwrap_or_default()
+    }
+
+    /// Imports per-origin `localStorage` entries for the active page's authoritative origin.
+    async fn import_local_storage(
+        &self,
+        _storage: &LocalStorageMap,
+    ) -> Result<usize, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "import_local_storage is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Exports bounded `localStorage` entries for the active page's authoritative origin.
+    async fn export_local_storage(&self) -> Result<LocalStorageMap, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "export_local_storage is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Dispatches a sandboxed HTML5 drag-and-drop file upload onto `locator` enforcing physical
+    /// containment inside `sandbox.uploads_dir()`.
+    async fn drop_sandboxed_files(
+        &self,
+        _locator: &SemanticLocator,
+        _verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "drop_sandboxed_files is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         Ok(())
     }
@@ -885,6 +1392,10 @@ pub struct CdpBrowserBackend {
     sandbox_download_configured: Arc<AtomicBool>,
     host_facts: Arc<parking_lot::RwLock<Option<Arc<HostFactsCollector>>>>,
     ref_registry: Arc<Mutex<PageRefRegistry>>,
+    last_mouse_pos: Arc<Mutex<(f64, f64)>>,
+    held_modifiers: Arc<Mutex<u8>>,
+    file_chooser_sessions: Arc<Mutex<HashMap<i64, String>>>,
+    allow_offline_dns: bool,
 }
 
 impl CdpBrowserBackend {
@@ -901,6 +1412,10 @@ impl CdpBrowserBackend {
             sandbox_download_configured: Arc::new(AtomicBool::new(false)),
             host_facts: Arc::new(parking_lot::RwLock::new(None)),
             ref_registry: Arc::new(Mutex::new(PageRefRegistry::new())),
+            last_mouse_pos: Arc::new(Mutex::new((0.0, 0.0))),
+            held_modifiers: Arc::new(Mutex::new(0)),
+            file_chooser_sessions: Arc::new(Mutex::new(HashMap::new())),
+            allow_offline_dns: false,
         }
     }
 
@@ -910,6 +1425,20 @@ impl CdpBrowserBackend {
 
     pub fn new_mock(transport: Arc<dyn CdpTransport>) -> Self {
         Self::from_transport(BrowserBackendKind::MockCdp, transport)
+            .with_offline_dns_resolution(true)
+    }
+
+    /// Configures per-instance offline DNS failure opt-in (useful for local mock WebSocket tests
+    /// targeting synthetic RFC 2606 domains without mutating global state; production defaults to
+    /// `false`, strictly fail-closed).
+    pub fn with_offline_dns_resolution(mut self, allow: bool) -> Self {
+        self.allow_offline_dns = allow;
+        self.bridge.set_allow_offline_dns(allow);
+        self
+    }
+
+    fn effective_allow_offline_dns(&self) -> bool {
+        self.allow_offline_dns || is_allow_offline_dns_resolution()
     }
 
     pub fn connect_cdp(
@@ -1174,7 +1703,13 @@ impl CdpBrowserBackend {
                 match self.validate_and_canonicalize_target_url(trimmed) {
                     Ok((canon, _)) => {
                         if is_real_transport {
-                            match validate_navigation_dns_ips(&canon, policy_opt.as_ref()).await {
+                            match validate_navigation_dns_ips_with_offline_opt_in(
+                                &canon,
+                                policy_opt.as_ref(),
+                                self.effective_allow_offline_dns(),
+                            )
+                            .await
+                            {
                                 Ok(()) => Ok(canon),
                                 Err(dns_err) => Err(dns_err),
                             }
@@ -1340,6 +1875,7 @@ impl CdpBrowserBackend {
 
     async fn sync_snapshot_into_ref_registry(&self, snapshot: &mut BrowserSnapshot) {
         let raw_rev = snapshot.snapshot_rev;
+        let frame_docs = self.bridge.last_frame_documents();
         let inputs: Vec<SnapshotRefInput> = snapshot
             .interactive_elements
             .iter()
@@ -1350,12 +1886,18 @@ impl CdpBrowserBackend {
                 } else {
                     FrameProvenance::Page
                 };
+                let doc_id = node
+                    .frame_id
+                    .as_deref()
+                    .and_then(|fid| frame_docs.get(fid).cloned())
+                    .or_else(|| Some(snapshot.url.clone()));
                 Some(SnapshotRefInput {
                     raw_ref_id: Some(node.ref_id.clone()),
                     backend_node_id: bid,
                     frame_id: node.frame_id.clone(),
+                    session_id: node.session_id.clone(),
                     frame_provenance: provenance,
-                    document_id: Some(snapshot.url.clone()),
+                    document_id: doc_id,
                     role: node.role.clone(),
                     name: node
                         .aria_label
@@ -1368,6 +1910,9 @@ impl CdpBrowserBackend {
         let is_subtree = matches!(snapshot.scope, SnapshotScope::Subtree { .. });
         let (next_rev, mut mapping) = {
             let mut reg = self.ref_registry.lock();
+            if !frame_docs.is_empty() {
+                reg.invalidate_changed_documents("main", &frame_docs);
+            }
             if inputs.is_empty() && reg.current_rev("main") == 0 {
                 return;
             }
@@ -1486,6 +2031,13 @@ impl CdpBrowserBackend {
                 current_rev: resolved.current_rev.unwrap_or(0),
             });
         }
+        if resolved.ambiguous {
+            return Err(BotBrowserError::AmbiguousLocator {
+                locator: locator.display_label(),
+                match_count: resolved.match_count.max(2),
+                samples: resolved.samples,
+            });
+        }
         if resolved.found {
             if require_visible && resolved.visible == Some(false) {
                 return Err(BotBrowserError::LocatorNotFound(locator.display_label()));
@@ -1505,10 +2057,66 @@ impl CdpBrowserBackend {
         Err(BotBrowserError::LocatorNotFound(locator.display_label()))
     }
 
+    async fn resolve_oopif_frame_viewport_offset(&self, frame_id: &str) -> (f64, f64) {
+        let Ok(owner) = self
+            .bridge
+            .send_guarded_command("DOM.getFrameOwner", json!({ "frameId": frame_id }))
+            .await
+        else {
+            return (0.0, 0.0);
+        };
+        let Some(owner_bid) = owner
+            .get("backendNodeId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+        else {
+            return (0.0, 0.0);
+        };
+        let quad = match self
+            .bridge
+            .send_guarded_command("DOM.getContentQuads", json!({ "backendNodeId": owner_bid }))
+            .await
+        {
+            Ok(v) => v
+                .get("quads")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_array)
+                .cloned(),
+            Err(_) => self
+                .bridge
+                .send_guarded_command("DOM.getBoxModel", json!({ "backendNodeId": owner_bid }))
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("model")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                }),
+        };
+        let Some(q) = quad.filter(|q| q.len() >= 8) else {
+            return (0.0, 0.0);
+        };
+        let min_x = [0, 2, 4, 6]
+            .into_iter()
+            .filter_map(|i| q[i].as_f64())
+            .fold(f64::INFINITY, f64::min);
+        let min_y = [1, 3, 5, 7]
+            .into_iter()
+            .filter_map(|i| q[i].as_f64())
+            .fold(f64::INFINITY, f64::min);
+        if min_x.is_finite() && min_y.is_finite() {
+            (min_x, min_y)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
     /// Resolves a `PageRefRegistry`-tracked `backendNodeId` directly via policy-allowlisted CDP
     /// `DOM.*` commands (`DOM.scrollIntoViewIfNeeded`, `DOM.getContentQuads`/`DOM.getBoxModel`,
-    /// `DOM.describeNode`, `DOM.focus`), making AX-only / closed-shadow / OOPIF refs genuinely
-    /// clickable, hoverable, focusable, and fillable.
+    /// `DOM.describeNode`, `DOM.focus`), routing to the owning OOPIF `session_id` when present
+    /// and translating OOPIF coordinates into top-level CSS viewport coordinates.
     async fn resolve_backend_node_via_cdp(
         &self,
         stored: &crate::ref_registry::StoredPageRef,
@@ -1517,16 +2125,25 @@ impl CdpBrowserBackend {
         require_visible: bool,
     ) -> Result<ResolvedLocatorPayload, BotBrowserError> {
         let bid = stored.backend_node_id;
+        let sid = stored.session_id.as_deref();
         if scroll_into_view {
             let _ = self
                 .bridge
-                .send_guarded_command("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": bid }))
+                .send_guarded_command_in_session(
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({ "backendNodeId": bid }),
+                    sid,
+                )
                 .await;
         }
 
         let desc_val = self
             .bridge
-            .send_guarded_command("DOM.describeNode", json!({ "backendNodeId": bid }))
+            .send_guarded_command_in_session(
+                "DOM.describeNode",
+                json!({ "backendNodeId": bid }),
+                sid,
+            )
             .await?;
         let node_obj = desc_val.get("node").unwrap_or(&desc_val);
         let tag = node_obj
@@ -1594,7 +2211,11 @@ impl CdpBrowserBackend {
 
         let quad_opt = match self
             .bridge
-            .send_guarded_command("DOM.getContentQuads", json!({ "backendNodeId": bid }))
+            .send_guarded_command_in_session(
+                "DOM.getContentQuads",
+                json!({ "backendNodeId": bid }),
+                sid,
+            )
             .await
         {
             Ok(v) => v
@@ -1605,7 +2226,11 @@ impl CdpBrowserBackend {
                 .cloned(),
             Err(_) => self
                 .bridge
-                .send_guarded_command("DOM.getBoxModel", json!({ "backendNodeId": bid }))
+                .send_guarded_command_in_session(
+                    "DOM.getBoxModel",
+                    json!({ "backendNodeId": bid }),
+                    sid,
+                )
                 .await
                 .ok()
                 .and_then(|v| {
@@ -1614,6 +2239,16 @@ impl CdpBrowserBackend {
                         .and_then(Value::as_array)
                         .cloned()
                 }),
+        };
+
+        let (frame_ox, frame_oy) = if sid.is_some() {
+            if let Some(fid) = stored.frame_id.as_deref() {
+                self.resolve_oopif_frame_viewport_offset(fid).await
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
         };
 
         let rect = quad_opt.and_then(|q| {
@@ -1632,10 +2267,10 @@ impl CdpBrowserBackend {
                 q[5].as_f64()?,
                 q[7].as_f64()?,
             ];
-            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
-            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
-            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min) + frame_ox;
+            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + frame_ox;
+            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min) + frame_oy;
+            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max) + frame_oy;
             let width = (max_x - min_x).max(0.0);
             let height = (max_y - min_y).max(0.0);
             Some(ElementRect {
@@ -1655,18 +2290,31 @@ impl CdpBrowserBackend {
         if focus {
             let _ = self
                 .bridge
-                .send_guarded_command("DOM.focus", json!({ "backendNodeId": bid }))
+                .send_guarded_command_in_session(
+                    "DOM.focus",
+                    json!({ "backendNodeId": bid }),
+                    sid,
+                )
                 .await;
         }
 
-        let center_x = rect.as_ref().filter(|r| r.width > 0.0).map(|r| r.x + r.width / 2.0);
-        let center_y = rect.as_ref().filter(|r| r.height > 0.0).map(|r| r.y + r.height / 2.0);
+        let center_x = rect
+            .as_ref()
+            .filter(|r| r.width > 0.0)
+            .map(|r| r.x + r.width / 2.0);
+        let center_y = rect
+            .as_ref()
+            .filter(|r| r.height > 0.0)
+            .map(|r| r.y + r.height / 2.0);
 
         Ok(ResolvedLocatorPayload {
             found: true,
             stale_ref: false,
             expected_rev: None,
             current_rev: None,
+            ambiguous: false,
+            match_count: 1,
+            samples: Vec::new(),
             visible: Some(visible),
             disabled,
             readonly,
@@ -1854,8 +2502,12 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             && !canonical_url.eq_ignore_ascii_case("about:blank")
         {
             let policy_opt = self.origin_policy();
-            if let Err(e) =
-                validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
+            if let Err(e) = validate_navigation_dns_ips_with_offline_opt_in(
+                &canonical_url,
+                policy_opt.as_ref(),
+                self.effective_allow_offline_dns(),
+            )
+            .await
             {
                 tracing::warn!(
                     phase = "navigate_pre_dns",
@@ -1951,7 +2603,12 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     Ok((final_canon, _)) => {
                         if self.bridge.transport().is_real_browser_transport() {
                             let policy_opt = self.origin_policy();
-                            validate_navigation_dns_ips(&final_canon, policy_opt.as_ref()).await
+                            validate_navigation_dns_ips_with_offline_opt_in(
+                                &final_canon,
+                                policy_opt.as_ref(),
+                                self.effective_allow_offline_dns(),
+                            )
+                            .await
                         } else {
                             Ok(())
                         }
@@ -2277,8 +2934,36 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         &self,
         locator: &SemanticLocator,
     ) -> Result<ActionOutcome, BotBrowserError> {
+        self.click_locator_with_options(locator, &ClickOptions::default())
+            .await
+    }
+
+    async fn click_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
         let label = locator.display_label();
+        if options.button == PointerButton::Middle {
+            let err = BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            );
+            self.record_op("click_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if let Some(pos) = options.position {
+            if !pos.x.is_finite() || !pos.y.is_finite() {
+                let err = BotBrowserError::Cdp(format!(
+                    "click_locator({label}) requires finite position offset, got ({}, {})",
+                    pos.x, pos.y
+                ));
+                self.record_op("click_locator", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
+
         let resolved = match self.resolve_locator_internal(locator, true, false).await {
             Ok(r) => r,
             Err(e) => {
@@ -2291,7 +2976,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let mut clicked_y = None;
         let rect = resolved.rect.as_ref();
         let has_box = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
-        let use_coords = has_box && resolved.hit_verified != Some(false);
+        let use_coords = has_box && (options.force || resolved.hit_verified != Some(false));
+        let is_default_left_single = options.button == PointerButton::Left
+            && options.click_count <= 1
+            && options.delay_ms == 0;
         let dom_click_js = r####"(() => {
   const el = window.__fabushiLastResolved;
   if (!el || !el.isConnected) return "MISSING";
@@ -2332,75 +3020,116 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 })()"####;
 
         let click_res = if use_coords {
-            let cx = resolved
-                .center_x
-                .unwrap_or_else(|| rect.map_or(0.0, |r| r.x + r.width / 2.0));
-            let cy = resolved
-                .center_y
-                .unwrap_or_else(|| rect.map_or(0.0, |r| r.y + r.height / 2.0));
+            let (cx, cy) = match (options.position, rect) {
+                (Some(pos), Some(r)) => (r.x + pos.x, r.y + pos.y),
+                _ => (
+                    resolved
+                        .center_x
+                        .unwrap_or_else(|| rect.map_or(0.0, |r| r.x + r.width / 2.0)),
+                    resolved
+                        .center_y
+                        .unwrap_or_else(|| rect.map_or(0.0, |r| r.y + r.height / 2.0)),
+                ),
+            };
             clicked_x = Some(cx);
             clicked_y = Some(cy);
+            *self.last_mouse_pos.lock() = (cx, cy);
 
-            // Install a TTL-expiring `isTrusted` click probe before native dispatch on real
-            // transports so an occluded-window timeout never causes a blind double-click.
-            let probe_id = if self.bridge.transport().is_real_browser_transport() {
-                let pid = format!("clk_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
-                let install_js = build_install_trusted_click_probe_js(&pid, cx, cy, 5_000);
-                let _ = self.bridge.evaluate_script(&install_js).await;
-                Some(pid)
-            } else {
-                None
-            };
+            if is_default_left_single {
+                // Install a TTL-expiring `isTrusted` click probe before native dispatch on real
+                // transports so an occluded-window timeout never causes a blind double-click.
+                let probe_id = if self.bridge.transport().is_real_browser_transport() {
+                    let pid = format!("clk_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+                    let install_js = build_install_trusted_click_probe_js(&pid, cx, cy, 5_000);
+                    let _ = self.bridge.evaluate_script(&install_js).await;
+                    Some(pid)
+                } else {
+                    None
+                };
 
-            match self.bridge.click_coords(cx, cy).await {
-                Ok(_) => Ok(()),
-                Err(timeout_err @ BotBrowserError::SidecarTimeout { .. }) => {
-                    if let Some(pid) = probe_id {
-                        let read_js = build_read_trusted_click_probe_js(&pid);
-                        let seen = self
-                            .bridge
-                            .evaluate_script(&read_js)
-                            .await
-                            .ok()
-                            .and_then(|v| {
-                                parse_eval_json::<TrustedClickProbeResult>(&v, "click_probe").ok()
-                            })
-                            .is_some_and(|p| p.seen);
-                        if seen {
-                            // Trusted click was already delivered to the element; do NOT replay.
-                            Ok(())
-                        } else {
-                            let eval_res = self.bridge.evaluate_script(dom_click_js).await;
-                            let dom_ok = eval_res
-                                .as_ref()
+                match self.bridge.click_coords(cx, cy).await {
+                    Ok(_) => Ok(()),
+                    Err(timeout_err @ BotBrowserError::SidecarTimeout { .. }) => {
+                        if let Some(pid) = probe_id {
+                            let read_js = build_read_trusted_click_probe_js(&pid);
+                            let seen = self
+                                .bridge
+                                .evaluate_script(&read_js)
+                                .await
                                 .ok()
-                                .and_then(extract_eval_value)
-                                .and_then(|v| v.as_str())
-                                == Some("CLICKED");
-                            if dom_ok {
+                                .and_then(|v| {
+                                    parse_eval_json::<TrustedClickProbeResult>(&v, "click_probe")
+                                        .ok()
+                                })
+                                .is_some_and(|p| p.seen);
+                            if seen {
                                 Ok(())
                             } else {
-                                Err(timeout_err)
+                                let eval_res = self.bridge.evaluate_script(dom_click_js).await;
+                                let dom_ok = eval_res
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(extract_eval_value)
+                                    .and_then(|v| v.as_str())
+                                    == Some("CLICKED");
+                                if dom_ok { Ok(()) } else { Err(timeout_err) }
                             }
+                        } else {
+                            Err(timeout_err)
                         }
-                    } else {
-                        Err(timeout_err)
                     }
+                    Err(other) => Err(other),
                 }
-                Err(other) => Err(other),
+            } else {
+                self.bridge
+                    .click_coords_with_options(cx, cy, options)
+                    .await
+                    .map(|_| ())
             }
-        } else if let Some(obs) = resolved
-            .obstructed_by
-            .as_deref()
-            .filter(|s| s.starts_with("dialog"))
+        } else if !options.force
+            && resolved
+                .obstructed_by
+                .as_deref()
+                .is_some_and(|s| s.starts_with("dialog"))
         {
+            let obs = resolved.obstructed_by.as_deref().unwrap_or("dialog");
             Err(BotBrowserError::Cdp(format!(
                 "click_locator({label}) obstructed by {obs}"
             )))
         } else {
             // Element has zero-size box or center point was obscured/in nested shadow DOM:
             // dispatch synthetic pointer+mouse+click directly on the resolved element reference.
-            let eval_res = self.bridge.evaluate_script(dom_click_js).await;
+            let eval_res = if options.button == PointerButton::Right {
+                self.bridge
+                    .evaluate_script(
+                        r####"(() => {
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return "MISSING";
+  const opts = { bubbles: true, cancelable: true, composed: true, button: 2, buttons: 2 };
+  el.dispatchEvent(new MouseEvent("mousedown", opts));
+  el.dispatchEvent(new MouseEvent("mouseup", Object.assign({}, opts, { buttons: 0 })));
+  el.dispatchEvent(new MouseEvent("contextmenu", opts));
+  return "CLICKED";
+})()"####,
+                    )
+                    .await
+            } else if options.click_count >= 2 {
+                self.bridge
+                    .evaluate_script(
+                        r####"(() => {
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return "MISSING";
+  const opts = { bubbles: true, cancelable: true, composed: true, button: 0, detail: 2 };
+  el.dispatchEvent(new MouseEvent("click", Object.assign({}, opts, { detail: 1 })));
+  el.dispatchEvent(new MouseEvent("click", opts));
+  el.dispatchEvent(new MouseEvent("dblclick", opts));
+  return "CLICKED";
+})()"####,
+                    )
+                    .await
+            } else {
+                self.bridge.evaluate_script(dom_click_js).await
+            };
             let dom_ok = eval_res
                 .as_ref()
                 .ok()
@@ -2535,6 +3264,25 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         value: &str,
         is_secret: bool,
     ) -> Result<ActionOutcome, BotBrowserError> {
+        self.fill_locator_with_options(
+            locator,
+            value,
+            &FillOptions {
+                is_secret,
+                clear_first: true,
+            },
+        )
+        .await
+    }
+
+    async fn fill_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        value: &str,
+        options: &FillOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let is_secret = options.is_secret;
+        let clear_first = options.clear_first;
         let started = Instant::now();
         let label = locator.display_label();
 
@@ -2580,6 +3328,53 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(err);
         }
 
+        let input_type_lower = resolved
+            .input_type
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_html5_native_setter_input = !is_secret
+            && !resolved.is_sensitive
+            && resolved.tag.as_deref().is_some_and(|t| t == "input")
+            && matches!(
+                input_type_lower.as_str(),
+                "date" | "time" | "datetime-local" | "month" | "week" | "color" | "range"
+            );
+
+        if is_html5_native_setter_input {
+            let set_js = build_set_html5_input_value_js(value)?;
+            let eval_res = self.bridge.evaluate_script(&set_js).await?;
+            check_eval_exception(&eval_res, "fill_locator_html5")?;
+            let set_ok = extract_eval_value(&eval_res)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !set_ok {
+                let err = BotBrowserError::Cdp(format!(
+                    "failed setting HTML5 input[type=\"{input_type_lower}\"] value ({label})"
+                ));
+                self.record_op("fill_locator", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            let duration_ms = self.record_op(
+                "fill_locator",
+                &label,
+                started,
+                true,
+                Some(format!("html5_native_setter={input_type_lower}")),
+            );
+            return Ok(ActionOutcome {
+                ok: true,
+                operation: "fill_locator".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            });
+        }
+
         // On real browsers, activate editable targets via a genuine pointer click when hit-verified
         // so Material / Google Wiz / Angular comboboxes receive OS/widget focus and retain focus
         // for subsequent `press_key("Enter")`.
@@ -2593,9 +3388,17 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             }
         }
 
-        if let Err(e) = self.clear_focused_input_internal().await {
-            self.record_op("fill_locator", &label, started, false, Some(e.to_string()));
-            return Err(e);
+        if clear_first {
+            if let Err(e) = self.clear_focused_input_internal().await {
+                self.record_op("fill_locator", &label, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        } else {
+            // Move caret to end without clearing or reading back any secret value.
+            let _ = self
+                .bridge
+                .evaluate_script(MOVE_CARET_TO_END_FOCUSED_JS)
+                .await;
         }
 
         // Secrets must ONLY travel via Input.insertText, never Runtime.evaluate.
@@ -2612,10 +3415,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         };
         if !is_secret && !resolved.is_sensitive {
             if let Some(before_val) = resolved.current_value.as_deref() {
-                let input_type = resolved.input_type.as_deref().unwrap_or("");
+                let input_type = input_type_lower.as_str();
                 if let Some(actual) = self.read_non_secret_last_resolved_value().await {
                     let mut outcome =
-                        classify_fill_outcome(before_val, value, &actual, true, input_type);
+                        classify_fill_outcome(before_val, value, &actual, clear_first, input_type);
                     if !outcome.is_accepted() {
                         // Retry ONCE after real pointer activation for editors that mount state on
                         // pointer click (never retried on Transformed/Equivalent so formatted
@@ -2627,7 +3430,14 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                                 }
                             }
                         }
-                        self.clear_focused_input_internal().await?;
+                        if clear_first {
+                            self.clear_focused_input_internal().await?;
+                        } else {
+                            let _ = self
+                                .bridge
+                                .evaluate_script(MOVE_CARET_TO_END_FOCUSED_JS)
+                                .await;
+                        }
                         self.bridge.insert_text(value).await?;
                         if let Some(retry_actual) = self.read_non_secret_last_resolved_value().await
                         {
@@ -2635,9 +3445,27 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                                 before_val,
                                 value,
                                 &retry_actual,
-                                true,
+                                clear_first,
                                 input_type,
                             );
+                        }
+                        // Final fallback for `<input type="number">` when Chromium rejects partial
+                        // insertText formatting (non-secret only).
+                        if !outcome.is_accepted() && input_type == "number" && clear_first {
+                            if let Ok(set_js) = build_set_html5_input_value_js(value) {
+                                let _ = self.bridge.evaluate_script(&set_js).await;
+                                if let Some(num_actual) =
+                                    self.read_non_secret_last_resolved_value().await
+                                {
+                                    outcome = classify_fill_outcome(
+                                        before_val,
+                                        value,
+                                        &num_actual,
+                                        true,
+                                        input_type,
+                                    );
+                                }
+                            }
                         }
                     }
                     if !outcome.is_accepted() {
@@ -2683,7 +3511,8 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         modifiers: u8,
     ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
-        let spec = resolve_key_chord(key, modifiers)?;
+        let held = *self.held_modifiers.lock();
+        let spec = resolve_key_chord(key, modifiers | held)?;
         let chord_label = format_key_chord_with_modifiers(&spec);
         let is_nav_capable = spec.is_enter || spec.key == " ";
         let pre_url = if is_nav_capable {
@@ -3169,13 +3998,170 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             }
         };
 
-        let (matched_strategy, selector) = match self.resolve_locator_internal(locator, true, false).await {
-            Ok(resolved) => {
-                if let Some(ref tag) = resolved.tag {
-                    if !tag.eq_ignore_ascii_case("input") {
-                        let err = BotBrowserError::PermissionDenied(format!(
-                            "upload target ({label}) resolved to <{tag}>, expected <input type=\"file\">"
-                        ));
+        // Path 1: AX / OOPIF / closed-Shadow-DOM ref with known `backend_node_id` & owning `session_id`.
+        let stored_ref = match self.check_locator_ref_freshness(locator) {
+            Ok(s) => s,
+            Err(err) => {
+                self.record_op(
+                    "upload_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
+        if let Some(ref stored) = stored_ref {
+            if stored.backend_node_id > 0 {
+                if let Ok(_) = self
+                    .bridge
+                    .upload_sandboxed_files_by_backend_node(
+                        &sandbox,
+                        stored.backend_node_id,
+                        &canonical_paths,
+                        stored.session_id.as_deref(),
+                    )
+                    .await
+                {
+                    let duration_ms = self.record_op(
+                        "upload_sandboxed_files",
+                        &label,
+                        started,
+                        true,
+                        Some(format!(
+                            "files={} via=backend_node_id",
+                            canonical_paths.len()
+                        )),
+                    );
+                    return Ok(ActionOutcome {
+                        ok: true,
+                        operation: "upload_sandboxed_files".to_string(),
+                        duration_ms,
+                        matched_strategy: Some("ax_backend_node".to_string()),
+                        matched_selector: Some(format!("ax:backend:{}", stored.backend_node_id)),
+                        x: None,
+                        y: None,
+                        extracted_text: None,
+                    });
+                }
+            }
+        }
+
+        // Path 2: Deep JS locator resolution (pierces open Shadow DOM & same-origin iframes)
+        // followed by `Runtime.evaluate(returnByValue=false)` -> `DOM.describeNode({ objectId })`
+        // -> `backendNodeId` without ever using `pierce: true`.
+        let (matched_strategy, selector) =
+            match self.resolve_locator_internal(locator, true, false).await {
+                Ok(resolved) => {
+                    if let Some(ref tag) = resolved.tag {
+                        if !tag.eq_ignore_ascii_case("input") {
+                            let err = BotBrowserError::PermissionDenied(format!(
+                                "upload target ({label}) resolved to <{tag}>, expected <input type=\"file\">"
+                            ));
+                            self.record_op(
+                                "upload_sandboxed_files",
+                                &label,
+                                started,
+                                false,
+                                Some(err.to_string()),
+                            );
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(remote) = self
+                        .bridge
+                        .send_guarded_command(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": "window.__fabushiLastResolved",
+                                "returnByValue": false
+                            }),
+                        )
+                        .await
+                    {
+                        if let Some(object_id) = remote
+                            .get("result")
+                            .and_then(|r| r.get("objectId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let describe_res = self
+                                .bridge
+                                .send_guarded_command(
+                                    "DOM.describeNode",
+                                    json!({ "objectId": object_id }),
+                                )
+                                .await;
+                            let _ = self
+                                .bridge
+                                .send_guarded_command(
+                                    "Runtime.releaseObject",
+                                    json!({ "objectId": object_id }),
+                                )
+                                .await;
+                            if let Ok(described) = describe_res {
+                                if let Some(bid) = described
+                                    .get("node")
+                                    .unwrap_or(&described)
+                                    .get("backendNodeId")
+                                    .and_then(Value::as_i64)
+                                    .filter(|&id| id > 0)
+                                {
+                                    if self
+                                        .bridge
+                                        .upload_sandboxed_files_by_backend_node(
+                                            &sandbox,
+                                            bid,
+                                            &canonical_paths,
+                                            None,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let duration_ms = self.record_op(
+                                            "upload_sandboxed_files",
+                                            &label,
+                                            started,
+                                            true,
+                                            Some(format!(
+                                                "files={} via=object_id_backend_node",
+                                                canonical_paths.len()
+                                            )),
+                                        );
+                                        return Ok(ActionOutcome {
+                                            ok: true,
+                                            operation: "upload_sandboxed_files".to_string(),
+                                            duration_ms,
+                                            matched_strategy: resolved.strategy,
+                                            matched_selector: resolved
+                                                .selector
+                                                .or_else(|| Some(format!("ax:backend:{bid}"))),
+                                            x: None,
+                                            y: None,
+                                            extracted_text: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let sel = resolved
+                        .selector
+                        .or_else(|| locator.css_selector.clone())
+                        .ok_or_else(|| BotBrowserError::LocatorNotFound(label.clone()))?;
+                    (resolved.strategy, sel)
+                }
+                Err(err) => {
+                    if let Some(css) = locator
+                        .css_selector
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        (Some("css_selector".to_string()), css.to_string())
+                    } else {
                         self.record_op(
                             "upload_sandboxed_files",
                             &label,
@@ -3186,33 +4172,9 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                         return Err(err);
                     }
                 }
-                let sel = resolved
-                    .selector
-                    .or_else(|| locator.css_selector.clone())
-                    .ok_or_else(|| BotBrowserError::LocatorNotFound(label.clone()))?;
-                (resolved.strategy, sel)
-            }
-            Err(err) => {
-                if let Some(css) = locator
-                    .css_selector
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    (Some("css_selector".to_string()), css.to_string())
-                } else {
-                    self.record_op(
-                        "upload_sandboxed_files",
-                        &label,
-                        started,
-                        false,
-                        Some(err.to_string()),
-                    );
-                    return Err(err);
-                }
-            }
-        };
+            };
 
+        // Path 3: Main-document `DOM.getDocument` + `DOM.querySelector` fallback.
         if let Err(err) = self
             .bridge
             .upload_sandboxed_files(&sandbox, &selector, &canonical_paths)
@@ -4012,7 +4974,12 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         }
         if self.bridge.transport().is_real_browser_transport() {
             let policy_opt = self.origin_policy();
-            if let Err(err) = validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
+            if let Err(err) = validate_navigation_dns_ips_with_offline_opt_in(
+                &canonical_url,
+                policy_opt.as_ref(),
+                self.effective_allow_offline_dns(),
+            )
+            .await
             {
                 self.record_blocked_if_facts(&canonical_url, &err);
                 self.record_op(
@@ -4129,6 +5096,1201 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         Ok(response)
     }
 
+    async fn click_coords_with_options(
+        &self,
+        x: f64,
+        y: f64,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({x:.1},{y:.1})");
+        if !x.is_finite() || !y.is_finite() {
+            let err = BotBrowserError::Cdp(format!(
+                "click_coords_with_options requires finite coordinates, got ({x}, {y})"
+            ));
+            self.record_op("click_coords", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if options.button == PointerButton::Middle {
+            let err = BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            );
+            self.record_op("click_coords", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        *self.last_mouse_pos.lock() = (x, y);
+        let res = if options.button == PointerButton::Left
+            && options.click_count <= 1
+            && options.delay_ms == 0
+        {
+            self.bridge.click_coords(x, y).await.map(|_| ())
+        } else {
+            self.bridge
+                .click_coords_with_options(x, y, options)
+                .await
+                .map(|_| ())
+        };
+        if let Err(e) = res {
+            self.record_op("click_coords", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+        if let Err(e) = self.enforce_post_action_origin_policy("click_coords").await {
+            self.record_op("click_coords", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+        let duration_ms = self.record_op("click_coords", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "click_coords".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    async fn mouse_move_steps(
+        &self,
+        x: f64,
+        y: f64,
+        steps: u32,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({x:.1},{y:.1})");
+        if !x.is_finite() || !y.is_finite() {
+            let err = BotBrowserError::Cdp(format!(
+                "mouse_move_steps requires finite coordinates, got ({x}, {y})"
+            ));
+            self.record_op("mouse_move_steps", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        let (sx, sy) = *self.last_mouse_pos.lock();
+        let n = steps.clamp(1, 64);
+        for i in 1..=n {
+            let t = (i as f64) / (n as f64);
+            let cur_x = sx + (x - sx) * t;
+            let cur_y = sy + (y - sy) * t;
+            let modifiers = *self.held_modifiers.lock();
+            self.dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Move,
+                x: cur_x,
+                y: cur_y,
+                button: PointerButton::None,
+                click_count: 0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers,
+            })
+            .await?;
+            *self.last_mouse_pos.lock() = (cur_x, cur_y);
+            if i < n && self.backend_kind() != BrowserBackendKind::MockCdp {
+                tokio::time::sleep(Duration::from_millis(6)).await;
+            }
+        }
+        let duration_ms = self.record_op("mouse_move_steps", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_move_steps".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    async fn mouse_down(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({x:.1},{y:.1})");
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_down requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        if button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        *self.last_mouse_pos.lock() = (x, y);
+        let modifiers = *self.held_modifiers.lock();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Down,
+            x,
+            y,
+            button,
+            click_count: click_count.max(1),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifiers,
+        })
+        .await?;
+        let duration_ms = self.record_op("mouse_down", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_down".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    async fn mouse_up(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({x:.1},{y:.1})");
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_up requires finite coordinates, got ({x}, {y})"
+            )));
+        }
+        if button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        *self.last_mouse_pos.lock() = (x, y);
+        let modifiers = *self.held_modifiers.lock();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Up,
+            x,
+            y,
+            button,
+            click_count: click_count.max(1),
+            delta_x: 0.0,
+            delta_y: 0.0,
+            modifiers,
+        })
+        .await?;
+        let duration_ms = self.record_op("mouse_up", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_up".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    async fn mouse_wheel_at(
+        &self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({x:.1},{y:.1}) d=({delta_x:.1},{delta_y:.1})");
+        if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "mouse_wheel_at requires finite coordinates and deltas, got ({x}, {y}, {delta_x}, {delta_y})"
+            )));
+        }
+        *self.last_mouse_pos.lock() = (x, y);
+        let modifiers = *self.held_modifiers.lock();
+        self.dispatch_pointer_event(PointerInputEvent {
+            kind: PointerEventKind::Wheel,
+            x,
+            y,
+            button: PointerButton::None,
+            click_count: 0,
+            delta_x,
+            delta_y,
+            modifiers,
+        })
+        .await?;
+        let duration_ms = self.record_op("mouse_wheel_at", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "mouse_wheel_at".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        })
+    }
+
+    async fn keyboard_down(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let spec = resolve_key_chord(key, 0)?;
+        let mod_bit = modifier_bit_for_key_name(&spec.key);
+        let active_mods = {
+            let mut held = self.held_modifiers.lock();
+            *held |= mod_bit;
+            *held | spec.modifiers
+        };
+        let kind = if spec.is_printable && spec.text.is_some() && (active_mods & 6) == 0 {
+            KeyEventKind::KeyDown
+        } else {
+            KeyEventKind::RawKeyDown
+        };
+        if let Err(err) = self
+            .dispatch_key_event(KeyInputEvent {
+                kind,
+                key: spec.key.clone(),
+                code: Some(spec.code.clone()),
+                text: if (active_mods & 6) == 0 {
+                    spec.text.clone()
+                } else {
+                    None
+                },
+                unmodified_text: spec.unmodified_text.clone(),
+                windows_virtual_key_code: spec.windows_virtual_key_code,
+                native_virtual_key_code: spec.windows_virtual_key_code,
+                modifiers: active_mods,
+            })
+            .await
+        {
+            *self.held_modifiers.lock() &= !mod_bit;
+            self.record_op("keyboard_down", key, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        let duration_ms = self.record_op("keyboard_down", key, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_down".to_string(),
+            duration_ms,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn keyboard_up(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let spec = resolve_key_chord(key, 0)?;
+        let mod_bit = modifier_bit_for_key_name(&spec.key);
+        let remaining_mods = {
+            let mut held = self.held_modifiers.lock();
+            *held &= !mod_bit;
+            *held
+        };
+        if let Err(err) = self
+            .dispatch_key_event(KeyInputEvent {
+                kind: KeyEventKind::KeyUp,
+                key: spec.key.clone(),
+                code: Some(spec.code.clone()),
+                text: None,
+                unmodified_text: None,
+                windows_virtual_key_code: spec.windows_virtual_key_code,
+                native_virtual_key_code: spec.windows_virtual_key_code,
+                modifiers: remaining_mods,
+            })
+            .await
+        {
+            self.record_op("keyboard_up", key, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        let duration_ms = self.record_op("keyboard_up", key, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_up".to_string(),
+            duration_ms,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn keyboard_type(
+        &self,
+        text: &str,
+        delay_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let delay = Duration::from_millis(delay_ms.min(1_000));
+        let mut buf = [0u8; 4];
+        for ch in text.chars() {
+            let s = ch.encode_utf8(&mut buf);
+            if let Err(err) = self.press_key(s).await {
+                self.record_op(
+                    "keyboard_type",
+                    format!("{} chars", text.chars().count()),
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        let duration_ms = self.record_op(
+            "keyboard_type",
+            format!("{} chars", text.chars().count()),
+            started,
+            true,
+            None,
+        );
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "keyboard_type".to_string(),
+            duration_ms,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn select_options_multi(
+        &self,
+        locator: &SemanticLocator,
+        selections: &[SelectChoice],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if selections.len() == 1 {
+            return match &selections[0] {
+                SelectChoice::Label(l) => {
+                    self.select_option_locator(locator, Some(l.as_str()), None, None)
+                        .await
+                }
+                SelectChoice::Value(v) => {
+                    self.select_option_locator(locator, None, Some(v.as_str()), None)
+                        .await
+                }
+                SelectChoice::Index(idx) => {
+                    self.select_option_locator(locator, None, None, Some(*idx))
+                        .await
+                }
+            };
+        }
+
+        let started = Instant::now();
+        let label = locator.display_label();
+        let _ = self.check_locator_ref_freshness(locator)?;
+
+        let script = build_select_options_multi_js(locator, selections)?;
+        let eval_val = self.eval_js(&script).await?;
+        let parsed: Value = if let Some(s) = eval_val.as_str() {
+            serde_json::from_str(s).unwrap_or(Value::Null)
+        } else {
+            eval_val
+        };
+        let status = parsed
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("not_found");
+        match status {
+            "selected_multi" => {
+                let selected_labels = parsed
+                    .get("selected_labels")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                self.enforce_post_action_origin_policy("select_options_multi")
+                    .await?;
+                let duration_ms =
+                    self.record_op("select_options_multi", &label, started, true, None);
+                Ok(ActionOutcome {
+                    ok: true,
+                    operation: "select_options_multi".to_string(),
+                    duration_ms,
+                    matched_strategy: Some("native_select_multi".to_string()),
+                    matched_selector: Some(label),
+                    x: None,
+                    y: None,
+                    extracted_text: Some(selected_labels),
+                })
+            }
+            "not_multiple" => {
+                let err = BotBrowserError::Cdp(format!(
+                    "cannot select {} options on non-multiple <select> ({label})",
+                    selections.len()
+                ));
+                self.record_op(
+                    "select_options_multi",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                Err(err)
+            }
+            "option_not_found" => {
+                let avail = parsed
+                    .get("available_options")
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let err = BotBrowserError::LocatorNotFound(format!(
+                    "one or more requested options not found on <select> ({label}); available_options={avail}"
+                ));
+                self.record_op(
+                    "select_options_multi",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                Err(err)
+            }
+            _ => {
+                let err = BotBrowserError::LocatorNotFound(format!(
+                    "native <select> not found for select_options_multi ({label}, status={status})"
+                ));
+                self.record_op(
+                    "select_options_multi",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    async fn wait_for_locator_state(
+        &self,
+        locator: &SemanticLocator,
+        state: WaitElementState,
+        timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if state == WaitElementState::Visible {
+            return self.wait_for_locator(locator, timeout_ms).await;
+        }
+        let started = Instant::now();
+        let label = locator.display_label();
+        if locator.is_empty() {
+            let err = BotBrowserError::LocatorNotFound("empty semantic locator".to_string());
+            self.record_op(
+                "wait_for_locator_state",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        let mut consecutive_transient_cdp: u32 = 0;
+
+        loop {
+            let probe = self
+                .resolve_locator_internal_with_options(locator, false, false, false, false)
+                .await;
+            let satisfied = match (&state, probe) {
+                (WaitElementState::Attached, Ok(resolved)) => {
+                    let duration_ms = self.record_op(
+                        "wait_for_locator_state",
+                        &label,
+                        started,
+                        true,
+                        Some("state=attached".to_string()),
+                    );
+                    return Ok(ActionOutcome {
+                        ok: true,
+                        operation: "wait_for_locator_state".to_string(),
+                        duration_ms,
+                        matched_strategy: resolved.strategy,
+                        matched_selector: resolved.selector,
+                        x: resolved.center_x,
+                        y: resolved.center_y,
+                        extracted_text: None,
+                    });
+                }
+                (WaitElementState::Hidden, Ok(resolved)) => {
+                    if resolved.visible == Some(false) {
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (WaitElementState::Hidden, Err(BotBrowserError::LocatorNotFound(_))) => true,
+                // Multiple visible matches while waiting for Hidden means still visible -> keep waiting.
+                (WaitElementState::Hidden, Err(BotBrowserError::AmbiguousLocator { .. })) => false,
+                (WaitElementState::Detached, Ok(_)) => false,
+                (WaitElementState::Detached, Err(BotBrowserError::LocatorNotFound(_))) => true,
+                (WaitElementState::Detached, Err(BotBrowserError::AmbiguousLocator { .. })) => false,
+                (WaitElementState::Attached, Err(BotBrowserError::LocatorNotFound(_))) => false,
+                (_, Err(err))
+                    if is_transient_navigation_cdp_error(&err)
+                        && consecutive_transient_cdp < MAX_CONSECUTIVE_TRANSIENT_CDP_RETRIES =>
+                {
+                    consecutive_transient_cdp += 1;
+                    let now = tokio::time::Instant::now();
+                    if deadline.is_some_and(|d| now >= d) {
+                        self.record_op(
+                            "wait_for_locator_state",
+                            &label,
+                            started,
+                            false,
+                            Some(err.to_string()),
+                        );
+                        return Err(err);
+                    }
+                    tokio::time::sleep(WAIT_FOR_TRANSIENT_CDP_BACKOFF).await;
+                    continue;
+                }
+                (_, Err(fatal)) => {
+                    self.record_op(
+                        "wait_for_locator_state",
+                        &label,
+                        started,
+                        false,
+                        Some(fatal.to_string()),
+                    );
+                    return Err(fatal);
+                }
+                (WaitElementState::Visible, _) => unreachable!(),
+            };
+
+            if satisfied {
+                let duration_ms = self.record_op(
+                    "wait_for_locator_state",
+                    &label,
+                    started,
+                    true,
+                    Some(format!("state={state:?}")),
+                );
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "wait_for_locator_state".to_string(),
+                    duration_ms,
+                    matched_strategy: None,
+                    matched_selector: None,
+                    x: None,
+                    y: None,
+                    extracted_text: None,
+                });
+            }
+
+            consecutive_transient_cdp = 0;
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: format!("wait_for_locator_state({state:?}:{label})"),
+                    timeout_ms,
+                };
+                self.record_op(
+                    "wait_for_locator_state",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_for_function(
+        &self,
+        expression: &str,
+        timeout_ms: u64,
+        polling_ms: u64,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        let started = Instant::now();
+        crate::readonly_eval::validate_readonly_eval_expression(expression)?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        let poll_interval = Duration::from_millis(polling_ms.clamp(25, 2_000));
+        let mut consecutive_transient_cdp: u32 = 0;
+
+        loop {
+            match self.evaluate_readonly_isolated(expression).await {
+                Ok(res) => {
+                    if is_js_value_truthy(&res.value) {
+                        self.record_op("wait_for_function", "predicate", started, true, None);
+                        return Ok(res);
+                    }
+                    consecutive_transient_cdp = 0;
+                }
+                Err(err)
+                    if is_transient_navigation_cdp_error(&err)
+                        && consecutive_transient_cdp < MAX_CONSECUTIVE_TRANSIENT_CDP_RETRIES =>
+                {
+                    consecutive_transient_cdp += 1;
+                }
+                Err(fatal) => {
+                    self.record_op(
+                        "wait_for_function",
+                        "predicate",
+                        started,
+                        false,
+                        Some(fatal.to_string()),
+                    );
+                    return Err(fatal);
+                }
+            }
+
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: "wait_for_function".to_string(),
+                    timeout_ms,
+                };
+                self.record_op(
+                    "wait_for_function",
+                    "predicate",
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+
+    async fn wait_for_url_match(
+        &self,
+        pattern: &str,
+        timeout_ms: u64,
+    ) -> Result<String, BotBrowserError> {
+        let started = Instant::now();
+        // Pre-validate pattern syntax so invalid regexes fail immediately instead of timing out.
+        let _ = url_matches_pattern("", pattern)?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        let mut last_url = String::new();
+        let mut consecutive_transient_cdp: u32 = 0;
+
+        loop {
+            match self.current_url().await {
+                Ok(url) => {
+                    last_url = url.clone();
+                    if url_matches_pattern(&url, pattern)? {
+                        self.record_op("wait_for_url_match", pattern, started, true, None);
+                        return Ok(url);
+                    }
+                    consecutive_transient_cdp = 0;
+                }
+                Err(err)
+                    if is_transient_navigation_cdp_error(&err)
+                        && consecutive_transient_cdp < MAX_CONSECUTIVE_TRANSIENT_CDP_RETRIES =>
+                {
+                    consecutive_transient_cdp += 1;
+                }
+                Err(fatal) => {
+                    self.record_op(
+                        "wait_for_url_match",
+                        pattern,
+                        started,
+                        false,
+                        Some(fatal.to_string()),
+                    );
+                    return Err(fatal);
+                }
+            }
+
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: format!(
+                        "wait_for_url_match(pattern='{pattern}', last_url='{}')",
+                        crate::host_facts::redact_sensitive_url(&last_url)
+                    ),
+                    timeout_ms,
+                };
+                self.record_op(
+                    "wait_for_url_match",
+                    pattern,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_for_file_chooser(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<FileChooserEvent, BotBrowserError> {
+        let started = Instant::now();
+        let _ = self.intercept_unexpected_file_chooser(true).await;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+
+        loop {
+            let events = self.bridge.take_recent_file_choosers();
+            if let Some(ev) = events.into_iter().next() {
+                if let (Some(bid), Some(sid)) = (ev.backend_node_id, ev.session_id.as_ref()) {
+                    let mut map = self.file_chooser_sessions.lock();
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.insert(bid, sid.clone());
+                }
+                self.record_op("wait_for_file_chooser", &ev.mode, started, true, None);
+                return Ok(ev);
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: "wait_for_file_chooser".to_string(),
+                    timeout_ms,
+                };
+                self.record_op(
+                    "wait_for_file_chooser",
+                    "file_chooser",
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn set_file_chooser_files(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("backend_node:{backend_node_id}");
+        let Some(sandbox) = self.sandbox() else {
+            let err = BotBrowserError::Sandbox(
+                "refusing set_file_chooser_files: no SessionSandbox is bound to this backend"
+                    .to_string(),
+            );
+            self.record_op(
+                "set_file_chooser_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        };
+        match self.sync_origin_and_cleanup_uploads().await {
+            Ok((_, true)) => {
+                let err = BotBrowserError::Sandbox(
+                    "refusing set_file_chooser_files: cross-origin transition detected; sandbox uploads/ cleared"
+                        .to_string(),
+                );
+                self.record_op(
+                    "set_file_chooser_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            Ok((_, false)) => {}
+            Err(origin_err) => {
+                if let Ok(report) = sandbox.clear_uploads() {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+                let err = BotBrowserError::Sandbox(format!(
+                    "refusing set_file_chooser_files: unable to verify authoritative origin ({origin_err})"
+                ));
+                self.record_op(
+                    "set_file_chooser_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        }
+        let canonical_paths = verify_sandboxed_upload_paths(&sandbox, verified_paths)?;
+        let session_id = self.file_chooser_sessions.lock().get(&backend_node_id).cloned();
+        if let Err(err) = self
+            .bridge
+            .upload_sandboxed_files_by_backend_node(
+                &sandbox,
+                backend_node_id,
+                &canonical_paths,
+                session_id.as_deref(),
+            )
+            .await
+        {
+            self.record_op(
+                "set_file_chooser_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+        let duration_ms = self.record_op(
+            "set_file_chooser_files",
+            &label,
+            started,
+            true,
+            Some(format!("files={}", canonical_paths.len())),
+        );
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "set_file_chooser_files".to_string(),
+            duration_ms,
+            matched_strategy: Some("file_chooser_backend_node".to_string()),
+            matched_selector: Some(format!("ax:backend:{backend_node_id}")),
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn wait_for_download(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<SandboxDownloadRecord, BotBrowserError> {
+        let started = Instant::now();
+        let Some(sandbox) = self.sandbox() else {
+            let err = BotBrowserError::Sandbox(
+                "wait_for_download requires a bound SessionSandbox".to_string(),
+            );
+            self.record_op("wait_for_download", "download", started, false, Some(err.to_string()));
+            return Err(err);
+        };
+        if !self.sandbox_download_configured.load(Ordering::Acquire) {
+            let _ = self.configure_sandbox_download_dir().await;
+        }
+        let seen_guids: std::collections::HashSet<String> = self
+            .bridge
+            .recent_download_events()
+            .into_iter()
+            .filter(|ev| ev.state == "canceled")
+            .map(|ev| ev.guid)
+            .collect();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+
+        loop {
+            let source_origin = self
+                .current_url()
+                .await
+                .ok()
+                .and_then(|u| NormalizedOrigin::parse(&u).ok())
+                .map(|o| o.as_str().to_string())
+                .or_else(|| sandbox.active_origin());
+
+            let cdp_events = self.bridge.recent_download_events();
+            let has_in_progress = cdp_events.iter().any(|ev| ev.state == "inProgress");
+            if let Some(canceled) = cdp_events
+                .iter()
+                .find(|ev| ev.state == "canceled" && !seen_guids.contains(&ev.guid))
+            {
+                let err = BotBrowserError::Cdp(format!(
+                    "download '{}' was canceled",
+                    canceled.suggested_filename
+                ));
+                self.record_op(
+                    "wait_for_download",
+                    &canceled.suggested_filename,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+
+            if !has_in_progress {
+                if let Ok(records) = sandbox.ingest_downloads_dir(source_origin.as_deref()) {
+                    if let Some(record) = records.into_iter().next() {
+                        if let Some(facts) = self.host_facts() {
+                            facts.record_download(record.clone());
+                        }
+                        self.record_op(
+                            "wait_for_download",
+                            &record.file_name,
+                            started,
+                            true,
+                            None,
+                        );
+                        return Ok(record);
+                    }
+                }
+            }
+
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: "wait_for_download".to_string(),
+                    timeout_ms,
+                };
+                self.record_op("wait_for_download", "download", started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        loop {
+            if let Some(popup) = self.bridge.take_recent_popups().into_iter().next() {
+                self.record_op("wait_for_popup", &popup.target_id, started, true, None);
+                return Ok(popup);
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let err = BotBrowserError::SidecarTimeout {
+                    method: "wait_for_popup".to_string(),
+                    timeout_ms,
+                };
+                self.record_op("wait_for_popup", "popup", started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn import_local_storage(
+        &self,
+        storage: &LocalStorageMap,
+    ) -> Result<usize, BotBrowserError> {
+        const MAX_IMPORT_KEYS: usize = 512;
+        const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+        let started = Instant::now();
+        let cur_url = self.current_url().await?;
+        let cur_origin = NormalizedOrigin::parse(&cur_url).map_err(|e| {
+            BotBrowserError::InvalidOrigin(format!(
+                "cannot import localStorage on non-HTTP(S) page '{cur_url}': {e}"
+            ))
+        })?;
+
+        let mut matching_entries: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for (raw_origin, entries) in storage {
+            let Ok(norm) = NormalizedOrigin::parse(raw_origin) else {
+                continue;
+            };
+            if norm != cur_origin {
+                continue;
+            }
+            for (k, v) in entries {
+                if matching_entries.len() >= MAX_IMPORT_KEYS {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+                if total_bytes > MAX_IMPORT_BYTES {
+                    break;
+                }
+                matching_entries.insert(k.clone(), v.clone());
+            }
+        }
+
+        if matching_entries.is_empty() {
+            self.record_op("import_local_storage", cur_origin.as_str(), started, true, None);
+            return Ok(0);
+        }
+
+        let entries_json = serde_json::to_string(&matching_entries)
+            .map_err(|e| BotBrowserError::Cdp(format!("failed serializing localStorage: {e}")))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        let script = format!(
+            r#"(() => {{
+  const entries = {entries_json};
+  let count = 0;
+  for (const [k, v] of Object.entries(entries)) {{
+    window.localStorage.setItem(k, String(v));
+    count++;
+  }}
+  return count;
+}})()"#
+        );
+        let val = self.eval_js(&script).await?;
+        let count = val
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(matching_entries.len());
+        self.record_op(
+            "import_local_storage",
+            cur_origin.as_str(),
+            started,
+            true,
+            Some(format!("keys={count}")),
+        );
+        Ok(count)
+    }
+
+    async fn export_local_storage(&self) -> Result<LocalStorageMap, BotBrowserError> {
+        let started = Instant::now();
+        let cur_url = self.current_url().await?;
+        let cur_origin = NormalizedOrigin::parse(&cur_url).map_err(|e| {
+            BotBrowserError::InvalidOrigin(format!(
+                "cannot export localStorage on non-HTTP(S) page '{cur_url}': {e}"
+            ))
+        })?;
+
+        let script = r#"(() => {
+  const out = {};
+  let totalBytes = 0;
+  const maxKeys = 512;
+  const maxBytes = 2 * 1024 * 1024;
+  const len = Math.min(window.localStorage.length || 0, maxKeys);
+  for (let i = 0; i < len; i++) {
+    const k = window.localStorage.key(i);
+    if (k === null) continue;
+    const v = window.localStorage.getItem(k);
+    if (v === null) continue;
+    totalBytes += k.length + v.length;
+    if (totalBytes > maxBytes) break;
+    out[k] = v;
+  }
+  return out;
+})()"#;
+        let val = self.eval_js(script).await?;
+        let mut entries = std::collections::BTreeMap::new();
+        if let Some(obj) = val.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    entries.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let mut out = LocalStorageMap::new();
+        if !entries.is_empty() {
+            out.insert(cur_origin.as_str().to_string(), entries);
+        }
+        self.record_op("export_local_storage", cur_origin.as_str(), started, true, None);
+        Ok(out)
+    }
+
+    async fn drop_sandboxed_files(
+        &self,
+        locator: &SemanticLocator,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+        let Some(sandbox) = self.sandbox() else {
+            let err = BotBrowserError::Sandbox(
+                "refusing drop_sandboxed_files: no SessionSandbox is bound to this backend"
+                    .to_string(),
+            );
+            self.record_op(
+                "drop_sandboxed_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        };
+        match self.sync_origin_and_cleanup_uploads().await {
+            Ok((_, true)) => {
+                let err = BotBrowserError::Sandbox(
+                    "refusing drop_sandboxed_files: cross-origin transition detected; sandbox uploads/ cleared"
+                        .to_string(),
+                );
+                self.record_op(
+                    "drop_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            Ok((_, false)) => {}
+            Err(origin_err) => {
+                if let Ok(report) = sandbox.clear_uploads() {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+                let err = BotBrowserError::Sandbox(format!(
+                    "refusing drop_sandboxed_files: unable to verify authoritative origin ({origin_err})"
+                ));
+                self.record_op(
+                    "drop_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        }
+
+        let canonical_paths = verify_sandboxed_upload_paths(&sandbox, verified_paths)?;
+        let resolved = self.resolve_locator_internal(locator, true, false).await?;
+        let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) else {
+            let err = BotBrowserError::LocatorNotFound(format!(
+                "drop target has no visible coordinates ({label})"
+            ));
+            self.record_op(
+                "drop_sandboxed_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        };
+        if let Err(err) = self
+            .bridge
+            .host_drop_files_sandboxed(&sandbox, cx, cy, &canonical_paths)
+            .await
+        {
+            self.record_op(
+                "drop_sandboxed_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+        let duration_ms = self.record_op(
+            "drop_sandboxed_files",
+            &label,
+            started,
+            true,
+            Some(format!("files={}", canonical_paths.len())),
+        );
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "drop_sandboxed_files".to_string(),
+            duration_ms,
+            matched_strategy: resolved.strategy,
+            matched_selector: resolved.selector,
+            x: Some(cx),
+            y: Some(cy),
+            extracted_text: None,
+        })
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         let mut lifecycle = self.lifecycle.lock().await.take();
         if let Some(ref mut lc) = lifecycle {
@@ -4155,6 +6317,193 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             }
         }
         Ok(())
+    }
+}
+
+const MOVE_CARET_TO_END_FOCUSED_JS: &str = r####"(() => {
+  let el = window.__fabushiLastResolved || document.activeElement;
+  if (!el || !el.isConnected) return false;
+  try { el.focus(); } catch (_) {}
+  const tag = String(el.tagName || "").toLowerCase();
+  if ((tag === "input" || tag === "textarea") && typeof el.setSelectionRange === "function") {
+    try {
+      const len = typeof el.value === "string" ? el.value.length : 0;
+      el.setSelectionRange(len, len);
+      return true;
+    } catch (_) {}
+  }
+  if (el.isContentEditable) {
+    try {
+      const doc = el.ownerDocument || document;
+      const win = doc.defaultView || window;
+      const sel = win.getSelection && win.getSelection();
+      if (sel) {
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
+})()"####;
+
+fn build_set_html5_input_value_js(value: &str) -> Result<String, BotBrowserError> {
+    let val_json = serde_json::to_string(value)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing HTML5 input value: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Ok(format!(
+        r####"(() => {{
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return false;
+  const tp = String((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
+  if (tp === "password") return false;
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const desc = win.HTMLInputElement && Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
+  const nextVal = {val_json};
+  if (desc && typeof desc.set === "function") {{
+    desc.set.call(el, nextVal);
+  }} else {{
+    el.value = nextVal;
+  }}
+  el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
+  el.dispatchEvent(new Event("change", {{ bubbles: true, composed: true }}));
+  return true;
+}})()"####
+    ))
+}
+
+fn build_select_options_multi_js(
+    locator: &SemanticLocator,
+    selections: &[SelectChoice],
+) -> Result<String, BotBrowserError> {
+    let loc_json = serde_json::to_string(locator)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing locator: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let choices: Vec<Value> = selections
+        .iter()
+        .map(|choice| match choice {
+            SelectChoice::Value(v) => json!({ "kind": "value", "value": v }),
+            SelectChoice::Label(l) => json!({ "kind": "label", "label": l }),
+            SelectChoice::Index(i) => json!({ "kind": "index", "index": i }),
+        })
+        .collect();
+    let choices_json = serde_json::to_string(&choices)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing select choices: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    const BODY: &str = r####"
+  function deepQueryAll(sel) {
+    const out = [];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 48) {
+      guard++;
+      const root = queue.shift();
+      try { for (const el of root.querySelectorAll(sel)) out.push(el); } catch (_) {}
+      try {
+        for (const n of root.querySelectorAll("*")) {
+          if (n.shadowRoot) queue.push(n.shadowRoot);
+          if (String(n.tagName || "").toLowerCase() === "iframe") {
+            try { if (n.contentDocument) queue.push(n.contentDocument); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+  function parseRefId(raw) {
+    const base = String(raw || "").split("@rev=")[0].trim().replace(/^@/, "");
+    if (/^el_\d+$/.test(base)) return base;
+    const m = /^e(\d+)$/i.exec(base);
+    if (m) return "el_" + m[1];
+    return base;
+  }
+  let target = null;
+  if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+    const e = window.__fabushiSnapshot.refs.get(String(loc.ref_id)) || window.__fabushiSnapshot.refs.get(parseRefId(loc.ref_id));
+    if (e && e.el && e.el.isConnected) target = e.el;
+  }
+  if (!target && loc.css_selector) {
+    const baseCss = String(loc.css_selector).split(">>")[0].trim();
+    const list = deepQueryAll(baseCss);
+    if (list.length > 0) target = list[0];
+  }
+  if (!target && loc.test_id) {
+    const list = deepQueryAll('[data-testid="' + String(loc.test_id).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]');
+    if (list.length > 0) target = list[0];
+  }
+  if (!target && loc.name_attr) {
+    const list = deepQueryAll('select[name="' + String(loc.name_attr).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]');
+    if (list.length > 0) target = list[0];
+  }
+  if (!target) return JSON.stringify({ status: "not_found" });
+  if (String(target.tagName || "").toUpperCase() !== "SELECT") {
+    const nested = target.querySelector && target.querySelector("select");
+    if (nested) target = nested;
+    else return JSON.stringify({ status: "not_select" });
+  }
+  const opts = Array.from(target.options || []);
+  if (choices.length > 1 && !target.multiple) {
+    return JSON.stringify({ status: "not_multiple" });
+  }
+  const avail = opts.map((o) => String(o.textContent || o.label || o.value || "").trim());
+  const matchedIndices = new Set();
+  for (const ch of choices) {
+    let foundIdx = -1;
+    if (ch.kind === "index") {
+      if (ch.index >= 0 && ch.index < opts.length) foundIdx = ch.index;
+    } else if (ch.kind === "value") {
+      foundIdx = opts.findIndex((o) => String(o.value) === String(ch.value));
+    } else if (ch.kind === "label") {
+      const want = String(ch.label || "").trim().toLowerCase();
+      foundIdx = opts.findIndex((o) => String(o.textContent || o.label || "").replace(/\s+/g, " ").trim().toLowerCase() === want);
+      if (foundIdx < 0) {
+        foundIdx = opts.findIndex((o) => String(o.textContent || o.label || "").replace(/\s+/g, " ").trim().toLowerCase().includes(want));
+      }
+    }
+    if (foundIdx < 0) {
+      return JSON.stringify({ status: "option_not_found", available_options: avail });
+    }
+    matchedIndices.add(foundIdx);
+  }
+  for (let i = 0; i < opts.length; i++) {
+    opts[i].selected = matchedIndices.has(i);
+  }
+  if (matchedIndices.size === 0) {
+    target.selectedIndex = -1;
+  }
+  target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  const selectedLabels = opts.filter((o) => o.selected).map((o) => String(o.textContent || o.label || o.value || "").trim());
+  return JSON.stringify({ status: "selected_multi", selected_labels: selectedLabels });
+})()"####;
+    Ok(format!(
+        "(() => {{\n  const loc = {loc_json};\n  const choices = {choices_json};\n{BODY}"
+    ))
+}
+
+fn is_js_value_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn modifier_bit_for_key_name(key: &str) -> u8 {
+    match key {
+        "Alt" => 1,
+        "Control" => 2,
+        "Meta" => 4,
+        "Shift" => 8,
+        _ => 0,
     }
 }
 
@@ -4222,6 +6571,12 @@ struct ResolvedLocatorPayload {
     expected_rev: Option<u64>,
     #[serde(default)]
     current_rev: Option<u64>,
+    #[serde(default)]
+    ambiguous: bool,
+    #[serde(default)]
+    match_count: usize,
+    #[serde(default)]
+    samples: Vec<String>,
     #[serde(default)]
     visible: Option<bool>,
     #[serde(default)]
@@ -4680,6 +7035,164 @@ pub(crate) fn build_resolve_locator_js_with_options(
     return { id: norm, expectedRev: (Number.isFinite(rev) && rev > 0) ? rev : null };
   }
 
+  function parseNthSuffix(raw) {
+    const s = String(raw || "").trim();
+    const m = /^(.*?)\s*>>\s*nth\s*=\s*(-?\d+)\s*$/i.exec(s);
+    if (m) {
+      return { base: m[1].trim(), nth: parseInt(m[2], 10) };
+    }
+    return { base: s, nth: null };
+  }
+
+  function describeCandidate(el) {
+    if (!el || el.nodeType !== 1) return "<unknown>";
+    const tag = String(el.tagName || "div").toLowerCase();
+    const idPart = el.id ? ("#" + el.id) : "";
+    const txt = elementText(el).slice(0, 48);
+    return txt ? ("<" + tag + idPart + ">" + txt + "</" + tag + ">") : ("<" + tag + idPart + ">");
+  }
+
+  function selectStrictOrNth(cands, nth, anchorLower) {
+    if (!cands || cands.length === 0) return { el: null, ambiguous: false, count: 0, samples: [] };
+    // Deduplicate preserving DOM order.
+    const uniq = [];
+    const seenSet = new Set();
+    for (const el of cands) {
+      if (el && !seenSet.has(el)) {
+        seenSet.add(el);
+        uniq.push(el);
+      }
+    }
+    if (uniq.length === 0) return { el: null, ambiguous: false, count: 0, samples: [] };
+    if (nth !== null && Number.isFinite(nth)) {
+      const idx = nth < 0 ? (uniq.length + nth) : nth;
+      if (idx < 0 || idx >= uniq.length) return { el: null, ambiguous: false, count: 0, samples: [] };
+      return { el: uniq[idx], ambiguous: false, count: 1, samples: [] };
+    }
+    const vis = uniq.filter(isVisible);
+    let pool = vis.length > 0 ? vis : uniq;
+    if (pool.length > 1) {
+      const overlayCands = pool.filter(isInActiveOverlay);
+      if (overlayCands.length > 0 && overlayCands.length < pool.length) {
+        pool = overlayCands;
+      }
+    }
+    if (pool.length > 1 && anchorLower) {
+      const exactPool = pool.filter(el => elementText(el).toLowerCase() === anchorLower);
+      if (exactPool.length === 1) {
+        pool = exactPool;
+      }
+    }
+    if (pool.length > 1) {
+      return {
+        el: null,
+        ambiguous: true,
+        count: pool.length,
+        samples: pool.slice(0, 5).map(describeCandidate)
+      };
+    }
+    return { el: pool[0] || pickPreferred(uniq, anchorLower), ambiguous: false, count: 1, samples: [] };
+  }
+
+  function deepXPathAll(xpathExpr) {
+    const out = [];
+    const docs = [document];
+    for (const r of getDeepRoots()) {
+      if (r && r.nodeType === 9 && !docs.includes(r)) docs.push(r);
+    }
+    for (const doc of docs) {
+      try {
+        if (typeof doc.evaluate !== "function" || typeof XPathResult === "undefined") continue;
+        const snap = doc.evaluate(xpathExpr, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        const cap = Math.min(snap.snapshotLength || 0, 128);
+        for (let i = 0; i < cap; i++) {
+          const item = snap.snapshotItem(i);
+          if (item && item.nodeType === 1) out.push(item);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  function unquoteArg(raw) {
+    const t = String(raw || "").trim();
+    if (t.length >= 2 && ((t[0] === '"' && t[t.length - 1] === '"') || (t[0] === "'" && t[t.length - 1] === "'"))) {
+      try {
+        if (t[0] === '"') return JSON.parse(t);
+      } catch (_) {}
+      return t.slice(1, -1).replace(/\\(.)/g, "$1");
+    }
+    return t;
+  }
+
+  function queryExtendedCss(rawSelector) {
+    const parsed = parseNthSuffix(rawSelector);
+    const expr = parsed.base;
+    const nth = parsed.nth;
+
+    // 1. XPath selector (`xpath=...` or `xpath:...`)
+    if (/^xpath[=:]/i.test(expr)) {
+      const xp = expr.replace(/^xpath[=:]/i, "").trim();
+      return { cands: deepXPathAll(xp), nth, strat: "xpath", anchorLower: null };
+    }
+
+    // 2. Role selector with exact `[name="..."]` or substring `[name*="..."]`
+    const roleMatch = /^role:([a-z0-9_-]+)(?:\[name(\*)?=(.+)\])?$/i.exec(expr);
+    if (roleMatch) {
+      const roleWant = roleMatch[1].toLowerCase();
+      const isSubstr = roleMatch[2] === "*";
+      const hasName = roleMatch[3] !== undefined;
+      const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
+      const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
+      if (!hasName) {
+        return { cands: roleCands, nth, strat: "role", anchorLower: null };
+      }
+      const wantName = unquoteArg(roleMatch[3]).replace(/\s+/g, " ").trim().toLowerCase();
+      const matchedRole = isSubstr
+        ? roleCands.filter(el => elementText(el).toLowerCase().includes(wantName))
+        : roleCands.filter(el => elementText(el).toLowerCase() === wantName);
+      return {
+        cands: matchedRole,
+        nth,
+        strat: isSubstr ? "role_name_substring" : "role_and_text",
+        anchorLower: isSubstr ? null : wantName
+      };
+    }
+
+    // 3. `:has-text("...")` pseudo-selector
+    const hasTextMatch = /^(.*?):has-text\((.+)\)\s*$/i.exec(expr);
+    if (hasTextMatch) {
+      const baseSel = hasTextMatch[1].trim();
+      const needle = unquoteArg(hasTextMatch[2]).replace(/\s+/g, " ").trim().toLowerCase();
+      const pool = baseSel ? deepQueryAll(baseSel) : getAllEls();
+      const filtered = pool.filter(el => {
+        const tag = String(el.tagName || "").toLowerCase();
+        if (tag === "html" || tag === "body" || tag === "script" || tag === "style") return false;
+        return elementText(el).toLowerCase().includes(needle);
+      });
+      const leaves = baseSel ? filtered : filterLeafElements(filtered);
+      return { cands: leaves.length > 0 ? leaves : filtered, nth, strat: "has_text", anchorLower: null };
+    }
+
+    // 4. `:text-is("...")` exact case-sensitive pseudo-selector
+    const textIsMatch = /^(.*?):text-is\((.+)\)\s*$/i.exec(expr);
+    if (textIsMatch) {
+      const baseSel = textIsMatch[1].trim();
+      const needle = unquoteArg(textIsMatch[2]).replace(/\s+/g, " ").trim();
+      const pool = baseSel ? deepQueryAll(baseSel) : getAllEls();
+      const filtered = pool.filter(el => {
+        const tag = String(el.tagName || "").toLowerCase();
+        if (tag === "html" || tag === "body" || tag === "script" || tag === "style") return false;
+        return elementText(el) === needle;
+      });
+      const leaves = baseSel ? filtered : filterLeafElements(filtered);
+      return { cands: leaves.length > 0 ? leaves : filtered, nth, strat: "text_is", anchorLower: null };
+    }
+
+    // 5. Standard CSS selector (with optional `>> nth=N`)
+    return { cands: deepQueryAll(expr), nth, strat: "css_selector", anchorLower: null };
+  }
+
   let matched = null;
   let strategy = null;
 
@@ -4710,50 +7223,71 @@ pub(crate) fn build_resolve_locator_js_with_options(
     }
   }
 
-  if (!matched && loc.test_id) {
-    let cands = deepQueryAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]');
-    if (cands.length === 0) {
-      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
+  function applyPick(res, stratName) {
+    if (res.ambiguous) {
+      return JSON.stringify({
+        found: false,
+        ambiguous: true,
+        match_count: res.count,
+        samples: res.samples
+      });
     }
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "test_id";
+    if (res.el) {
+      matched = res.el;
+      strategy = stratName;
+    }
+    return null;
+  }
+
+  if (!matched && loc.test_id) {
+    const p = parseNthSuffix(loc.test_id);
+    let cands = deepQueryAll('[data-testid="' + escapeAttrVal(p.base) + '"]');
+    if (cands.length === 0) {
+      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === p.base);
+    }
+    const amb = applyPick(selectStrictOrNth(cands, p.nth, null), "test_id");
+    if (amb) return amb;
   }
 
   if (!matched && loc.aria_label) {
-    const roleWant = loc.role ? String(loc.role).toLowerCase() : null;
-    let cands = deepQueryAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]');
+    const p = parseNthSuffix(loc.aria_label);
+    const roleWant = loc.role ? parseNthSuffix(loc.role).base.toLowerCase() : null;
+    let cands = deepQueryAll('[aria-label="' + escapeAttrVal(p.base) + '"]');
     if (cands.length === 0) {
-      const wantLower = String(loc.aria_label).trim().toLowerCase();
+      const wantLower = p.base.toLowerCase();
       cands = getAllEls().filter(el => {
         const al = el.getAttribute && el.getAttribute("aria-label");
         return al && String(al).trim().toLowerCase() === wantLower;
       });
     }
     if (roleWant) {
-      matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant), null);
+      const roleFiltered = cands.filter(el => implicitRole(el) === roleWant);
+      if (roleFiltered.length > 0) cands = roleFiltered;
     }
-    if (!matched) matched = pickPreferred(cands, null);
-    if (matched) strategy = "aria_label";
+    const amb = applyPick(selectStrictOrNth(cands, p.nth, null), "aria_label");
+    if (amb) return amb;
   }
 
   if (!matched && loc.name_attr) {
-    let cands = deepQueryAll('[name="' + escapeAttrVal(loc.name_attr) + '"]');
+    const p = parseNthSuffix(loc.name_attr);
+    let cands = deepQueryAll('[name="' + escapeAttrVal(p.base) + '"]');
     if (cands.length === 0) {
-      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
+      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === p.base);
     }
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "name_attr";
+    const amb = applyPick(selectStrictOrNth(cands, p.nth, null), "name_attr");
+    if (amb) return amb;
   }
 
   if (!matched && loc.role && loc.text_anchor) {
-    const roleWant = String(loc.role).toLowerCase();
-    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
+    const roleWant = parseNthSuffix(loc.role).base.toLowerCase();
+    const tp = parseNthSuffix(loc.text_anchor);
+    const anchor = tp.base.replace(/\s+/g, " ").trim().toLowerCase();
     const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
     const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
     const exact = roleCands.filter(el => elementText(el).toLowerCase() === anchor);
     const partial = exact.length > 0 ? exact : roleCands.filter(el => elementText(el).toLowerCase().includes(anchor));
-    matched = pickPreferred(partial, anchor);
-    if (matched) strategy = "role_and_text";
+    const amb = applyPick(selectStrictOrNth(partial, tp.nth, anchor), "role_and_text");
+    if (amb) return amb;
   }
 
   function filterLeafElements(cands) {
@@ -4773,17 +7307,18 @@ pub(crate) fn build_resolve_locator_js_with_options(
   }
 
   if (!matched && loc.text_anchor) {
-    const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    // Exclude container roles (menu, listbox, dialog, region, group, etc.) so partial matches
-    // never snap to an outer popup container instead of the specific menuitem/button inside it.
+    const tp = parseNthSuffix(loc.text_anchor);
+    const anchor = tp.base.replace(/\s+/g, " ").trim().toLowerCase();
     const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [contenteditable]:not([contenteditable="false"])');
     const interactive = rawInteractive.filter(isActionableInteractive);
     const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
     const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
-    // Prefer leaf interactive controls over outer interactive wrappers when both match (O(N * depth))
     const leafInteractive = filterLeafElements(iPart);
-    matched = pickPreferred(leafInteractive.length > 0 ? leafInteractive : iPart, anchor);
-    if (!matched) {
+    const primary = leafInteractive.length > 0 ? leafInteractive : iPart;
+    if (primary.length > 0) {
+      const amb = applyPick(selectStrictOrNth(primary, tp.nth, anchor), "text_anchor");
+      if (amb) return amb;
+    } else {
       const leafCands = getAllEls().filter(el => {
         const tag = String(el.tagName || "").toLowerCase();
         if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "svg") return false;
@@ -4792,23 +7327,25 @@ pub(crate) fn build_resolve_locator_js_with_options(
         return elementText(el).toLowerCase().includes(anchor);
       });
       const deepest = filterLeafElements(leafCands);
-      matched = pickPreferred((deepest.length > 0 ? deepest : leafCands).slice(0, 64), anchor);
+      const pool = (deepest.length > 0 ? deepest : leafCands).slice(0, 64);
+      const amb = applyPick(selectStrictOrNth(pool, tp.nth, anchor), "text_anchor");
+      if (amb) return amb;
     }
-    if (matched) strategy = "text_anchor";
   }
 
   if (!matched && loc.css_selector) {
-    const cands = deepQueryAll(loc.css_selector);
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "css_selector";
+    const ext = queryExtendedCss(loc.css_selector);
+    const amb = applyPick(selectStrictOrNth(ext.cands, ext.nth, ext.anchorLower), ext.strat);
+    if (amb) return amb;
   }
 
   if (!matched && loc.role) {
-    const roleWant = String(loc.role).toLowerCase();
+    const rp = parseNthSuffix(loc.role);
+    const roleWant = rp.base.toLowerCase();
     const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
     const cands = targeted.filter(el => implicitRole(el) === roleWant);
-    matched = pickPreferred(cands, null);
-    if (matched) strategy = "role";
+    const amb = applyPick(selectStrictOrNth(cands, rp.nth, null), "role");
+    if (amb) return amb;
   }
 
   if (!matched) {
@@ -4821,7 +7358,7 @@ pub(crate) fn build_resolve_locator_js_with_options(
     if (tag === "textarea" || el.isContentEditable) return true;
     if (tag === "input") {
       const tp = String((el.getAttribute && el.getAttribute("type")) || el.type || "text").toLowerCase();
-      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color"].includes(tp);
+      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image"].includes(tp);
     }
     return false;
   }
@@ -5911,24 +8448,57 @@ fn is_canonical_loopback_hostname(host: &str) -> bool {
     browser_policy::is_strict_loopback_ip(host)
 }
 
-/// Asynchronously resolves non-literal DNS hostnames in `canonical_url` via
-/// [`tokio::net::lookup_host`] and verifies every resolved [`std::net::IpAddr`] with
-/// [`validate_resolved_ips`].
+static ALLOW_OFFLINE_DNS_RESOLUTION: AtomicBool = AtomicBool::new(false);
+
+/// Explicitly enables or disables offline DNS failure bypass (for offline unit tests or explicit
+/// air-gapped environments). Production defaults to `false` (strict fail-closed).
+pub fn set_allow_offline_dns_resolution(allowed: bool) {
+    ALLOW_OFFLINE_DNS_RESOLUTION.store(allowed, Ordering::Release);
+}
+
+/// Returns `true` only when explicit offline DNS bypass has been enabled via
+/// [`set_allow_offline_dns_resolution`] or `FABUSHI_BROWSER_ALLOW_OFFLINE_DNS=1`.
+pub fn is_allow_offline_dns_resolution() -> bool {
+    ALLOW_OFFLINE_DNS_RESOLUTION.load(Ordering::Acquire)
+        || std::env::var("FABUSHI_BROWSER_ALLOW_OFFLINE_DNS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Resolves DNS for `canonical_url` and enforces private/loopback/IMDS IP checks.
 ///
-/// Offline / NXDOMAIN / DNS-timeout failures do not cause false denials (the browser engine will
-/// fail its own connection with `ERR_NAME_NOT_RESOLVED` and unit tests remain offline-safe);
-/// any host that *does* resolve to a private, loopback (for non-loopback domains), link-local/IMDS,
-/// or reserved IP is rejected immediately before navigation.
+/// Production mode is **strictly fail-closed**: DNS lookup failures, timeouts, or empty address
+/// sets return `BotBrowserError::OriginDenied { code: "dns_resolution_failed", .. }` unless
+/// offline bypass was explicitly opted in via [`set_allow_offline_dns_resolution`] or
+/// `FABUSHI_BROWSER_ALLOW_OFFLINE_DNS=1`.
 pub async fn validate_navigation_dns_ips(
     canonical_url: &str,
     config: Option<&browser_policy::OriginPolicyConfig>,
+) -> Result<(), BotBrowserError> {
+    validate_navigation_dns_ips_with_offline_opt_in(
+        canonical_url,
+        config,
+        is_allow_offline_dns_resolution(),
+    )
+    .await
+}
+
+/// Same as [`validate_navigation_dns_ips`], with an explicit per-call `allow_offline_dns` flag
+/// so isolated offline/mock tests never mutate process-global DNS settings.
+pub async fn validate_navigation_dns_ips_with_offline_opt_in(
+    canonical_url: &str,
+    config: Option<&browser_policy::OriginPolicyConfig>,
+    allow_offline_dns: bool,
 ) -> Result<(), BotBrowserError> {
     let trimmed = canonical_url.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         return Ok(());
     }
     let Ok(parsed) = url::Url::parse(trimmed) else {
-        return Ok(());
+        return Err(BotBrowserError::OriginDenied {
+            code: "invalid_url".to_string(),
+            reason: "cannot resolve DNS for unparseable URL".to_string(),
+        });
     };
     let domain = match parsed.host() {
         Some(url::Host::Domain(d)) => d.to_string(),
@@ -5942,14 +8512,111 @@ pub async fn validate_navigation_dns_ips(
     )
     .await;
 
-    let Ok(Ok(addrs)) = lookup else {
-        return Ok(());
+    let ips: Vec<std::net::IpAddr> = match lookup {
+        Ok(Ok(addrs)) => addrs.map(|sa| sa.ip()).collect(),
+        Ok(Err(err)) => {
+            if allow_offline_dns {
+                return Ok(());
+            }
+            return Err(BotBrowserError::OriginDenied {
+                code: "dns_resolution_failed".to_string(),
+                reason: format!("DNS resolution failed for host '{domain}': {err}"),
+            });
+        }
+        Err(_) => {
+            if allow_offline_dns {
+                return Ok(());
+            }
+            return Err(BotBrowserError::OriginDenied {
+                code: "dns_resolution_failed".to_string(),
+                reason: format!("DNS resolution timed out for host '{domain}'"),
+            });
+        }
     };
-    let ips: Vec<std::net::IpAddr> = addrs.map(|sa| sa.ip()).collect();
     if ips.is_empty() {
-        return Ok(());
+        if allow_offline_dns {
+            return Ok(());
+        }
+        return Err(BotBrowserError::OriginDenied {
+            code: "dns_resolution_failed".to_string(),
+            reason: format!("DNS resolution returned no IP addresses for host '{domain}'"),
+        });
     }
     validate_resolved_ips(&domain, &ips, config)
+}
+
+/// Matches a URL against an exact URL, path/substring, Playwright-style glob (`*` within a path
+/// segment, `**` across `/`, `?` single char), or `regex:<pattern>` expression.
+pub fn url_matches_pattern(url: &str, pattern: &str) -> Result<bool, BotBrowserError> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Err(BotBrowserError::Cdp(
+            "URL wait pattern cannot be empty".to_string(),
+        ));
+    }
+    if let Some(raw_re) = pat.strip_prefix("regex:").or_else(|| pat.strip_prefix("re:")) {
+        let re_src = raw_re.trim();
+        if re_src.is_empty() || re_src.len() > 512 {
+            return Err(BotBrowserError::Cdp(
+                "regex URL pattern must be 1..=512 bytes".to_string(),
+            ));
+        }
+        let re = regex::RegexBuilder::new(re_src)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid URL regex '{re_src}': {e}")))?;
+        return Ok(re.is_match(url));
+    }
+    if pat.contains('*') || pat.contains('?') {
+        let mut re_str = String::with_capacity(pat.len() * 2 + 4);
+        re_str.push('^');
+        let chars: Vec<char> = pat.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                if i + 2 < chars.len() && chars[i + 2] == '/' {
+                    re_str.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    re_str.push_str(".*");
+                    i += 2;
+                }
+            } else if chars[i] == '*' {
+                re_str.push_str("[^/]*");
+                i += 1;
+            } else if chars[i] == '?' {
+                re_str.push('.');
+                i += 1;
+            } else {
+                re_str.push_str(&regex::escape(&chars[i].to_string()));
+                i += 1;
+            }
+        }
+        re_str.push('$');
+        let re = regex::RegexBuilder::new(&re_str)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid URL glob '{pat}': {e}")))?;
+        if re.is_match(url) {
+            return Ok(true);
+        }
+        if pat.starts_with('/') {
+            if let Ok(parsed) = url::Url::parse(url) {
+                let mut path_q = parsed.path().to_string();
+                if let Some(q) = parsed.query() {
+                    path_q.push('?');
+                    path_q.push_str(q);
+                }
+                return Ok(re.is_match(&path_q));
+            }
+        }
+        return Ok(false);
+    }
+    if pat.starts_with("http://") || pat.starts_with("https://") {
+        Ok(url == pat)
+    } else {
+        Ok(url.contains(pat))
+    }
 }
 
 /// Validates an HTTP(S) navigation URL against an explicit [`browser_policy::OriginPolicyConfig`]
@@ -6292,6 +8959,13 @@ fn parse_single_modifier_token(token: &str) -> Option<u8> {
         "alt" | "option" | "opt" => Some(1),
         "control" | "ctrl" => Some(2),
         "meta" | "cmd" | "command" | "super" | "win" | "os" => Some(4),
+        "controlormeta" | "ctrlormeta" | "cmdorctrl" | "commandorcontrol" => {
+            if cfg!(target_os = "macos") {
+                Some(4)
+            } else {
+                Some(2)
+            }
+        }
         "shift" => Some(8),
         _ => None,
     }
@@ -6789,6 +9463,35 @@ pub fn resolve_key_chord(raw: &str, extra_modifiers: u8) -> Result<ResolvedKeySp
             is_printable: false,
             needs_insert_text: false,
         }),
+        "controlormeta" | "ctrlormeta" | "cmdorctrl" | "commandorcontrol" => {
+            if cfg!(target_os = "macos") {
+                Some(ResolvedKeySpec {
+                    key: "Meta".into(),
+                    code: "MetaLeft".into(),
+                    text: None,
+                    unmodified_text: None,
+                    windows_virtual_key_code: Some(91),
+                    mac_key_code: Some(55),
+                    modifiers,
+                    is_enter: false,
+                    is_printable: false,
+                    needs_insert_text: false,
+                })
+            } else {
+                Some(ResolvedKeySpec {
+                    key: "Control".into(),
+                    code: "ControlLeft".into(),
+                    text: None,
+                    unmodified_text: None,
+                    windows_virtual_key_code: Some(17),
+                    mac_key_code: Some(59),
+                    modifiers,
+                    is_enter: false,
+                    is_printable: false,
+                    needs_insert_text: false,
+                })
+            }
+        }
         "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
             let num: u32 = lower[1..].parse().unwrap_or(1);
             let mac_f_codes: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];

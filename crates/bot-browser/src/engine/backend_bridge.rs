@@ -16,18 +16,22 @@ use tokio::sync::{broadcast, watch};
 use crate::backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, KeyInputEvent, NavigationResult, PointerInputEvent,
-    validate_navigation_dns_ips,
+    is_allow_offline_dns_resolution, validate_navigation_dns_ips_with_offline_opt_in,
 };
 use crate::cdp::{CdpBridge, CdpTransport, validate_cdp_command};
-use crate::engine::host::CefEngineHost;
+use crate::engine::host::{CefEngineHost, OpenTabOptions};
 use crate::engine::installer::locate_installed_engine;
-use crate::engine::protocol::{CookieSameSite, WireCookie};
+use crate::engine::protocol::{ContextKind, CookieSameSite, WireCookie};
 use crate::host_facts::HostFactsCollector;
 use crate::orchestrator::SessionTransportFactory;
-use crate::sandbox::SessionSandbox;
+use crate::readonly_eval::ReadOnlyEvalResult;
+use crate::sandbox::{SandboxDownloadRecord, SessionSandbox};
+use crate::session_import::LocalStorageMap;
 use crate::types::{
     BotBrowserError, BotBrowserEvent, BrowserBackendKind, BrowserCookie, BrowserSnapshot,
-    BrowserTransientEvent, NormalizedOrigin, PageProtectionSignals, SemanticLocator,
+    BrowserTransientEvent, CdpDownloadEvent, ClickOptions, FileChooserEvent, FillOptions,
+    JsDialogState, NormalizedOrigin, PageProtectionSignals, PointerButton, PopupEvent,
+    SelectChoice, SemanticLocator, WaitElementState,
 };
 
 /// How long an agent-driven CEF tab stays unthrottled after its last CDP command before
@@ -52,6 +56,32 @@ struct UnthrottledLeaseState {
     lease_active: bool,
 }
 
+fn accept_language_for_locale_cef(locale: &str) -> String {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return "en-US,en;q=0.9".to_owned();
+    }
+    let normalized = trimmed.replace('_', "-");
+    let low = normalized.to_ascii_lowercase();
+    if low == "zh" || low.starts_with("zh-cn") || low.starts_with("zh-hans") {
+        "zh-CN,zh;q=0.9,en;q=0.8".to_owned()
+    } else if low.starts_with("zh-tw") || low.starts_with("zh-hk") || low.starts_with("zh-hant") {
+        "zh-TW,zh;q=0.9,en;q=0.8".to_owned()
+    } else if let Some((lang, _)) = normalized.split_once('-') {
+        format!("{normalized},{lang};q=0.9,en;q=0.8")
+    } else {
+        format!("{normalized},en;q=0.8")
+    }
+}
+
+fn is_stale_isolated_context_error_cef(err: &BotBrowserError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("cannot find context")
+        || lower.contains("execution context")
+        || lower.contains("context was destroyed")
+        || lower.contains("-32000")
+}
+
 /// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
 /// translating methods that `apps/browser-engine` handles natively (navigation, history, viewport
 /// resize, cookies, close) and sanitizing policy-guarded parameters so agent tools never fail with
@@ -60,6 +90,7 @@ pub struct CefEngineCdpTransport {
     host: Arc<CefEngineHost>,
     tab_id: u64,
     lease_state: Arc<Mutex<UnthrottledLeaseState>>,
+    isolated_world_contexts: Arc<Mutex<HashMap<(String, String), i64>>>,
 }
 
 impl CefEngineCdpTransport {
@@ -68,6 +99,7 @@ impl CefEngineCdpTransport {
             host,
             tab_id,
             lease_state: Arc::new(Mutex::new(UnthrottledLeaseState::default())),
+            isolated_world_contexts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -485,9 +517,222 @@ impl CdpTransport for CefEngineCdpTransport {
         &self,
         width: u32,
         height: u32,
-        _locale: &str,
+        locale: &str,
     ) -> Result<(), BotBrowserError> {
-        self.host_set_viewport(width, height, 1.0).await
+        self.host_set_viewport(width, height, 1.0).await?;
+        let trimmed = locale.trim();
+        if !trimmed.is_empty() {
+            self.host.set_locale(trimmed);
+        }
+        if !self.host.is_connected() {
+            return Ok(());
+        }
+        self.bump_unthrottled_lease(true);
+        let _ = self.host.send_cdp_async(self.tab_id, "Page.enable", json!({})).await;
+        let _ = self
+            .host
+            .send_cdp_async(
+                self.tab_id,
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                }),
+            )
+            .await;
+        if !trimmed.is_empty() {
+            let accept_lang = accept_language_for_locale_cef(trimmed);
+            let _ = self
+                .host
+                .send_cdp_async(
+                    self.tab_id,
+                    "Emulation.setLocaleOverride",
+                    json!({ "locale": trimmed }),
+                )
+                .await;
+            let _ = self
+                .host
+                .send_cdp_async(
+                    self.tab_id,
+                    "Network.setExtraHTTPHeaders",
+                    json!({ "headers": { "Accept-Language": accept_lang } }),
+                )
+                .await;
+        }
+        let _ = self
+            .host
+            .send_cdp_async(
+                self.tab_id,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
+                    "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn host_eval_in_isolated_world(
+        &self,
+        world_name: &str,
+        expression: &str,
+    ) -> Result<Value, BotBrowserError> {
+        if !self.host.is_tab_alive(self.tab_id) {
+            let _ = self.host.respawn_tab(self.tab_id, None);
+        }
+        self.bump_unthrottled_lease(true);
+
+        let frame_tree = self
+            .host
+            .send_cdp_async(self.tab_id, "Page.getFrameTree", json!({}))
+            .await
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF Page.getFrameTree: {e}")))?;
+        let frame_id = frame_tree
+            .get("frameTree")
+            .and_then(|ft| ft.get("frame"))
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BotBrowserError::Cdp(
+                    "CEF Page.getFrameTree missing main frame.id for isolated world".to_string(),
+                )
+            })?
+            .to_string();
+
+        let cache_key = (frame_id.clone(), world_name.to_string());
+        let cached_ctx = self.isolated_world_contexts.lock().get(&cache_key).copied();
+        if let Some(ctx_id) = cached_ctx {
+            match self
+                .host
+                .send_cdp_in_session_async(
+                    self.tab_id,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "contextId": ctx_id,
+                        "returnByValue": true
+                    }),
+                    None,
+                    Some(frame_id.clone()),
+                )
+                .await
+                .map_err(|e| BotBrowserError::Cdp(format!("CEF isolated Runtime.evaluate: {e}")))
+            {
+                Ok(val) => return Ok(val),
+                Err(err) if is_stale_isolated_context_error_cef(&err) => {
+                    self.isolated_world_contexts.lock().remove(&cache_key);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let created = self
+            .host
+            .send_cdp_in_session_async(
+                self.tab_id,
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": world_name,
+                    "grantUniveralAccess": false
+                }),
+                None,
+                Some(frame_id.clone()),
+            )
+            .await
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF Page.createIsolatedWorld: {e}")))?;
+        let ctx_id = created
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp(
+                    "CEF Page.createIsolatedWorld returned missing/non-positive executionContextId"
+                        .to_string(),
+                )
+            })?;
+        self.isolated_world_contexts.lock().insert(cache_key, ctx_id);
+
+        self.host
+            .send_cdp_in_session_async(
+                self.tab_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "contextId": ctx_id,
+                    "returnByValue": true
+                }),
+                None,
+                Some(frame_id),
+            )
+            .await
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF isolated Runtime.evaluate: {e}")))
+    }
+
+    async fn send_command_in_session(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        if clean_sid.is_none() {
+            return self.send_command(method, params).await;
+        }
+        validate_cdp_command(method, &params)?;
+        if !self.host.is_tab_alive(self.tab_id) {
+            let _ = self.host.respawn_tab(self.tab_id, None);
+        }
+        self.bump_unthrottled_lease(true);
+        let frame_id = params
+            .get("frameId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                clean_sid.and_then(|sid| {
+                    self.host
+                        .list_oopif_sessions(self.tab_id)
+                        .into_iter()
+                        .find(|(_, s)| s == sid)
+                        .map(|(fid, _)| fid)
+                })
+            });
+        self.host
+            .send_cdp_in_session_async(
+                self.tab_id,
+                method,
+                params,
+                clean_sid.map(ToString::to_string),
+                frame_id,
+            )
+            .await
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method} (session): {e}")))
+    }
+
+    fn list_oopif_sessions(&self) -> Vec<(String, String)> {
+        self.host.list_oopif_sessions(self.tab_id)
+    }
+
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.host.active_js_dialog(self.tab_id)
+    }
+
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        self.host.take_recent_popups(self.tab_id)
+    }
+
+    fn take_recent_file_choosers(&self) -> Vec<FileChooserEvent> {
+        self.host.take_recent_file_choosers(self.tab_id)
+    }
+
+    fn recent_download_events(&self) -> Vec<CdpDownloadEvent> {
+        self.host.recent_download_events(self.tab_id)
     }
 
     async fn host_get_cookies(&self) -> Result<Vec<Value>, BotBrowserError> {
@@ -522,14 +767,55 @@ impl CdpTransport for CefEngineCdpTransport {
         backend_node_id: i64,
         verified_paths: &[PathBuf],
     ) -> Result<Value, BotBrowserError> {
+        self.set_file_input_files_sandboxed_in_session(backend_node_id, verified_paths, None)
+            .await
+    }
+
+    async fn set_file_input_files_sandboxed_in_session(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        if !self.host.is_tab_alive(self.tab_id) {
+            let _ = self.host.respawn_tab(self.tab_id, None);
+        }
+        self.bump_unthrottled_lease(true);
+        let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let frame_id = clean_sid.and_then(|sid| {
+            self.host
+                .list_oopif_sessions(self.tab_id)
+                .into_iter()
+                .find(|(_, s)| s == sid)
+                .map(|(fid, _)| fid)
+        });
+        self.host
+            .upload_files_async(
+                self.tab_id,
+                backend_node_id,
+                verified_paths,
+                clean_sid.map(ToString::to_string),
+                frame_id,
+            )
+            .await
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF UploadFiles: {e}")))
+    }
+
+    async fn host_drop_files_sandboxed(
+        &self,
+        x: f64,
+        y: f64,
+        verified_paths: &[PathBuf],
+    ) -> Result<(), BotBrowserError> {
         if !self.host.is_tab_alive(self.tab_id) {
             let _ = self.host.respawn_tab(self.tab_id, None);
         }
         self.bump_unthrottled_lease(true);
         self.host
-            .upload_files_async(self.tab_id, backend_node_id, verified_paths, None, None)
+            .drop_files_async(self.tab_id, x, y, verified_paths)
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF UploadFiles: {e}")))
+            .map(|_| ())
+            .map_err(|e| BotBrowserError::Cdp(format!("CEF DropFiles: {e}")))
     }
 
     fn host_observer_events_since(
@@ -566,6 +852,7 @@ pub struct CefEngineBackend {
     host: Arc<CefEngineHost>,
     tab_id: u64,
     cdp_delegate: CdpBrowserBackend,
+    allow_offline_dns: bool,
 }
 
 impl CefEngineBackend {
@@ -578,7 +865,18 @@ impl CefEngineBackend {
             host,
             tab_id,
             cdp_delegate,
+            allow_offline_dns: false,
         }
+    }
+
+    pub fn with_offline_dns_resolution(mut self, allow: bool) -> Self {
+        self.allow_offline_dns = allow;
+        self.cdp_delegate = self.cdp_delegate.with_offline_dns_resolution(allow);
+        self
+    }
+
+    fn effective_allow_offline_dns(&self) -> bool {
+        self.allow_offline_dns || is_allow_offline_dns_resolution()
     }
 
     pub fn host(&self) -> &Arc<CefEngineHost> {
@@ -698,7 +996,14 @@ impl CefEngineBackend {
             let policy_opt = self.origin_policy();
             let check_res: Result<(), BotBrowserError> =
                 match self.cdp_delegate.validate_and_canonicalize_target_url(trimmed) {
-                    Ok((canon, _)) => validate_navigation_dns_ips(&canon, policy_opt.as_ref()).await,
+                    Ok((canon, _)) => {
+                        validate_navigation_dns_ips_with_offline_opt_in(
+                            &canon,
+                            policy_opt.as_ref(),
+                            self.effective_allow_offline_dns(),
+                        )
+                        .await
+                    }
                     Err(err) => Err(err),
                 };
             if let Err(err) = check_res {
@@ -837,7 +1142,12 @@ impl BrowserSessionBackend for CefEngineBackend {
         };
         if !canonical_url.eq_ignore_ascii_case("about:blank") {
             let policy_opt = self.origin_policy();
-            if let Err(err) = validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
+            if let Err(err) = validate_navigation_dns_ips_with_offline_opt_in(
+                &canonical_url,
+                policy_opt.as_ref(),
+                self.effective_allow_offline_dns(),
+            )
+            .await
             {
                 self.cdp_delegate.record_blocked_if_facts(&canonical_url, &err);
                 return Err(err);
@@ -938,7 +1248,12 @@ impl BrowserSessionBackend for CefEngineBackend {
                 match self.cdp_delegate.validate_and_canonicalize_target_url(&final_url) {
                     Ok((final_canon, _)) => {
                         let policy_opt = self.origin_policy();
-                        validate_navigation_dns_ips(&final_canon, policy_opt.as_ref()).await
+                        validate_navigation_dns_ips_with_offline_opt_in(
+                            &final_canon,
+                            policy_opt.as_ref(),
+                            self.effective_allow_offline_dns(),
+                        )
+                        .await
                     }
                     Err(err) => Err(err),
                 };
@@ -1361,7 +1676,11 @@ impl BrowserSessionBackend for CefEngineBackend {
         prompt_text: Option<&str>,
     ) -> Result<ActionOutcome, BotBrowserError> {
         let start = Instant::now();
-        if !accept && prompt_text.is_none() && self.host.dismiss_active_dialog(self.tab_id) {
+        let has_prompt_dialog = self
+            .host
+            .tab(self.tab_id)
+            .is_some_and(|t| t.prompts.dialog.open().is_some());
+        if has_prompt_dialog && !accept && prompt_text.is_none() && self.host.dismiss_active_dialog(self.tab_id) {
             return Ok(ActionOutcome {
                 ok: true,
                 operation: "handle_js_dialog".to_owned(),
@@ -1374,6 +1693,203 @@ impl BrowserSessionBackend for CefEngineBackend {
             });
         }
         self.cdp_delegate.handle_js_dialog(accept, prompt_text).await
+    }
+
+    async fn click_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .click_locator_with_options(locator, options)
+            .await
+    }
+
+    async fn click_coords_with_options(
+        &self,
+        x: f64,
+        y: f64,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .click_coords_with_options(x, y, options)
+            .await
+    }
+
+    async fn mouse_move_steps(
+        &self,
+        x: f64,
+        y: f64,
+        steps: u32,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.mouse_move_steps(x, y, steps).await
+    }
+
+    async fn mouse_down(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .mouse_down(x, y, button, click_count)
+            .await
+    }
+
+    async fn mouse_up(
+        &self,
+        x: f64,
+        y: f64,
+        button: PointerButton,
+        click_count: u8,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.mouse_up(x, y, button, click_count).await
+    }
+
+    async fn mouse_wheel_at(
+        &self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .mouse_wheel_at(x, y, delta_x, delta_y)
+            .await
+    }
+
+    async fn fill_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        value: &str,
+        options: &FillOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .fill_locator_with_options(locator, value, options)
+            .await
+    }
+
+    async fn keyboard_down(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.keyboard_down(key).await
+    }
+
+    async fn keyboard_up(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.keyboard_up(key).await
+    }
+
+    async fn keyboard_type(
+        &self,
+        text: &str,
+        delay_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.keyboard_type(text, delay_ms).await
+    }
+
+    async fn select_options_multi(
+        &self,
+        locator: &SemanticLocator,
+        selections: &[SelectChoice],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .select_options_multi(locator, selections)
+            .await
+    }
+
+    async fn wait_for_locator_state(
+        &self,
+        locator: &SemanticLocator,
+        state: WaitElementState,
+        timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .wait_for_locator_state(locator, state, timeout_ms)
+            .await
+    }
+
+    async fn wait_for_function(
+        &self,
+        expression: &str,
+        timeout_ms: u64,
+        polling_ms: u64,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        self.cdp_delegate
+            .wait_for_function(expression, timeout_ms, polling_ms)
+            .await
+    }
+
+    async fn wait_for_url_match(
+        &self,
+        pattern: &str,
+        timeout_ms: u64,
+    ) -> Result<String, BotBrowserError> {
+        self.cdp_delegate.wait_for_url_match(pattern, timeout_ms).await
+    }
+
+    async fn wait_for_file_chooser(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<FileChooserEvent, BotBrowserError> {
+        self.cdp_delegate.wait_for_file_chooser(timeout_ms).await
+    }
+
+    async fn set_file_chooser_files(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .set_file_chooser_files(backend_node_id, verified_paths)
+            .await
+    }
+
+    async fn wait_for_download(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<SandboxDownloadRecord, BotBrowserError> {
+        self.cdp_delegate.wait_for_download(timeout_ms).await
+    }
+
+    async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
+        self.cdp_delegate.wait_for_popup(timeout_ms).await
+    }
+
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.host
+            .active_js_dialog(self.tab_id)
+            .or_else(|| self.cdp_delegate.active_js_dialog())
+    }
+
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        let mut popups = self.host.take_recent_popups(self.tab_id);
+        let extra = self.cdp_delegate.take_recent_popups();
+        for evt in extra {
+            if !popups.iter().any(|p| p.target_id == evt.target_id && p.url == evt.url) {
+                popups.push(evt);
+            }
+        }
+        popups
+    }
+
+    async fn import_local_storage(
+        &self,
+        storage: &LocalStorageMap,
+    ) -> Result<usize, BotBrowserError> {
+        self.cdp_delegate.import_local_storage(storage).await
+    }
+
+    async fn export_local_storage(&self) -> Result<LocalStorageMap, BotBrowserError> {
+        self.cdp_delegate.export_local_storage().await
+    }
+
+    async fn drop_sandboxed_files(
+        &self,
+        locator: &SemanticLocator,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .drop_sandboxed_files(locator, verified_paths)
+            .await
     }
 
     async fn drag_locator(
@@ -1497,7 +2013,10 @@ pub(crate) async fn cef_tab_recover(
             Ok(report.summary)
         }
         "dismiss_dialog" => {
-            let dismissed = host.dismiss_active_dialog(tab_id);
+            let dismissed = host
+                .dismiss_active_dialog_async(tab_id)
+                .await
+                .map_err(|e| BotBrowserError::Cdp(format!("CEF dismiss_dialog: {e}")))?;
             if dismissed {
                 Ok("Dismissed active JavaScript dialog on browser tab.".to_owned())
             } else {
@@ -1580,10 +2099,12 @@ pub(crate) async fn cef_tab_recover(
     }
 }
 
-/// Production [`SessionTransportFactory`] backed by the OpenCode CEF 156 sidecar engine.
+/// Production [`SessionTransportFactory`] backed by the Fabushi CEF 156 sidecar engine.
 pub struct CefEngineSessionFactory {
     host: Mutex<Option<Arc<CefEngineHost>>>,
     session_tabs: Mutex<HashMap<String, u64>>,
+    session_options: Mutex<HashMap<String, OpenTabOptions>>,
+    default_isolated: bool,
 }
 
 impl Default for CefEngineSessionFactory {
@@ -1597,6 +2118,8 @@ impl CefEngineSessionFactory {
         Self {
             host: Mutex::new(None),
             session_tabs: Mutex::new(HashMap::new()),
+            session_options: Mutex::new(HashMap::new()),
+            default_isolated: false,
         }
     }
 
@@ -1604,7 +2127,60 @@ impl CefEngineSessionFactory {
         Self {
             host: Mutex::new(Some(host)),
             session_tabs: Mutex::new(HashMap::new()),
+            session_options: Mutex::new(HashMap::new()),
+            default_isolated: false,
         }
+    }
+
+    /// Configures whether newly created agent sessions default to isolated `ContextKind::Private`
+    /// tabs so parallel TaskSpaces never share cookies or storage.
+    pub fn with_isolated_default(mut self, isolated: bool) -> Self {
+        self.default_isolated = isolated;
+        self
+    }
+
+    /// Registers explicit [`OpenTabOptions`] (isolation/context/space/profile) for `session_id`
+    /// prior to [`SessionTransportFactory::create_transport`].
+    pub fn configure_session_context(&self, session_id: &str, options: OpenTabOptions) {
+        self.session_options
+            .lock()
+            .insert(session_id.to_owned(), options);
+    }
+
+    /// Registers TaskSpace isolation/profile options for `session_id`.
+    pub fn configure_isolated_space(
+        &self,
+        session_id: &str,
+        space_id: impl Into<String>,
+        profile_id: Option<String>,
+        isolated: bool,
+    ) {
+        let mut opts = OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_isolated(isolated)
+            .with_space_id(space_id);
+        if let Some(pid) = profile_id {
+            opts = opts.with_profile_id(pid);
+        }
+        self.configure_session_context(session_id, opts);
+    }
+
+    fn resolve_open_options_for_session(&self, session_id: &str) -> OpenTabOptions {
+        if let Some(mut opts) = self.session_options.lock().remove(session_id) {
+            opts.agent_driven = true;
+            if opts.isolated && opts.context.is_default() {
+                opts.context = ContextKind::Private;
+            }
+            return opts;
+        }
+        let lower = session_id.trim().to_ascii_lowercase();
+        let inferred_isolated = self.default_isolated
+            || lower.starts_with("isolated:")
+            || lower.starts_with("private:")
+            || lower.contains(":isolated:");
+        OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_isolated(inferred_isolated)
     }
 
     fn resolve_or_create_host(&self, data_dir: &Path) -> Arc<CefEngineHost> {
@@ -1665,7 +2241,8 @@ impl SessionTransportFactory for CefEngineSessionFactory {
                 break;
             }
         }
-        let tab_id = host.open_tab("about:blank", false, true);
+        let open_opts = self.resolve_open_options_for_session(session_id);
+        let tab_id = host.open_tab_with_options("about:blank", open_opts);
         // Ensure agent-driven tabs stay awake and render live frames under `LifecycleMode::Explicit`
         // even if the side panel is closed or showing another tab.
         host.set_tab_unthrottled(tab_id, true);
@@ -1693,6 +2270,7 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         session_id: &str,
         _transport: Arc<dyn CdpTransport>,
     ) -> Result<(), BotBrowserError> {
+        self.session_options.lock().remove(session_id);
         let removed_tab = self.session_tabs.lock().remove(session_id);
         if let Some(tab_id) = removed_tab {
             let host = self.host.lock().clone();
@@ -1889,5 +2467,83 @@ mod lease_concurrency_tests {
             "https://example.com/docs"
         ));
         assert!(!same_document_hash_nav("about:blank", "about:blank#x"));
+    }
+
+    #[test]
+    fn session_factory_resolves_per_task_space_isolated_context_options() {
+        let factory = CefEngineSessionFactory::new();
+        factory.configure_isolated_space("sess-space-1", "space-1", Some("prof-a".into()), true);
+        let opts = factory.resolve_open_options_for_session("sess-space-1");
+        assert!(opts.agent_driven);
+        assert!(opts.isolated);
+        assert_eq!(opts.context, ContextKind::Private);
+        assert_eq!(opts.space_id.as_deref(), Some("space-1"));
+        assert_eq!(opts.profile_id.as_deref(), Some("prof-a"));
+
+        let inferred = factory.resolve_open_options_for_session("isolated:run-9");
+        assert!(inferred.isolated);
+        assert_eq!(inferred.context, ContextKind::Private);
+
+        let shared = factory.resolve_open_options_for_session("normal-session");
+        assert!(!shared.isolated);
+        assert_eq!(shared.context, ContextKind::Default);
+
+        let default_iso = CefEngineSessionFactory::new().with_isolated_default(true);
+        let opts2 = default_iso.resolve_open_options_for_session("any-session");
+        assert!(opts2.isolated);
+        assert_eq!(opts2.context, ContextKind::Private);
+    }
+
+    #[tokio::test]
+    async fn cef_engine_cdp_transport_isolated_world_fails_closed_without_main_world_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(dir.path().to_path_buf());
+        let tab_id = host.open_tab("https://example.com/", false, true);
+        let transport = CefEngineCdpTransport::new(Arc::clone(&host), tab_id);
+
+        // When disconnected, host_eval_in_isolated_world must fail closed honestly.
+        let err = transport
+            .host_eval_in_isolated_world("fabushi_isolated_observer", "1+1")
+            .await
+            .expect_err("isolated world eval must fail closed when disconnected");
+        assert!(err.to_string().contains("Page.getFrameTree"));
+
+        // host_configure_desktop_locale updates host locale cleanly even when offline.
+        transport
+            .host_configure_desktop_locale(1280, 800, "zh-CN")
+            .await
+            .expect("host_configure_desktop_locale");
+        assert_eq!(
+            accept_language_for_locale_cef("zh-CN"),
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        );
+        assert_eq!(
+            accept_language_for_locale_cef("en-US"),
+            "en-US,en;q=0.9,en;q=0.8"
+        );
+
+        // OOPIF sessions & popups & file choosers bridge cleanly through transport accessors.
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::CdpEvent {
+            tab_id,
+            method: "Target.attachedToTarget".into(),
+            params: json!({
+                "sessionId": "oopif-s1",
+                "targetInfo": { "targetId": "oopif-f1", "type": "iframe", "url": "https://sub.example.com" }
+            }),
+            session_id: None,
+        });
+        assert_eq!(
+            transport.list_oopif_sessions(),
+            vec![("oopif-f1".to_owned(), "oopif-s1".to_owned())]
+        );
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::PopupOpen {
+            tab_id,
+            url: "https://accounts.example.com/oauth".into(),
+            background: false,
+            adopted_tab_id: Some(99),
+        });
+        let popups = transport.take_recent_popups();
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].url, "https://accounts.example.com/oauth");
     }
 }

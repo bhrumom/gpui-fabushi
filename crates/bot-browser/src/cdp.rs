@@ -23,8 +23,9 @@ use zeroize::Zeroizing;
 use crate::sandbox::SessionSandbox;
 use crate::types::{
     BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot, BrowserTransientEvent,
-    DecryptedSecret, DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin,
-    PageProtectionSignals, ViewportMetrics,
+    CdpDownloadEvent, ClickOptions, DecryptedSecret, DomNodeSnapshot, ElementRect,
+    FileChooserEvent, JsDialogState, NormalizedClickPoint, NormalizedOrigin, PageProtectionSignals,
+    PointerButton, PopupEvent, ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -466,6 +467,77 @@ pub trait CdpTransport: Send + Sync {
         ))
     }
 
+    /// Private/controlled file upload channel targeting an optional OOPIF `session_id`.
+    async fn set_file_input_files_sandboxed_in_session(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                self.set_file_input_files_sandboxed(backend_node_id, verified_paths)
+                    .await
+            }
+            Some(sid) => Err(BotBrowserError::Unsupported(format!(
+                "sandboxed file upload in child session '{sid}' is not supported by this CDP transport"
+            ))),
+        }
+    }
+
+    /// Host-controlled sandboxed drag-and-drop file channel targeting CSS viewport coordinates `(x, y)`.
+    async fn host_drop_files_sandboxed(
+        &self,
+        _x: f64,
+        _y: f64,
+        _verified_paths: &[PathBuf],
+    ) -> Result<(), BotBrowserError> {
+        Err(BotBrowserError::Unsupported(
+            "sandboxed drag-drop file upload is not supported by this CDP transport".to_string(),
+        ))
+    }
+
+    /// Sends a policy-validated CDP command targeting an optional flattened OOPIF `session_id`.
+    async fn send_command_in_session(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => self.send_command(method, params).await,
+            Some(sid) => Err(BotBrowserError::Unsupported(format!(
+                "CDP transport does not support cross-session routing (session_id={sid}, method={method})"
+            ))),
+        }
+    }
+
+    /// Returns currently attached web OOPIF iframe sessions as `(frame_id, session_id)` pairs.
+    /// Browser extension targets (`chrome-extension://`) are strictly excluded.
+    fn list_oopif_sessions(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Returns the currently open page-authored JavaScript dialog, if any.
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        None
+    }
+
+    /// Drains and returns recently observed popup / child-page target events.
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        Vec::new()
+    }
+
+    /// Drains and returns recently intercepted `Page.fileChooserOpened` events.
+    fn take_recent_file_choosers(&self) -> Vec<FileChooserEvent> {
+        Vec::new()
+    }
+
+    /// Returns recently observed CDP download lifecycle events (`downloadWillBegin` / `downloadProgress`).
+    fn recent_download_events(&self) -> Vec<CdpDownloadEvent> {
+        Vec::new()
+    }
+
     /// Configures the transport's download destination to an isolated session sandbox directory
     /// so agent downloads do not write to global user `~/Downloads`.
     async fn configure_sandbox_download_dir(
@@ -502,9 +574,33 @@ pub trait CdpTransport: Send + Sync {
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-struct WsConn {
-    stream: WsStream,
-    session_id: Option<String>,
+struct PendingCdpRequest {
+    method: String,
+    tx: tokio::sync::oneshot::Sender<Result<Value, BotBrowserError>>,
+}
+
+struct WsConnHandle {
+    outbound_tx: tokio::sync::mpsc::Sender<Message>,
+    pending: Arc<parking_lot::Mutex<HashMap<u64, PendingCdpRequest>>>,
+    session_id: Arc<parking_lot::Mutex<Option<String>>>,
+    alive: Arc<AtomicBool>,
+    reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WsConnHandle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct SavedDesktopSetup {
+    width: u32,
+    height: u32,
+    locale: String,
 }
 
 struct ResolvedWsTarget {
@@ -513,7 +609,29 @@ struct ResolvedWsTarget {
 }
 
 const MAX_HOST_OBSERVER_EVENTS: usize = 64;
+const MAX_POPUP_EVENTS: usize = 32;
+const MAX_FILE_CHOOSER_EVENTS: usize = 16;
+const MAX_DOWNLOAD_EVENTS: usize = 32;
 const STALE_INFLIGHT_REQUEST_MS: i64 = 10_000;
+
+/// Returns `true` when `method` requires the renderer main thread and would hang if a blocking
+/// JavaScript dialog (`alert`/`confirm`/`prompt`/`beforeunload`) is currently open.
+fn is_renderer_blocking_cdp_method(method: &str) -> bool {
+    if method == "Page.handleJavaScriptDialog"
+        || method == "Page.getFrameTree"
+        || method == "Page.stopLoading"
+        || method == "Page.enable"
+        || method == "Page.setInterceptFileChooserDialog"
+        || method == "Page.addScriptToEvaluateOnNewDocument"
+    {
+        return false;
+    }
+    method.starts_with("Runtime.")
+        || method.starts_with("DOM.")
+        || method.starts_with("Accessibility.")
+        || method.starts_with("Input.")
+        || method.starts_with("Page.")
+}
 
 /// Returns `true` for long-lived or background resource types excluded from in-flight network
 /// settlement counts (`WebSocket`, `EventSource`, `Media`, `Ping`, `Prefetch`).
@@ -592,6 +710,12 @@ struct HostCdpObserverBuffer {
     next_seq: u64,
     events: VecDeque<BrowserTransientEvent>,
     network_inflight: NetworkInflightTracker,
+    active_dialog: Option<JsDialogState>,
+    oopif_sessions: HashMap<String, String>,
+    popups: VecDeque<PopupEvent>,
+    file_choosers: VecDeque<FileChooserEvent>,
+    downloads: HashMap<String, CdpDownloadEvent>,
+    download_order: VecDeque<String>,
 }
 
 impl HostCdpObserverBuffer {
@@ -600,6 +724,12 @@ impl HostCdpObserverBuffer {
             next_seq: 0,
             events: VecDeque::new(),
             network_inflight: NetworkInflightTracker::new(),
+            active_dialog: None,
+            oopif_sessions: HashMap::new(),
+            popups: VecDeque::new(),
+            file_choosers: VecDeque::new(),
+            downloads: HashMap::new(),
+            download_order: VecDeque::new(),
         }
     }
 
@@ -638,25 +768,70 @@ impl HostCdpObserverBuffer {
         }
     }
 
-    fn ingest_cdp_event(&mut self, msg: &Value) {
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+    fn record_popup(&mut self, popup: PopupEvent) {
+        if let Some(existing) = self.popups.iter_mut().find(|p| p.target_id == popup.target_id) {
+            if !popup.url.is_empty() {
+                existing.url = popup.url;
+            }
+            if !popup.title.is_empty() {
+                existing.title = popup.title;
+            }
+            if popup.opener_target_id.is_some() {
+                existing.opener_target_id = popup.opener_target_id;
+            }
+            if popup.opener_frame_id.is_some() {
+                existing.opener_frame_id = popup.opener_frame_id;
+            }
             return;
+        }
+        self.popups.push_back(popup);
+        while self.popups.len() > MAX_POPUP_EVENTS {
+            self.popups.pop_front();
+        }
+    }
+
+    fn record_download(&mut self, ev: CdpDownloadEvent) {
+        let guid = ev.guid.clone();
+        if !self.downloads.contains_key(&guid) {
+            self.download_order.push_back(guid.clone());
+            while self.download_order.len() > MAX_DOWNLOAD_EVENTS {
+                if let Some(old_guid) = self.download_order.pop_front() {
+                    self.downloads.remove(&old_guid);
+                }
+            }
+        }
+        self.downloads.insert(guid, ev);
+    }
+
+    /// Ingests one CDP event JSON message. Returns `true` when cached isolated-world execution
+    /// contexts should be evicted (e.g. main-frame navigation or execution-context destruction).
+    fn ingest_cdp_event(&mut self, msg: &Value) -> bool {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return false;
         };
         let params = msg.get("params").unwrap_or(&Value::Null);
+        let envelope_session_id = msg
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.network_inflight
             .ingest_cdp_event_at(method, params, now_ms);
+
+        let mut invalidate_isolated_worlds = false;
         match method {
             "Network.loadingFailed" => {
                 if params.get("canceled").and_then(Value::as_bool) == Some(true) {
-                    return;
+                    return false;
                 }
                 let err_text = params
                     .get("errorText")
                     .and_then(Value::as_str)
                     .unwrap_or("request failed");
                 if err_text.to_ascii_lowercase().contains("aborted") {
-                    return;
+                    return false;
                 }
                 self.push(
                     "network_error",
@@ -667,7 +842,7 @@ impl HostCdpObserverBuffer {
             }
             "Network.responseReceived" => {
                 let Some(resp) = params.get("response") else {
-                    return;
+                    return false;
                 };
                 let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
                 if status >= 400 {
@@ -686,7 +861,7 @@ impl HostCdpObserverBuffer {
             }
             "Log.entryAdded" => {
                 let Some(entry) = params.get("entry") else {
-                    return;
+                    return false;
                 };
                 let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
                 if matches!(level, "error" | "warning") {
@@ -713,8 +888,302 @@ impl HostCdpObserverBuffer {
                     );
                 }
             }
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("alert")
+                    .trim()
+                    .to_string();
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(512)
+                    .collect::<String>();
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(crate::host_facts::redact_sensitive_url);
+                let default_prompt = params
+                    .get("defaultPrompt")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(256).collect());
+                let has_browser_handler = params
+                    .get("hasBrowserHandler")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let state = JsDialogState {
+                    dialog_type: dialog_type.clone(),
+                    message: message.clone(),
+                    url,
+                    default_prompt,
+                    has_browser_handler,
+                    opened_at_ms: now_ms,
+                };
+                self.push(
+                    "dialog",
+                    "warning",
+                    &state.summary(),
+                    "cdp:Page.javascriptDialogOpening",
+                );
+                self.active_dialog = Some(state);
+            }
+            "Page.javascriptDialogClosed" => {
+                self.active_dialog = None;
+            }
+            "Page.fileChooserOpened" => {
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mode = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("selectSingle")
+                    .trim()
+                    .to_string();
+                let backend_node_id = params
+                    .get("backendNodeId")
+                    .and_then(Value::as_i64)
+                    .filter(|&id| id > 0);
+                self.file_choosers.push_back(FileChooserEvent {
+                    frame_id,
+                    mode,
+                    backend_node_id,
+                    session_id: envelope_session_id,
+                    opened_at_ms: now_ms,
+                });
+                while self.file_choosers.len() > MAX_FILE_CHOOSER_EVENTS {
+                    self.file_choosers.pop_front();
+                }
+            }
+            "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
+                if let Some(guid) = params
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let url = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(crate::host_facts::redact_sensitive_url)
+                        .unwrap_or_default();
+                    let suggested_filename = params
+                        .get("suggestedFilename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    self.record_download(CdpDownloadEvent {
+                        guid: guid.to_string(),
+                        url,
+                        suggested_filename,
+                        state: "inProgress".to_string(),
+                        total_bytes: 0,
+                        received_bytes: 0,
+                        updated_at_ms: now_ms,
+                    });
+                }
+            }
+            "Page.downloadProgress" | "Browser.downloadProgress" => {
+                if let Some(guid) = params
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let state = params
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inProgress")
+                        .trim()
+                        .to_string();
+                    let total_bytes = params
+                        .get("totalBytes")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v as u64)
+                        .unwrap_or(0);
+                    let received_bytes = params
+                        .get("receivedBytes")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v as u64)
+                        .unwrap_or(0);
+                    let existing = self.downloads.get(guid).cloned();
+                    self.record_download(CdpDownloadEvent {
+                        guid: guid.to_string(),
+                        url: existing.as_ref().map(|e| e.url.clone()).unwrap_or_default(),
+                        suggested_filename: existing
+                            .as_ref()
+                            .map(|e| e.suggested_filename.clone())
+                            .unwrap_or_default(),
+                        state,
+                        total_bytes,
+                        received_bytes,
+                        updated_at_ms: now_ms,
+                    });
+                }
+            }
+            "Target.attachedToTarget" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(info) = params.get("targetInfo") {
+                    let target_type = info
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let target_id = info
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let raw_url = info
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    // Strictly exclude browser extension targets from OOPIF/popup tracking.
+                    if !raw_url.is_empty() && browser_policy::extension_origin(raw_url) {
+                        return false;
+                    }
+                    if target_type == "iframe" {
+                        if let (Some(session_id), false) = (sid, target_id.is_empty()) {
+                            self.oopif_sessions
+                                .insert(target_id.to_string(), session_id.to_string());
+                        }
+                    } else if target_type == "page" && !target_id.is_empty() {
+                        let opener_target_id = info
+                            .get("openerId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let opener_frame_id = info
+                            .get("openerFrameId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if opener_target_id.is_some() || opener_frame_id.is_some() {
+                            let title = info
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            self.record_popup(PopupEvent {
+                                target_id: target_id.to_string(),
+                                url: crate::host_facts::redact_sensitive_url(raw_url),
+                                title,
+                                opener_target_id,
+                                opener_frame_id,
+                                opened_at_ms: now_ms,
+                            });
+                        }
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.oopif_sessions.retain(|_, v| v != sid);
+                }
+                if let Some(tid) = params
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.oopif_sessions.remove(tid);
+                }
+            }
+            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                if let Some(info) = params.get("targetInfo") {
+                    let target_type = info
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let target_id = info
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let raw_url = info
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !raw_url.is_empty() && browser_policy::extension_origin(raw_url) {
+                        if !target_id.is_empty() {
+                            self.oopif_sessions.remove(target_id);
+                        }
+                        return false;
+                    }
+                    if target_type == "page" && !target_id.is_empty() {
+                        let opener_target_id = info
+                            .get("openerId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let opener_frame_id = info
+                            .get("openerFrameId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if opener_target_id.is_some() || opener_frame_id.is_some() {
+                            let title = info
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            self.record_popup(PopupEvent {
+                                target_id: target_id.to_string(),
+                                url: crate::host_facts::redact_sensitive_url(raw_url),
+                                title,
+                                opener_target_id,
+                                opener_frame_id,
+                                opened_at_ms: now_ms,
+                            });
+                        }
+                    }
+                }
+            }
+            "Page.frameNavigated" => {
+                // Evict cached isolated-world context IDs on main-frame navigation.
+                if params
+                    .get("frame")
+                    .and_then(|f| f.get("parentId"))
+                    .is_none()
+                {
+                    invalidate_isolated_worlds = true;
+                }
+            }
+            "Runtime.executionContextsCleared" | "Runtime.executionContextDestroyed" => {
+                invalidate_isolated_worlds = true;
+            }
             _ => {}
         }
+        invalidate_isolated_worlds
     }
 
     fn events_since(&self, since_seq: u64, limit: usize) -> Vec<BrowserTransientEvent> {
@@ -795,9 +1264,11 @@ pub struct WsCdpTransport {
     http_client: reqwest::Client,
     command_timeout: Duration,
     next_id: AtomicU64,
-    ws_conn: Mutex<Option<WsConn>>,
+    ws_conn: Mutex<Option<Arc<WsConnHandle>>>,
     observer_events: Arc<parking_lot::Mutex<HostCdpObserverBuffer>>,
-    isolated_world_contexts: parking_lot::Mutex<HashMap<(String, String), i64>>,
+    isolated_world_contexts: Arc<parking_lot::Mutex<HashMap<(String, String), i64>>>,
+    saved_desktop_setup: parking_lot::Mutex<Option<SavedDesktopSetup>>,
+    saved_download_dir: parking_lot::Mutex<Option<String>>,
 }
 
 impl WsCdpTransport {
@@ -825,7 +1296,9 @@ impl WsCdpTransport {
             next_id: AtomicU64::new(1),
             ws_conn: Mutex::new(None),
             observer_events: Arc::new(parking_lot::Mutex::new(HostCdpObserverBuffer::new())),
-            isolated_world_contexts: parking_lot::Mutex::new(HashMap::new()),
+            isolated_world_contexts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            saved_desktop_setup: parking_lot::Mutex::new(None),
+            saved_download_dir: parking_lot::Mutex::new(None),
         }
     }
 
@@ -924,10 +1397,382 @@ impl WsCdpTransport {
         )))
     }
 
-    async fn connect_ws(&self) -> Result<WsConn, BotBrowserError> {
+    fn spawn_conn_handle(&self, stream: WsStream) -> Arc<WsConnHandle> {
+        let (mut ws_sink, mut ws_read) = stream.split();
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Message>(256);
+        let pending: Arc<parking_lot::Mutex<HashMap<u64, PendingCdpRequest>>> =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let alive_writer = Arc::clone(&alive);
+        let pending_writer = Arc::clone(&pending);
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                if let Err(err) = ws_sink.send(msg).await {
+                    alive_writer.store(false, Ordering::Release);
+                    fail_all_pending_requests(
+                        &pending_writer,
+                        format!("CDP WebSocket send error: {err}"),
+                    );
+                    break;
+                }
+            }
+            let _ = ws_sink.close().await;
+        });
+
+        let outbound_pong = outbound_tx.clone();
+        let pending_reader = Arc::clone(&pending);
+        let alive_reader = Arc::clone(&alive);
+        let observer_ref = Arc::clone(&self.observer_events);
+        let iso_ref = Arc::clone(&self.isolated_world_contexts);
+        let reader_task = tokio::spawn(async move {
+            let mut consecutive_malformed: usize = 0;
+            let close_reason = loop {
+                match ws_read.next().await {
+                    Some(Ok(Message::Text(txt))) => {
+                        match dispatch_incoming_cdp_frame(
+                            txt.as_bytes(),
+                            &pending_reader,
+                            &observer_ref,
+                            &iso_ref,
+                        ) {
+                            Ok(()) => consecutive_malformed = 0,
+                            Err(reason) => {
+                                consecutive_malformed += 1;
+                                tracing::warn!(
+                                    frame_bytes = txt.len(),
+                                    consecutive_malformed,
+                                    reason = %reason,
+                                    "received malformed CDP text frame in background reader"
+                                );
+                                if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
+                                    break format!(
+                                        "CDP peer sent {consecutive_malformed} consecutive malformed frames: {reason}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        match dispatch_incoming_cdp_frame(
+                            &bytes,
+                            &pending_reader,
+                            &observer_ref,
+                            &iso_ref,
+                        ) {
+                            Ok(()) => consecutive_malformed = 0,
+                            Err(reason) => {
+                                consecutive_malformed += 1;
+                                tracing::warn!(
+                                    frame_bytes = bytes.len(),
+                                    consecutive_malformed,
+                                    reason = %reason,
+                                    "received malformed CDP binary frame in background reader"
+                                );
+                                if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
+                                    break format!(
+                                        "CDP peer sent {consecutive_malformed} consecutive malformed frames: {reason}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = outbound_pong.try_send(Message::Pong(data));
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_))) => {
+                        break "CDP WebSocket closed by peer".to_string();
+                    }
+                    Some(Err(err)) => {
+                        break format!("CDP WebSocket read error: {err}");
+                    }
+                    None => {
+                        break "CDP WebSocket EOF".to_string();
+                    }
+                }
+            };
+            alive_reader.store(false, Ordering::Release);
+            fail_all_pending_requests(&pending_reader, close_reason);
+        });
+
+        Arc::new(WsConnHandle {
+            outbound_tx,
+            pending,
+            session_id: Arc::new(parking_lot::Mutex::new(None)),
+            alive,
+            reader_task,
+            writer_task,
+        })
+    }
+
+    async fn send_on_handle(
+        &self,
+        handle: &WsConnHandle,
+        method: &str,
+        params: Value,
+        explicit_session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BotBrowserError> {
+        if !handle.alive.load(Ordering::Acquire) {
+            return Err(BotBrowserError::Io(format!(
+                "CDP WebSocket connection is closed before sending '{method}'"
+            )));
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut payload_obj = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let effective_sid = explicit_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if !method.starts_with("Target.") && !method.starts_with("Browser.") {
+                    handle.session_id.lock().clone()
+                } else {
+                    None
+                }
+            });
+        if let (Some(sid), Some(map)) = (effective_sid, payload_obj.as_object_mut()) {
+            map.insert("sessionId".to_string(), Value::String(sid));
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.pending.lock().insert(
+            id,
+            PendingCdpRequest {
+                method: method.to_string(),
+                tx,
+            },
+        );
+
+        let timeout_ms = timeout.as_millis() as u64;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let send_res = tokio::time::timeout_at(
+            deadline,
+            handle.outbound_tx.send(Message::Text(payload_obj.to_string())),
+        )
+        .await;
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                handle.pending.lock().remove(&id);
+                return Err(BotBrowserError::Io(format!(
+                    "CDP WebSocket outbound queue closed while sending '{method}'"
+                )));
+            }
+            Err(_) => {
+                handle.pending.lock().remove(&id);
+                return Err(BotBrowserError::SidecarTimeout {
+                    method: method.to_string(),
+                    timeout_ms,
+                });
+            }
+        }
+
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(res)) => {
+                if res.is_ok() && method == "Page.handleJavaScriptDialog" {
+                    self.observer_events.lock().active_dialog = None;
+                }
+                res
+            }
+            Ok(Err(_)) => Err(BotBrowserError::Io(format!(
+                "CDP WebSocket closed while waiting for '{method}'"
+            ))),
+            Err(_) => {
+                handle.pending.lock().remove(&id);
+                Err(BotBrowserError::SidecarTimeout {
+                    method: method.to_string(),
+                    timeout_ms,
+                })
+            }
+        }
+    }
+
+    async fn attach_or_create_page_session_on_handle(
+        &self,
+        handle: &WsConnHandle,
+    ) -> Result<String, BotBrowserError> {
+        let targets = self
+            .send_on_handle(handle, "Target.getTargets", json!({}), None, self.command_timeout)
+            .await?;
+
+        let existing_target_id = targets
+            .get("targetInfos")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                    .or_else(|| arr.first())
+            })
+            .and_then(|t| t.get("targetId"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+
+        let target_id = match existing_target_id {
+            Some(id) if !id.is_empty() => id,
+            _ => {
+                let created = self
+                    .send_on_handle(
+                        handle,
+                        "Target.createTarget",
+                        json!({ "url": "about:blank" }),
+                        None,
+                        self.command_timeout,
+                    )
+                    .await?;
+                created
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .ok_or_else(|| {
+                        BotBrowserError::Cdp("Target.createTarget missing targetId".to_string())
+                    })?
+            }
+        };
+
+        let attached = self
+            .send_on_handle(
+                handle,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+                self.command_timeout,
+            )
+            .await?;
+
+        attached
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp("Target.attachToTarget missing sessionId".to_string())
+            })
+    }
+
+    async fn enable_session_domains_on_handle(&self, handle: &WsConnHandle) {
+        let init_timeout = self.command_timeout.min(Duration::from_millis(1500));
+        let _ = self
+            .send_on_handle(handle, "Page.enable", json!({}), None, init_timeout)
+            .await;
+        let _ = self
+            .send_on_handle(handle, "Network.enable", json!({}), None, init_timeout)
+            .await;
+        let _ = self
+            .send_on_handle(handle, "Log.enable", json!({}), None, init_timeout)
+            .await;
+        let page_sid = handle.session_id.lock().clone();
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                }),
+                page_sid.as_deref(),
+                init_timeout,
+            )
+            .await;
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+                None,
+                init_timeout,
+            )
+            .await;
+
+        let saved_setup = self.saved_desktop_setup.lock().clone();
+        if let Some(setup) = saved_setup {
+            let _ = self
+                .apply_desktop_setup_on_handle(handle, &setup, init_timeout)
+                .await;
+        }
+        let saved_dl = self.saved_download_dir.lock().clone();
+        if let Some(dl_path) = saved_dl {
+            let _ = self
+                .send_on_handle(
+                    handle,
+                    "Browser.setDownloadBehavior",
+                    json!({
+                        "behavior": "allowAndName",
+                        "downloadPath": dl_path,
+                        "eventsEnabled": true
+                    }),
+                    None,
+                    init_timeout,
+                )
+                .await;
+        }
+    }
+
+    async fn apply_desktop_setup_on_handle(
+        &self,
+        handle: &WsConnHandle,
+        setup: &SavedDesktopSetup,
+        timeout: Duration,
+    ) {
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": setup.width.max(320),
+                    "height": setup.height.max(240),
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+                None,
+                timeout,
+            )
+            .await;
+        let accept_lang = accept_language_for_locale(&setup.locale);
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Emulation.setLocaleOverride",
+                json!({ "locale": setup.locale }),
+                None,
+                timeout,
+            )
+            .await;
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { "Accept-Language": accept_lang } }),
+                None,
+                timeout,
+            )
+            .await;
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
+                    "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
+                }),
+                None,
+                timeout,
+            )
+            .await;
+    }
+
+    async fn connect_ws(&self) -> Result<Arc<WsConnHandle>, BotBrowserError> {
         let started = Instant::now();
         let resolved = self.resolve_ws_target().await?;
-        let (mut stream, _) = tokio::time::timeout(
+        let (stream, _) = tokio::time::timeout(
             self.command_timeout,
             connect_async_with_config(&resolved.ws_url, Some(cdp_ws_config()), false),
         )
@@ -959,28 +1804,199 @@ impl WsCdpTransport {
             ))
         })?;
 
-        let session_id = if resolved.needs_target_attach {
-            Some(
-                attach_or_create_page_session(
-                    &mut stream,
-                    &self.next_id,
-                    self.command_timeout,
-                    Some(&self.observer_events),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let handle = self.spawn_conn_handle(stream);
+        if resolved.needs_target_attach {
+            let sid = self.attach_or_create_page_session_on_handle(&handle).await?;
+            *handle.session_id.lock() = Some(sid);
+        }
+
+        // Reset stale per-connection state before enabling domains on the fresh connection.
+        {
+            let mut obs = self.observer_events.lock();
+            obs.oopif_sessions.clear();
+            obs.active_dialog = None;
+        }
+        self.isolated_world_contexts.lock().clear();
+        self.enable_session_domains_on_handle(&handle).await;
 
         tracing::debug!(
             phase = "cdp_ws_connect",
             elapsed_ms = started.elapsed().as_millis() as u64,
-            has_session_id = session_id.is_some(),
-            "CDP WebSocket connected"
+            has_session_id = handle.session_id.lock().is_some(),
+            "CDP WebSocket connected with event-driven reader"
         );
-        Ok(WsConn { stream, session_id })
+        Ok(handle)
     }
+
+    async fn get_or_connect_handle(&self) -> Result<Arc<WsConnHandle>, BotBrowserError> {
+        let mut guard = self.ws_conn.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.alive.load(Ordering::Acquire) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let fresh = self.connect_ws().await?;
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    async fn drop_handle_if_current(&self, stale: &Arc<WsConnHandle>) {
+        let mut guard = self.ws_conn.lock().await;
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, stale)) {
+            *guard = None;
+            self.isolated_world_contexts.lock().clear();
+        }
+    }
+
+    async fn send_raw_internal(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+        self.send_raw_in_session_internal(method, params, None).await
+    }
+
+    async fn send_raw_in_session_internal(
+        &self,
+        method: &str,
+        params: Value,
+        explicit_session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        // Fast-fail immediately when a blocking JS dialog is active rather than hanging 15s on
+        // renderer-bound CDP calls.
+        if is_renderer_blocking_cdp_method(method) {
+            if let Some(dialog) = self.observer_events.lock().active_dialog.clone() {
+                return Err(BotBrowserError::DialogBlocked {
+                    dialog_type: dialog.dialog_type,
+                    message: dialog.message,
+                });
+            }
+        }
+
+        let started = Instant::now();
+        for attempt in 0..2 {
+            let handle = self.get_or_connect_handle().await?;
+            let res = self
+                .send_on_handle(
+                    &handle,
+                    method,
+                    params.clone(),
+                    explicit_session_id,
+                    self.command_timeout,
+                )
+                .await;
+
+            match res {
+                Ok(val) => return Ok(val),
+                Err(BotBrowserError::Cdp(msg))
+                    if attempt == 0
+                        && explicit_session_id.is_none()
+                        && handle.session_id.lock().is_none()
+                        && msg.contains("No page") =>
+                {
+                    tracing::debug!(
+                        cdp_method = method,
+                        phase = "cdp_lazy_attach",
+                        "CDP target reported no active page; attaching or creating page session"
+                    );
+                    match self.attach_or_create_page_session_on_handle(&handle).await {
+                        Ok(sid) => {
+                            *handle.session_id.lock() = Some(sid);
+                            self.enable_session_domains_on_handle(&handle).await;
+                        }
+                        Err(attach_err) => {
+                            if matches!(
+                                attach_err,
+                                BotBrowserError::Io(_) | BotBrowserError::SidecarTimeout { .. }
+                            ) {
+                                self.drop_handle_if_current(&handle).await;
+                            }
+                            return Err(attach_err);
+                        }
+                    }
+                }
+                Err(err @ BotBrowserError::Io(_))
+                | Err(err @ BotBrowserError::SidecarTimeout { .. }) => {
+                    let is_timeout = matches!(err, BotBrowserError::SidecarTimeout { .. });
+                    // If a dialog opened while the command was in flight, surface DialogBlocked!
+                    if is_timeout && is_renderer_blocking_cdp_method(method) {
+                        if let Some(dialog) = self.observer_events.lock().active_dialog.clone() {
+                            return Err(BotBrowserError::DialogBlocked {
+                                dialog_type: dialog.dialog_type,
+                                message: dialog.message,
+                            });
+                        }
+                    }
+                    self.drop_handle_if_current(&handle).await;
+                    tracing::warn!(
+                        cdp_method = method,
+                        attempt = attempt + 1,
+                        is_timeout,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "CDP WebSocket command failed; dropping pooled connection"
+                    );
+                    if attempt == 1 || is_timeout || explicit_session_id.is_some() {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(BotBrowserError::Io(format!(
+            "CDP WebSocket send failed after reconnect for '{method}'"
+        )))
+    }
+}
+
+fn fail_all_pending_requests(
+    pending: &parking_lot::Mutex<HashMap<u64, PendingCdpRequest>>,
+    reason: String,
+) {
+    let drained: Vec<PendingCdpRequest> = pending.lock().drain().map(|(_, req)| req).collect();
+    for req in drained {
+        let _ = req.tx.send(Err(BotBrowserError::Io(format!(
+            "{reason} (method '{}')",
+            req.method
+        ))));
+    }
+}
+
+fn dispatch_incoming_cdp_frame(
+    raw: &[u8],
+    pending: &parking_lot::Mutex<HashMap<u64, PendingCdpRequest>>,
+    observer_events: &parking_lot::Mutex<HostCdpObserverBuffer>,
+    isolated_world_contexts: &parking_lot::Mutex<HashMap<(String, String), i64>>,
+) -> Result<(), String> {
+    if raw.len() > MAX_CDP_WS_MESSAGE_BYTES {
+        return Err(format!(
+            "CDP frame exceeded {MAX_CDP_WS_MESSAGE_BYTES} byte limit ({} bytes)",
+            raw.len()
+        ));
+    }
+    let msg = serde_json::from_slice::<Value>(raw).map_err(|e| e.to_string())?;
+    if !msg.is_object() {
+        return Err("expected JSON object CDP message".to_string());
+    }
+    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+        if let Some(req) = pending.lock().remove(&id) {
+            if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                let _ = req.tx.send(Err(BotBrowserError::Cdp(format!(
+                    "CDP error in '{}': {err}",
+                    req.method
+                ))));
+            } else {
+                let _ = req
+                    .tx
+                    .send(Ok(msg.get("result").cloned().unwrap_or_else(|| json!({}))));
+            }
+        }
+        return Ok(());
+    }
+    if msg.get("method").is_some() {
+        let should_evict_iso = observer_events.lock().ingest_cdp_event(&msg);
+        if should_evict_iso {
+            isolated_world_contexts.lock().clear();
+        }
+    }
+    Ok(())
 }
 
 fn extract_ws_url_from_list(targets: &Value) -> Option<String> {
@@ -995,278 +2011,6 @@ fn extract_ws_url_from_list(targets: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-async fn attach_or_create_page_session(
-    stream: &mut WsStream,
-    next_id: &AtomicU64,
-    command_timeout: Duration,
-    observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
-) -> Result<String, BotBrowserError> {
-    let targets = send_raw_cdp_on_stream(
-        stream,
-        next_id,
-        command_timeout,
-        "Target.getTargets",
-        json!({}),
-        None,
-        observer_events,
-    )
-    .await?;
-
-    let existing_target_id = targets
-        .get("targetInfos")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                .or_else(|| arr.first())
-        })
-        .and_then(|t| t.get("targetId"))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-
-    let target_id = match existing_target_id {
-        Some(id) if !id.is_empty() => id,
-        _ => {
-            let created = send_raw_cdp_on_stream(
-                stream,
-                next_id,
-                command_timeout,
-                "Target.createTarget",
-                json!({ "url": "about:blank" }),
-                None,
-                observer_events,
-            )
-            .await?;
-            created
-                .get("targetId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .ok_or_else(|| {
-                    BotBrowserError::Cdp("Target.createTarget missing targetId".to_string())
-                })?
-        }
-    };
-
-    let attached = send_raw_cdp_on_stream(
-        stream,
-        next_id,
-        command_timeout,
-        "Target.attachToTarget",
-        json!({ "targetId": target_id, "flatten": true }),
-        None,
-        observer_events,
-    )
-    .await?;
-
-    attached
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| BotBrowserError::Cdp("Target.attachToTarget missing sessionId".to_string()))
-}
-
-async fn send_raw_cdp_on_stream(
-    stream: &mut WsStream,
-    next_id: &AtomicU64,
-    command_timeout: Duration,
-    method: &str,
-    params: Value,
-    session_id: Option<&str>,
-    observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
-) -> Result<Value, BotBrowserError> {
-    let id = next_id.fetch_add(1, Ordering::Relaxed);
-    let mut payload_obj = json!({
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    if let (Some(sid), Some(map)) = (session_id, payload_obj.as_object_mut()) {
-        if !method.starts_with("Target.") && !method.starts_with("Browser.") {
-            map.insert("sessionId".to_string(), Value::String(sid.to_string()));
-        }
-    }
-    let payload = payload_obj.to_string();
-    let timeout_ms = command_timeout.as_millis() as u64;
-
-    // Enforce a single bounded deadline across BOTH WebSocket write and response read so a
-    // stalled peer TCP send buffer can never hang indefinitely.
-    let io_res = tokio::time::timeout(command_timeout, async {
-        stream.send(Message::Text(payload)).await.map_err(|err| {
-            BotBrowserError::Io(format!("CDP WebSocket send failed for '{method}': {err}"))
-        })?;
-
-        let mut consecutive_malformed: usize = 0;
-        loop {
-            match stream.next().await {
-                Some(Ok(Message::Text(txt))) => {
-                    match parse_cdp_response_frame(txt.as_bytes(), id, method, observer_events)? {
-                        CdpFrameParse::Matched(val) => return Ok(val),
-                        CdpFrameParse::EventOrOther => consecutive_malformed = 0,
-                        CdpFrameParse::Malformed(reason) => {
-                            consecutive_malformed += 1;
-                            tracing::warn!(
-                                cdp_method = method,
-                                frame_bytes = txt.len(),
-                                consecutive_malformed,
-                                reason = %reason,
-                                "received malformed CDP text frame"
-                            );
-                            if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
-                                return Err(BotBrowserError::Cdp(format!(
-                                    "CDP peer sent {consecutive_malformed} consecutive malformed frames while awaiting '{method}': {reason}"
-                                )));
-                            }
-                        }
-                    }
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    match parse_cdp_response_frame(&bytes, id, method, observer_events)? {
-                        CdpFrameParse::Matched(val) => return Ok(val),
-                        CdpFrameParse::EventOrOther => consecutive_malformed = 0,
-                        CdpFrameParse::Malformed(reason) => {
-                            consecutive_malformed += 1;
-                            tracing::warn!(
-                                cdp_method = method,
-                                frame_bytes = bytes.len(),
-                                consecutive_malformed,
-                                reason = %reason,
-                                "received malformed CDP binary frame"
-                            );
-                            if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
-                                return Err(BotBrowserError::Cdp(format!(
-                                    "CDP peer sent {consecutive_malformed} consecutive malformed frames while awaiting '{method}': {reason}"
-                                )));
-                            }
-                        }
-                    }
-                }
-                Some(Ok(Message::Ping(data))) => {
-                    stream.send(Message::Pong(data)).await.map_err(|e| {
-                        BotBrowserError::Io(format!("CDP WebSocket pong send failed: {e}"))
-                    })?;
-                }
-                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-                Some(Ok(Message::Close(_))) => {
-                    return Err(BotBrowserError::Io(format!(
-                        "CDP WebSocket closed while waiting for '{method}'"
-                    )));
-                }
-                Some(Err(e)) => {
-                    return Err(BotBrowserError::Io(format!(
-                        "CDP WebSocket read error for '{method}': {e}"
-                    )));
-                }
-                None => {
-                    return Err(BotBrowserError::Io(format!(
-                        "CDP WebSocket EOF while waiting for '{method}'"
-                    )));
-                }
-            }
-        }
-    })
-    .await;
-
-    match io_res {
-        Ok(res) => res,
-        Err(_) => Err(BotBrowserError::SidecarTimeout {
-            method: method.to_string(),
-            timeout_ms,
-        }),
-    }
-}
-
-impl WsCdpTransport {
-    async fn send_raw_internal(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
-        let started = Instant::now();
-        let mut guard = self.ws_conn.lock().await;
-
-        // Reconnect once if a previously pooled WebSocket closed while idle, or lazy-attach if
-        // a direct `/devtools/page/...` endpoint reports missing session page.
-        for attempt in 0..2 {
-            let conn = match guard.as_mut() {
-                Some(existing) => existing,
-                None => guard.insert(self.connect_ws().await?),
-            };
-
-            let session_id = conn.session_id.clone();
-            let res = send_raw_cdp_on_stream(
-                &mut conn.stream,
-                &self.next_id,
-                self.command_timeout,
-                method,
-                params.clone(),
-                session_id.as_deref(),
-                Some(&self.observer_events),
-            )
-            .await;
-
-            match res {
-                Ok(val) => return Ok(val),
-                Err(BotBrowserError::Cdp(msg))
-                    if attempt == 0 && conn.session_id.is_none() && msg.contains("No page") =>
-                {
-                    tracing::debug!(
-                        cdp_method = method,
-                        phase = "cdp_lazy_attach",
-                        "CDP target reported no active page; attaching or creating page session"
-                    );
-                    match attach_or_create_page_session(
-                        &mut conn.stream,
-                        &self.next_id,
-                        self.command_timeout,
-                        Some(&self.observer_events),
-                    )
-                    .await
-                    {
-                        Ok(sid) => {
-                            conn.session_id = Some(sid);
-                        }
-                        Err(attach_err) => {
-                            if matches!(
-                                attach_err,
-                                BotBrowserError::Io(_) | BotBrowserError::SidecarTimeout { .. }
-                            ) {
-                                *guard = None;
-                            }
-                            tracing::warn!(
-                                cdp_method = method,
-                                phase = "cdp_lazy_attach",
-                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                error = %attach_err,
-                                "failed attaching page session after 'No page' response"
-                            );
-                            return Err(attach_err);
-                        }
-                    }
-                }
-                Err(err @ BotBrowserError::Io(_)) | Err(err @ BotBrowserError::SidecarTimeout { .. }) => {
-                    *guard = None;
-                    self.isolated_world_contexts.lock().clear();
-                    let is_timeout = matches!(err, BotBrowserError::SidecarTimeout { .. });
-                    tracing::warn!(
-                        cdp_method = method,
-                        attempt = attempt + 1,
-                        is_timeout,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        error = %err,
-                        "CDP WebSocket command failed; dropping pooled connection"
-                    );
-                    if attempt == 1 || is_timeout {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        Err(BotBrowserError::Io(format!(
-            "CDP WebSocket send failed after reconnect for '{method}'"
-        )))
-    }
-}
-
 fn is_stale_isolated_context_error(err: &BotBrowserError) -> bool {
     let BotBrowserError::Cdp(msg) = err else {
         return false;
@@ -1278,11 +2022,58 @@ fn is_stale_isolated_context_error(err: &BotBrowserError) -> bool {
         || lower.contains("context with specified id")
 }
 
+fn verify_physical_upload_files(verified_paths: &[PathBuf]) -> Result<Vec<String>, BotBrowserError> {
+    if verified_paths.is_empty() {
+        return Err(BotBrowserError::Sandbox(
+            "upload file list cannot be empty".to_string(),
+        ));
+    }
+    browser_policy::validate_upload_batch_count(verified_paths.len())?;
+    let mut file_strings = Vec::with_capacity(verified_paths.len());
+    for path in verified_paths {
+        let path_str = path.to_str().ok_or_else(|| {
+            BotBrowserError::Sandbox("upload path contains invalid UTF-8".to_string())
+        })?;
+        let verified = browser_policy::verify_local_path(path_str).map_err(|err| {
+            BotBrowserError::Sandbox(format!(
+                "upload file '{}' failed physical path verification: {err:?}",
+                path.display()
+            ))
+        })?;
+        if !verified.is_file {
+            return Err(BotBrowserError::Sandbox(format!(
+                "upload path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let meta = std::fs::symlink_metadata(&verified.path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(BotBrowserError::Sandbox(
+                "upload path must be a regular non-symlink file".to_string(),
+            ));
+        }
+        browser_policy::validate_upload_file_size(meta.len())?;
+        file_strings.push(verified.path);
+    }
+    Ok(file_strings)
+}
+
 #[async_trait]
 impl CdpTransport for WsCdpTransport {
     async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
         validate_cdp_command(method, &params)?;
         self.send_raw_internal(method, params).await
+    }
+
+    async fn send_command_in_session(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        validate_cdp_command(method, &params)?;
+        self.send_raw_in_session_internal(method, params, session_id)
+            .await
     }
 
     async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
@@ -1291,6 +2082,39 @@ impl CdpTransport for WsCdpTransport {
 
     fn is_real_browser_transport(&self) -> bool {
         true
+    }
+
+    fn list_oopif_sessions(&self) -> Vec<(String, String)> {
+        self.observer_events
+            .lock()
+            .oopif_sessions
+            .iter()
+            .map(|(fid, sid)| (fid.clone(), sid.clone()))
+            .collect()
+    }
+
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.observer_events.lock().active_dialog.clone()
+    }
+
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        self.observer_events.lock().popups.drain(..).collect()
+    }
+
+    fn take_recent_file_choosers(&self) -> Vec<FileChooserEvent> {
+        self.observer_events
+            .lock()
+            .file_choosers
+            .drain(..)
+            .collect()
+    }
+
+    fn recent_download_events(&self) -> Vec<CdpDownloadEvent> {
+        let obs = self.observer_events.lock();
+        obs.download_order
+            .iter()
+            .filter_map(|guid| obs.downloads.get(guid).cloned())
+            .collect()
     }
 
     async fn host_navigate(&self, url: &str) -> Result<Value, BotBrowserError> {
@@ -1341,39 +2165,15 @@ impl CdpTransport for WsCdpTransport {
         height: u32,
         locale: &str,
     ) -> Result<(), BotBrowserError> {
-        let _ = self.send_raw_internal("Page.enable", json!({})).await;
-        let _ = self
-            .send_raw_internal(
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": width.max(320),
-                    "height": height.max(240),
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }),
-            )
-            .await;
-
-        let accept_lang = accept_language_for_locale(locale);
-        let _ = self
-            .send_raw_internal("Emulation.setLocaleOverride", json!({ "locale": locale }))
-            .await;
-        let _ = self
-            .send_raw_internal(
-                "Network.setExtraHTTPHeaders",
-                json!({ "headers": { "Accept-Language": accept_lang } }),
-            )
-            .await;
-        let _ = self.send_raw_internal("Network.enable", json!({})).await;
-        let _ = self.send_raw_internal("Log.enable", json!({})).await;
-        let _ = self
-            .send_raw_internal(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({
-                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
-                    "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
-                }),
-            )
+        let setup = SavedDesktopSetup {
+            width,
+            height,
+            locale: locale.to_string(),
+        };
+        *self.saved_desktop_setup.lock() = Some(setup.clone());
+        let handle = self.get_or_connect_handle().await?;
+        let timeout = self.command_timeout;
+        self.apply_desktop_setup_on_handle(&handle, &setup, timeout)
             .await;
         Ok(())
     }
@@ -1383,6 +2183,12 @@ impl CdpTransport for WsCdpTransport {
         world_name: &str,
         expression: &str,
     ) -> Result<Value, BotBrowserError> {
+        if let Some(dialog) = self.observer_events.lock().active_dialog.clone() {
+            return Err(BotBrowserError::DialogBlocked {
+                dialog_type: dialog.dialog_type,
+                message: dialog.message,
+            });
+        }
         let frame_tree = self.send_raw_internal("Page.getFrameTree", json!({})).await?;
         let frame_id = frame_tree
             .get("frameTree")
@@ -1529,6 +2335,7 @@ impl CdpTransport for WsCdpTransport {
 
     async fn host_close(&self) -> Result<(), BotBrowserError> {
         let _ = self.send_raw_internal("Browser.close", json!({})).await;
+        *self.ws_conn.lock().await = None;
         Ok(())
     }
 
@@ -1537,46 +2344,54 @@ impl CdpTransport for WsCdpTransport {
         backend_node_id: i64,
         verified_paths: &[PathBuf],
     ) -> Result<Value, BotBrowserError> {
-        if verified_paths.is_empty() {
-            return Err(BotBrowserError::Sandbox(
-                "upload file list cannot be empty".to_string(),
-            ));
-        }
-        browser_policy::validate_upload_batch_count(verified_paths.len())?;
-        let mut file_strings = Vec::with_capacity(verified_paths.len());
-        for path in verified_paths {
-            let path_str = path.to_str().ok_or_else(|| {
-                BotBrowserError::Sandbox("upload path contains invalid UTF-8".to_string())
-            })?;
-            let verified = browser_policy::verify_local_path(path_str).map_err(|err| {
-                BotBrowserError::Sandbox(format!(
-                    "upload file '{}' failed physical path verification: {err:?}",
-                    path.display()
-                ))
-            })?;
-            if !verified.is_file {
-                return Err(BotBrowserError::Sandbox(format!(
-                    "upload path '{}' is not a regular file",
-                    path.display()
-                )));
-            }
-            let meta = std::fs::symlink_metadata(&verified.path)?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(BotBrowserError::Sandbox(
-                    "upload path must be a regular non-symlink file".to_string(),
-                ));
-            }
-            browser_policy::validate_upload_file_size(meta.len())?;
-            file_strings.push(verified.path);
-        }
-        self.send_raw_internal(
+        self.set_file_input_files_sandboxed_in_session(backend_node_id, verified_paths, None)
+            .await
+    }
+
+    async fn set_file_input_files_sandboxed_in_session(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        let file_strings = verify_physical_upload_files(verified_paths)?;
+        self.send_raw_in_session_internal(
             "DOM.setFileInputFiles",
             json!({
                 "backendNodeId": backend_node_id,
                 "files": file_strings,
             }),
+            session_id,
         )
         .await
+    }
+
+    async fn host_drop_files_sandboxed(
+        &self,
+        x: f64,
+        y: f64,
+        verified_paths: &[PathBuf],
+    ) -> Result<(), BotBrowserError> {
+        validate_finite_coords(x, y, "host_drop_files_sandboxed")?;
+        let file_strings = verify_physical_upload_files(verified_paths)?;
+        let drag_data = json!({
+            "items": [],
+            "files": file_strings,
+            "dragOperationsMask": 1
+        });
+        for drag_type in ["dragEnter", "dragOver", "drop"] {
+            self.send_raw_internal(
+                "Input.dispatchDragEvent",
+                json!({
+                    "type": drag_type,
+                    "x": x,
+                    "y": y,
+                    "data": drag_data
+                }),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn configure_sandbox_download_dir(
@@ -1598,6 +2413,7 @@ impl CdpTransport for WsCdpTransport {
                 downloads_dir.display()
             )));
         }
+        *self.saved_download_dir.lock() = Some(verified.path.clone());
         let _ = self
             .send_raw_internal(
                 "Browser.setDownloadBehavior",
@@ -1612,12 +2428,14 @@ impl CdpTransport for WsCdpTransport {
     }
 }
 
+#[cfg(test)]
 enum CdpFrameParse {
     Matched(Value),
     EventOrOther,
     Malformed(String),
 }
 
+#[cfg(test)]
 fn parse_cdp_response_frame(
     raw: &[u8],
     expected_id: u64,
@@ -1642,7 +2460,7 @@ fn parse_cdp_response_frame(
     if msg.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
         if msg.get("id").is_none() && msg.get("method").is_some() {
             if let Some(buf) = observer_events {
-                buf.lock().ingest_cdp_event(&msg);
+                let _ = buf.lock().ingest_cdp_event(&msg);
             }
         }
         return Ok(CdpFrameParse::EventOrOther);
@@ -1694,6 +2512,8 @@ pub struct CdpBridge {
     secret_fill_lock: Arc<RwLock<()>>,
     atomic_fill_active: Arc<AtomicBool>,
     last_activity_ms: std::sync::atomic::AtomicI64,
+    last_frame_documents: parking_lot::Mutex<HashMap<String, String>>,
+    allow_offline_dns: AtomicBool,
 }
 
 impl CdpBridge {
@@ -1705,11 +2525,54 @@ impl CdpBridge {
             last_activity_ms: std::sync::atomic::AtomicI64::new(
                 chrono::Utc::now().timestamp_millis(),
             ),
+            last_frame_documents: parking_lot::Mutex::new(HashMap::new()),
+            allow_offline_dns: AtomicBool::new(false),
         }
+    }
+
+    /// Per-instance offline DNS bypass for local mock WebSocket tests (production defaults to `false`).
+    pub fn set_allow_offline_dns(&self, allow: bool) {
+        self.allow_offline_dns.store(allow, Ordering::Release);
+    }
+
+    pub fn allow_offline_dns(&self) -> bool {
+        self.allow_offline_dns.load(Ordering::Acquire)
+            || crate::backend::is_allow_offline_dns_resolution()
     }
 
     pub fn transport(&self) -> &Arc<dyn CdpTransport> {
         &self.transport
+    }
+
+    /// Returns the most recent `frame_id -> document_id` (`loader:<loaderId>|<url>`) map
+    /// extracted from browser-process `Page.getFrameTree` for `PageRefRegistry` invalidation.
+    pub fn last_frame_documents(&self) -> HashMap<String, String> {
+        self.last_frame_documents.lock().clone()
+    }
+
+    /// Returns the currently active blocking JavaScript dialog, if any.
+    pub fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.transport.active_js_dialog()
+    }
+
+    /// Drains and returns recently observed popup / newly opened child page target events.
+    pub fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        self.transport.take_recent_popups()
+    }
+
+    /// Drains and returns recently intercepted `Page.fileChooserOpened` events.
+    pub fn take_recent_file_choosers(&self) -> Vec<FileChooserEvent> {
+        self.transport.take_recent_file_choosers()
+    }
+
+    /// Returns recently observed CDP download lifecycle events.
+    pub fn recent_download_events(&self) -> Vec<CdpDownloadEvent> {
+        self.transport.recent_download_events()
+    }
+
+    /// Returns attached web OOPIF iframe sessions as `(frame_id, session_id)` pairs.
+    pub fn list_oopif_sessions(&self) -> Vec<(String, String)> {
+        self.transport.list_oopif_sessions()
     }
 
     pub fn touch_activity(&self) {
@@ -1770,7 +2633,12 @@ impl CdpBridge {
             crate::backend::validate_and_canonicalize_navigation_url(url, policy, session_allows)?;
         let is_real = self.transport.is_real_browser_transport();
         if is_real && !canonical_url.eq_ignore_ascii_case("about:blank") {
-            crate::backend::validate_navigation_dns_ips(&canonical_url, policy).await?;
+            crate::backend::validate_navigation_dns_ips_with_offline_opt_in(
+                &canonical_url,
+                policy,
+                self.allow_offline_dns(),
+            )
+            .await?;
         }
 
         let res = self.navigate_canonical_unchecked(&canonical_url).await?;
@@ -1816,7 +2684,12 @@ impl CdpBridge {
                 ) {
                     Ok((final_canon, _)) => {
                         if is_real {
-                            crate::backend::validate_navigation_dns_ips(&final_canon, policy).await
+                            crate::backend::validate_navigation_dns_ips_with_offline_opt_in(
+                                &final_canon,
+                                policy,
+                                self.allow_offline_dns(),
+                            )
+                            .await
                         } else {
                             Ok(())
                         }
@@ -2186,6 +3059,158 @@ impl CdpBridge {
         params: Value,
     ) -> Result<Value, BotBrowserError> {
         self.send_cdp_raw(method, params).await
+    }
+
+    /// Sends a policy-validated CDP command targeting an optional flattened OOPIF `session_id`.
+    pub async fn send_guarded_command_in_session(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        validate_cdp_command(method, &params)?;
+        self.transport
+            .send_command_in_session(method, params, session_id)
+            .await
+    }
+
+    /// Dispatches one or more mouse clicks at `(x, y)` honoring [`ClickOptions`] (left/right
+    /// button, `click_count` up to 3, optional hold delay; strictly bans middle-click paste).
+    pub async fn click_coords_with_options(
+        &self,
+        x: f64,
+        y: f64,
+        options: &ClickOptions,
+    ) -> Result<Value, BotBrowserError> {
+        validate_finite_coords(x, y, "click_coords_with_options")?;
+        if options.button == PointerButton::Middle {
+            return Err(BotBrowserError::PermissionDenied(
+                "DevTools method 'Input.dispatchMouseEvent' does not permit middle-click paste."
+                    .to_string(),
+            ));
+        }
+        let _guard = self.acquire_public_guard()?;
+        let btn = match options.button {
+            PointerButton::Right => PointerButton::Right,
+            _ => PointerButton::Left,
+        };
+        let clicks = options.click_count.clamp(1, 3);
+        let delay = Duration::from_millis(if options.delay_ms > 0 {
+            options.delay_ms.min(5_000)
+        } else {
+            25
+        });
+
+        self.transport
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 }),
+            )
+            .await?;
+
+        let mut last_res = json!({});
+        for count in 1..=clicks {
+            self.transport
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": btn.as_cdp_str(),
+                        "buttons": btn.as_cdp_buttons_mask(),
+                        "clickCount": count
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(delay).await;
+            last_res = self
+                .transport
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": btn.as_cdp_str(),
+                        "buttons": 0,
+                        "clickCount": count
+                    }),
+                )
+                .await?;
+        }
+        Ok(last_res)
+    }
+
+    /// Private/controlled file upload directly targeting a known `backendNodeId` (and optional
+    /// OOPIF `session_id`), validating that the node is an `<input type="file">` and enforcing
+    /// physical containment inside `sandbox.uploads_dir()` without ever using `pierce: true`.
+    pub async fn upload_sandboxed_files_by_backend_node(
+        &self,
+        sandbox: &SessionSandbox,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+        session_id: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        if backend_node_id <= 0 {
+            return Err(BotBrowserError::Cdp(format!(
+                "invalid backend_node_id ({backend_node_id}) for sandboxed file upload"
+            )));
+        }
+        let _guard = self.acquire_public_guard()?;
+        let canonical_paths = verify_sandboxed_upload_paths(sandbox, verified_paths)?;
+
+        if let Ok(described) = self
+            .transport
+            .send_command_in_session(
+                "DOM.describeNode",
+                json!({ "backendNodeId": backend_node_id }),
+                session_id,
+            )
+            .await
+        {
+            let node_obj = described.get("node").unwrap_or(&described);
+            if let Some(node_name) = node_obj.get("nodeName").and_then(Value::as_str) {
+                if !node_name.eq_ignore_ascii_case("INPUT") {
+                    return Err(BotBrowserError::PermissionDenied(format!(
+                        "upload target backendNodeId={backend_node_id} is <{node_name}>, expected <input type=\"file\">"
+                    )));
+                }
+            }
+            if let Some(typ) = extract_dom_attribute(node_obj, "type") {
+                if !typ.eq_ignore_ascii_case("file") {
+                    return Err(BotBrowserError::PermissionDenied(format!(
+                        "upload target backendNodeId={backend_node_id} has input type '{typ}', expected 'file'"
+                    )));
+                }
+            }
+        }
+
+        self.transport
+            .set_file_input_files_sandboxed_in_session(
+                backend_node_id,
+                &canonical_paths,
+                session_id,
+            )
+            .await
+    }
+
+    /// Host-controlled sandboxed drag-and-drop file upload to `(x, y)` enforcing physical
+    /// containment inside `sandbox.uploads_dir()`.
+    pub async fn host_drop_files_sandboxed(
+        &self,
+        sandbox: &SessionSandbox,
+        x: f64,
+        y: f64,
+        verified_paths: &[PathBuf],
+    ) -> Result<(), BotBrowserError> {
+        validate_finite_coords(x, y, "host_drop_files_sandboxed")?;
+        let _guard = self.acquire_public_guard()?;
+        let canonical_paths = verify_sandboxed_upload_paths(sandbox, verified_paths)?;
+        self.transport
+            .host_drop_files_sandboxed(x, y, &canonical_paths)
+            .await
     }
 
     /// Private/controlled file upload channel that strictly enforces physical containment inside
@@ -2647,16 +3672,34 @@ impl CdpBridge {
             }
         }
 
-        // Overlay browser-process authoritative main-frame URL/origin and capture main frame_id.
+        // Overlay browser-process authoritative main-frame URL/origin and capture main frame_id
+        // plus real CDP `loaderId`-keyed document identities for stale-ref invalidation.
         let mut default_frame_id: Option<String> = None;
+        let mut child_frame_ids: Vec<String> = Vec::new();
         if let Ok(frame_tree) = self
             .transport
             .send_command("Page.getFrameTree", json!({}))
             .await
         {
             if let Some(idx) = extract_frame_tree_index(&frame_tree) {
+                let frame_docs = idx.frame_documents();
+                if !frame_docs.is_empty() {
+                    *self.last_frame_documents.lock() = frame_docs;
+                }
                 if !idx.main_frame_id.is_empty() {
-                    default_frame_id = Some(idx.main_frame_id);
+                    default_frame_id = Some(idx.main_frame_id.clone());
+                }
+                for child in idx.child_frames() {
+                    let curl = child.url.trim();
+                    let is_ext_or_devtools = (!curl.is_empty()
+                        && (browser_policy::extension_origin(curl)
+                            || curl.starts_with("devtools://")))
+                        || child.security_origin.as_deref().is_some_and(|so| {
+                            browser_policy::extension_origin(so) || so.starts_with("devtools://")
+                        });
+                    if !is_ext_or_devtools && !child.id.is_empty() {
+                        child_frame_ids.push(child.id.clone());
+                    }
                 }
                 let trimmed = idx.main_frame_url.trim();
                 if !trimmed.is_empty() {
@@ -2690,6 +3733,9 @@ impl CdpBridge {
         };
 
         let mut snapshot = sanitize_snapshot(raw);
+        if snapshot.active_dialog.is_none() {
+            snapshot.active_dialog = self.transport.active_js_dialog().map(|d| d.summary());
+        }
         snapshot.scope = opts.scope.clone();
         if snapshot.snapshot_rev == 0 {
             snapshot.snapshot_rev = 1;
@@ -2700,16 +3746,72 @@ impl CdpBridge {
         }
 
         let ax_nodes = if opts.include_ax_tree {
-            match tokio::time::timeout(
+            let mut all_ax = match tokio::time::timeout(
                 Duration::from_secs(2),
                 self.transport
                     .send_command("Accessibility.getFullAXTree", json!({})),
             )
             .await
             {
-                Ok(Ok(ax_res)) => crate::snapshot_v2::parse_cdp_ax_tree(&ax_res),
+                Ok(Ok(ax_res)) => crate::snapshot_v2::parse_cdp_ax_tree_for_session(
+                    &ax_res,
+                    default_frame_id.as_deref(),
+                    None,
+                ),
                 _ => Vec::new(),
+            };
+            let mut fetched_frame_ids: HashSet<String> = HashSet::new();
+            // Fetch Accessibility trees across all attached web OOPIF iframe sessions
+            // (extension targets are already excluded by `list_oopif_sessions`).
+            for (oopif_frame_id, oopif_session_id) in self.transport.list_oopif_sessions() {
+                if let Ok(Ok(oopif_ax_res)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.transport.send_command_in_session(
+                        "Accessibility.getFullAXTree",
+                        json!({}),
+                        Some(&oopif_session_id),
+                    ),
+                )
+                .await
+                {
+                    let oopif_nodes = crate::snapshot_v2::parse_cdp_ax_tree_for_session(
+                        &oopif_ax_res,
+                        Some(&oopif_frame_id),
+                        Some(&oopif_session_id),
+                    );
+                    if !oopif_nodes.is_empty() {
+                        fetched_frame_ids.insert(oopif_frame_id);
+                        all_ax.extend(oopif_nodes);
+                    }
+                }
             }
+            // Also fetch Accessibility trees for non-extension in-process child iframes reported
+            // by `Page.getFrameTree` that were not already fetched via an attached OOPIF session.
+            for child_fid in child_frame_ids {
+                if fetched_frame_ids.contains(&child_fid) {
+                    continue;
+                }
+                if let Ok(Ok(child_ax_res)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.transport.send_command(
+                        "Accessibility.getFullAXTree",
+                        json!({ "frameId": child_fid }),
+                    ),
+                )
+                .await
+                {
+                    let child_nodes = crate::snapshot_v2::parse_cdp_ax_tree_for_session(
+                        &child_ax_res,
+                        Some(&child_fid),
+                        None,
+                    );
+                    if !child_nodes.is_empty() {
+                        fetched_frame_ids.insert(child_fid);
+                        all_ax.extend(child_nodes);
+                    }
+                }
+            }
+            all_ax
         } else {
             Vec::new()
         };
@@ -3548,6 +4650,7 @@ struct FrameTreeInfo {
     id: String,
     url: String,
     security_origin: Option<String>,
+    loader_id: Option<String>,
 }
 
 struct FrameTreeIndex {
@@ -3564,6 +4667,18 @@ impl FrameTreeIndex {
             .filter(|id| *id != &self.main_frame_id)
             .filter_map(|id| self.frames_by_id.get(id))
             .collect()
+    }
+
+    fn frame_documents(&self) -> HashMap<String, String> {
+        let mut docs = HashMap::with_capacity(self.frames_by_id.len());
+        for (fid, info) in &self.frames_by_id {
+            let doc_id = match info.loader_id.as_deref() {
+                Some(loader) => format!("loader:{loader}|{}", info.url),
+                None => info.url.clone(),
+            };
+            docs.insert(fid.clone(), doc_id);
+        }
+        docs
     }
 }
 
@@ -3591,6 +4706,12 @@ fn collect_frame_tree_node(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let loader_id = frame
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         if !id.is_empty() && !frames_by_id.contains_key(&id) {
             ordered_ids.push(id.clone());
             frames_by_id.insert(
@@ -3599,6 +4720,7 @@ fn collect_frame_tree_node(
                     id,
                     url,
                     security_origin,
+                    loader_id,
                 },
             );
         }
@@ -4646,6 +5768,7 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
             options: if sensitive { Vec::new() } else { node.options },
             backend_node_id: node.backend_node_id,
             frame_id: node.frame_id,
+            session_id: None,
             stable_locator: if sensitive {
                 None
             } else {

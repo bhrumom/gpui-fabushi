@@ -23,7 +23,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::types::BotBrowserError;
 use crate::vault::MasterKeyStore;
 
-pub const USER_VAULT_KEYRING_SERVICE: &str = "com.gpui-telegram.user-vault";
+pub const USER_VAULT_KEYRING_SERVICE: &str = "com.fabushi.user-vault";
+pub const LEGACY_USER_VAULT_KEYRING_SERVICE: &str = "com.gpui-telegram.user-vault";
 pub const USER_VAULT_KDF_ALG_ARGON2ID: &str = "argon2id";
 pub const USER_VAULT_KDF_ALG_SPLIT_KEY_V2: &str = "split_key_v2";
 pub const USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2: &str = "device_keychain_v2";
@@ -193,30 +194,51 @@ impl UnlockedUserVaultKey {
         Self::load_from_keyring_account(&account)
     }
 
+    fn decode_keyring_root_key(encoded: String) -> Result<Self, BotBrowserError> {
+        let encoded = Zeroizing::new(encoded);
+        let decoded = Zeroizing::new(hex::decode(encoded.trim()).map_err(|e| {
+            BotBrowserError::Keyring(format!(
+                "corrupt user vault keyring root key encoding: {e}"
+            ))
+        })?);
+        if decoded.len() != 32 {
+            return Err(BotBrowserError::Keyring(format!(
+                "unexpected user vault keyring root key length: {} bytes",
+                decoded.len()
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&decoded);
+        Ok(Self { root_key: key })
+    }
+
     fn load_from_keyring_account(user_account: &str) -> Result<Option<Self>, BotBrowserError> {
         let entry = keyring::Entry::new(USER_VAULT_KEYRING_SERVICE, user_account).map_err(|e| {
             BotBrowserError::Keyring(format!("failed to open user vault keyring entry: {e}"))
         })?;
 
         match entry.get_password() {
-            Ok(encoded) => {
-                let encoded = Zeroizing::new(encoded);
-                let decoded = Zeroizing::new(hex::decode(encoded.trim()).map_err(|e| {
-                    BotBrowserError::Keyring(format!(
-                        "corrupt user vault keyring root key encoding: {e}"
-                    ))
-                })?);
-                if decoded.len() != 32 {
-                    return Err(BotBrowserError::Keyring(format!(
-                        "unexpected user vault keyring root key length: {} bytes",
-                        decoded.len()
-                    )));
+            Ok(encoded) => Ok(Some(Self::decode_keyring_root_key(encoded)?)),
+            Err(keyring::Error::NoEntry) => {
+                // Non-destructive read-only fallback to legacy `com.gpui-telegram.user-vault`.
+                let Ok(legacy_entry) =
+                    keyring::Entry::new(LEGACY_USER_VAULT_KEYRING_SERVICE, user_account)
+                else {
+                    return Ok(None);
+                };
+                match legacy_entry.get_password() {
+                    Ok(encoded) => {
+                        let unlocked = Self::decode_keyring_root_key(encoded)?;
+                        let encoded_primary = Zeroizing::new(hex::encode(&*unlocked.root_key));
+                        let _ = entry.set_password(&encoded_primary);
+                        Ok(Some(unlocked))
+                    }
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(e) => Err(BotBrowserError::Keyring(format!(
+                        "failed to read legacy user vault root key from keyring: {e}"
+                    ))),
                 }
-                let mut key = Zeroizing::new([0u8; 32]);
-                key.copy_from_slice(&decoded);
-                Ok(Some(Self { root_key: key }))
             }
-            Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(BotBrowserError::Keyring(format!(
                 "failed to read user vault root key from keyring: {e}"
             ))),
@@ -241,11 +263,19 @@ impl UnlockedUserVaultKey {
             BotBrowserError::Keyring(format!("failed to open user vault keyring entry: {e}"))
         })?;
         match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(BotBrowserError::Keyring(format!(
-                "failed to delete user vault root key from keyring: {e}"
-            ))),
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => {
+                return Err(BotBrowserError::Keyring(format!(
+                    "failed to delete user vault root key from keyring: {e}"
+                )));
+            }
         }
+        if let Ok(legacy_entry) =
+            keyring::Entry::new(LEGACY_USER_VAULT_KEYRING_SERVICE, user_account)
+        {
+            let _ = legacy_entry.delete_credential();
+        }
+        Ok(())
     }
 
     pub fn delete_from_keychain(user_id: u64) -> Result<(), BotBrowserError> {

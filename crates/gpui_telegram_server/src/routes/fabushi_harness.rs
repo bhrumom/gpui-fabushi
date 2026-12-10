@@ -302,6 +302,63 @@ pub async fn harness_tools_list(
     )
 }
 
+/// Ensures `ws.ops` has a per-user Layer 1 [`fabushi_harness::browser_service::LiveBrowserRpcService`]
+/// attached, wired to `state.extension_hub` (plus an optional local/headless `BotBrowserOrchestrator`
+/// when `FABUSHI_SERVER_ENABLE_HEADLESS_BROWSER=1` is explicitly configured).
+pub(crate) fn ensure_user_browser_rpc(
+    state: &AppState,
+    ws: &crate::harness_service::FabushiUserWorkspace,
+) -> Arc<dyn fabushi_harness::browser_service::FabushiBrowserRpcHandler> {
+    let member_id = ws.user_id.raw().to_string();
+    let browser_dir = ws.data_dir.join("browser_service");
+    let extension_hub = Arc::clone(&state.extension_hub);
+
+    ws.ops.ensure_browser_rpc_with(move || {
+        let mut service = fabushi_harness::browser_service::LiveBrowserRpcService::new(
+            fabushi_harness::browser_service::LiveBrowserRpcConfig::new(browser_dir.clone())
+                .with_default_member_id(member_id.clone()),
+        )
+        .with_extension_hub(extension_hub);
+
+        let enable_headless = std::env::var("FABUSHI_SERVER_ENABLE_HEADLESS_BROWSER")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        if enable_headless {
+            let key_store = bot_browser::FileMasterKeyStore::new(
+                browser_dir.join("vault_master.key"),
+            );
+            match bot_browser::CredentialVault::open(
+                browser_dir.join("credential_vault.db"),
+                &key_store,
+            ) {
+                Ok(vault) => {
+                    let orch = Arc::new(bot_browser::orchestrator::BotBrowserOrchestrator::new(
+                        bot_browser::orchestrator::OrchestratorConfig::new(
+                            browser_dir.join("orchestrator"),
+                        ),
+                        Arc::new(vault),
+                    ));
+                    service = service.with_orchestrator(orch);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        member_id = %member_id,
+                        phase = "server_browser_rpc_init",
+                        error = %err,
+                        "Headless BotBrowserOrchestrator vault init failed (fail-closed); serving extension-backed browser RPC only"
+                    );
+                }
+            }
+        }
+        Arc::new(service)
+    })
+}
+
 pub async fn handle_rpc(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -311,7 +368,16 @@ pub async fn handle_rpc(
         Ok(ws) => ws,
         Err(resp) => return resp,
     };
-    match ws.ops.dispatch_rpc(&req.method, req.params).await {
+    let _ = ensure_user_browser_rpc(&state, &ws);
+    let browser_ctx = fabushi_harness::browser_service::BrowserRpcContext::new(
+        auth.user_id.raw().to_string(),
+        "http_rpc",
+    );
+    match ws
+        .ops
+        .dispatch_rpc_with_context(&req.method, req.params, Some(&browser_ctx))
+        .await
+    {
         Ok(result) => ok_json(FabushiRpcResponse::ok(result)),
         Err(err) => {
             let status =

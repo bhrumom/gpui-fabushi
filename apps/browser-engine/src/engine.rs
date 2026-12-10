@@ -105,6 +105,12 @@ pub struct EngineManager {
     dark: Option<bool>,
     /// Whether the connected desktop app can fulfill macOS WebAuthn / Passkey ceremonies natively.
     pub(super) host_passkeys: bool,
+    /// CLI/env opt-in for daily-driver mode (`--daily-driver` / `FABUSHI_BROWSER_DAILY_DRIVER=1`).
+    cli_daily_driver: bool,
+    /// Live opt-in daily-driver toggle (`cli_daily_driver || Hello.daily_driver`), shared with
+    /// `TabCommandHandler` and `TabLifeSpanHandler` so non-agent, non-preview human tabs can use
+    /// bookmarks/DevTools/print/save/view-source/autofill while agent/preview tabs stay hardened.
+    daily_driver: Arc<AtomicBool>,
     /// Shared factory for managed windowless OSR popups preserving `window.opener`.
     pub(super) popup_factory: Arc<popups::PopupFactory>,
     /// The user's home directory, for filtering overly broad workspace `file_roots`.
@@ -136,6 +142,7 @@ pub struct EngineManager {
 
 impl EngineManager {
     /// Windows: `gpu` is the D3D11 device frames are copied on (None renders on the CPU).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         out_tx: crate::output::Output,
         downloads: crate::downloads::DownloadRoots,
@@ -145,6 +152,7 @@ impl EngineManager {
         #[cfg(target_os = "linux")] transport: crate::dmabuf_frames::Transport,
         extensions: Option<crate::extensions::ExtensionHost>,
         rejected_exts: Vec<String>,
+        cli_daily_driver: bool,
     ) -> Self {
         if let Some(global) = cef::request_context_get_global_context() {
             crate::permissions::block_device_permission_guards(&global);
@@ -152,7 +160,14 @@ impl EngineManager {
             crate::context::disable_non_proxied_udp(&global);
         }
         // Chrome services official lacks, off on `Default` too; else `Default` tabs are refused (N9).
-        let default_locked = cef::request_context_get_global_context().is_some_and(|g| crate::context::lock_chrome_services(&g));
+        let default_locked = cef::request_context_get_global_context().is_some_and(|g| {
+            let locked = crate::context::lock_chrome_services(&g);
+            if locked && cli_daily_driver {
+                crate::context::set_default_local_autofill(&g, true);
+            }
+            locked
+        });
+        let daily_driver = Arc::new(AtomicBool::new(cli_daily_driver));
         let ext_clipboard_write_ids = Arc::new(Mutex::new(extensions.as_ref().map(|e| e.clipboard_write_ext_ids()).unwrap_or_default()));
         let registered_ext_ids = Arc::new(Mutex::new(extensions.as_ref().map(|e| e.registered_ext_ids()).unwrap_or_default()));
         let mach_port = Arc::new(AtomicU32::new(0));
@@ -168,6 +183,7 @@ impl EngineManager {
             permissions.clone(),
             downloads_mgr.clone(),
             next_cdp_id.clone(),
+            daily_driver.clone(),
             #[cfg(windows)]
             gpu.clone(),
         );
@@ -197,6 +213,8 @@ impl EngineManager {
             registered_ext_ids,
             dark: None,
             host_passkeys: false,
+            cli_daily_driver,
+            daily_driver,
             popup_factory,
             home: crate::profile::home_dir(),
             downloads: downloads_mgr,
@@ -241,10 +259,17 @@ impl EngineManager {
 
     fn handle_msg(&mut self, msg: HostMsg) -> bool {
         match msg {
-            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, host_passkeys, .. } => {
+            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, host_passkeys, daily_driver, .. } => {
                 self.prompt_shared.enabled.store(prompts, Ordering::Relaxed);
                 self.app_handles_ext_tabs = extensions;
                 self.host_passkeys = host_passkeys;
+                let effective_daily_driver = self.cli_daily_driver || daily_driver;
+                let prev_daily_driver = self.daily_driver.swap(effective_daily_driver, Ordering::AcqRel);
+                if prev_daily_driver != effective_daily_driver
+                    && let Some(global) = cef::request_context_get_global_context()
+                {
+                    crate::context::set_default_local_autofill(&global, effective_daily_driver);
+                }
                 self.downloads.set_download_save_enabled(download_save);
                 self.on_hello_lifecycle(tab_lifecycle);
                 #[cfg(not(target_os = "macos"))]
@@ -289,13 +314,15 @@ impl EngineManager {
                     x11_clipboard: crate::linux_gpu::is_x11(),
                     #[cfg(not(target_os = "linux"))]
                     x11_clipboard: false,
+                    daily_driver: true,
                 });
                 for (&tab_id, t) in &self.tabs {
                     t.menu.cancel_all();
                     if prompts {
                         t.prompts.replay_pending(tab_id, &self.out_tx);
                     } else {
-                        t.prompts.dismiss_all();
+                        t.prompts.dismiss_user_prompts();
+                        t.prompts.replay_agent_js_dialogs(tab_id, &self.out_tx);
                     }
                 }
                 for ext_id in &self.rejected_exts {
@@ -1439,6 +1466,7 @@ impl EngineManager {
         let life_span = crate::prompts::TabLifeSpanHandler::new(
             tab_id,
             is_preview,
+            self.daily_driver.clone(),
             context_ready.clone(),
             prompts.clone(),
             self.out_tx.clone(),
@@ -1487,8 +1515,21 @@ impl EngineManager {
             self.out_tx.clone(),
         );
         let mut client = SidecarTabClient::new(
-            render, display, load, request, download, life_span, jsdialog, permission, dialog, find,
-            context_menu, crate::tab_client::TabFrameHandler::new(tab_id, prompts.clone(), self.events.clone()), prompts.clone(),
+            render,
+            display,
+            load,
+            request,
+            download,
+            life_span,
+            jsdialog,
+            permission,
+            dialog,
+            find,
+            context_menu,
+            crate::tab_client::TabFrameHandler::new(tab_id, prompts.clone(), self.events.clone()),
+            prompts.clone(),
+            self.daily_driver.clone(),
+            is_preview,
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());

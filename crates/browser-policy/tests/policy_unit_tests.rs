@@ -2201,3 +2201,383 @@ fn m1_obfuscated_public_ipv4_and_ipv4_mapped_ipv6_cannot_bypass_blocklist_or_pol
         assert!(!is_valid_origin_rule(bad_rule));
     }
 }
+
+// =============================================================================
+// 9. BrowserPermissionPromptReason (18 canonical reasons)
+// =============================================================================
+
+#[test]
+fn permission_prompt_reason_covers_all_18_canonical_keys_roundtrip_and_guidance() {
+    use browser_policy::BrowserPermissionPromptReason;
+    use std::collections::HashSet;
+
+    let expected_keys = [
+        "notifications",
+        "location",
+        "camera",
+        "microphone",
+        "pan_tilt_zoom_microphone",
+        "midi",
+        "bluetooth",
+        "usb",
+        "serial",
+        "hid",
+        "protocol_handler",
+        "clipboard",
+        "local_network_access",
+        "storage_access",
+        "window_management",
+        "local_fonts",
+        "permission_prompt",
+        "manual_takeover",
+    ];
+    assert_eq!(BrowserPermissionPromptReason::ALL.len(), 18);
+    assert_eq!(expected_keys.len(), 18);
+
+    let mut seen = HashSet::new();
+    for (reason, expected_key) in BrowserPermissionPromptReason::ALL
+        .iter()
+        .copied()
+        .zip(expected_keys.iter().copied())
+    {
+        assert_eq!(reason.as_key(), expected_key);
+        assert!(seen.insert(reason.as_key()));
+        assert_eq!(BrowserPermissionPromptReason::from_key(expected_key), Some(reason));
+        assert_eq!(
+            BrowserPermissionPromptReason::from_key(&format!("  {}  ", expected_key.to_ascii_uppercase())),
+            Some(reason)
+        );
+        assert_eq!(reason.to_string(), expected_key);
+        assert_eq!(
+            expected_key.parse::<BrowserPermissionPromptReason>(),
+            Ok(reason)
+        );
+        assert!(reason.requires_user_control());
+        let guidance = reason.agent_guidance();
+        assert!(!guidance.is_empty(), "guidance empty for {expected_key}");
+        assert!(guidance.contains("Fabushi"), "guidance must use Fabushi branding for {expected_key}");
+        assert!(!reason.display_label(false).is_empty());
+        assert!(!reason.display_label(true).is_empty());
+
+        let encoded = serde_json::to_string(&reason).expect("serialize reason");
+        assert_eq!(encoded, format!("\"{expected_key}\""));
+        let decoded: BrowserPermissionPromptReason =
+            serde_json::from_str(&encoded).expect("deserialize reason");
+        assert_eq!(decoded, reason);
+    }
+
+    assert_eq!(BrowserPermissionPromptReason::from_key("unknown_reason"), None);
+    assert!(BrowserPermissionPromptReason::Bluetooth.is_device_chooser());
+    assert!(BrowserPermissionPromptReason::Usb.is_device_chooser());
+    assert!(BrowserPermissionPromptReason::Serial.is_device_chooser());
+    assert!(BrowserPermissionPromptReason::Hid.is_device_chooser());
+    assert!(!BrowserPermissionPromptReason::Notifications.is_device_chooser());
+    assert!(!BrowserPermissionPromptReason::ManualTakeover.is_device_chooser());
+
+    // Common W3C / Chromium aliases normalize cleanly via from_alias
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("geolocation"),
+        Some(BrowserPermissionPromptReason::Location)
+    );
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("clipboard-read"),
+        Some(BrowserPermissionPromptReason::Clipboard)
+    );
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("camera-pan-tilt-zoom"),
+        Some(BrowserPermissionPromptReason::PanTiltZoomMicrophone)
+    );
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("midi-sysex"),
+        Some(BrowserPermissionPromptReason::Midi)
+    );
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("local-network"),
+        Some(BrowserPermissionPromptReason::LocalNetworkAccess)
+    );
+    assert_eq!(
+        BrowserPermissionPromptReason::from_alias("webusb"),
+        Some(BrowserPermissionPromptReason::Usb)
+    );
+}
+
+// =============================================================================
+// 10. Isolated World CDP policy guards (`Page.createIsolatedWorld` + `Runtime.evaluate`)
+// =============================================================================
+
+#[test]
+fn isolated_world_allowed_only_on_typed_host_path_with_strict_validation() {
+    use browser_policy::{check_create_isolated_world_params, check_host_create_isolated_world};
+
+    let clean = json!({
+        "frameId": "FRAME-123",
+        "worldName": "fabushi_observer",
+        "grantUniveralAccess": false
+    });
+    // Raw check_cdp MUST continue rejecting Page.createIsolatedWorld.
+    assert!(check_cdp("Page.createIsolatedWorld", &clean, true).is_err());
+    // Typed/host-internal path admits clean params when engine enforces policy.
+    assert!(check_typed_cdp("Page.createIsolatedWorld", &clean, true).is_ok());
+    assert!(check_typed_cdp("Page.createIsolatedWorld", &clean, false).is_err());
+    assert!(check_create_isolated_world_params(&clean).is_ok());
+    assert!(check_host_create_isolated_world(&clean, Some("https://example.com/app")).is_ok());
+
+    // Omitting grantUniveralAccess or passing null is also valid.
+    assert!(
+        check_typed_cdp(
+            "Page.createIsolatedWorld",
+            &json!({ "frameId": "F1", "worldName": "fabushi_readonly" }),
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        check_typed_cdp(
+            "Page.createIsolatedWorld",
+            &json!({ "frameId": "F1", "worldName": "fabushi_readonly", "grantUniveralAccess": null }),
+            true
+        )
+        .is_ok()
+    );
+
+    // Reject grantUniveralAccess: true, grantUniversalAccess: true, empty worldName/frameId,
+    // extension frames, unknown keys, and non-object params.
+    for bad in [
+        json!({ "frameId": "F1", "worldName": "w", "grantUniveralAccess": true }),
+        json!({ "frameId": "F1", "worldName": "w", "grantUniversalAccess": true }),
+        json!({ "frameId": "F1", "worldName": "w", "grantUniveralAccess": 1 }),
+        json!({ "frameId": "F1", "worldName": "" }),
+        json!({ "frameId": "F1", "worldName": "   " }),
+        json!({ "frameId": "F1", "worldName": "line\nbreak" }),
+        json!({ "frameId": "F1" }),
+        json!({ "worldName": "fabushi" }),
+        json!({ "frameId": "", "worldName": "fabushi" }),
+        json!({ "frameId": "chrome-extension://abcdefghijklmnop/page.html", "worldName": "fabushi" }),
+        json!({ "frameId": "F1", "worldName": "fabushi", "extra": true }),
+        json!(null),
+    ] {
+        assert!(
+            check_typed_cdp("Page.createIsolatedWorld", &bad, true).is_err(),
+            "expected Page.createIsolatedWorld rejection for {bad}"
+        );
+    }
+
+    // Reject extension and file:// frame URLs in host-internal check.
+    assert!(
+        check_host_create_isolated_world(
+            &clean,
+            Some("chrome-extension://abcdefghijklmnop/popup.html")
+        )
+        .is_err()
+    );
+    assert!(
+        check_host_create_isolated_world(
+            &clean,
+            Some("blob:chrome-extension://abcdefghijklmnop/123")
+        )
+        .is_err()
+    );
+    assert!(check_host_create_isolated_world(&clean, Some("file:///etc/passwd")).is_err());
+
+    // Runtime.evaluate with positive integer contextId remains admitted on check_typed_cdp and
+    // blocked on raw check_cdp, while userGesture / cookies / pierce / clipboard remain strict.
+    assert!(
+        check_typed_cdp(
+            "Runtime.evaluate",
+            &json!({ "expression": "1+1", "contextId": 42, "returnByValue": true }),
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        check_cdp(
+            "Runtime.evaluate",
+            &json!({ "expression": "1+1", "contextId": 42 }),
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        check_typed_cdp(
+            "Runtime.evaluate",
+            &json!({ "expression": "1+1", "contextId": 42, "userGesture": true }),
+            true
+        )
+        .is_err()
+    );
+}
+
+// =============================================================================
+// 11. Protected-page classifier: new WAF/CAPTCHA hosts & docs/blog FP reduction
+// =============================================================================
+
+#[test]
+fn protected_page_detects_all_added_waf_and_captcha_challenge_hosts() {
+    let hosts = [
+        "https://js.datadome.co/tags.js",
+        "https://geo.captcha-delivery.com/captcha/",
+        "https://challenge.awswaf.com/challenge.js",
+        "https://edge.sdk.awswaf.com/challenge/v1",
+        "https://cf.aliyun.com/nocaptcha/initialize.jsonp",
+        "https://g.alicdn.com/AWSC/AWSC/awsc.js",
+        "https://aeis.alicdn.com/AWSC/uab/114.js",
+        "https://sec-cdn.static.xiaomi.net/captcha/v2",
+        "https://bnc.akamaihd.net/challenge/bot",
+    ];
+
+    for origin in hosts {
+        let iframes = vec![origin.to_owned()];
+        let via_iframe = classify_protected_page(&PageSignalInput {
+            url: "https://shop.example.com/items",
+            title: "Shop",
+            visible_text_excerpt: "",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &iframes,
+        })
+        .unwrap_or_else(|| panic!("expected WAF/CAPTCHA iframe match for {origin}"));
+        assert_eq!(via_iframe.kind, ProtectedPageKind::CaptchaChallenge);
+        assert_eq!(via_iframe.code, "CAPTCHA_CHALLENGE");
+
+        let via_host = classify_protected_page(&PageSignalInput {
+            url: origin,
+            title: "",
+            visible_text_excerpt: "",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &[],
+        })
+        .unwrap_or_else(|| panic!("expected WAF/CAPTCHA top-level host match for {origin}"));
+        assert_eq!(via_host.kind, ProtectedPageKind::CaptchaChallenge);
+    }
+}
+
+#[test]
+fn protected_page_avoids_false_positives_on_docs_and_blogs_without_weakening_real_gates() {
+    // 1. Passive documentation/blog pages with payment/login/CAPTCHA URL keywords or quoted prose
+    //    MUST NOT trigger false-positive mandatory takeover.
+    let passive_cases = [
+        (
+            "https://example.com/docs/checkout",
+            "Checkout API Reference",
+            "Learn how to create a checkout session with webhooks.",
+        ),
+        (
+            "https://docs.stripe.com/payments/checkout",
+            "Stripe Checkout Quickstart",
+            "Accept online payments with prebuilt checkout.",
+        ),
+        (
+            "https://example.com/blog/login",
+            "Designing Modern Login Flows",
+            "In this blog post we cover /login, /oauth/authorize, and /2fa UX.",
+        ),
+        (
+            "https://example.com/docs/security/captcha",
+            "Handling CAPTCHA in Automation",
+            "When a site displays 'Verify you are human', 'I am not a robot', or '人机验证', pause and hand off.",
+        ),
+        (
+            "https://blog.example.com/2026/anti-bot-guide",
+            "Anti-Bot Systems Explained",
+            "Pages often show 请完成安全验证 or 拖动滑块完成拼图 during bot checks.",
+        ),
+        (
+            "https://en.wikipedia.org/wiki/CAPTCHA",
+            "CAPTCHA - Wikipedia",
+            "A common prompt asks users to check 'I'm not a robot' or complete a puzzle.",
+        ),
+        (
+            "https://example.com/security-overview",
+            "Security Architecture Overview",
+            "Our WAF displays 'Verify you are human' only when anomalous traffic exceeds thresholds.",
+        ),
+    ];
+    for (url, title, excerpt) in passive_cases {
+        let m = classify_protected_page(&PageSignalInput {
+            url,
+            title,
+            visible_text_excerpt: excerpt,
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &[],
+        });
+        assert!(
+            m.is_none(),
+            "expected NO false positive on passive docs/blog page {url}, got {m:?}"
+        );
+    }
+
+    // 2. Real interactive inputs or challenge iframes/interstitials on /docs/ or /blog/ URLs
+    //    MUST STILL trigger mandatory takeover!
+    assert_eq!(
+        classify_protected_page(&PageSignalInput {
+            url: "https://example.com/docs/checkout",
+            title: "Subscribe",
+            visible_text_excerpt: "",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: true,
+            iframe_origins: &[],
+        })
+        .map(|m| m.kind),
+        Some(ProtectedPageKind::PaymentRequired)
+    );
+    assert_eq!(
+        classify_protected_page(&PageSignalInput {
+            url: "https://example.com/docs/private",
+            title: "Sign in",
+            visible_text_excerpt: "",
+            has_password_input: true,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &[],
+        })
+        .map(|m| m.kind),
+        Some(ProtectedPageKind::AuthRequired)
+    );
+    let dd = vec!["https://geo.captcha-delivery.com/captcha/".to_owned()];
+    assert_eq!(
+        classify_protected_page(&PageSignalInput {
+            url: "https://example.com/docs/api",
+            title: "API Docs",
+            visible_text_excerpt: "",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &dd,
+        })
+        .map(|m| m.kind),
+        Some(ProtectedPageKind::CaptchaChallenge)
+    );
+    assert_eq!(
+        classify_protected_page(&PageSignalInput {
+            url: "https://example.com/docs/api",
+            title: "Just a moment...",
+            visible_text_excerpt: "Verify you are human. Ray ID: 12345 Cloudflare",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &[],
+        })
+        .map(|m| m.kind),
+        Some(ProtectedPageKind::CaptchaChallenge)
+    );
+    assert_eq!(
+        classify_protected_page(&PageSignalInput {
+            url: "https://example.com/docs/api",
+            title: "安全验证",
+            visible_text_excerpt: "请完成安全验证以继续访问",
+            has_password_input: false,
+            has_otp_input: false,
+            has_card_input: false,
+            iframe_origins: &[],
+        })
+        .map(|m| m.kind),
+        Some(ProtectedPageKind::CaptchaChallenge)
+    );
+}
+

@@ -1069,7 +1069,14 @@ impl Render for SettingsBrowserSections {
         let tab_count = diag.map(|d| d.tab_count).unwrap_or(0);
         let history_count = diag.map(|d| d.history_count).unwrap_or(0);
 
-        let using_native_wk = self.prefs.prefers_native_wkwebview();
+        let using_native_wk = matches!(
+            crate::views::browser::BrowserEngineKind::from_preference_with_cef_available(
+                &self.prefs.preferred_engine,
+                false,
+                is_installed,
+            ),
+            crate::views::browser::BrowserEngineKind::WkWebView
+        );
 
         let (engine_title, status_badge_text, status_badge_color, failure_detail) =
             if using_native_wk {
@@ -1408,16 +1415,21 @@ impl Render for SettingsBrowserSections {
             }
         }
 
-        // macOS engine selector pills (Native WebKit default vs optional Chromium CEF 156)
+        // macOS engine selector pills (Chromium CEF primary default vs Native WebKit fallback)
         let macos_engine_switcher: Option<AnyElement> = cfg!(target_os = "macos").then(|| {
             let options: [(&'static str, &'static str, &'static str, bool); 2] = [
                 (
+                    "cef",
+                    "Fabushi Chromium CEF（推荐）",
+                    "Fabushi Chromium CEF (Recommended)",
+                    !using_native_wk,
+                ),
+                (
                     "wkwebview",
-                    "原生 WebKit（推荐）",
-                    "Native WebKit (Recommended)",
+                    "原生 WebKit（兼容回落）",
+                    "Native WebKit (Fallback)",
                     using_native_wk,
                 ),
-                ("cef", "Chromium CEF 156", "Chromium CEF 156", !using_native_wk),
             ];
             let pills: Vec<AnyElement> = options
                 .into_iter()
@@ -1458,7 +1470,7 @@ impl Render for SettingsBrowserSections {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.confirm_uninstall = false;
-                                if this.prefs.resolved_engine_id() != id_val {
+                                if !selected {
                                     this.prefs.preferred_engine = id_val.to_string();
                                     this.emit_prefs_changed();
                                     cx.notify();

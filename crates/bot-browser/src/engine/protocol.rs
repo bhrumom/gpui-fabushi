@@ -250,6 +250,20 @@ pub struct PermissionPrompt {
     pub is_media: bool,
 }
 
+impl PermissionPrompt {
+    pub fn primary_reason(&self) -> browser_policy::BrowserPermissionPromptReason {
+        use browser_policy::BrowserPermissionPromptReason as Reason;
+        match self.kinds.first().copied() {
+            Some(PermissionKind::Camera) => Reason::Camera,
+            Some(PermissionKind::Microphone) => Reason::Microphone,
+            Some(PermissionKind::Location) => Reason::Location,
+            Some(PermissionKind::Notifications) => Reason::Notifications,
+            Some(PermissionKind::ClipboardRead) => Reason::Clipboard,
+            None => Reason::PermissionPrompt,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthChallenge {
     pub id: u64,
@@ -438,6 +452,10 @@ pub enum HostMsg {
         /// requests via `AuthenticationServices` anchored to its key `NSWindow`.
         #[serde(default)]
         host_passkeys: bool,
+        /// Enables daily-driver features (bookmarks/DevTools/print/save/view-source/autofill) on
+        /// non-agent human tabs while keeping agent-driven & preview tabs hardened.
+        #[serde(default)]
+        daily_driver: bool,
     },
     OpenTab {
         tab_id: u64,
@@ -666,6 +684,11 @@ pub enum EngineMsg {
         tab_id: u64,
         #[serde(default)]
         url: Option<String>,
+    },
+    PermissionPromptBlocked {
+        tab_id: u64,
+        origin: String,
+        reason: browser_policy::BrowserPermissionPromptReason,
     },
     Dialog { tab_id: u64, dialog: PageDialog },
     DialogsReset { tab_id: u64 },

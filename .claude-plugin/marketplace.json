@@ -1,0 +1,22 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "fabushi-agent-skills",
+  "description": "Fabushi Browser v3 automation and co-browsing plugins for AI agents",
+  "owner": {
+    "name": "Fabushi",
+    "email": "support@fabushi.ai"
+  },
+  "metadata": {
+    "description": "fabushi-browser Skill plugins for AI agents",
+    "version": "2.41.0"
+  },
+  "plugins": [
+    {
+      "name": "fabushi-browser",
+      "version": "2.41.0",
+      "description": "Automates browser interactions with Fabushi Browser v3 (Code-Mode JS, Hierarchical Snapshot v3, isolated TaskSpaces, and Chrome MV3 bridge)",
+      "source": "./sdk/fabushi-browser-skill",
+      "category": "development"
+    }
+  ]
+}

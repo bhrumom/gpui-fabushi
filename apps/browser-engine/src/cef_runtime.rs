@@ -22,8 +22,10 @@ pub struct CefRuntime {
 
 impl CefRuntime {
     /// `adapter_luid`: the app's GPU (`HighPart`, `LowPart`), for Chromium to render on;
-    /// `locale`: the app's language as Chromium names it; `pump`: where CEF's requests for its
+    /// `locale`: the app's language as Chromium names it; `daily_driver`: opt-in human daily-driver
+    /// mode (keeps agent-driven and preview tabs hardened); `pump`: where CEF's requests for its
     /// next work call go.
+    #[allow(clippy::too_many_arguments)]
     pub fn initialize(
         profile: Profile,
         adapter_luid: Option<(i32, u32)>,
@@ -32,6 +34,7 @@ impl CefRuntime {
         stub_root: Option<std::path::PathBuf>,
         stub_lock: Option<std::fs::File>,
         io_pipes: Option<String>,
+        daily_driver: bool,
         pump: Sender<crate::Event>,
         windows_sandbox_info: *mut std::ffi::c_void,
         main_args_override: Option<cef::MainArgs>,
@@ -93,8 +96,11 @@ impl CefRuntime {
             adapter_luid.map(|(high, low)| format!("{high},{low}")),
             ext_except,
             io_pipes,
+            daily_driver,
             pump,
         );
+        #[cfg(target_os = "macos")]
+        let (kc_service, kc_account) = crate::mac_app::resolved_keychain_identity(&profile.lasting_root);
         let settings = Settings {
             browser_subprocess_path,
             windowless_rendering_enabled: 1,
@@ -114,12 +120,13 @@ impl CefRuntime {
                 .map(|l| if l.starts_with("en") { format!("{l},en") } else { format!("{l},en-US,en") })
                 .map(|list| CefString::from(list.as_str()))
                 .unwrap_or_default(),
-            // Dedicated macOS Keychain item name (CEF PR #4247) so OSCrypt creates and owns its
-            // own item under our Developer ID identity instead of colliding with `"Chromium Safe Storage"`.
+            // Dedicated macOS Keychain item name (CEF PR #4247) so OSCrypt creates and owns
+            // `"Fabushi Browser Safe Storage"` under Fabushi's Developer ID identity (with
+            // read-only fallback to legacy `"OpenCode Browser Safe Storage"` for unmigrated profiles).
             #[cfg(target_os = "macos")]
-            keychain_service_name: CefString::from("OpenCode Browser Safe Storage"),
+            keychain_service_name: CefString::from(kc_service),
             #[cfg(target_os = "macos")]
-            keychain_account_name: CefString::from("OpenCode Browser"),
+            keychain_account_name: CefString::from(kc_account),
             ..Default::default()
         };
         #[cfg(windows)]
@@ -178,6 +185,87 @@ impl Drop for CefRuntime {
     }
 }
 
+/// Chromium features disabled in hardened mode (default) vs opt-in daily-driver mode.
+///
+/// Privacy, LAN isolation (`MediaRouter`, `Cast*`, `WebRtcHideLocalIpsWithMdns`), CEF stability
+/// (`ConnectionAllowlists`), Google cloud telemetry (`AutofillServerCommunication`,
+/// `PasswordLeakDetection`, `SafeBrowsing*`, `NetworkTimeServiceQuerying`, `AimEnabled`), and
+/// Privacy Sandbox / built-in AI APIs stay disabled in BOTH modes; opt-in daily-driver mode
+/// leaves local translation available for human browsing while per-context prefs control local
+/// autofill on the human `Default` context only.
+pub fn disabled_net_features(daily_driver: bool) -> &'static [&'static str] {
+    const HARDENED_DISABLED_FEATURES: &[&str] = &[
+        "MediaRouter",
+        "DialMediaRouteProvider",
+        "CastMediaRouteProvider",
+        "WebRtcHideLocalIpsWithMdns",
+        "ConnectionAllowlists",
+        "AutofillServerCommunication",
+        "NetworkTimeServiceQuerying",
+        "AimEnabled",
+        "SafeBrowsingHashPrefixRealTimeLookups",
+        "ExtensionTelemetry",
+        "PasswordLeakDetection",
+        "AutofillEnableAccountWalletStorage",
+        "BrowsingTopics",
+        "Fledge",
+        "AdInterestGroupAPI",
+        "ConversionMeasurement",
+        "SharedStorageAPI",
+        "WebPayments",
+        "ServiceWorkerPaymentApps",
+        "TranslationAPI",
+        "LanguageDetectionAPI",
+        "OptimizationHints",
+        "OptimizationHintsFetching",
+        "OnDeviceModelService",
+        "OptimizationGuideModelExecution",
+        "Translate",
+        "FencedFrames",
+        "AIPromptAPI",
+        "AISummarizationAPI",
+        "AIWriterAPI",
+        "AIRewriterAPI",
+        "AIProofreadingAPI",
+    ];
+    const DAILY_DRIVER_DISABLED_FEATURES: &[&str] = &[
+        "MediaRouter",
+        "DialMediaRouteProvider",
+        "CastMediaRouteProvider",
+        "WebRtcHideLocalIpsWithMdns",
+        "ConnectionAllowlists",
+        "AutofillServerCommunication",
+        "NetworkTimeServiceQuerying",
+        "AimEnabled",
+        "SafeBrowsingHashPrefixRealTimeLookups",
+        "ExtensionTelemetry",
+        "PasswordLeakDetection",
+        "AutofillEnableAccountWalletStorage",
+        "BrowsingTopics",
+        "Fledge",
+        "AdInterestGroupAPI",
+        "ConversionMeasurement",
+        "SharedStorageAPI",
+        "WebPayments",
+        "ServiceWorkerPaymentApps",
+        "OptimizationHints",
+        "OptimizationHintsFetching",
+        "OnDeviceModelService",
+        "OptimizationGuideModelExecution",
+        "FencedFrames",
+        "AIPromptAPI",
+        "AISummarizationAPI",
+        "AIWriterAPI",
+        "AIRewriterAPI",
+        "AIProofreadingAPI",
+    ];
+    if daily_driver {
+        DAILY_DRIVER_DISABLED_FEATURES
+    } else {
+        HARDENED_DISABLED_FEATURES
+    }
+}
+
 wrap_app! {
     struct SidecarCefApp {
         // Chromium's `use-adapter-luid` (`HIGH,LOW`): the GPU the app's frames open on.
@@ -187,6 +275,8 @@ wrap_app! {
         ext_except: Option<String>,
         // Windows only: anonymous non-inheritable pipe HANDLE pair for `--remote-debugging-pipe`.
         io_pipes: Option<String>,
+        // Opt-in daily-driver mode for non-agent human tabs.
+        daily_driver: bool,
         pump: Sender<crate::Event>,
     }
     impl App {
@@ -228,7 +318,7 @@ wrap_app! {
                     "utility-cmd-prefix",
                     "force-webrtc-ip-handling-policy",
                     "extensions-on-chrome-urls",
-                    // Would turn back on what `DISABLED_NET_FEATURES` and the component-updater
+                    // Would turn back on what `disabled_net_features` and the component-updater
                     // source below turn off (READER-7 #624-S1).
                     "component-updater",
                     "enable-features",
@@ -257,7 +347,7 @@ wrap_app! {
                     cmd.remove_switch(Some(&sw.into()));
                 }
             }
-            // Rune owns the window. CEF paints offscreen even when no display server is running.
+            // Fabushi owns the window. CEF paints offscreen even when no display server is running.
             #[cfg(target_os = "linux")]
             crate::linux_gpu::configure(cmd);
             // Keep Chrome's host registry, component background extensions, & external loaders off:
@@ -282,10 +372,10 @@ wrap_app! {
             // host's "Pop-up blocked" bar) instead of silently swallowing them before CEF sees them.
             cmd.append_switch(Some(&"disable-popup-blocking".into()));
             // Windows keeps real DPAPI cookie encryption (silent, logon-bound).
-            // macOS uses real Keychain encryption under `"OpenCode Browser Safe Storage"` (CEF PR #4247)
-            // on valid Developer ID builds from Anomaly's team whose keychain is unlocked
+            // macOS uses real Keychain encryption under `"Fabushi Browser Safe Storage"` (CEF PR #4247)
+            // on valid Fabushi Developer ID builds whose keychain is unlocked
             // (`mac_app::decide_cookie_key`), while keeping `--use-mock-keychain` for every other
-            // signature, `OPENCODE_BROWSER_MOCK_KEYCHAIN=1` runs and a locked or missing keychain,
+            // signature, `FABUSHI_BROWSER_MOCK_KEYCHAIN=1` runs, and locked or missing keychains,
             // so no run ever prompts; `Profile::open` keeps mock-key runs out of a Keychain profile.
             // Linux stays on `--password-store=basic` because Secret Service / KWallet can prompt
             // or stall when a keyring is locked or absent on desktop/headless Linux.
@@ -298,18 +388,8 @@ wrap_app! {
             cmd.append_switch(Some(&"no-startup-window".into()));
             cmd.append_switch(Some(&"noerrdialogs".into()));
             cmd.append_switch(Some(&"hide-crash-restore-bubble".into()));
-            // A side panel's pages, as Desktop's Electron shows them: no component downloads
-            // (Widevine, Safe Browsing lists, on-device models), no field-trial or other
-            // background fetches, which cost network, disk and CPU while nothing is open.
             cmd.append_switch(Some(&"disable-component-update".into()));
             cmd.append_switch(Some(&"disable-background-networking".into()));
-            // Chrome services official's Electron does not contain (READER-7, `review-rd274.md`):
-            // Safe Browsing (N1), sync (N3), the testing field-trial config and variations seed
-            // that turn experimental features on at every boot of a non-official build (N6b).
-            // The component updater still asked `update.googleapis.com` for the on-device model
-            // manifest (`ceofaddefefcbblgcgnibnonglccbfja`) and fetched it from `edgedl.me.gvt1.com`
-            // despite `--disable-component-update` (Playwright #42910): its update source is moved
-            // to a closed loopback port, so it never leaves the machine.
             cmd.append_switch_with_value(
                 Some(&"component-updater".into()),
                 Some(&"url-source=http://127.0.0.1:9/".into()),
@@ -324,76 +404,14 @@ wrap_app! {
             ] {
                 cmd.append_switch(Some(&sw.into()));
             }
-            // Pages play sound without a click first, as in official's Electron (its default
-            // `autoplayPolicy`; official sets none): Chrome's own policy refused even muted play.
             cmd.append_switch_with_value(
                 Some(&"autoplay-policy".into()),
                 Some(&"no-user-gesture-required".into()),
             );
-            // Background fetch and periodic background sync, which official's permission check
-            // handler denies (N12); their content settings crash CEF 156 when set, so the APIs go.
-            // Web Share too: official's Electron has no `navigator.share`.
             cmd.append_switch_with_value(
                 Some(&"disable-blink-features".into()),
                 Some(&"AutomationControlled,BackgroundFetch,PeriodicBackgroundSync,WebShare".into()),
             );
-            // Disable Cast/DIAL discovery (UDP 5353/1900), mDNS local-IP responder (UDP 5353),
-            // and `ConnectionAllowlists` (Spotify CEF 156.0.26 ships with `dcheck_always_on`,
-            // where `services/network/network_context.cc:3616` hits `DCHECK(matcher.has_value())`
-            // `0x80000003` in the NetworkService helper when a response's `Connection-Allowlist`
-            // pattern fails `SimpleUrlPatternMatcher::Create`; previews stay confined by
-            // `TabRequestHandler`, strict CSP, isolated contexts, and `disable_non_proxied_udp`).
-            // Also enforce `disable_non_proxied_udp` globally so `NetworkService` never opens
-            // non-loopback UDP listeners (avoiding Windows Defender Firewall and macOS incoming
-            // connection prompts) and never exposes local LAN IPs to pages.
-            // `AutofillServerCommunication`, `NetworkTimeServiceQuerying`, `AimEnabled`: the Chrome
-            // runtime still sent each visited page's form signatures to
-            // `content-autofill.googleapis.com`, polled `clients2.google.com/time`, and fetched
-            // `www.google.com/async/folae` (NetLog, 21 Nov); Electron (official) makes none of these.
-            // The rest: services the full Chrome runtime brings that official's Electron does not
-            // contain at all (READER-7's non-extension audit, `notes/review-rd274.md`), so ours is
-            // off as theirs is: Safe Browsing lookups (N1), FedCM's delegation and multi-IdP
-            // extras (N2), password manager and account storage (N3), the Privacy Sandbox APIs and
-            // fenced frames (N6a), payments (N7), Translate and on-device language/model services
-            // (N11). FedCM itself stays: with its content setting blocked
-            // (`permissions::CHROME_SERVICE_SETTINGS`) a page gets `NetworkError` before any
-            // identity-provider fetch, as on official, where Electron has no FedCM delegate. The
-            // built-in AI APIs (`LanguageModel`, `Summarizer`, `Writer`, `Rewriter`, `Proofreader`):
-            // a page saw the first two; official has none.
-            const DISABLED_NET_FEATURES: [&str; 32] = [
-                "MediaRouter",
-                "DialMediaRouteProvider",
-                "CastMediaRouteProvider",
-                "WebRtcHideLocalIpsWithMdns",
-                "ConnectionAllowlists",
-                "AutofillServerCommunication",
-                "NetworkTimeServiceQuerying",
-                "AimEnabled",
-                "SafeBrowsingHashPrefixRealTimeLookups",
-                "ExtensionTelemetry",
-                "PasswordLeakDetection",
-                "AutofillEnableAccountWalletStorage",
-                "BrowsingTopics",
-                "Fledge",
-                "AdInterestGroupAPI",
-                "ConversionMeasurement",
-                "SharedStorageAPI",
-                "WebPayments",
-                "ServiceWorkerPaymentApps",
-                "TranslationAPI",
-                "LanguageDetectionAPI",
-                "OptimizationHints",
-                "OptimizationHintsFetching",
-                "OnDeviceModelService",
-                "OptimizationGuideModelExecution",
-                "Translate",
-                "FencedFrames",
-                "AIPromptAPI",
-                "AISummarizationAPI",
-                "AIWriterAPI",
-                "AIRewriterAPI",
-                "AIProofreadingAPI",
-            ];
             let existing = CefString::from(&cmd.switch_value(Some(&"disable-features".into()))).to_string();
             cmd.remove_switch(Some(&"disable-features".into()));
             let mut features: Vec<&str> = existing
@@ -401,7 +419,7 @@ wrap_app! {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            for feat in DISABLED_NET_FEATURES {
+            for &feat in disabled_net_features(self.daily_driver) {
                 if !features.contains(&feat) {
                     features.push(feat);
                 }
@@ -442,5 +460,37 @@ wrap_browser_process_handler! {
         fn default_request_context_handler(&self) -> Option<RequestContextHandler> {
             Some(crate::context::DefaultRequestContextHandler::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_driver_keeps_privacy_telemetry_and_lan_guards_disabled() {
+        let hardened = disabled_net_features(false);
+        let daily = disabled_net_features(true);
+
+        // Critical LAN, privacy, cloud telemetry, and CEF crash guards stay off in BOTH modes.
+        for must_stay_off in [
+            "MediaRouter",
+            "DialMediaRouteProvider",
+            "CastMediaRouteProvider",
+            "WebRtcHideLocalIpsWithMdns",
+            "ConnectionAllowlists",
+            "AutofillServerCommunication",
+            "PasswordLeakDetection",
+            "AutofillEnableAccountWalletStorage",
+            "SafeBrowsingHashPrefixRealTimeLookups",
+            "BrowsingTopics",
+            "Fledge",
+        ] {
+            assert!(hardened.contains(&must_stay_off), "hardened missing {must_stay_off}");
+            assert!(daily.contains(&must_stay_off), "daily_driver missing {must_stay_off}");
+        }
+
+        assert!(hardened.contains(&"Translate"));
+        assert!(!daily.contains(&"Translate"));
     }
 }

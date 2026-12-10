@@ -574,9 +574,11 @@ impl EngineManager {
             self.downloads.clone(),
             null_out.clone(),
         );
+        let seed_daily_driver = Arc::new(AtomicBool::new(false));
         let life_span = TabLifeSpanHandler::new(
             u64::MAX,
             false,
+            seed_daily_driver.clone(),
             context_ready.clone(),
             prompts.clone(),
             null_out.clone(),
@@ -630,6 +632,8 @@ impl EngineManager {
             context_menu,
             crate::tab_client::TabFrameHandler::new(u64::MAX, prompts.clone(), self.events.clone()),
             prompts,
+            seed_daily_driver,
+            true,
         );
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
         win_info.shared_texture_enabled = 0;
@@ -679,21 +683,8 @@ impl EngineManager {
             });
             return;
         }
-        // Reject any cross-session / OOPIF sessionId so external callers can never target
-        // extension iframes or non-page targets (`review-rd274.md` §1).
-        if session_id.is_some() {
-            let _ = self.out_tx.send(EngineMsg::CdpResponse {
-                tab_id,
-                request_id,
-                ok: false,
-                result: json!({ "message": "Cross-session DevTools targeting is not permitted." }),
-            });
-            return;
-        }
-        // Fail closed on the entire tab whenever ANY frame (main OR sub-frame) is, or is about to
-        // become, an extension frame — checked at dispatch time on both agent-driven tabs and
-        // unflagged 3P plugin `DevtoolsAsync` tabs (`review-rd274.md` Round-4 ruling).
-        if tab_is_extension_surface(t) {
+        let surface = classify_surface(Some(&t.browser), t.is_popup, &t.snap, &t.prompts, &t.cdp_ledger);
+        if surface == Surface::WholeTab {
             let _ = self.out_tx.send(EngineMsg::CdpResponse {
                 tab_id,
                 request_id,
@@ -702,16 +693,77 @@ impl EngineManager {
             });
             return;
         }
-        // Official has no raw DOM or accessibility access at all; with extensions active, a raw
-        // caller could reach content scripts' closed shadow roots, so only typed calls may.
-        let raw_dom = self.extensions.is_some() && (method.starts_with("DOM.") || method.starts_with("Accessibility."));
-        let reach = crate::cdp_ledger::grant_gated(t)
-            .then(|| t.cdp_ledger.lock().unwrap().reach(&method, None, None, &params));
+        // Allow cross-session targeting ONLY for engine-verified, announced, non-extension web
+        // OOPIF sessions (`EngineCdpLedger::verify_web_session`). Unknown sessions, extension
+        // iframes, and `chrome-extension://` targets fail closed immediately.
+        let verified_oopif_frame: Option<String> = if let Some(ref sid) = session_id {
+            match t.cdp_ledger.lock().unwrap().verify_web_session(sid) {
+                Ok(fid) => Some(fid),
+                Err(msg) => {
+                    let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                        tab_id,
+                        request_id,
+                        ok: false,
+                        result: json!({ "message": msg }),
+                    });
+                    return;
+                }
+            }
+        } else {
+            // Root raw untyped calls still fail closed whenever ANY extension frame is present.
+            if surface != Surface::Clean {
+                let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                    tab_id,
+                    request_id,
+                    ok: false,
+                    result: json!({ "message": "Agent browser tools cannot read or act on extension pages or tabs with extension frames." }),
+                });
+                return;
+            }
+            None
+        };
+        // With extensions enabled, raw untyped DOM/Accessibility calls on extension surfaces are
+        // blocked above; on clean web pages or verified non-extension OOPIFs we verify the target
+        // web frame through `EngineCdpLedger` and attach a reply-time `Post::Frame` check so
+        // Snapshot v2 + OOPIFs continue working while extension surfaces stay sealed.
+        let is_dom_or_ax = method.starts_with("DOM.") || method.starts_with("Accessibility.");
+        let verified_frame: Option<String> = if let Some(fid) = verified_oopif_frame {
+            Some(fid)
+        } else if self.extensions.is_some() && is_dom_or_ax {
+            let res = {
+                let ledger = t.cdp_ledger.lock().unwrap();
+                match ledger.verify_root_web_frame() {
+                    Ok(fid) => Ok(Some(fid)),
+                    Err(_) if method == "DOM.enable" && !ledger.has_excluded() => Ok(None),
+                    Err(msg) => Err(msg),
+                }
+            };
+            match res {
+                Ok(fid) => fid,
+                Err(msg) => {
+                    let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                        tab_id,
+                        request_id,
+                        ok: false,
+                        result: json!({ "message": msg }),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let reach = crate::cdp_ledger::grant_gated(t).then(|| {
+            t.cdp_ledger.lock().unwrap().reach(
+                &method,
+                session_id.as_deref(),
+                verified_frame.as_deref(),
+                &params,
+            )
+        });
         let granted = reach.as_ref().is_some_and(|r| crate::cdp_ledger::granted_origin(t, &self.permissions, r).is_some());
         let checked = if granted {
             Err(crate::permissions::INHERITED_PERMISSION_MSG.to_owned())
-        } else if raw_dom {
-            Err("DOM and accessibility DevTools calls are not permitted while browser extensions are active.".to_owned())
         } else {
             browser_policy::check_cdp(&method, &params, true)
         };
@@ -788,16 +840,16 @@ impl EngineManager {
             );
             return;
         }
-        // Only disable `Runtime` first if it is already enabled on the root session so Chromium
+        // Only disable `Runtime` first if it is already enabled on the target session so Chromium
         // replays existing execution contexts cleanly while preserving stealth/suppression tracking.
         let disable = {
             let mut ledger = t.cdp_ledger.lock().unwrap();
             ledger.app_attached = true;
             if method == "Runtime.enable" {
-                let was_enabled = ledger.is_runtime_enabled(None);
-                let disable_msg = was_enabled.then(|| ledger.runtime_disable(None));
+                let was_enabled = ledger.is_runtime_enabled(session_id.as_deref());
+                let disable_msg = was_enabled.then(|| ledger.runtime_disable(session_id.as_deref()));
                 ledger.mark_runtime_requested();
-                ledger.mark_runtime_enabled(None);
+                ledger.mark_runtime_enabled(session_id.as_deref());
                 disable_msg
             } else {
                 None
@@ -806,10 +858,10 @@ impl EngineManager {
         if let Some(disable) = disable {
             t.host.send_dev_tools_message(Some(disable.as_bytes()));
             for binding in [
-                Some(t.passkeys.binding_msg(None)),
-                Some(t.media_gate.binding_msg(None)),
-                Some(t.notification_gate.binding_msg(None)),
-                t.clipboard_gate.binding_msg(None),
+                Some(t.passkeys.binding_msg(session_id.as_deref())),
+                Some(t.media_gate.binding_msg(session_id.as_deref())),
+                Some(t.notification_gate.binding_msg(session_id.as_deref())),
+                t.clipboard_gate.binding_msg(session_id.as_deref()),
             ]
             .into_iter()
             .flatten()
@@ -818,25 +870,35 @@ impl EngineManager {
             }
         }
         let msg_id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+        // Root raw calls keep `typed: None` so reply-time check enforces `Surface::Clean` (no
+        // mid-flight extension subframe); verified OOPIF sessions bind `Post::Frame(fid)`.
+        let typed_post = if session_id.is_some() {
+            verified_frame.map(|fid| (crate::frame_authority::Post::Frame(fid), session_id.clone()))
+        } else {
+            None
+        };
         t.cdp_id_map.lock().unwrap().insert(
             msg_id,
             CdpPending::Raw {
                 request_id,
                 max_bytes: crate::cdp_ledger::max_cdp_response_bytes(&method),
-                typed: None,
+                typed: typed_post,
                 reach,
                 is_tracing_start: false,
             },
         );
-        let payload = json!({
+        let mut payload = json!({
             "id": msg_id,
             "method": method,
             "params": params,
         });
+        if let Some(ref sid) = session_id {
+            payload["sessionId"] = Value::String(sid.clone());
+        }
         let raw = payload.to_string();
         if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
             if method == "Runtime.enable" {
-                t.cdp_ledger.lock().unwrap().mark_runtime_disabled(None);
+                t.cdp_ledger.lock().unwrap().mark_runtime_disabled(session_id.as_deref());
             }
             t.cdp_id_map.lock().unwrap().remove(&msg_id);
             let _ = self.out_tx.send(EngineMsg::CdpResponse {

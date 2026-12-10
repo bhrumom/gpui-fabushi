@@ -332,7 +332,22 @@ async fn cdp_policy_blocks_dangerous_methods_params_and_extensions_without_hitti
         .send_cdp_raw("Runtime.evaluate", json!({ "expression": "1+1", "returnByValue": true }))
         .await;
     assert!(ok.is_ok(), "allowed CDP command should succeed: {ok:?}");
-    assert_eq!(wire_methods.lock().await.as_slice(), &["Runtime.evaluate"]);
+    let sent = wire_methods.lock().await;
+    assert_eq!(sent.last().map(String::as_str), Some("Runtime.evaluate"));
+    for m in sent.iter() {
+        assert!(
+            matches!(
+                m.as_str(),
+                "Page.enable"
+                    | "Network.enable"
+                    | "Log.enable"
+                    | "Target.setAutoAttach"
+                    | "Target.setDiscoverTargets"
+                    | "Runtime.evaluate"
+            ),
+            "unexpected wire method: {m}"
+        );
+    }
 
     let _ = shutdown_tx.send(());
 }
@@ -1730,6 +1745,7 @@ async fn h3_spoofed_json_stringify_cannot_bypass_authoritative_origin_and_fail_c
         Duration::from_secs(5),
     )
     .with_origin_policy(policy)
+    .with_offline_dns_resolution(true)
     .with_sandbox(Arc::clone(&sandbox))
     .with_host_facts(Arc::clone(&facts));
 
@@ -2013,6 +2029,7 @@ async fn m2_chrome_cdp_auto_download_isolation_dangerous_purge_and_host_facts() 
         ws_url,
         Duration::from_secs(5),
     )
+    .with_offline_dns_resolution(true)
     .with_sandbox(Arc::clone(&sandbox))
     .with_host_facts(Arc::clone(&facts));
 
@@ -2371,6 +2388,7 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
             allowlist: vec!["allowed.example.com".to_string()],
             ..Default::default()
         })
+        .with_offline_dns_resolution(true)
         .with_sandbox(Arc::clone(&sandbox));
     let race_err = cef_backend
         .navigate("https://allowed.example.com/stale-race")

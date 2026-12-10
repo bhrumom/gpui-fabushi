@@ -767,3 +767,448 @@ fn netscape_utf8_boundary_cookie_path_sanitization_and_dot_profile_key_rejected(
         "profile_dir_by_key(\".\") must be rejected"
     );
 }
+
+fn encrypt_chrome_cbc_with_iter(tag: &[u8; 3], password: &str, iterations: u32, plaintext: &[u8]) -> Vec<u8> {
+    let mut key = [0u8; 16];
+    pbkdf2_hmac::<Sha1>(password.as_bytes(), b"saltysalt", iterations, &mut key);
+    let pad_len = 16 - (plaintext.len() % 16);
+    let mut padded = plaintext.to_vec();
+    padded.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+    let mut enc = cbc::Encryptor::<Aes128>::new_from_slices(&key, &[0x20u8; 16]).unwrap();
+    for chunk in padded.chunks_exact_mut(16) {
+        enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+    }
+    let mut out = tag.to_vec();
+    out.extend_from_slice(&padded);
+    out
+}
+
+fn encrypt_windows_chrome_gcm(tag: &[u8; 3], key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+    let ct = cipher.encrypt(Nonce::from_slice(nonce), plaintext).unwrap();
+    let mut out = tag.to_vec();
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct);
+    out
+}
+
+#[test]
+fn cross_platform_browser_safe_storage_windows_gcm_v20_and_linux_decryption() {
+    use base64::Engine as _;
+    use bot_browser::{
+        ChromeKeyProvider, StaticWindowsKeyProvider, SystemChromeKeyProvider,
+        default_chrome_cookie_candidates, extract_windows_os_crypt_key_from_local_state_with,
+        import_cookies_from_chromium_profile, infer_browser_id_from_cookie_path,
+        macos_safe_storage_candidates_for_browser,
+    };
+    use zeroize::Zeroizing;
+
+    // 1. Multi-browser macOS Safe Storage lookup + path inference.
+    assert!(macos_safe_storage_candidates_for_browser("arc").contains(&("Arc Safe Storage", "Arc")));
+    assert!(macos_safe_storage_candidates_for_browser("brave").contains(&("Brave Safe Storage", "Brave")));
+    assert!(macos_safe_storage_candidates_for_browser("edge").contains(&("Microsoft Edge Safe Storage", "Microsoft Edge")));
+    assert!(macos_safe_storage_candidates_for_browser("vivaldi").contains(&("Vivaldi Safe Storage", "Vivaldi")));
+    assert!(macos_safe_storage_candidates_for_browser("dia").contains(&("Dia Safe Storage", "Dia")));
+    assert!(macos_safe_storage_candidates_for_browser("comet").contains(&("Comet Safe Storage", "Comet")));
+    assert!(macos_safe_storage_candidates_for_browser("opera").contains(&("Opera Safe Storage", "Opera")));
+    assert_eq!(infer_browser_id_from_cookie_path(std::path::Path::new("/Users/u/Library/Application Support/Arc/User Data/Default/Cookies")), Some("arc"));
+    assert_eq!(infer_browser_id_from_cookie_path(std::path::Path::new("/home/u/.config/BraveSoftware/Brave-Browser/Default/Network/Cookies")), Some("brave"));
+    assert_eq!(infer_browser_id_from_cookie_path(std::path::Path::new("C:\\Users\\u\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Network\\Cookies")), Some("edge"));
+    assert_eq!(SystemChromeKeyProvider::for_browser("arc").browser_id(), Some("arc"));
+
+    // Network/Cookies must be included in default_chrome_cookie_candidates().
+    let candidates = default_chrome_cookie_candidates();
+    assert!(
+        candidates.iter().any(|p| p.to_string_lossy().replace('\\', "/").ends_with("Network/Cookies")),
+        "default_chrome_cookie_candidates must include Network/Cookies"
+    );
+
+    // 2. Windows Local State DPAPI extraction + validation.
+    let tmp = TempDir::new().unwrap();
+    let local_state = tmp.path().join("Local State");
+    let raw_gcm_key = [0x5Au8; 32];
+    let mut dpapi_prefixed = b"DPAPI".to_vec();
+    dpapi_prefixed.extend_from_slice(b"mock-dpapi-protected-blob");
+    let enc_b64 = base64::engine::general_purpose::STANDARD.encode(&dpapi_prefixed);
+    std::fs::write(
+        &local_state,
+        serde_json::json!({ "os_crypt": { "encrypted_key": enc_b64 } }).to_string(),
+    )
+    .unwrap();
+    let unwrapped = extract_windows_os_crypt_key_from_local_state_with(&local_state, |blob| {
+        assert_eq!(blob, b"mock-dpapi-protected-blob");
+        Ok(Zeroizing::new(raw_gcm_key.to_vec()))
+    })
+    .expect("extract windows os_crypt key");
+    assert_eq!(*unwrapped, raw_gcm_key);
+
+    // Reject missing DPAPI prefix.
+    std::fs::write(
+        &local_state,
+        serde_json::json!({ "os_crypt": { "encrypted_key": base64::engine::general_purpose::STANDARD.encode(b"NOPE12345") } }).to_string(),
+    )
+    .unwrap();
+    assert!(extract_windows_os_crypt_key_from_local_state_with(&local_state, |_| Ok(Zeroizing::new(vec![0u8; 32]))).is_err());
+
+    // 3. Windows AES-256-GCM decryption (with Chrome DB v24 SHA256(host_key) prefix) + v20 App-Bound detection!
+    let win_db = tmp.path().join("Default/Network/Cookies");
+    std::fs::create_dir_all(win_db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&win_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO meta (key, value) VALUES ('version', '24');
+         CREATE TABLE cookies (
+             host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+             encrypted_value BLOB NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL,
+             is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, samesite INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+    let mut v24_win = Sha256::digest(b".linear.app").to_vec();
+    v24_win.extend_from_slice(b"win_gcm_session_token");
+    let gcm_blob = encrypt_windows_chrome_gcm(b"v10", &raw_gcm_key, &[0x11u8; 12], &v24_win);
+    let v20_blob = b"v20app_bound_opaque_ciphertext_bytes_123456".to_vec();
+    conn.execute(
+        "INSERT INTO cookies VALUES (?1, ?2, '', ?3, '/', 0, 1, 1, 1)",
+        rusqlite::params![".linear.app", "lin_sid", gcm_blob],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cookies VALUES (?1, ?2, '', ?3, '/', 0, 1, 1, 2)",
+        rusqlite::params![".linear.app", "ab_cookie", v20_blob],
+    )
+    .unwrap();
+    drop(conn);
+
+    let win_provider = StaticWindowsKeyProvider::new(raw_gcm_key);
+    assert!(!format!("{win_provider:?}").contains("90"));
+    let win_report = import_cookies_from_chromium_profile(
+        "chrome",
+        &win_db,
+        &win_provider,
+        &ChromeImportOptions {
+            domain_filter: Some("linear.app".into()),
+            include_expired: false,
+            skip_undecryptable: true,
+        },
+    )
+    .expect("windows gcm + v20 skip");
+    assert!(win_report.used_key_provider);
+    assert_eq!(win_report.imported_count, 1);
+    assert_eq!(win_report.cookies[0].name, "lin_sid");
+    assert_eq!(win_report.cookies[0].value, "win_gcm_session_token");
+    assert_eq!(win_report.skipped_app_bound_v20_count, 1);
+    assert_eq!(win_report.skipped_encrypted_count, 1);
+    let guidance = win_report
+        .diagnostic_guidance
+        .as_deref()
+        .expect("v20 must produce actionable diagnostic guidance");
+    assert!(guidance.contains("v20") && guidance.contains("Chrome Extension Bridge"));
+
+    // When skip_undecryptable=false, v20 returns explicit CookieImport error with guidance.
+    let v20_err = import_cookies_from_chromium_profile(
+        "chrome",
+        &win_db,
+        &win_provider,
+        &ChromeImportOptions {
+            domain_filter: None,
+            include_expired: false,
+            skip_undecryptable: false,
+        },
+    )
+    .expect_err("v20 must error when skip_undecryptable=false");
+    assert!(v20_err.to_string().contains("Chrome Extension Bridge"));
+
+    // 4. Linux 1-iteration v10 ("peanuts") + v11 (Secret Service) decryption.
+    struct MockLinuxKeyProvider(String);
+    impl ChromeKeyProvider for MockLinuxKeyProvider {
+        fn chrome_safe_storage_password(&self) -> Result<Zeroizing<String>, BotBrowserError> {
+            Ok(Zeroizing::new(self.0.clone()))
+        }
+        fn allows_linux_peanuts_fallback(&self) -> bool {
+            true
+        }
+    }
+
+    let linux_db = tmp.path().join("linux-chrome/Default/Cookies");
+    std::fs::create_dir_all(linux_db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&linux_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO meta (key, value) VALUES ('version', '24');
+         CREATE TABLE cookies (
+             host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+             encrypted_value BLOB NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL,
+             is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, samesite INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+    let mut peanuts_v24 = Sha256::digest(b".slack.com").to_vec();
+    peanuts_v24.extend_from_slice(b"linux_peanuts_v10_val");
+    let v10_peanuts = encrypt_chrome_cbc_with_iter(b"v10", "peanuts", 1, &peanuts_v24);
+    let mut v11_v24 = Sha256::digest(b".slack.com").to_vec();
+    v11_v24.extend_from_slice(b"linux_secret_service_v11_val");
+    let v11_secret = encrypt_chrome_cbc_with_iter(b"v11", "gnome-keyring-pw", 1, &v11_v24);
+    conn.execute(
+        "INSERT INTO cookies VALUES (?1, ?2, '', ?3, '/', 0, 1, 1, 1)",
+        rusqlite::params![".slack.com", "d_v10", v10_peanuts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cookies VALUES (?1, ?2, '', ?3, '/', 0, 1, 1, 2)",
+        rusqlite::params![".slack.com", "d_v11", v11_secret],
+    )
+    .unwrap();
+    drop(conn);
+
+    let linux_provider = MockLinuxKeyProvider("gnome-keyring-pw".into());
+    let linux_report = import_cookies_from_chromium_profile(
+        "chrome",
+        &linux_db,
+        &linux_provider,
+        &ChromeImportOptions::default(),
+    )
+    .expect("linux v10 peanuts + v11 secret service");
+    assert_eq!(linux_report.imported_count, 2);
+    let map: std::collections::HashMap<_, _> = linux_report
+        .cookies
+        .iter()
+        .map(|c| (c.name.as_str(), c.value.as_str()))
+        .collect();
+    if cfg!(target_os = "linux") {
+        assert_eq!(map.get("d_v10"), Some(&"linux_peanuts_v10_val"));
+    }
+    assert_eq!(map.get("d_v11"), Some(&"linux_secret_service_v11_val"));
+}
+
+fn push_varint64(out: &mut Vec<u8>, mut val: u64) {
+    while val >= 0x80 {
+        out.push(((val as u8) & 0x7f) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn build_leveldb_block(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        push_varint64(&mut block, 0); // shared = 0
+        push_varint64(&mut block, k.len() as u64);
+        push_varint64(&mut block, v.len() as u64);
+        block.extend_from_slice(k);
+        block.extend_from_slice(v);
+    }
+    // 1 restart point at offset 0, followed by num_restarts = 1.
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(&1u32.to_le_bytes());
+    block
+}
+
+fn snappy_encode_literal_only(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_varint64(&mut out, input.len() as u64);
+    let mut pos = 0;
+    while pos < input.len() {
+        let chunk_len = (input.len() - pos).min(60);
+        out.push(((chunk_len - 1) as u8) << 2);
+        out.extend_from_slice(&input[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    out
+}
+
+fn build_synthetic_ldb(records: &[(&[u8], &[u8], u64, u8)], use_snappy: bool) -> Vec<u8> {
+    let mut internal_entries: Vec<(Vec<u8>, Vec<u8>)> = records
+        .iter()
+        .map(|(k, v, seq, kind)| {
+            let mut ikey = k.to_vec();
+            let trailer = (seq << 8) | (*kind as u64);
+            ikey.extend_from_slice(&trailer.to_le_bytes());
+            (ikey, v.to_vec())
+        })
+        .collect();
+    internal_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let refs: Vec<(&[u8], &[u8])> = internal_entries
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let raw_data_block = build_leveldb_block(&refs);
+    let (data_payload, compression_tag) = if use_snappy {
+        (snappy_encode_literal_only(&raw_data_block), 1u8)
+    } else {
+        (raw_data_block, 0u8)
+    };
+
+    let mut file = Vec::new();
+    let data_off = 0u64;
+    let data_sz = data_payload.len() as u64;
+    file.extend_from_slice(&data_payload);
+    file.push(compression_tag);
+    file.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+
+    let mut handle = Vec::new();
+    push_varint64(&mut handle, data_off);
+    push_varint64(&mut handle, data_sz);
+    let index_block = build_leveldb_block(&[(b"z", &handle)]);
+    let index_off = file.len() as u64;
+    let index_sz = index_block.len() as u64;
+    file.extend_from_slice(&index_block);
+    file.push(0u8); // uncompressed index
+    file.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut footer = Vec::new();
+    push_varint64(&mut footer, 0); // metaindex off
+    push_varint64(&mut footer, 0); // metaindex sz
+    push_varint64(&mut footer, index_off);
+    push_varint64(&mut footer, index_sz);
+    footer.resize(40, 0);
+    footer.extend_from_slice(&[0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]);
+    file.extend_from_slice(&footer);
+    file
+}
+
+fn build_synthetic_log(base_seq: u64, ops: &[(u8, &[u8], &[u8])]) -> Vec<u8> {
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&base_seq.to_le_bytes());
+    batch.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    for (tag, k, v) in ops {
+        batch.push(*tag);
+        push_varint64(&mut batch, k.len() as u64);
+        batch.extend_from_slice(k);
+        if *tag == 1 {
+            push_varint64(&mut batch, v.len() as u64);
+            batch.extend_from_slice(v);
+        }
+    }
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    rec.extend_from_slice(&(batch.len() as u16).to_le_bytes());
+    rec.push(1u8); // Full record
+    rec.extend_from_slice(&batch);
+    rec
+}
+
+#[test]
+fn firefox_moz_cookies_and_chromium_local_storage_leveldb_import() {
+    use bot_browser::engine::ExternalBrowserEngine;
+    use bot_browser::{
+        import_browser_profile_full, import_cookies_from_firefox_sqlite,
+        import_local_storage_from_chromium_profile,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Firefox cookies.sqlite (moz_cookies) read-only import.
+    let ff_db = tmp.path().join("firefox/cookies.sqlite");
+    std::fs::create_dir_all(ff_db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&ff_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE moz_cookies (
+             host TEXT, name TEXT, value TEXT, path TEXT,
+             expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO moz_cookies VALUES ('.notion.so', 'token_v2', 'ff_secret_token', '/', 2000000000, 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO moz_cookies VALUES ('.notion.so', 'old_tok', 'expired', '/', 1000, 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let ff_report = import_cookies_from_firefox_sqlite(
+        &ff_db,
+        &ChromeImportOptions {
+            domain_filter: Some("notion.so".into()),
+            include_expired: false,
+            skip_undecryptable: true,
+        },
+    )
+    .expect("firefox moz_cookies import");
+    assert_eq!(ff_report.imported_count, 1);
+    assert_eq!(ff_report.skipped_expired_count, 1);
+    assert_eq!(ff_report.cookies[0].name, "token_v2");
+    assert_eq!(ff_report.cookies[0].value, "ff_secret_token");
+    assert_eq!(ff_report.cookies[0].same_site, Some(SameSitePolicy::Lax));
+
+    // 2. Chromium Local Storage/leveldb (.ldb Snappy + .log WriteBatch with overwrite & delete + UTF-16LE).
+    let prof_dir = tmp.path().join("chrome-prof/Default");
+    let leveldb_dir = prof_dir.join("Local Storage/leveldb");
+    std::fs::create_dir_all(&leveldb_dir).unwrap();
+
+    let k_token = b"_https://app.notion.so\x00\x01auth_jwt";
+    let v_token_old = b"\x01old_jwt_v1";
+    let v_token_new = b"\x01fresh_jwt_v2";
+    let k_deleted = b"_https://app.notion.so\x00\x01temp_key";
+    let v_deleted = b"\x01to_be_deleted";
+    // UTF-16LE encoded key + value for ChatGPT workspace.
+    let mut k_utf16 = b"_https://chatgpt.com\x00\x00".to_vec();
+    for u in "org".encode_utf16() {
+        k_utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut v_utf16 = vec![0x00u8];
+    for u in "团队-1".encode_utf16() {
+        v_utf16.extend_from_slice(&u.to_le_bytes());
+    }
+
+    let ldb_bytes = build_synthetic_ldb(
+        &[
+            (k_token, v_token_old, 10, 1),
+            (k_deleted, v_deleted, 11, 1),
+            (&k_utf16, &v_utf16, 12, 1),
+        ],
+        true,
+    );
+    std::fs::write(leveldb_dir.join("000005.ldb"), ldb_bytes).unwrap();
+
+    // Newer .log overwrites auth_jwt and deletes temp_key!
+    let log_bytes = build_synthetic_log(
+        20,
+        &[(1, k_token, v_token_new), (0, k_deleted, b"")],
+    );
+    std::fs::write(leveldb_dir.join("000006.log"), log_bytes).unwrap();
+
+    let ls = import_local_storage_from_chromium_profile(&prof_dir, None)
+        .expect("read chromium leveldb localStorage");
+    assert_eq!(
+        ls.get("https://app.notion.so").and_then(|m| m.get("auth_jwt")).map(String::as_str),
+        Some("fresh_jwt_v2"),
+        "newer .log write must override older .ldb entry"
+    );
+    assert!(
+        ls.get("https://app.notion.so").and_then(|m| m.get("temp_key")).is_none(),
+        "deleted key in .log must be excluded"
+    );
+    assert_eq!(
+        ls.get("https://chatgpt.com").and_then(|m| m.get("org")).map(String::as_str),
+        Some("团队-1"),
+        "UTF-16LE keys and values must decode accurately"
+    );
+
+    // Domain filter isolates single origin.
+    let filtered = import_local_storage_from_chromium_profile(&prof_dir, Some("chatgpt.com"))
+        .expect("filtered leveldb");
+    assert_eq!(filtered.len(), 1);
+    assert!(filtered.contains_key("https://chatgpt.com"));
+
+    // Combined import_browser_profile_full works cleanly on Firefox & Chromium profiles.
+    let full = import_browser_profile_full(
+        "firefox",
+        ExternalBrowserEngine::Firefox,
+        ff_db.parent().unwrap(),
+        Some(&ff_db),
+        &NoopChromeKeyProvider,
+        &ChromeImportOptions::default(),
+    )
+    .expect("full firefox import");
+    assert_eq!(full.cookies_report.imported_count, 1);
+    assert_eq!(full.local_storage_entries_count, 0);
+}

@@ -85,6 +85,7 @@ pub struct PopupFactory {
     permissions: Arc<crate::permissions::PermissionTracker>,
     downloads: Arc<crate::downloads::Downloads>,
     next_cdp_id: Arc<AtomicI32>,
+    daily_driver: Arc<AtomicBool>,
     pending: Mutex<HashMap<u64, PendingAdoptedPopup>>,
     #[cfg(windows)]
     gpu: Option<Arc<crate::d3d_frames::Gpu>>,
@@ -100,6 +101,7 @@ impl PopupFactory {
         permissions: Arc<crate::permissions::PermissionTracker>,
         downloads: Arc<crate::downloads::Downloads>,
         next_cdp_id: Arc<AtomicI32>,
+        daily_driver: Arc<AtomicBool>,
         #[cfg(windows)] gpu: Option<Arc<crate::d3d_frames::Gpu>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -111,6 +113,7 @@ impl PopupFactory {
             permissions,
             downloads,
             next_cdp_id,
+            daily_driver,
             pending: Mutex::new(HashMap::new()),
             #[cfg(windows)]
             gpu,
@@ -270,6 +273,7 @@ impl PopupFactory {
         let life_span = crate::prompts::TabLifeSpanHandler::new(
             popup_tab_id,
             false,
+            self.daily_driver.clone(),
             context_ready.clone(),
             prompts.clone(),
             self.out_tx.clone(),
@@ -332,6 +336,8 @@ impl PopupFactory {
                 self.events.clone(),
             ),
             prompts.clone(),
+            self.daily_driver.clone(),
+            false,
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());

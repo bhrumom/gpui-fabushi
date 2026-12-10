@@ -125,6 +125,27 @@ impl ServerOpsError {
     }
 }
 
+impl From<crate::browser_service::BrowserRpcError> for ServerOpsError {
+    fn from(err: crate::browser_service::BrowserRpcError) -> Self {
+        match err {
+            crate::browser_service::BrowserRpcError::InvalidArgument(msg) => {
+                Self::InvalidArgument(msg)
+            }
+            crate::browser_service::BrowserRpcError::NotFound(msg) => Self::NotFound(msg),
+            crate::browser_service::BrowserRpcError::PermissionDenied(msg) => {
+                Self::PermissionDenied(msg)
+            }
+            crate::browser_service::BrowserRpcError::Conflict(msg) => Self::Conflict(msg),
+            crate::browser_service::BrowserRpcError::Unavailable {
+                message,
+                remediation,
+            } => Self::Unavailable(format!("{message} Remediation: {remediation}")),
+            crate::browser_service::BrowserRpcError::Timeout(msg) => Self::Unavailable(msg),
+            crate::browser_service::BrowserRpcError::Internal(msg) => Self::Unavailable(msg),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRecord {
     pub id: String,

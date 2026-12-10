@@ -358,7 +358,7 @@ impl ExtensionHub {
             g.sessions.insert(session_id.clone(), entry);
             g.policies.get(&reg.member_id).filter(|p| p.revision > 0).cloned()
         };
-        if let Some(p) = init_pol { let _ = tx.try_send(policy_to_frame(&p)); }
+        if let Some(p) = init_pol { send_control_frame_reliable(&tx, policy_to_frame(&p)); }
         let _ = self.events.send(ExtensionHubEvent::SessionConnected(summary));
         (session_id, rx)
     }
@@ -492,23 +492,33 @@ impl ExtensionHub {
                     resolved_by: resolved_by.clone(), note: note.clone(),
                     resolved_at_ms: if resolved_at_ms > 0 { resolved_at_ms } else { now_ms },
                 };
-                broadcast_frames(&siblings, fwd);
+                broadcast_control_frames(&siblings, fwd);
                 let _ = self.events.send(ExtensionHubEvent::ApprovalResolved {
                     approval_id: removed.approval_id, member_id: removed.member_id, kind: removed.kind, decision, resolved_by, note,
                 });
                 Ok(())
             }
             ExtWireFrame::PolicySync { default_policy, allowed_origins, blocked_origins, share_enabled, revision } => {
-                let (member_id, policy, siblings) = {
+                let (member_id, policy, targets) = {
                     let mut g = self.inner.write();
                     let member_id = g.touch_member_id(session_id, now_ms)?;
                     let cur = g.policies.entry(member_id.clone()).or_default();
-                    let next = sanitize_policy_state(&default_policy, allowed_origins, blocked_origins, share_enabled.or(cur.share_enabled), cur.revision.max(revision).saturating_add(1));
+                    let inbound_sanitized = sanitize_policy_state(
+                        &default_policy,
+                        allowed_origins,
+                        blocked_origins,
+                        share_enabled,
+                        revision,
+                    );
+                    let (next, weakened_attempt) = merge_inbound_extension_policy(cur, &inbound_sanitized);
                     *cur = next.clone();
-                    let siblings = g.member_senders(&member_id, Some(session_id));
-                    (member_id, next, siblings)
+                    // If the extension attempted to weaken host blocklists/default_policy, echo the
+                    // authoritative host policy back to the sender as well as sibling sessions.
+                    let exclude = (!weakened_attempt).then_some(session_id);
+                    let targets = g.member_senders(&member_id, exclude);
+                    (member_id, next, targets)
                 };
-                broadcast_frames(&siblings, policy_to_frame(&policy));
+                broadcast_control_frames(&targets, policy_to_frame(&policy));
                 let _ = self.events.send(ExtensionHubEvent::PolicySynced { member_id, policy });
                 Ok(())
             }
@@ -673,13 +683,13 @@ impl ExtensionHub {
             (removed, g.member_senders(member_id, None), maybe_policy)
         };
 
-        broadcast_frames(&targets, ExtWireFrame::ApprovalResolved {
+        broadcast_control_frames(&targets, ExtWireFrame::ApprovalResolved {
             approval_id: removed.approval_id.clone(), decision,
             args_hash: (!removed.args_hash.is_empty()).then(|| removed.args_hash.clone()),
             resolved_by: resolved_by.clone(), note: note.clone(), resolved_at_ms: now_ms,
         });
         if let Some(policy) = maybe_policy {
-            broadcast_frames(&targets, policy_to_frame(&policy));
+            broadcast_control_frames(&targets, policy_to_frame(&policy));
             let _ = self.events.send(ExtensionHubEvent::PolicySynced { member_id: member_id.into(), policy });
         }
         let _ = self.events.send(ExtensionHubEvent::ApprovalResolved {
@@ -706,7 +716,7 @@ impl ExtensionHub {
             *cur = next.clone();
             (next, g.member_senders(member_id, None))
         };
-        broadcast_frames(&targets, policy_to_frame(&policy));
+        broadcast_control_frames(&targets, policy_to_frame(&policy));
         let _ = self.events.send(ExtensionHubEvent::PolicySynced { member_id: member_id.into(), policy: policy.clone() });
         Ok(policy)
     }
@@ -735,15 +745,141 @@ impl ExtensionHub {
         };
         for tx in senders { let _ = tx.send(Err(BotBrowserError::ControlCancelled(reason.clone()))); }
         let affected = targets.len();
-        broadcast_frames(&targets, ExtWireFrame::EmergencyStop { reason: reason.clone(), initiated_by: initiated_by.clone(), timestamp_ms: now_ms });
+        broadcast_control_frames(&targets, ExtWireFrame::EmergencyStop { reason: reason.clone(), initiated_by: initiated_by.clone(), timestamp_ms: now_ms });
+        broadcast_control_frames(&targets, policy_to_frame(&disabled_policy));
         let _ = self.events.send(ExtensionHubEvent::EmergencyStop { member_id: member_id.into(), reason, initiated_by, affected_sessions: affected });
         let _ = self.events.send(ExtensionHubEvent::PolicySynced { member_id: member_id.into(), policy: disabled_policy });
         affected
     }
 }
 
-fn broadcast_frames(targets: &[mpsc::Sender<ExtWireFrame>], frame: ExtWireFrame) {
-    for tx in targets { let _ = tx.try_send(frame.clone()); }
+/// Sends a critical control frame (`PolicySync`, `EmergencyStop`, `ApprovalResolved`) without
+/// silently dropping it when the bounded outbound mpsc channel is temporarily full.
+fn send_control_frame_reliable(tx: &mpsc::Sender<ExtWireFrame>, frame: ExtWireFrame) {
+    match tx.try_send(frame) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tx_owned = tx.clone();
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), tx_owned.send(returned)).await;
+                });
+            } else {
+                // Non-Tokio synchronous fallback: spin briefly to yield to consumer thread.
+                let mut pending = returned;
+                for _ in 0..8 {
+                    std::thread::yield_now();
+                    match tx.try_send(pending) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(ret)) => pending = ret,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn broadcast_control_frames(targets: &[mpsc::Sender<ExtWireFrame>], frame: ExtWireFrame) {
+    for tx in targets {
+        send_control_frame_reliable(tx, frame.clone());
+    }
+}
+
+fn policy_strictness_rank(policy: &str) -> u8 {
+    match policy.trim() {
+        "allow_read_only" => 0,
+        "ask_on_new_site" => 1,
+        "ask_every_time" => 2,
+        "deny_unknown" => 3,
+        "disabled" => 4,
+        _ => 1,
+    }
+}
+
+/// Merges an inbound extension `PolicySync` with the authoritative host policy so an untrusted or
+/// stale extension can NEVER weaken host `default_policy`, drop host `blocked_origins`, allow a
+/// host-blocked origin, or re-enable sharing after a host-enforced `disabled`/EmergencyStop state.
+///
+/// Returns `(merged_policy, rejected_weakening_attempt)`.
+fn merge_inbound_extension_policy(
+    host_cur: &ExtPolicyState,
+    inbound: &ExtPolicyState,
+) -> (ExtPolicyState, bool) {
+    let next_rev = host_cur.revision.max(inbound.revision).saturating_add(1);
+    let mut weakened = false;
+
+    let default_policy = if host_cur.revision > 0
+        && policy_strictness_rank(&inbound.default_policy) < policy_strictness_rank(&host_cur.default_policy)
+    {
+        weakened = true;
+        host_cur.default_policy.clone()
+    } else {
+        inbound.default_policy.clone()
+    };
+
+    let mut blocked_set: HashSet<String> = host_cur.blocked_origins.iter().cloned().collect();
+    let host_blocked_count = blocked_set.len();
+    for b in &inbound.blocked_origins {
+        blocked_set.insert(b.clone());
+    }
+    if host_blocked_count > 0
+        && host_cur
+            .blocked_origins
+            .iter()
+            .any(|hb| !inbound.blocked_origins.contains(hb))
+    {
+        weakened = true;
+    }
+    let mut blocked_origins: Vec<String> = blocked_set.iter().cloned().collect();
+    blocked_origins.sort();
+
+    let allowed_origins = if default_policy == "disabled" {
+        if !inbound.allowed_origins.is_empty() && inbound.allowed_origins != host_cur.allowed_origins {
+            weakened = true;
+        }
+        host_cur
+            .allowed_origins
+            .iter()
+            .filter(|a| !blocked_set.contains(*a))
+            .cloned()
+            .collect()
+    } else {
+        let mut allowed = Vec::new();
+        for a in &inbound.allowed_origins {
+            if blocked_set.contains(a) {
+                weakened = true;
+            } else {
+                allowed.push(a.clone());
+            }
+        }
+        allowed.sort();
+        allowed.dedup();
+        allowed
+    };
+
+    let share_enabled = if default_policy == "disabled" {
+        if inbound.share_enabled == Some(true) {
+            weakened = true;
+        }
+        Some(false)
+    } else if host_cur.revision > 0 && host_cur.share_enabled == Some(false) && inbound.share_enabled == Some(true) {
+        weakened = true;
+        Some(false)
+    } else {
+        inbound.share_enabled.or(host_cur.share_enabled)
+    };
+
+    (
+        ExtPolicyState {
+            default_policy,
+            allowed_origins,
+            blocked_origins,
+            share_enabled,
+            revision: next_rev,
+        },
+        weakened,
+    )
 }
 
 fn policy_to_frame(p: &ExtPolicyState) -> ExtWireFrame {
@@ -760,10 +896,16 @@ fn sanitize_policy_state(default_policy: &str, allowed_origins: Vec<String>, blo
         _ => EXTENSION_DEFAULT_POLICY,
     };
     let safe_share = if safe_default == "disabled" { Some(false) } else { share_enabled };
+    let blocked = normalize_origin_list(blocked_origins);
+    let blocked_set: HashSet<&str> = blocked.iter().map(String::as_str).collect();
+    let allowed = normalize_origin_list(allowed_origins)
+        .into_iter()
+        .filter(|o| !blocked_set.contains(o.as_str()))
+        .collect();
     ExtPolicyState {
         default_policy: safe_default.into(),
-        allowed_origins: normalize_origin_list(allowed_origins),
-        blocked_origins: normalize_origin_list(blocked_origins),
+        allowed_origins: allowed,
+        blocked_origins: blocked,
         share_enabled: safe_share,
         revision,
     }

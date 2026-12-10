@@ -588,7 +588,41 @@ impl BrowserWorkspace {
             .overflow_x_scroll()
             .flex_shrink();
 
-        for (idx, tab) in self.session.tabs.iter().enumerate() {
+        let open_tab_ids: Vec<String> = self.session.tabs.iter().map(|t| t.id.clone()).collect();
+        let scoped_tab_ids = self
+            .task_spaces
+            .visible_tab_ids_for_active_space(&open_tab_ids);
+        let scoped_tabs: Vec<&crate::views::browser::BrowserTabEntry> = self
+            .session
+            .tabs
+            .iter()
+            .filter(|tab| scoped_tab_ids.iter().any(|id| id == &tab.id))
+            .collect();
+
+        if scoped_tabs.is_empty() && !self.task_spaces.is_user_space_active() {
+            let space_name = self.task_spaces.active_space().name.clone();
+            tab_strip = tab_strip.child(
+                div()
+                    .id("browser-tab-space-empty-hint")
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(if is_zh {
+                        format!("「{space_name}」暂无标签页")
+                    } else {
+                        format!("No tabs in \"{space_name}\"")
+                    }),
+            );
+        }
+
+        for (idx, tab) in scoped_tabs.into_iter().enumerate() {
             let is_active = active_id == Some(tab.id.as_str());
             let is_hovered = hovered_tab == Some(tab.id.as_str());
             let tab_id_click = tab.id.clone();

@@ -957,6 +957,13 @@ fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
         "miniapp_list" => Some("miniapp:control"),
         "list_connectors" => Some("connectors:read"),
         "call_connector_tool" => Some("connectors:use"),
+        "fabushi_browser_status" => Some("devices:read"),
+        "fabushi_browser_snapshot" => Some("screen:view"),
+        "fabushi_browser_spaces"
+        | "fabushi_browser_tabs"
+        | "fabushi_browser_run"
+        | "fabushi_browser_js" => Some("input:control"),
+        "fabushi_browser_emergency_stop" => Some("devices:connect"),
         _ => None,
     }
 }
@@ -2521,6 +2528,53 @@ async fn execute_mcp_tool(
                 )),
             }
         }
+        "fabushi_browser_status"
+        | "fabushi_browser_spaces"
+        | "fabushi_browser_tabs"
+        | "fabushi_browser_snapshot"
+        | "fabushi_browser_run"
+        | "fabushi_browser_js"
+        | "fabushi_browser_emergency_stop" => {
+            let rpc_method = match tool_name {
+                "fabushi_browser_status" => "browser.status",
+                "fabushi_browser_spaces" => "browser.spaces",
+                "fabushi_browser_tabs" => "browser.tabs",
+                "fabushi_browser_snapshot" => "browser.snapshot",
+                "fabushi_browser_run" => "browser.run",
+                "fabushi_browser_js" => "browser.js",
+                "fabushi_browser_emergency_stop" => "browser.emergency_stop",
+                _ => unreachable!(),
+            };
+            let ws = state.try_harness_workspace_for_user(uid).map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    -32000,
+                    "Fabushi harness workspace is temporarily unavailable".to_string(),
+                    "harness_unavailable",
+                )
+            })?;
+            let _ = crate::routes::fabushi_harness::ensure_user_browser_rpc(state, &ws);
+            let browser_ctx = fabushi_harness::browser_service::BrowserRpcContext::new(
+                verified.user_id.to_string(),
+                "official_mcp",
+            );
+            let result = ws
+                .ops
+                .dispatch_rpc_with_context(rpc_method, args.clone(), Some(&browser_ctx))
+                .await
+                .map_err(|err| {
+                    let status = StatusCode::from_u16(err.http_status_code())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    let rpc_code = match status {
+                        StatusCode::BAD_REQUEST => -32602,
+                        StatusCode::FORBIDDEN => -32003,
+                        StatusCode::NOT_FOUND => -32002,
+                        _ => -32000,
+                    };
+                    (status, rpc_code, err.to_string(), err.code())
+                })?;
+            Ok(text_tool_result(&result))
+        }
         _ => Err((
             StatusCode::NOT_FOUND,
             -32601,
@@ -2564,6 +2618,13 @@ const BUILTIN_MCP_TOOL_NAMES: &[&str] = &[
     "miniapp_list",
     "list_connectors",
     "call_connector_tool",
+    "fabushi_browser_status",
+    "fabushi_browser_spaces",
+    "fabushi_browser_tabs",
+    "fabushi_browser_snapshot",
+    "fabushi_browser_run",
+    "fabushi_browser_js",
+    "fabushi_browser_emergency_stop",
 ];
 
 fn builtin_tool_names_set() -> HashSet<&'static str> {
@@ -2571,10 +2632,14 @@ fn builtin_tool_names_set() -> HashSet<&'static str> {
 }
 
 fn mcp_tool_definitions_vec() -> Vec<Value> {
-    mcp_tool_definitions()
+    let mut tools = mcp_tool_definitions()
         .as_array()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(browser_tools) = fabushi_browser_mcp_tool_definitions().as_array() {
+        tools.extend(browser_tools.iter().cloned());
+    }
+    tools
 }
 
 fn mcp_tool_definitions() -> Value {
@@ -2914,6 +2979,153 @@ fn mcp_tool_definitions() -> Value {
                     "arguments": {
                         "type": "object",
                         "description": "JSON arguments object forwarded to the connector tool."
+                    }
+                }
+            }
+        }
+    ])
+}
+
+fn fabushi_browser_mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "fabushi_browser_status",
+            "description": "Inspect Fabushi Browser status, active Agent TaskSpaces, CEF availability, and connected Chrome MV3 Extension shared tabs for the authenticated user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Optional tab ID or namespaced chrome:<m8>:<d6>:<tid> selector."
+                    }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_spaces",
+            "description": "Manage isolated Fabushi Browser Agent TaskSpaces backed by immutable versioned PageLedgerStore (list, create, claim, hand_off, take_over, finish).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "claim", "hand_off", "take_over", "finish"],
+                        "description": "TaskSpace lifecycle operation (default: list)."
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": "Target TaskSpace ID (numeric or sp_<N>)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Display title when creating a TaskSpace."
+                    },
+                    "keep": {
+                        "type": "boolean",
+                        "description": "Keep agent-opened result tabs when finishing (user-opened tabs are always preserved)."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Optional initial public HTTP(S) URL when creating a TaskSpace."
+                    }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_tabs",
+            "description": "List, open, switch, or close tabs across Fabushi built-in CEF TaskSpaces and shared Chrome MV3 extension sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "open", "close", "switch"],
+                        "description": "Tab operation (default: list)."
+                    },
+                    "space_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "source": {
+                        "type": "string",
+                        "enum": ["all", "extension", "cef"]
+                    },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_snapshot",
+            "description": "Capture a redacted Hierarchical Snapshot v3 (multi-OOPIF AXTree + DOM fusion) with monotonic snapshot_rev, @ref IDs, validated loc= locators, and viewport fold hints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["viewport", "full_page", "subtree"]
+                    },
+                    "root_ref": { "type": "string" },
+                    "include_stable_locators": { "type": "boolean" },
+                    "all_frames": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_run",
+            "description": "Execute a declarative sandboxed multi-step browser workflow in ONE round-trip with per-step ActionReceipts, HardStopQuarantine, round-end status line, and optional 0-token trace distillation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Ordered BrowserRunStep entries (navigate, fill, click, dblclick, right_click, hover, drag, select_option, press_key, scroll, paste_rich, upload_files, handle_dialog, wait_for_*, eval_readonly, for_each, if_var, extract_text, page_fetch, assert_*, snapshot, screenshot)."
+                    },
+                    "space_id": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "distill": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_js",
+            "description": "Execute a sandboxed 1-round Code-Mode JavaScript browser script (loops, if/else, Promise.all, waitForEvent, read-only isolated evaluate, policy-guarded fetch) with HardStopQuarantine and a round-end status line.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["code"],
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Async JavaScript source using createTaskSpace/useTaskSpace/Page helpers and console.log."
+                    },
+                    "space_id": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "distill": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_emergency_stop",
+            "description": "Immediately halt all active Fabushi Browser & Chrome MV3 Extension automation for the authenticated user and transition TaskSpaces to user control.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Human-readable reason recorded on the emergency stop."
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": "Optional TaskSpace ID to scope the stop."
                     }
                 }
             }

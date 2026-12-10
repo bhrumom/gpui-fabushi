@@ -5,7 +5,7 @@
 //! finishing an agent space respects `PageLedger`-style tab ownership (`User` vs `Agent`)
 //! so user-opened tabs are never closed accidentally.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bot_browser::BrowserControlMode;
 use gpui::prelude::FluentBuilder;
@@ -208,6 +208,7 @@ pub struct TaskSpacesState {
     pub spaces: Vec<TaskSpaceEntry>,
     pub active_space_id: String,
     pub finish_prompt_space_id: Option<String>,
+    pub recently_finished_space_ids: BTreeSet<String>,
 }
 
 impl Default for TaskSpacesState {
@@ -241,6 +242,7 @@ impl TaskSpacesState {
             spaces: vec![user_space],
             active_space_id: USER_TASK_SPACE_ID.to_string(),
             finish_prompt_space_id: None,
+            recently_finished_space_ids: BTreeSet::new(),
         }
     }
 
@@ -376,6 +378,13 @@ impl TaskSpacesState {
         let sid = space_id.trim();
         if sid.is_empty() || sid == USER_TASK_SPACE_ID {
             return;
+        }
+        if status == TaskSpaceStatus::Completed {
+            if self.recently_finished_space_ids.contains(sid) && self.space_by_id(sid).is_none() {
+                return;
+            }
+        } else {
+            self.recently_finished_space_ids.remove(sid);
         }
         self.ensure_user_space();
 
@@ -729,6 +738,7 @@ impl TaskSpacesState {
         let next_active_tab_id = self
             .space_by_id(&next_active_space_id)
             .and_then(|s| s.active_tab_id.clone().or_else(|| s.tab_ids.last().cloned()));
+        self.recently_finished_space_ids.insert(space_id.to_string());
 
         Some(FinishSpacePlan {
             space_id: space_id.to_string(),
@@ -737,6 +747,41 @@ impl TaskSpacesState {
             next_active_space_id,
             next_active_tab_id,
         })
+    }
+
+    /// Returns the open tab IDs (preserving `open_tab_ids` order) belonging to `space_id`:
+    /// - For an Agent TaskSpace: returns ONLY tabs explicitly assigned to that space.
+    /// - For `我的空间` (`USER_TASK_SPACE_ID`): returns tabs assigned to `我的空间` plus any
+    ///   open tab not claimed by an Agent TaskSpace (so newly opened user tabs never vanish).
+    pub fn visible_tab_ids_for_space(&self, space_id: &str, open_tab_ids: &[String]) -> Vec<String> {
+        let Some(target) = self.space_by_id(space_id) else {
+            return open_tab_ids.to_vec();
+        };
+        if target.is_user_space() {
+            open_tab_ids
+                .iter()
+                .filter(|tid| {
+                    target.tab_ids.iter().any(|x| x == *tid)
+                        || !self
+                            .spaces
+                            .iter()
+                            .filter(|s| s.kind == TaskSpaceKind::Agent)
+                            .any(|s| s.tab_ids.iter().any(|x| x == *tid))
+                })
+                .cloned()
+                .collect()
+        } else {
+            open_tab_ids
+                .iter()
+                .filter(|tid| target.tab_ids.iter().any(|x| x == *tid))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Returns the open tab IDs belonging to the currently active TaskSpace.
+    pub fn visible_tab_ids_for_active_space(&self, open_tab_ids: &[String]) -> Vec<String> {
+        self.visible_tab_ids_for_space(&self.active_space_id, open_tab_ids)
     }
 
     /// Reconciles space membership against the live open tab IDs in `OpenBotBrowserSession`.
@@ -791,6 +836,40 @@ impl TaskSpacesState {
 // ============================================================================
 
 impl BrowserWorkspace {
+    /// Synchronizes CEF `set_agent_driven` across every live CEF tab mapped to `tab_ids`
+    /// (plus any CEF surface target owned by registered sessions in `session_registry`).
+    pub fn sync_cef_agent_driven_for_tabs(&self, tab_ids: &[String], agent_driven: bool) {
+        let mut seen_cef_ids = BTreeSet::new();
+        for tid in tab_ids {
+            if let Some(&cef_tid) = self.tab_cef_ids.get(tid) {
+                if seen_cef_ids.insert(cef_tid) {
+                    self.cef_host.set_agent_driven(cef_tid, agent_driven);
+                }
+            }
+            if let Some(sess) = self.session_registry.get_session(tid) {
+                if let Some((host, cef_tid)) = sess.backend().cef_surface_target() {
+                    if seen_cef_ids.insert(cef_tid) {
+                        host.set_agent_driven(cef_tid, agent_driven);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_space_tab_ids(&self, space_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .task_spaces
+            .space_by_id(space_id)
+            .map(|s| s.tab_ids.clone())
+            .unwrap_or_default();
+        for reg_tid in self.session_registry.tab_ids_for_task_space(space_id) {
+            if !ids.iter().any(|x| x == &reg_tid) {
+                ids.push(reg_tid);
+            }
+        }
+        ids
+    }
+
     pub fn select_task_space(&mut self, space_id: &str, cx: &mut Context<Self>) {
         let target_tab = self.task_spaces.select_space(space_id);
         if let Some(tab_id) = target_tab {
@@ -802,10 +881,19 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
+    /// User clicks 「接管」 (Take Over) on an Agent TaskSpace:
+    /// 1. Transitions UI space into `UserTakeover` and activates its tab.
+    /// 2. Persists `begin_user_control` in `PageLedgerStore` via `session_registry.hand_off_task_space`.
+    /// 3. Toggles CEF `set_agent_driven(cef_tid, false)` on every tab in the space so native file
+    ///    choosers, passkeys, and human input work unimpeded.
     pub fn take_over_task_space(&mut self, space_id: &str, cx: &mut Context<Self>) {
         let is_zh = self.language_id.starts_with("zh");
+        let mut space_tabs = self.collect_space_tab_ids(space_id);
         let target_tab = self.task_spaces.take_over_space(space_id, is_zh);
         if let Some(ref tab_id) = target_tab {
+            if !space_tabs.iter().any(|x| x == tab_id) {
+                space_tabs.push(tab_id.clone());
+            }
             if self.session.active_tab_id.as_deref() != Some(tab_id.as_str())
                 && self.session.tab_by_id(tab_id).is_some()
             {
@@ -813,33 +901,92 @@ impl BrowserWorkspace {
             }
             self.agent_overlay.hide_cursor(tab_id);
         }
+        if !space_tabs.iter().any(|x| x == &self.active_session_id) {
+            space_tabs.push(self.active_session_id.clone());
+        }
         self.agent_overlay.hide_cursor(&self.active_session_id);
+        let _ = self
+            .session_registry
+            .hand_off_task_space(space_id, Some("user_takeover"));
+        self.sync_cef_agent_driven_for_tabs(&space_tabs, false);
         self.user_take_over(cx);
     }
 
+    /// User clicks 「交回 Agent」 (Hand Back) on an Agent TaskSpace:
+    /// 1. Transitions UI space back to `Running`.
+    /// 2. Persists `cancel_user_control` in `PageLedgerStore` via `session_registry.take_over_task_space`.
+    /// 3. Restores CEF `set_agent_driven(cef_tid, true)` on every agent-owned tab in the space.
     pub fn hand_back_task_space(&mut self, space_id: &str, cx: &mut Context<Self>) {
         let is_zh = self.language_id.starts_with("zh");
+        let mut space_tabs = self.collect_space_tab_ids(space_id);
         let target_tab = self.task_spaces.hand_back_space(space_id, is_zh);
         if let Some(ref tab_id) = target_tab {
+            if !space_tabs.iter().any(|x| x == tab_id) {
+                space_tabs.push(tab_id.clone());
+            }
             if self.session.active_tab_id.as_deref() != Some(tab_id.as_str())
                 && self.session.tab_by_id(tab_id).is_some()
             {
                 let _ = self.activate_tab(tab_id, cx);
             }
         }
+        if !space_tabs.iter().any(|x| x == &self.active_session_id) {
+            space_tabs.push(self.active_session_id.clone());
+        }
         self.active_takeover_reason = None;
+        let _ = self.session_registry.take_over_task_space(space_id);
+        self.sync_cef_agent_driven_for_tabs(&space_tabs, true);
         self.user_resume_ai_from_dock(cx);
     }
 
+    /// User finishes an Agent TaskSpace with `policy`:
+    /// 1. Persists the ownership-safe finish plan in `PageLedgerStore` via
+    ///    `session_registry.plan_and_persist_task_space_finish`.
+    /// 2. Promotes retained/user tabs into `我的空间` and toggles CEF `set_agent_driven(cef_tid, false)`.
+    /// 3. Closes ONLY agent-owned tabs marked for closing while guaranteeing user-owned tabs stay open.
     pub fn finish_task_space(
         &mut self,
         space_id: &str,
         policy: FinishSpacePolicy,
         cx: &mut Context<Self>,
     ) {
-        let Some(plan) = self.task_spaces.finish_space(space_id, policy) else {
+        let keep_policy = match policy {
+            FinishSpacePolicy::KeepResultPages => "results",
+            FinishSpacePolicy::CloseAllAgentTabs => "none",
+        };
+        let registry_summary = self
+            .session_registry
+            .plan_and_persist_task_space_finish(space_id, keep_policy, &[])
+            .ok();
+        let Some(mut plan) = self.task_spaces.finish_space(space_id, policy) else {
             return;
         };
+        if let Some(ref summary) = registry_summary {
+            for retained in summary
+                .plan
+                .retain_targets
+                .iter()
+                .chain(summary.plan.preserved_user_targets.iter())
+            {
+                if !plan.tabs_retained_to_user.iter().any(|x| x == retained) {
+                    plan.tabs_retained_to_user.push(retained.clone());
+                }
+            }
+            for close_tid in &summary.plan.close_targets {
+                if !plan.tabs_retained_to_user.iter().any(|x| x == close_tid)
+                    && !plan.tabs_to_close.iter().any(|x| x == close_tid)
+                {
+                    plan.tabs_to_close.push(close_tid.clone());
+                }
+            }
+            plan.tabs_to_close
+                .retain(|tid| !plan.tabs_retained_to_user.iter().any(|r| r == tid));
+        }
+
+        // Retained / promoted tabs belong to the human user in `我的空间` now.
+        if !plan.tabs_retained_to_user.is_empty() {
+            self.sync_cef_agent_driven_for_tabs(&plan.tabs_retained_to_user, false);
+        }
         for tid in &plan.tabs_to_close {
             self.agent_overlay.hide_cursor(tid);
         }

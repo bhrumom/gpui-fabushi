@@ -12,7 +12,7 @@
         <span class="brand-mark" aria-hidden="true">F</span>
         <div>
           <h1 class="brand-title">Fabushi Browser</h1>
-          <p class="brand-sub">fabushi-client-browser-v1</p>
+          <p class="brand-sub">fabushi-client-browser-v1 (v2.41.0)</p>
         </div>
       </div>
       <span id="statusBadge" class="badge badge-offline">Disconnected</span>
@@ -53,6 +53,18 @@
         <ul id="sharedTabsList" class="tabs-list">
           <li class="empty">Enable tab sharing to expose public HTTP(S) tabs to Fabushi.</li>
         </ul>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Trusted Input &amp; Background Capture</h2>
+          <button id="enableDebuggerBtn" class="btn btn-secondary btn-sm" type="button">
+            Enable Debugger
+          </button>
+        </div>
+        <p id="debuggerHint" class="hint">
+          Optional: enables isTrusted CDP input, silent background screenshots, JS dialog handling, and AXTree snapshots.
+        </p>
       </section>
 
       <section class="card">

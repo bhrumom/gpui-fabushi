@@ -1,0 +1,14 @@
+{
+  "name": "fabushi-agent-skills",
+  "owner": {
+    "name": "Fabushi",
+    "email": "support@fabushi.ai"
+  },
+  "plugins": [
+    {
+      "name": "fabushi-browser",
+      "source": "./sdk/fabushi-browser-skill",
+      "description": "Browser automation and co-browsing with Fabushi Browser v3 via the fabushi-browser Skill"
+    }
+  ]
+}

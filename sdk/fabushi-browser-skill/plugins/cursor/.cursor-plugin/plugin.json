@@ -1,8 +1,8 @@
 {
   "name": "fabushi-browser",
   "displayName": "Fabushi Browser",
-  "version": "2.20.0",
-  "description": "Browser automation and co-browsing with Fabushi Browser v2 via the two-layer fabushi-browser Skill",
+  "version": "2.41.0",
+  "description": "Browser automation and co-browsing with Fabushi Browser v3 (Code-Mode JS, Hierarchical Snapshot v3, isolated TaskSpaces, and Chrome MV3 bridge) via the two-layer fabushi-browser Skill",
   "author": {
     "name": "Fabushi",
     "email": "support@fabushi.ai"

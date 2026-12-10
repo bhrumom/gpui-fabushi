@@ -24,7 +24,7 @@ pub const ENGINE_DOWNLOAD_MB: u32 = 150;
 
 /// Default GitHub Releases manifest URL published by `.github/workflows/release.yml`.
 pub const DEFAULT_ENGINE_INDEX_URL: &str =
-    "https://github.com/bhrumom/gpui-telegram/releases/latest/download/browser-engine-index.json";
+    "https://github.com/bhrumom/gpui-fabushi/releases/latest/download/browser-engine-index.json";
 
 /// Environment variable overrides for local development or air-gapped enterprise mirrors.
 pub const ENV_ENGINE_BIN: &str = "FABUSHI_BROWSER_ENGINE_BIN";
@@ -436,8 +436,11 @@ pub fn is_complete_engine_dir(version_dir: &Path) -> bool {
     {
         if let Some(bundle_dir) = exec.parent() {
             let libcef = bundle_dir.join("libcef.dll");
-            let engine_dll = bundle_dir.join("opencode-browser-engine.dll");
-            if libcef.is_file() && (!engine_dll.is_file() || is_reparse_or_symlink(&engine_dll)) {
+            let fabushi_dll = bundle_dir.join("fabushi-browser-engine.dll");
+            let legacy_dll = bundle_dir.join("opencode-browser-engine.dll");
+            let valid_dll = (fabushi_dll.is_file() && !is_reparse_or_symlink(&fabushi_dll))
+                || (legacy_dll.is_file() && !is_reparse_or_symlink(&legacy_dll));
+            if libcef.is_file() && !valid_dll {
                 return false;
             }
         }
@@ -454,7 +457,7 @@ fn find_macos_app_bundle(dir: &Path) -> Option<PathBuf> {
     {
         return Some(dir.to_path_buf());
     }
-    for name in ["OpenCode Browser Engine.app", "Fabushi Browser Engine.app"] {
+    for name in ["Fabushi Browser Engine.app", "OpenCode Browser Engine.app"] {
         let p = dir.join(name);
         if p.is_dir() {
             return Some(p);

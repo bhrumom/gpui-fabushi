@@ -1,9 +1,10 @@
 //! Where Chromium keeps cookies, logins and site data.
 //!
-//! The engine that holds the lock on its profile (`OPENCODE_BROWSER_PROFILE`, which the app always
-//! passes; else `co.anomaly.opencode/browser-profile` in Application Support on macOS,
-//! `%LOCALAPPDATA%` on Windows) keeps it across launches, so sign-ins stick. CEF allows one process
-//! per profile, so a second engine running at the same time gets a throwaway profile beside it
+//! The engine that holds the lock on its profile (`FABUSHI_BROWSER_PROFILE`, with read-only env
+//! fallback to `OPENCODE_BROWSER_PROFILE`; else `Fabushi/browser-profile` in Application Support
+//! on macOS, `%LOCALAPPDATA%\Fabushi\browser-profile` on Windows, `$XDG_STATE_HOME/fabushi/browser-profile`
+//! on Linux) keeps it across launches, so sign-ins stick. CEF allows one process per profile, so a
+//! second engine running at the same time gets a throwaway profile beside it
 //! (`<profile>-throwaway\pid-<pid>`), deleted when it exits.
 
 use std::fs::File;
@@ -26,10 +27,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn open() -> Self {
-        let lasting_root = std::env::var_os("FABUSHI_BROWSER_PROFILE")
-            .or_else(|| std::env::var_os("OPENCODE_BROWSER_PROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| state_dir().join("browser-profile"));
+        let lasting_root = resolve_lasting_profile_root();
         let isolated_downloads_base = isolated_downloads_dir(&lasting_root);
         #[cfg(target_os = "macos")]
         let decision = crate::mac_app::decide_cookie_key();
@@ -69,11 +67,40 @@ impl Profile {
     }
 }
 
+/// Resolves the canonical Fabushi browser profile directory:
+/// 1. `FABUSHI_BROWSER_PROFILE` (canonical env override),
+/// 2. `OPENCODE_BROWSER_PROFILE` (read-only legacy env fallback),
+/// 3. Canonical Fabushi state dir (`browser-profile`), falling back read-only for detection to
+///    [`legacy_profile_root`] without mutating or deleting legacy directories.
+pub(crate) fn resolve_lasting_profile_root() -> PathBuf {
+    std::env::var_os("FABUSHI_BROWSER_PROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("OPENCODE_BROWSER_PROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir().join("browser-profile"))
+}
+
+/// Read-only path to the legacy `co.anomaly.opencode/browser-profile` directory (never deleted).
+#[cfg(test)]
+pub(crate) fn legacy_profile_root() -> PathBuf {
+    legacy_state_dir().join("browser-profile")
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("set HOME or XDG directories")).join(fallback))
-        .join("co.anomaly.opencode")
+    xdg_dir_for(variable, fallback, "fabushi")
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_dir_for(variable: &str, fallback: &str, app_dir: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("set HOME or XDG directories"))
+                .join(fallback)
+        })
+        .join(app_dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -81,30 +108,46 @@ fn state_dir() -> PathBuf {
     xdg_dir("XDG_STATE_HOME", ".local/state")
 }
 
+#[cfg(all(target_os = "linux", test))]
+fn legacy_state_dir() -> PathBuf {
+    xdg_dir_for("XDG_STATE_HOME", ".local/state", "co.anomaly.opencode")
+}
+
 #[cfg(target_os = "macos")]
 fn state_dir() -> PathBuf {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
+    home.join("Library/Application Support/Fabushi")
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn legacy_state_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
     home.join("Library/Application Support/co.anomaly.opencode")
 }
 
 /// macOS: whether this run may use the lasting profile without making its saved sign-ins
-/// unreadable (READER-9 #378 should-fix 3). The key that encrypts the profile's cookies is recorded
-/// beside them in `opencode-cookie-key`, written only by a run that may use the profile:
+/// unreadable. The key that encrypts the profile's cookies is recorded beside them in
+/// `fabushi-cookie-key` (with read-only fallback to legacy `opencode-cookie-key`), written only
+/// by a run that may use the profile:
 /// - A Developer ID build on the mock key (its keychain is locked or missing, or
-///   `OPENCODE_BROWSER_MOCK_KEYCHAIN=1`) never uses the lasting profile, whatever it holds, so it
+///   `FABUSHI_BROWSER_MOCK_KEYCHAIN=1`) never uses the lasting profile, whatever it holds, so it
 ///   neither writes mock-key cookies into a Keychain profile nor records `mock` on a fresh one.
 /// - A run whose key differs from the recorded one never uses it.
-/// - A profile with cookies and no record is taken as written with the Keychain, as every
-///   Developer ID engine since `156.0.26-3` wrote it. A Developer ID run on the Keychain uses it
-///   and records `keychain`. A mock-key run never guesses, and does not use it.
+/// - A profile with cookies and no record is taken as written with the Keychain. A Developer ID
+///   run on the Keychain uses it and records `keychain`. A mock-key run never guesses, and does
+///   not use it.
 #[cfg(target_os = "macos")]
 fn lasting_key_check(root: &Path, decision: &crate::mac_app::KeyDecision) -> Result<(), String> {
     use crate::mac_app::CookieKey;
     if decision.signed && decision.key == CookieKey::Mock {
-        return Err("a Developer ID build without its Keychain (locked or missing keychain, or OPENCODE_BROWSER_MOCK_KEYCHAIN=1) never writes into the lasting profile".into());
+        return Err("a Developer ID build without its Keychain (locked or missing keychain, or FABUSHI_BROWSER_MOCK_KEYCHAIN=1) never writes into the lasting profile".into());
     }
-    let marker = root.join("opencode-cookie-key");
-    let recorded = std::fs::read_to_string(&marker).ok().and_then(|s| CookieKey::parse(s.trim()));
+    let marker = root.join("fabushi-cookie-key");
+    let legacy_marker = root.join("opencode-cookie-key");
+    let recorded = std::fs::read_to_string(&marker)
+        .ok()
+        .or_else(|| std::fs::read_to_string(&legacy_marker).ok())
+        .and_then(|s| CookieKey::parse(s.trim()));
     match recorded {
         Some(recorded) if recorded != decision.key => Err(format!(
             "the profile's cookies use the {} key and this run the {} key",
@@ -124,7 +167,7 @@ fn lasting_key_check(root: &Path, decision: &crate::mac_app::KeyDecision) -> Res
 /// Chromium 96, `<context>/Cookies` before it, in `Default` and in every storage partition under
 /// it. Caches are skipped; the walk is bounded in depth.
 #[cfg(target_os = "macos")]
-fn has_cookie_database(root: &Path) -> bool {
+pub(crate) fn has_cookie_database(root: &Path) -> bool {
     const SKIP: [&str; 6] = ["Cache", "Code Cache", "GPUCache", "Service Worker", "IndexedDB", "Temp"];
     let mut stack = vec![(root.to_path_buf(), 0u8)];
     while let Some((dir, depth)) = stack.pop() {
@@ -159,6 +202,13 @@ pub(crate) fn isolated_downloads_dir(lasting_root: &Path) -> PathBuf {
 
 #[cfg(windows)]
 fn state_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Fabushi")
+}
+
+#[cfg(all(windows, test))]
+fn legacy_state_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("co.anomaly.opencode")
@@ -219,4 +269,26 @@ pub(crate) fn is_pid_dead(_dir: &Path, pid: i32) -> bool {
 #[cfg(windows)]
 pub(crate) fn is_pid_dead(dir: &Path, _pid: i32) -> bool {
     acquire_lock(dir).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_root_uses_fabushi_and_preserves_legacy_path_reference() {
+        let fabushi = state_dir().join("browser-profile");
+        let legacy = legacy_profile_root();
+        let fabushi_s = fabushi.to_string_lossy().to_ascii_lowercase();
+        let legacy_s = legacy.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            fabushi_s.contains("fabushi"),
+            "expected Fabushi default profile path, got {fabushi_s}"
+        );
+        assert!(
+            legacy_s.contains("co.anomaly.opencode"),
+            "expected legacy read-only profile path, got {legacy_s}"
+        );
+        assert_ne!(fabushi, legacy);
+    }
 }

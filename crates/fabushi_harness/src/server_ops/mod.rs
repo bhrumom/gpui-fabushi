@@ -13,8 +13,13 @@ pub mod workspace_ops;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 
+use crate::browser_service::{
+    BrowserRpcContext, FabushiBrowserRpcHandler, LiveBrowserRpcConfig, LiveBrowserRpcService,
+    is_browser_rpc_method,
+};
 use crate::memory::FabushiMemoryService;
 use crate::storage::FabushiStateDb;
 
@@ -33,6 +38,8 @@ pub struct FabushiServerOps {
     state_db: Arc<FabushiStateDb>,
     bots: Arc<FabushiBotsOps>,
     workspace: Arc<FabushiWorkspaceOps>,
+    browser_rpc: Arc<RwLock<Arc<dyn FabushiBrowserRpcHandler>>>,
+    browser_rpc_custom: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FabushiServerOps {
@@ -41,16 +48,63 @@ impl FabushiServerOps {
         memory: Arc<FabushiMemoryService>,
         worktrees_root: PathBuf,
     ) -> Self {
+        let browser_dir = worktrees_root.join("browser_service");
         let bots = Arc::new(FabushiBotsOps::new(Arc::clone(&state_db), memory));
         let workspace = Arc::new(FabushiWorkspaceOps::new(
             Arc::clone(&state_db),
             worktrees_root,
         ));
+        let default_browser_rpc: Arc<dyn FabushiBrowserRpcHandler> =
+            Arc::new(LiveBrowserRpcService::new(LiveBrowserRpcConfig::new(browser_dir)));
         Self {
             state_db,
             bots,
             workspace,
+            browser_rpc: Arc::new(RwLock::new(default_browser_rpc)),
+            browser_rpc_custom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Builder hook attaching a live [`FabushiBrowserRpcHandler`] (e.g. wired with
+    /// `ExtensionHub` and/or `BotBrowserOrchestrator`).
+    pub fn with_browser_rpc(self, handler: Arc<dyn FabushiBrowserRpcHandler>) -> Self {
+        self.set_browser_rpc(handler);
+        self
+    }
+
+    /// Replaces the active [`FabushiBrowserRpcHandler`] atomically at runtime.
+    pub fn set_browser_rpc(&self, handler: Arc<dyn FabushiBrowserRpcHandler>) {
+        *self.browser_rpc.write() = handler;
+        self.browser_rpc_custom
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Lazily installs a custom [`FabushiBrowserRpcHandler`] once if only the default
+    /// standalone handler is currently mounted.
+    pub fn ensure_browser_rpc_with<F>(&self, build: F) -> Arc<dyn FabushiBrowserRpcHandler>
+    where
+        F: FnOnce() -> Arc<dyn FabushiBrowserRpcHandler>,
+    {
+        if self
+            .browser_rpc_custom
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Arc::clone(&self.browser_rpc.read());
+        }
+        let mut guard = self.browser_rpc.write();
+        if !self
+            .browser_rpc_custom
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            *guard = build();
+            self.browser_rpc_custom
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Arc::clone(&guard)
+    }
+
+    pub fn browser_rpc(&self) -> Arc<dyn FabushiBrowserRpcHandler> {
+        Arc::clone(&self.browser_rpc.read())
     }
 
     pub fn state_db(&self) -> &Arc<FabushiStateDb> {
@@ -79,7 +133,17 @@ impl FabushiServerOps {
 
     /// Unified JSON-RPC dispatcher backing `POST /api/v1/fabushi/rpc` (and legacy `/api/v1/orca/rpc`).
     pub async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value, ServerOpsError> {
-        const SUPPORTED_METHODS: &str = "harness.summary, status.get, bots.list, bots.create, bots.delete, groups.list, worktrees.list, artifacts.list, orchestration.runs.list, hosts.list, profile.get, profile.set";
+        self.dispatch_rpc_with_context(method, params, None).await
+    }
+
+    /// Unified JSON-RPC dispatcher accepting an authoritative [`BrowserRpcContext`] (member ID & caller scope).
+    pub async fn dispatch_rpc_with_context(
+        &self,
+        method: &str,
+        params: Value,
+        browser_ctx: Option<&BrowserRpcContext>,
+    ) -> Result<Value, ServerOpsError> {
+        const SUPPORTED_METHODS: &str = "harness.summary, status.get, bots.list, bots.create, bots.delete, groups.list, worktrees.list, artifacts.list, orchestration.runs.list, hosts.list, profile.get, profile.set, browser.status, browser.spaces, browser.tabs, browser.snapshot, browser.run, browser.js, browser.code, browser.emergency_stop";
         let started = std::time::Instant::now();
         let method_clean = method.trim();
         if method_clean.is_empty() {
@@ -87,45 +151,55 @@ impl FabushiServerOps {
                 "RPC `method` cannot be empty. Fix: pass one of [{SUPPORTED_METHODS}]"
             )));
         }
-        let res = match method_clean {
-            "harness.summary" | "status.get" => Ok(serde_json::to_value(self.summary()?)?),
-            "bots.list" => Ok(serde_json::to_value(self.bots.list_bots()?)?),
-            "bots.create" => {
-                let input: CreateBotInput = serde_json::from_value(params).map_err(|e| {
-                    ServerOpsError::InvalidArgument(format!(
-                        "invalid `bots.create` params: {e}. Fix: pass {{\"name\": \"My Bot\", \"agent\": \"fabushi\"}}"
-                    ))
-                })?;
-                Ok(serde_json::to_value(self.bots.create_bot(input)?)?)
-            }
-            "bots.delete" => {
-                let id = params
-                    .get("bot_id")
-                    .or_else(|| params.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ServerOpsError::InvalidArgument(
-                            "missing non-empty `bot_id` in `bots.delete` params. Fix: pass {\"bot_id\": \"bot_<id>\"}"
-                                .into(),
-                        )
+        let res = if is_browser_rpc_method(method_clean) {
+            let handler = self.browser_rpc();
+            let default_ctx = BrowserRpcContext::default();
+            let ctx = browser_ctx.unwrap_or(&default_ctx);
+            handler
+                .handle_browser_rpc(ctx, method_clean, params)
+                .await
+                .map_err(ServerOpsError::from)
+        } else {
+            match method_clean {
+                "harness.summary" | "status.get" => Ok(serde_json::to_value(self.summary()?)?),
+                "bots.list" => Ok(serde_json::to_value(self.bots.list_bots()?)?),
+                "bots.create" => {
+                    let input: CreateBotInput = serde_json::from_value(params).map_err(|e| {
+                        ServerOpsError::InvalidArgument(format!(
+                            "invalid `bots.create` params: {e}. Fix: pass {{\"name\": \"My Bot\", \"agent\": \"fabushi\"}}"
+                        ))
                     })?;
-                Ok(json!({ "deleted": self.bots.delete_bot(id)? }))
+                    Ok(serde_json::to_value(self.bots.create_bot(input)?)?)
+                }
+                "bots.delete" => {
+                    let id = params
+                        .get("bot_id")
+                        .or_else(|| params.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ServerOpsError::InvalidArgument(
+                                "missing non-empty `bot_id` in `bots.delete` params. Fix: pass {\"bot_id\": \"bot_<id>\"}"
+                                    .into(),
+                            )
+                        })?;
+                    Ok(json!({ "deleted": self.bots.delete_bot(id)? }))
+                }
+                "groups.list" => Ok(serde_json::to_value(self.bots.list_groups()?)?),
+                "worktrees.list" => Ok(serde_json::to_value(self.workspace.list_worktrees()?)?),
+                "artifacts.list" => Ok(serde_json::to_value(self.workspace.list_artifacts()?)?),
+                "orchestration.runs.list" => Ok(serde_json::to_value(self.workspace.list_runs()?)?),
+                "hosts.list" => Ok(serde_json::to_value(self.workspace.list_hosts()?)?),
+                "profile.get" => self.workspace.get_profile_state(),
+                "profile.set" => self.workspace.set_profile_state(params),
+                "plugins.invokeAction" => Err(ServerOpsError::Unavailable(
+                    "external plugin execution is disabled in Fabushi unified harness. Fix: use native Fabushi MCP tools or /api/v1/fabushi/relay/*".into(),
+                )),
+                other => Err(ServerOpsError::NotFound(format!(
+                    "unknown RPC method `{other}`. Fix: use one of [{SUPPORTED_METHODS}]"
+                ))),
             }
-            "groups.list" => Ok(serde_json::to_value(self.bots.list_groups()?)?),
-            "worktrees.list" => Ok(serde_json::to_value(self.workspace.list_worktrees()?)?),
-            "artifacts.list" => Ok(serde_json::to_value(self.workspace.list_artifacts()?)?),
-            "orchestration.runs.list" => Ok(serde_json::to_value(self.workspace.list_runs()?)?),
-            "hosts.list" => Ok(serde_json::to_value(self.workspace.list_hosts()?)?),
-            "profile.get" => self.workspace.get_profile_state(),
-            "profile.set" => self.workspace.set_profile_state(params),
-            "plugins.invokeAction" => Err(ServerOpsError::Unavailable(
-                "external plugin execution is disabled in Fabushi unified harness. Fix: use native Fabushi MCP tools or /api/v1/fabushi/relay/*".into(),
-            )),
-            other => Err(ServerOpsError::NotFound(format!(
-                "unknown RPC method `{other}`. Fix: use one of [{SUPPORTED_METHODS}]"
-            ))),
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match &res {
@@ -310,5 +384,68 @@ mod tests {
             assert_eq!(err_corrupt.code(), "unauthorized");
         }
     }
+
+    #[tokio::test]
+    async fn browser_rpc_methods_dispatch_through_server_ops_and_never_404() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(dir.path().join("state.db")).expect("db"));
+        let mem = Arc::new(
+            FabushiMemoryService::open(
+                dir.path().join("l1"),
+                Arc::clone(&db),
+                dir.path().join("search.db"),
+                L1MemoryLimits::default(),
+            )
+            .expect("mem"),
+        );
+        let ops = FabushiServerOps::new(db, mem, dir.path().join("wt"));
+
+        let status = ops
+            .dispatch_rpc("browser.status", json!({}))
+            .await
+            .expect("browser.status");
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["cef_available"], false);
+
+        let created = ops
+            .dispatch_rpc(
+                "browser.spaces",
+                json!({ "action": "create", "name": "Ops Space" }),
+            )
+            .await
+            .expect("browser.spaces create");
+        assert_eq!(created["space"]["space_id"], "sp_1");
+
+        let tabs = ops
+            .dispatch_rpc("browser.tabs", json!({ "action": "list", "space_id": "sp_1" }))
+            .await
+            .expect("browser.tabs list");
+        assert_eq!(tabs["ok"], true);
+
+        for (method, params) in [
+            ("browser.snapshot", json!({ "scope": "viewport" })),
+            (
+                "browser.run",
+                json!({ "steps": [{ "action": "snapshot" }] }),
+            ),
+            ("browser.js", json!({ "code": "console.log('ok')" })),
+            ("browser.code", json!({ "script": "console.log('ok')" })),
+        ] {
+            let err = ops
+                .dispatch_rpc(method, params)
+                .await
+                .expect_err("without CEF/ext must return unavailable, not 404");
+            assert_eq!(err.http_status_code(), 503, "method={method}");
+            assert_ne!(err.code(), "not_found", "method={method}");
+        }
+
+        let stop = ops
+            .dispatch_rpc("browser.emergency_stop", json!({ "reason": "test halt" }))
+            .await
+            .expect("browser.emergency_stop");
+        assert_eq!(stop["ok"], true);
+        assert_eq!(stop["reason"], "test halt");
+    }
 }
+
 

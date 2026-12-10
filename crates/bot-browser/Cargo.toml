@@ -40,8 +40,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 zstd = { version = "0.13", default-features = false }
 tempfile = "3"
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = "0.1"
 pbkdf2 = "0.12"
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

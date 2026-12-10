@@ -16,11 +16,11 @@ pub struct AppIvars {
 
 define_class!(
     #[unsafe(super(NSApplication))]
-    #[name = "OpenCodeCefApplication"]
+    #[name = "FabushiCefApplication"]
     #[ivars = AppIvars]
-    pub struct OpenCodeCefApplication;
+    pub struct FabushiCefApplication;
 
-    impl OpenCodeCefApplication {
+    impl FabushiCefApplication {
         #[unsafe(method(sendEvent:))]
         unsafe fn send_event(&self, event: &NSEvent) {
             let prev = self.ivars().handling_send_event.get();
@@ -30,24 +30,24 @@ define_class!(
         }
     }
 
-    unsafe impl CrAppControlProtocol for OpenCodeCefApplication {
+    unsafe impl CrAppControlProtocol for FabushiCefApplication {
         #[unsafe(method(setHandlingSendEvent:))]
         unsafe fn set_handling_send_event(&self, handling: Bool) {
             self.ivars().handling_send_event.set(handling);
         }
     }
 
-    unsafe impl CrAppProtocol for OpenCodeCefApplication {
+    unsafe impl CrAppProtocol for FabushiCefApplication {
         #[unsafe(method(isHandlingSendEvent))]
         unsafe fn is_handling_send_event(&self) -> Bool {
             self.ivars().handling_send_event.get()
         }
     }
 
-    unsafe impl CefAppProtocol for OpenCodeCefApplication {}
+    unsafe impl CefAppProtocol for FabushiCefApplication {}
 );
 
-impl OpenCodeCefApplication {
+impl FabushiCefApplication {
     extern_methods! {
         #[unsafe(method(sharedApplication))]
         pub fn shared_application() -> Retained<Self>;
@@ -56,8 +56,8 @@ impl OpenCodeCefApplication {
 
 pub fn ensure_ns_application() {
     let mtm = MainThreadMarker::new().expect("CEF must initialize on the main thread");
-    let _ = OpenCodeCefApplication::shared_application();
-    assert!(NSApp(mtm).isKindOfClass(OpenCodeCefApplication::class()));
+    let _ = FabushiCefApplication::shared_application();
+    assert!(NSApp(mtm).isKindOfClass(FabushiCefApplication::class()));
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -82,7 +82,28 @@ unsafe extern "C" {
     fn SecKeychainCopyDefault(keychain: *mut *const c_void) -> i32;
     fn SecKeychainOpen(path: *const std::ffi::c_char, keychain: *mut *const c_void) -> i32;
     fn SecKeychainGetStatus(keychain: *const c_void, status: *mut u32) -> i32;
+    fn SecKeychainFindGenericPassword(
+        keychain_or_array: *const c_void,
+        service_name_length: u32,
+        service_name: *const std::ffi::c_char,
+        account_name_length: u32,
+        account_name: *const std::ffi::c_char,
+        password_length: *mut u32,
+        password_data: *mut *mut c_void,
+        item_ref: *mut *const c_void,
+    ) -> i32;
 }
+
+/// Canonical Fabushi browser-engine bundle identifier on macOS.
+pub const FABUSHI_BUNDLE_ID: &str = "com.fabushi.browser-engine";
+/// Canonical macOS Keychain service name for Fabushi's OSCrypt browser cookie key.
+pub const FABUSHI_KEYCHAIN_SERVICE: &str = "Fabushi Browser Safe Storage";
+/// Canonical macOS Keychain account name for Fabushi's OSCrypt browser cookie key.
+pub const FABUSHI_KEYCHAIN_ACCOUNT: &str = "Fabushi Browser";
+/// Legacy macOS Keychain service name (read-only fallback for pre-migration profiles).
+pub const LEGACY_KEYCHAIN_SERVICE: &str = "OpenCode Browser Safe Storage";
+/// Legacy macOS Keychain account name (read-only fallback for pre-migration profiles).
+pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "OpenCode Browser";
 
 /// What encrypts the profile's cookies on macOS: the engine's own Keychain item, or Chromium's
 /// fixed mock key (`--use-mock-keychain`).
@@ -112,21 +133,24 @@ impl CookieKey {
 /// This run's key, with what decided it.
 pub struct KeyDecision {
     pub key: CookieKey,
-    /// A valid Developer ID build from Anomaly's team (`is_developer_id_signed`).
+    /// A valid Developer ID build matching Fabushi's code-signing requirement (`is_developer_id_signed`).
     pub signed: bool,
 }
 
 static COOKIE_KEY: std::sync::OnceLock<CookieKey> = std::sync::OnceLock::new();
 
 /// Decides this run's key once, in the browser process, before CEF starts (`Profile::open`). Only
-/// a Developer ID build without `OPENCODE_BROWSER_MOCK_KEYCHAIN=1` whose default keychain is
-/// unlocked, readable and writable uses the Keychain. A locked keychain would make Chromium show
-/// macOS's unlock dialog and hold every cookie until it is answered, and a missing one (or no
-/// login session) fails the read outright, so such a run uses the mock key; `Profile::open` then
-/// gives it a throwaway profile (READER-9 #378 should-fix 2).
+/// a Developer ID build without `FABUSHI_BROWSER_MOCK_KEYCHAIN=1` (or legacy
+/// `OPENCODE_BROWSER_MOCK_KEYCHAIN=1`) whose default keychain is unlocked, readable and writable
+/// uses the Keychain. A locked keychain would make Chromium show macOS's unlock dialog and hold
+/// every cookie until it is answered, and a missing one (or no login session) fails the read
+/// outright, so such a run uses the mock key; `Profile::open` then gives it a throwaway profile.
 pub fn decide_cookie_key() -> KeyDecision {
-    let signed = is_developer_id_signed() || debug_override("OPENCODE_BROWSER_FAULT_SIGNED").is_some();
-    let mock = std::env::var_os("OPENCODE_BROWSER_MOCK_KEYCHAIN").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let signed = is_developer_id_signed()
+        || debug_override("FABUSHI_BROWSER_FAULT_SIGNED").is_some()
+        || debug_override("OPENCODE_BROWSER_FAULT_SIGNED").is_some();
+    let mock_flag = |var: &str| std::env::var_os(var).as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mock = mock_flag("FABUSHI_BROWSER_MOCK_KEYCHAIN") || mock_flag("OPENCODE_BROWSER_MOCK_KEYCHAIN");
     let key = if signed && !mock && keychain_ready() { CookieKey::Keychain } else { CookieKey::Mock };
     let _ = COOKIE_KEY.set(key);
     KeyDecision { key, signed }
@@ -138,8 +162,8 @@ pub fn cookie_key() -> CookieKey {
 }
 
 /// Debug builds only: lets a proof stand in for a Developer ID signature
-/// (`OPENCODE_BROWSER_FAULT_SIGNED=1`) or for the default keychain
-/// (`OPENCODE_BROWSER_FAULT_KEYCHAIN=<throwaway keychain path>`). Release builds never read them.
+/// (`FABUSHI_BROWSER_FAULT_SIGNED=1`) or for the default keychain
+/// (`FABUSHI_BROWSER_FAULT_KEYCHAIN=<throwaway keychain path>`). Release builds never read them.
 fn debug_override(name: &str) -> Option<std::ffi::OsString> {
     if cfg!(debug_assertions) { std::env::var_os(name).filter(|v| !v.is_empty()) } else { None }
 }
@@ -153,9 +177,9 @@ fn keychain_ready() -> bool {
     const READY: u32 = K_SEC_UNLOCK_STATE_STATUS | K_SEC_READ_PERM_STATUS | K_SEC_WRITE_PERM_STATUS;
     unsafe {
         let mut keychain: *const c_void = std::ptr::null();
-        let opened = match debug_override("OPENCODE_BROWSER_FAULT_KEYCHAIN")
-            .and_then(|p| std::ffi::CString::new(p.into_encoded_bytes()).ok())
-        {
+        let fault_kc = debug_override("FABUSHI_BROWSER_FAULT_KEYCHAIN")
+            .or_else(|| debug_override("OPENCODE_BROWSER_FAULT_KEYCHAIN"));
+        let opened = match fault_kc.and_then(|p| std::ffi::CString::new(p.into_encoded_bytes()).ok()) {
             Some(path) => SecKeychainOpen(path.as_ptr(), &mut keychain),
             None => SecKeychainCopyDefault(&mut keychain),
         };
@@ -169,27 +193,104 @@ fn keychain_ready() -> bool {
     }
 }
 
-/// A Developer ID Application signature from Anomaly's team: Apple's Developer ID intermediate
-/// (`1.2.840.113635.100.6.2.6`) and leaf (`1.2.840.113635.100.6.1.13`) marker extensions, and
-/// team `5NZ4Q7NXJ4` (the shape `apps/desktop/update-requirement.txt` pins for the app), on the
-/// engine's own bundle identifier (`scripts/package-release.sh`), so no other Anomaly binary
-/// passes for it.
-const DEVELOPER_ID_REQUIREMENT: &str = "anchor apple generic and identifier \"co.anomaly.opencode.browser-engine\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\"";
+/// Non-interactive metadata lookup for whether a generic Keychain item exists (passes NULL for
+/// `password_data` and `item_ref` so macOS never accesses secret bytes or displays SecurityAgent).
+fn has_keychain_item(service: &str, account: &str) -> bool {
+    unsafe {
+        SecKeychainFindGenericPassword(
+            std::ptr::null(),
+            service.len() as u32,
+            service.as_ptr().cast(),
+            account.len() as u32,
+            account.as_ptr().cast(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+    }
+}
 
-/// Whether the running engine is a valid Developer ID build signed by Anomaly's team
-/// (`SecCodeCheckValidity` against [`DEVELOPER_ID_REQUIREMENT`]). Only such a build opens the real
-/// Keychain item `"OpenCode Browser Safe Storage"`, whose access list names that signature. Ad-hoc,
-/// "Apple Development", other-team or self-signed builds, and a signed build whose signature no
-/// longer validates, would make macOS ask the person for their password (`SecurityAgent`) or
-/// re-ACL the item, so they stay on `--use-mock-keychain` (READER-9 #378 should-fix 1).
+/// Resolves the macOS Keychain `(service, account)` identity for OSCrypt.
+///
+/// Always prefers `"Fabushi Browser Safe Storage"` / `"Fabushi Browser"`. Only falls back
+/// read-only to legacy `"OpenCode Browser Safe Storage"` when no Fabushi Keychain item exists yet,
+/// the legacy Keychain item IS present, and the lasting profile carries an unmigrated legacy
+/// cookie database / `opencode-cookie-key` marker.
+pub fn resolved_keychain_identity(lasting_profile_root: &std::path::Path) -> (&'static str, &'static str) {
+    if cookie_key() != CookieKey::Keychain {
+        return (FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT);
+    }
+    if !has_keychain_item(FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT)
+        && has_keychain_item(LEGACY_KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_ACCOUNT)
+        && !lasting_profile_root.join("fabushi-cookie-key").exists()
+        && (lasting_profile_root.join("opencode-cookie-key").exists()
+            || crate::profile::has_cookie_database(lasting_profile_root))
+    {
+        return (LEGACY_KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_ACCOUNT);
+    }
+    (FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT)
+}
+
+/// Default Fabushi Developer ID Application requirement: Apple's Developer ID intermediate
+/// (`1.2.840.113635.100.6.2.6`) and leaf (`1.2.840.113635.100.6.1.13`) marker extensions on
+/// Fabushi's own bundle identifier (`com.fabushi.browser-engine`), rejecting unsigned, ad-hoc,
+/// self-signed, and Apple Development builds without hardcoding an unrelated upstream Team ID.
+const DEFAULT_FABUSHI_DEVELOPER_ID_REQUIREMENT: &str = "anchor apple generic and identifier \"com.fabushi.browser-engine\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
+
+fn valid_apple_team_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_alphanumeric())).then_some(trimmed)
+}
+
+/// Resolves the macOS code-signing requirement string for [`is_developer_id_signed`]:
+/// 1. Runtime env `FABUSHI_BROWSER_ENGINE_REQUIREMENT` (when non-empty),
+/// 2. Compile-time `FABUSHI_BROWSER_ENGINE_REQUIREMENT` (when non-empty),
+/// 3. Runtime or compile-time `FABUSHI_APPLE_TEAM_ID` (strictly 10 ASCII alphanumerics) pinned
+///    onto `com.fabushi.browser-engine`,
+/// 4. Default Fabushi Developer ID requirement on `com.fabushi.browser-engine`.
+pub fn resolved_developer_id_requirement() -> String {
+    if let Ok(req) = std::env::var("FABUSHI_BROWSER_ENGINE_REQUIREMENT") {
+        let trimmed = req.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(req) = option_env!("FABUSHI_BROWSER_ENGINE_REQUIREMENT") {
+        let trimmed = req.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let team_id = std::env::var("FABUSHI_APPLE_TEAM_ID")
+        .ok()
+        .and_then(|v| valid_apple_team_id(&v).map(str::to_owned))
+        .or_else(|| {
+            option_env!("FABUSHI_APPLE_TEAM_ID")
+                .and_then(valid_apple_team_id)
+                .map(str::to_owned)
+        });
+    if let Some(team) = team_id {
+        return format!(
+            "{DEFAULT_FABUSHI_DEVELOPER_ID_REQUIREMENT} and certificate leaf[subject.OU] = \"{team}\""
+        );
+    }
+    DEFAULT_FABUSHI_DEVELOPER_ID_REQUIREMENT.to_owned()
+}
+
+/// Whether the running engine is a valid Fabushi Developer ID build (`SecCodeCheckValidity`
+/// against [`resolved_developer_id_requirement`]). Only such a build opens the real Keychain item
+/// `"Fabushi Browser Safe Storage"`, whose access list names that signature. Ad-hoc,
+/// "Apple Development", unsigned, or tampered builds gracefully stay on `--use-mock-keychain`
+/// so macOS never prompts via `SecurityAgent`.
 pub fn is_developer_id_signed() -> bool {
     const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    let requirement_str = resolved_developer_id_requirement();
     unsafe {
         let text = CFStringCreateWithBytes(
             std::ptr::null(),
-            DEVELOPER_ID_REQUIREMENT.as_ptr(),
-            DEVELOPER_ID_REQUIREMENT.len() as isize,
+            requirement_str.as_ptr(),
+            requirement_str.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
             0,
         );
@@ -217,5 +318,28 @@ pub fn is_developer_id_signed() -> bool {
 pub fn pump_run_loop(seconds: f64) {
     unsafe {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn developer_id_requirement_uses_fabushi_bundle_id_and_never_upstream_team() {
+        let req = resolved_developer_id_requirement();
+        assert!(req.contains("com.fabushi.browser-engine"), "req={req}");
+        assert!(!req.contains("co.anomaly.opencode"), "req={req}");
+        assert!(!req.contains("5NZ4Q7NXJ4"), "req={req}");
+        assert_eq!(FABUSHI_KEYCHAIN_SERVICE, "Fabushi Browser Safe Storage");
+        assert_eq!(LEGACY_KEYCHAIN_SERVICE, "OpenCode Browser Safe Storage");
+    }
+
+    #[test]
+    fn valid_apple_team_id_rejects_injection_and_accepts_10_alnum() {
+        assert_eq!(valid_apple_team_id("ABC1234567"), Some("ABC1234567"));
+        assert_eq!(valid_apple_team_id("  XYZ9876543 "), Some("XYZ9876543"));
+        assert_eq!(valid_apple_team_id("short"), None);
+        assert_eq!(valid_apple_team_id("ABC\" or true"), None);
     }
 }

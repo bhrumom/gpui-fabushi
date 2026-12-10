@@ -74,6 +74,7 @@ pub async fn execute_web_media_tool(
             res
         }
         "browser_snapshot" => tool_browser_snapshot(args, ctx).await,
+        "browser_code" | "browser_js" => tool_browser_code(args, ctx).await,
         "browser_run" => tool_browser_run(args, ctx).await,
         "browser_click" => tool_browser_click(args, ctx).await,
         "browser_hover" => tool_browser_hover(args, ctx).await,
@@ -3038,6 +3039,60 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
     let effective_selector = selector.or(locator.css_selector.as_deref());
     let x = args.get("x").and_then(|v| v.as_f64());
     let y = args.get("y").and_then(|v| v.as_f64());
+    let dblclick = args
+        .get("dblclick")
+        .or_else(|| args.get("double_click"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let right_click = args
+        .get("right_click")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let button = if right_click {
+        PointerButton::Right
+    } else {
+        match args
+            .get("button")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("right") | Some("secondary") => PointerButton::Right,
+            Some("middle") | Some("auxiliary") => PointerButton::Middle,
+            _ => PointerButton::Left,
+        }
+    };
+    let click_count = args
+        .get("click_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 3) as u8)
+        .unwrap_or(if dblclick { 2 } else { 1 });
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let delay_ms = args
+        .get("delay_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(2_000);
+    let position = args
+        .get("position")
+        .and_then(|v| v.as_object())
+        .and_then(|obj| {
+            let px = obj.get("x").and_then(|v| v.as_f64())?;
+            let py = obj.get("y").and_then(|v| v.as_f64())?;
+            Some(bot_browser::ClickPosition { x: px, y: py })
+        });
+    let click_options = bot_browser::ClickOptions {
+        button,
+        click_count,
+        delay_ms,
+        position,
+        force,
+    };
+    let has_advanced_click = button != PointerButton::Left
+        || click_count > 1
+        || force
+        || delay_ms > 0
+        || click_options.position.is_some();
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -3080,7 +3135,8 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
+        let use_orch = !has_advanced_click
+            && matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
             && (x.is_some()
                 || (effective_selector.is_some() && !has_non_css_semantic_fields(&locator)));
         let click_res: Result<Value, BotBrowserError> = if use_orch {
@@ -3094,54 +3150,70 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 _ => unreachable!(),
             }
         } else if !locator.is_empty() {
-            backend.click_locator(&locator).await.and_then(|r| {
+            let fut_res = if has_advanced_click {
+                backend
+                    .click_locator_with_options(&locator, &click_options)
+                    .await
+            } else {
+                backend.click_locator(&locator).await
+            };
+            fut_res.and_then(|r| {
                 serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
             })
         } else if let (Some(px), Some(py)) = (x, y) {
-            let _ = backend
-                .dispatch_pointer_event(PointerInputEvent {
-                    kind: PointerEventKind::Move,
-                    x: px,
-                    y: py,
-                    button: PointerButton::None,
-                    click_count: 0,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                    modifiers: 0,
-                })
-                .await;
-            match backend
-                .dispatch_pointer_event(PointerInputEvent {
-                    kind: PointerEventKind::Down,
-                    x: px,
-                    y: py,
-                    button: PointerButton::Left,
-                    click_count: 1,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                    modifiers: 0,
-                })
-                .await
-            {
-                Ok(()) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    backend
-                        .dispatch_pointer_event(PointerInputEvent {
-                            kind: PointerEventKind::Up,
-                            x: px,
-                            y: py,
-                            button: PointerButton::Left,
-                            click_count: 1,
-                            delta_x: 0.0,
-                            delta_y: 0.0,
-                            modifiers: 0,
-                        })
-                        .await
-                        .map(|()| {
-                            json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
-                        })
+            if has_advanced_click {
+                backend
+                    .click_coords_with_options(px, py, &click_options)
+                    .await
+                    .and_then(|r| {
+                        serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
+                    })
+            } else {
+                let _ = backend
+                    .dispatch_pointer_event(PointerInputEvent {
+                        kind: PointerEventKind::Move,
+                        x: px,
+                        y: py,
+                        button: PointerButton::None,
+                        click_count: 0,
+                        delta_x: 0.0,
+                        delta_y: 0.0,
+                        modifiers: 0,
+                    })
+                    .await;
+                match backend
+                    .dispatch_pointer_event(PointerInputEvent {
+                        kind: PointerEventKind::Down,
+                        x: px,
+                        y: py,
+                        button: PointerButton::Left,
+                        click_count: 1,
+                        delta_x: 0.0,
+                        delta_y: 0.0,
+                        modifiers: 0,
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        backend
+                            .dispatch_pointer_event(PointerInputEvent {
+                                kind: PointerEventKind::Up,
+                                x: px,
+                                y: py,
+                                button: PointerButton::Left,
+                                click_count: 1,
+                                delta_x: 0.0,
+                                delta_y: 0.0,
+                                modifiers: 0,
+                            })
+                            .await
+                            .map(|()| {
+                                json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
+                            })
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
             }
         } else {
             Err(BotBrowserError::Cdp(
@@ -3459,6 +3531,10 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         .get("submit")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let clear_first = args
+        .get("clear_first")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let (text, submit) = split_type_text_and_submit(raw_text, explicit_submit);
     let newline_only_submit = text.is_empty() && !raw_text.is_empty() && submit;
     let include_snapshot = args
@@ -3533,7 +3609,8 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
 
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
-        let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
+        let use_orch = clear_first
+            && matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
             && !has_non_css_semantic_fields(&locator);
 
         let type_res: Result<Value, BotBrowserError> = if newline_only_submit {
@@ -3556,7 +3633,21 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 _ => unreachable!(),
             }
         } else if !locator.is_empty() {
-            match backend.fill_locator(&locator, text, false).await {
+            let fill_res = if clear_first {
+                backend.fill_locator(&locator, text, false).await
+            } else {
+                backend
+                    .fill_locator_with_options(
+                        &locator,
+                        text,
+                        &bot_browser::FillOptions {
+                            is_secret: false,
+                            clear_first: false,
+                        },
+                    )
+                    .await
+            };
+            match fill_res {
                 Ok(outcome) => {
                     if submit {
                         // Pass `None` locator: `fill_locator` already focused the target and
@@ -3578,9 +3669,13 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             // Keep clear-before-type semantics consistent with fill_locator when typing into
             // the currently focused element without an explicit locator, while enforcing
             // sensitivity and readonly/disabled/editable checks before dispatching characters.
-            let clear_guard = match backend.eval_js(CLEAR_FOCUSED_EDITABLE_JS).await {
-                Ok(ref val) => check_clear_focused_editable_result(val),
-                Err(_) => Ok(()),
+            let clear_guard = if clear_first {
+                match backend.eval_js(CLEAR_FOCUSED_EDITABLE_JS).await {
+                    Ok(ref val) => check_clear_focused_editable_result(val),
+                    Err(_) => Ok(()),
+                }
+            } else {
+                Ok(())
             };
             if let Err(e) = clear_guard {
                 Err(e)
@@ -4396,21 +4491,79 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let url_pattern = args
+        .get("url_pattern")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let url_changed_from = args
         .get("url_changed_from")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let wait_function = args
+        .get("function")
+        .or_else(|| args.get("expression"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let polling_ms = args
+        .get("polling_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(150)
+        .clamp(25, 5_000);
+    let explicit_state = match args
+        .get("state")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("visible") => Some(bot_browser::WaitElementState::Visible),
+        Some("hidden") => Some(bot_browser::WaitElementState::Hidden),
+        Some("attached") => Some(bot_browser::WaitElementState::Attached),
+        Some("detached") => Some(bot_browser::WaitElementState::Detached),
+        Some(other) => {
+            return HermesToolResult::err(
+                "browser_wait_for",
+                format!(
+                    "Invalid wait state '{other}'; expected one of: visible, hidden, attached, detached"
+                ),
+            );
+        }
+        None => None,
+    };
+    let wait_event = args
+        .get("event")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            args.get("wait_for_popup")
+                .and_then(Value::as_bool)
+                .filter(|b| *b)
+                .map(|_| "popup".to_string())
+        })
+        .or_else(|| {
+            args.get("wait_for_download")
+                .and_then(Value::as_bool)
+                .filter(|b| *b)
+                .map(|_| "download".to_string())
+        });
     let has_page_conditions = selector_gone.is_some()
         || text_contains.is_some()
         || text_absent.is_some()
         || url_contains.is_some()
         || url_changed_from.is_some();
 
-    if locator.is_empty() && !has_page_conditions {
+    if locator.is_empty()
+        && !has_page_conditions
+        && url_pattern.is_none()
+        && wait_function.is_none()
+        && wait_event.is_none()
+    {
         return HermesToolResult::err(
             "browser_wait_for",
-            "Provide a ref_id, semantic locator, selector, or condition (selector_gone, text_contains, text_absent, url_contains, url_changed_from)",
+            "Provide a ref_id, semantic locator, selector, state, function, url_pattern, event (popup|download|file_chooser), or condition (selector_gone, text_contains, text_absent, url_contains, url_changed_from)",
         );
     }
     let timeout_ms = args
@@ -4444,6 +4597,255 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
+
+        // v3 event waits: popup / download / file_chooser
+        if let Some(ref ev_kind) = wait_event {
+            let res = match ev_kind.as_str() {
+                "popup" => backend.wait_for_popup(timeout_ms).await.map(|popup| {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let summary = format!(
+                        "Popup opened: target={} url={} ({elapsed_ms}ms)",
+                        popup.target_id,
+                        redact_url_for_trace(&popup.url)
+                    );
+                    (summary, json!({ "ok": true, "event": "popup", "popup": popup, "duration_ms": elapsed_ms }))
+                }),
+                "download" => backend.wait_for_download(timeout_ms).await.map(|dl| {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    if let Some(ref facts) = ctx.browser_host_facts {
+                        facts.record_download(dl.clone());
+                    }
+                    let summary = format!(
+                        "Download completed: '{}' ({} bytes, sha256={}) at {} ({elapsed_ms}ms)",
+                        dl.file_name,
+                        dl.size_bytes,
+                        dl.sha256,
+                        dl.sandbox_path.display()
+                    );
+                    (summary, json!({ "ok": true, "event": "download", "download": dl, "duration_ms": elapsed_ms }))
+                }),
+                "file_chooser" | "filechooser" => {
+                    backend.wait_for_file_chooser(timeout_ms).await.map(|fc| {
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+                        let summary = format!(
+                            "FileChooser intercepted: mode={} frame={} backend_node_id={:?} ({elapsed_ms}ms)",
+                            fc.mode, fc.frame_id, fc.backend_node_id
+                        );
+                        (summary, json!({ "ok": true, "event": "file_chooser", "file_chooser": fc, "duration_ms": elapsed_ms }))
+                    })
+                }
+                other => Err(BotBrowserError::ScriptValidation(format!(
+                    "Unknown wait event '{other}'; expected popup, download, or file_chooser"
+                ))),
+            };
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return match res {
+                Ok((summary, structured)) => {
+                    sess.emit_step_completed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        opt_loc,
+                        None,
+                    );
+                    attach_resumed_context(
+                        HermesToolResult::ok("browser_wait_for", summary, Some(structured)),
+                        &gate_info,
+                    )
+                }
+                Err(e) => {
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        e.to_string(),
+                    );
+                    HermesToolResult::err("browser_wait_for", e.to_string())
+                }
+            };
+        }
+
+        // v3 isolated read-only function predicate wait
+        if let Some(expr) = wait_function {
+            if let Err(err) = bot_browser::validate_readonly_eval_expression(expr) {
+                return HermesToolResult::err("browser_wait_for", err.to_string());
+            }
+            if sess.session_id().starts_with("chrome:") {
+                return HermesToolResult::err(
+                    "browser_wait_for",
+                    "wait_for_function is disabled on Chrome extension tabs; use selector/text/URL conditions.",
+                );
+            }
+            let res = backend.wait_for_function(expr, timeout_ms, polling_ms).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return match res {
+                Ok(eval_res) => {
+                    let redacted = SecretRedactor::new().redact_text(&eval_res.text).0;
+                    let fb = observe_after_browser_action(
+                        &backend,
+                        &format!("Function predicate matched ({elapsed_ms}ms): {redacted}"),
+                        &baseline,
+                        PostActionConfig {
+                            initial_wait_ms: 0,
+                            settle_budget_ms: 0,
+                            pending_request_cap_ms: 0,
+                            include_snapshot,
+                            auto_snapshot_on_change: false,
+                            max_elements: 80,
+                            max_text_chars: 1600,
+                            typed_text: None,
+                            submit_key: None,
+                        },
+                        json!({
+                            "ok": true,
+                            "operation": "wait_for_function",
+                            "duration_ms": elapsed_ms,
+                            "value": eval_res.value,
+                            "text": redacted,
+                        }),
+                    )
+                    .await;
+                    sess.emit_step_completed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        opt_loc,
+                        fb.url.clone(),
+                    );
+                    attach_resumed_context(
+                        HermesToolResult::ok("browser_wait_for", fb.output, Some(fb.structured)),
+                        &gate_info,
+                    )
+                }
+                Err(e) => {
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        e.to_string(),
+                    );
+                    HermesToolResult::err("browser_wait_for", e.to_string())
+                }
+            };
+        }
+
+        // v3 glob / regex URL pattern wait
+        if let Some(pattern) = url_pattern {
+            let res = backend.wait_for_url_match(pattern, timeout_ms).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return match res {
+                Ok(matched_url) => {
+                    let safe_url = redact_url_for_trace(&matched_url);
+                    let fb = observe_after_browser_action(
+                        &backend,
+                        &format!("URL matched '{pattern}' -> {safe_url} ({elapsed_ms}ms)"),
+                        &baseline,
+                        PostActionConfig {
+                            initial_wait_ms: 0,
+                            settle_budget_ms: 0,
+                            pending_request_cap_ms: 0,
+                            include_snapshot,
+                            auto_snapshot_on_change: false,
+                            max_elements: 80,
+                            max_text_chars: 1600,
+                            typed_text: None,
+                            submit_key: None,
+                        },
+                        json!({
+                            "ok": true,
+                            "operation": "wait_for_url_match",
+                            "pattern": pattern,
+                            "url": safe_url,
+                            "duration_ms": elapsed_ms,
+                        }),
+                    )
+                    .await;
+                    sess.emit_step_completed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        opt_loc,
+                        Some(matched_url),
+                    );
+                    attach_resumed_context(
+                        HermesToolResult::ok("browser_wait_for", fb.output, Some(fb.structured)),
+                        &gate_info,
+                    )
+                }
+                Err(e) => {
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        e.to_string(),
+                    );
+                    HermesToolResult::err("browser_wait_for", e.to_string())
+                }
+            };
+        }
+
+        // v3 element state wait (hidden / detached / attached / explicit visible)
+        if !locator.is_empty() && !has_page_conditions {
+            if let Some(wait_state) = explicit_state {
+                let res = backend
+                    .wait_for_locator_state(&locator, wait_state, timeout_ms)
+                    .await;
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                return match res {
+                    Ok(outcome) => {
+                        let base_val = serde_json::to_value(&outcome).unwrap_or_else(|_| {
+                            json!({ "ok": true, "operation": "wait_for_locator_state" })
+                        });
+                        let fb = observe_after_browser_action(
+                            &backend,
+                            &format!(
+                                "Locator {} reached state {:?} ({elapsed_ms}ms)",
+                                locator.display_label(),
+                                wait_state
+                            ),
+                            &baseline,
+                            PostActionConfig {
+                                initial_wait_ms: 0,
+                                settle_budget_ms: 0,
+                                pending_request_cap_ms: 0,
+                                include_snapshot,
+                                auto_snapshot_on_change: true,
+                                max_elements: 80,
+                                max_text_chars: 1600,
+                                typed_text: None,
+                                submit_key: None,
+                            },
+                            base_val,
+                        )
+                        .await;
+                        sess.emit_step_completed(
+                            gate_info.step_index,
+                            "browser_wait_for",
+                            elapsed_ms,
+                            Some(locator),
+                            fb.url.clone(),
+                        );
+                        attach_resumed_context(
+                            HermesToolResult::ok(
+                                "browser_wait_for",
+                                fb.output,
+                                Some(fb.structured),
+                            ),
+                            &gate_info,
+                        )
+                    }
+                    Err(e) => {
+                        sess.emit_step_failed(
+                            gate_info.step_index,
+                            "browser_wait_for",
+                            elapsed_ms,
+                            e.to_string(),
+                        );
+                        HermesToolResult::err("browser_wait_for", e.to_string())
+                    }
+                };
+            }
+        }
 
         if has_page_conditions {
             let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
@@ -4826,6 +5228,60 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
         .get("index")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
+    let multi_choices: Option<Vec<bot_browser::SelectChoice>> = {
+        let has_multi_field = args.get("values").is_some()
+            || args.get("labels").is_some()
+            || args.get("indices").is_some()
+            || args.get("selections").is_some();
+        if has_multi_field {
+            let mut choices = Vec::new();
+            if let Some(arr) = args.get("values").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        choices.push(bot_browser::SelectChoice::Value(s.to_string()));
+                    }
+                }
+            }
+            if let Some(arr) = args.get("labels").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        choices.push(bot_browser::SelectChoice::Label(s.to_string()));
+                    }
+                }
+            }
+            if let Some(arr) = args.get("indices").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(n) = v.as_u64() {
+                        choices.push(bot_browser::SelectChoice::Index(n as usize));
+                    }
+                }
+            }
+            if let Some(arr) = args.get("selections").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<bot_browser::SelectChoice>(item.clone())
+                    {
+                        choices.push(parsed);
+                    } else if let Some(obj) = item.as_object() {
+                        if let Some(v) = obj.get("value").and_then(Value::as_str) {
+                            choices.push(bot_browser::SelectChoice::Value(v.to_string()));
+                        } else if let Some(l) = obj.get("label").and_then(Value::as_str) {
+                            choices.push(bot_browser::SelectChoice::Label(l.to_string()));
+                        } else if let Some(i) = obj.get("index").and_then(Value::as_u64) {
+                            choices.push(bot_browser::SelectChoice::Index(i as usize));
+                        }
+                    } else if let Some(s) = item.as_str() {
+                        choices.push(bot_browser::SelectChoice::Value(s.to_string()));
+                    } else if let Some(n) = item.as_u64() {
+                        choices.push(bot_browser::SelectChoice::Index(n as usize));
+                    }
+                }
+            }
+            Some(choices)
+        } else {
+            None
+        }
+    };
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -4837,10 +5293,10 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
             "Provide a ref_id, semantic locator (test_id, aria_label, role, text_anchor, name_attr), or selector identifying the select/dropdown control",
         );
     }
-    if label.is_none() && value.is_none() && index.is_none() {
+    if multi_choices.is_none() && label.is_none() && value.is_none() && index.is_none() {
         return HermesToolResult::err(
             "browser_select_option",
-            "Provide 'option' (or 'label', 'value', or 'index') specifying which dropdown item to select",
+            "Provide 'option' (or 'label', 'value', 'index', or multi-select 'values'/'labels'/'indices'/'selections') specifying which dropdown item(s) to select",
         );
     }
     if is_sensitive_locator(&locator, selector) {
@@ -4893,9 +5349,13 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = backend
-            .select_option_locator(&locator, label, value, index)
-            .await;
+        let res = if let Some(ref choices) = multi_choices {
+            backend.select_options_multi(&locator, choices).await
+        } else {
+            backend
+                .select_option_locator(&locator, label, value, index)
+                .await
+        };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
@@ -5995,6 +6455,52 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     }
                 }
             }
+            bot_browser::BrowserRunStepAction::NewTab { url: Some(url) } => {
+                if !url.contains("{{") {
+                    if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
+                        return Err(BotBrowserError::OriginDenied {
+                            code: "NAVIGATION_POLICY_DENIED".to_string(),
+                            reason: err,
+                        });
+                    }
+                    if let Err(err) =
+                        enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
+                            .await
+                    {
+                        return Err(BotBrowserError::OriginDenied {
+                            code: "ORIGIN_POLICY_DENIED".to_string(),
+                            reason: err,
+                        });
+                    }
+                }
+            }
+            bot_browser::BrowserRunStepAction::EvalReadonly { expression }
+            | bot_browser::BrowserRunStepAction::WaitForFunction { expression, .. } => {
+                if self.sess.session_id().starts_with("chrome:") {
+                    return Err(BotBrowserError::Unsupported(
+                        "JavaScript evaluation is disabled on Chrome extension tabs".to_string(),
+                    ));
+                }
+                if !expression.contains("{{") {
+                    bot_browser::validate_readonly_eval_expression(expression)?;
+                }
+            }
+            bot_browser::BrowserRunStepAction::UploadFiles { paths, .. } => {
+                if paths.is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(
+                        "upload_files step requires at least one sandbox filename".to_string(),
+                    ));
+                }
+                for raw in paths {
+                    if !raw.contains("{{") {
+                        validate_single_segment_filename(raw).map_err(|e| {
+                            BotBrowserError::PermissionDenied(format!(
+                                "Rejected upload filename '{raw}' in browser_run: single-segment sandbox filename required ({e:?})"
+                            ))
+                        })?;
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -6474,6 +6980,255 @@ fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::Brows
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "go_back" | "back" => bot_browser::BrowserRunStepAction::GoBack,
+        "go_forward" | "forward" => bot_browser::BrowserRunStepAction::GoForward,
+        "reload" | "refresh" => bot_browser::BrowserRunStepAction::Reload,
+        "dblclick" | "dbl_click" | "double_click" => {
+            let loc = parse_step_locator(step, true);
+            if loc.is_empty() {
+                return Err(format!("step {} (dblclick) requires a locator", idx + 1));
+            }
+            bot_browser::BrowserRunStepAction::DblClick { locator: loc }
+        }
+        "right_click" | "context_click" => {
+            let loc = parse_step_locator(step, true);
+            if loc.is_empty() {
+                return Err(format!("step {} (right_click) requires a locator", idx + 1));
+            }
+            bot_browser::BrowserRunStepAction::RightClick { locator: loc }
+        }
+        "click_coords" => {
+            let x = step
+                .get("x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("step {} (click_coords) requires numeric 'x'", idx + 1))?;
+            let y = step
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("step {} (click_coords) requires numeric 'y'", idx + 1))?;
+            bot_browser::BrowserRunStepAction::ClickCoords {
+                x,
+                y,
+                button: step
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase()),
+                click_count: step
+                    .get("click_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 3) as u8),
+            }
+        }
+        "upload_files" | "upload" => {
+            let loc = parse_step_locator(step, false);
+            if loc.is_empty() {
+                return Err(format!("step {} (upload_files) requires a locator", idx + 1));
+            }
+            let mut paths = Vec::new();
+            if let Some(arr) = step
+                .get("paths")
+                .or_else(|| step.get("files"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        paths.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(single) = step
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(single.to_string());
+            }
+            if paths.is_empty() {
+                return Err(format!(
+                    "step {} (upload_files) requires non-empty 'paths' or 'files'",
+                    idx + 1
+                ));
+            }
+            bot_browser::BrowserRunStepAction::UploadFiles {
+                locator: loc,
+                paths,
+            }
+        }
+        "wait_for_selector_state" => {
+            let loc = parse_step_locator(step, false);
+            if loc.is_empty() {
+                return Err(format!(
+                    "step {} (wait_for_selector_state) requires a locator",
+                    idx + 1
+                ));
+            }
+            let state = match step
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("hidden") => bot_browser::WaitElementState::Hidden,
+                Some("attached") => bot_browser::WaitElementState::Attached,
+                Some("detached") => bot_browser::WaitElementState::Detached,
+                _ => bot_browser::WaitElementState::Visible,
+            };
+            bot_browser::BrowserRunStepAction::WaitForSelectorState {
+                locator: loc,
+                state,
+                timeout_ms: step.get("timeout_ms").and_then(Value::as_u64),
+            }
+        }
+        "wait_for_function" => {
+            let expr = step
+                .get("expression")
+                .or_else(|| step.get("function"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("step {} (wait_for_function) requires 'expression'", idx + 1)
+                })?;
+            bot_browser::BrowserRunStepAction::WaitForFunction {
+                expression: expr.to_string(),
+                timeout_ms: step.get("timeout_ms").and_then(Value::as_u64),
+                polling_ms: step.get("polling_ms").and_then(Value::as_u64),
+            }
+        }
+        "wait_for_download" => bot_browser::BrowserRunStepAction::WaitForDownload {
+            timeout_ms: step.get("timeout_ms").and_then(Value::as_u64),
+        },
+        "wait_for_popup" => bot_browser::BrowserRunStepAction::WaitForPopup {
+            timeout_ms: step.get("timeout_ms").and_then(Value::as_u64),
+        },
+        "eval_readonly" | "evaluate" => {
+            let expr = step
+                .get("expression")
+                .or_else(|| step.get("script"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("step {} (eval_readonly) requires 'expression'", idx + 1))?;
+            bot_browser::BrowserRunStepAction::EvalReadonly {
+                expression: expr.to_string(),
+            }
+        }
+        "new_tab" => bot_browser::BrowserRunStepAction::NewTab {
+            url: step
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        },
+        "switch_tab" => bot_browser::BrowserRunStepAction::SwitchTab {
+            label: step
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            target_id: step
+                .get("target_id")
+                .or_else(|| step.get("tab_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            index: step
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+        },
+        "close_tab" => bot_browser::BrowserRunStepAction::CloseTab {
+            label: step
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            target_id: step
+                .get("target_id")
+                .or_else(|| step.get("tab_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        },
+        "for_each" => {
+            let items_var = step
+                .get("items_var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("step {} (for_each) requires 'items_var'", idx + 1))?;
+            let item_var = step
+                .get("item_var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("item");
+            let index_var = step
+                .get("index_var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let max_iterations = step
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, bot_browser::MAX_FOR_EACH_ITERATIONS));
+            let raw_body = step
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("step {} (for_each) requires 'steps' array", idx + 1))?;
+            let mut body_steps = Vec::with_capacity(raw_body.len());
+            for (sub_idx, sub) in raw_body.iter().enumerate() {
+                body_steps.push(parse_browser_run_step(sub, sub_idx)?);
+            }
+            bot_browser::BrowserRunStepAction::ForEach {
+                items_var: items_var.to_string(),
+                item_var: item_var.to_string(),
+                index_var,
+                max_iterations,
+                steps: body_steps,
+            }
+        }
+        "if_var" => {
+            let var = step
+                .get("var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("step {} (if_var) requires 'var'", idx + 1))?;
+            let equals = step.get("equals").cloned().filter(|v| !v.is_null());
+            let contains = step
+                .get("contains")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let negate = step.get("negate").and_then(Value::as_bool).unwrap_or(false);
+            let mut then_steps = Vec::new();
+            if let Some(arr) = step.get("then_steps").and_then(Value::as_array) {
+                for (sub_idx, sub) in arr.iter().enumerate() {
+                    then_steps.push(parse_browser_run_step(sub, sub_idx)?);
+                }
+            }
+            let mut else_steps = Vec::new();
+            if let Some(arr) = step.get("else_steps").and_then(Value::as_array) {
+                for (sub_idx, sub) in arr.iter().enumerate() {
+                    else_steps.push(parse_browser_run_step(sub, sub_idx)?);
+                }
+            }
+            bot_browser::BrowserRunStepAction::IfVar {
+                var: var.to_string(),
+                equals,
+                contains,
+                negate,
+                then_steps,
+                else_steps,
+            }
+        }
         other => {
             return Err(format!(
                 "step {} has unsupported browser_run action '{other}'",
@@ -6757,6 +7512,16 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
     for note in &advisory_notices {
         out.push_str(&format!("\n{note}\n"));
     }
+    if let Some(ref line) = result.round_status_line {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
 
     if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
         if result.ok {
@@ -6804,6 +7569,350 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         HermesToolResult {
             tool_call_id: String::new(),
             tool_name: "browser_run".to_string(),
+            success: false,
+            output: out.trim_end().to_string(),
+            structured: Some(structured),
+            artifacts: Vec::new(),
+            ui_actions: Vec::new(),
+            inline_buttons: Vec::new(),
+            duration_ms: result.duration_ms,
+            error: result.error.clone(),
+            suspend_turn: None,
+            trusted_host_facts: None,
+            output_is_untrusted: false,
+        }
+    };
+    if let Some(ref gate_info) = gate_opt {
+        attach_resumed_context(res, gate_info)
+    } else {
+        res
+    }
+}
+
+fn format_registry_round_status_line(
+    registry: &super::browser_session::BrowserSessionRegistry,
+    owner_chat_id: Option<i64>,
+) -> Option<String> {
+    let spaces = registry.list_task_spaces(owner_chat_id);
+    if spaces.is_empty() {
+        return None;
+    }
+    let mut tracker = bot_browser::RoundStatusTracker::new();
+    for sp in spaces {
+        let state = match sp.status.trim().to_ascii_lowercase().as_str() {
+            "user_control" | "needs_takeover" | "awaiting_takeover" | "user_takeover" => {
+                bot_browser::RoundSpaceState::UserControl
+            }
+            "finished" | "completed" => bot_browser::RoundSpaceState::Finished,
+            "closed" => bot_browser::RoundSpaceState::Closed,
+            "running" | "ready" => bot_browser::RoundSpaceState::Ready,
+            _ => bot_browser::RoundSpaceState::Unknown,
+        };
+        tracker.touch_space(sp.ledger_space_id, sp.name.clone());
+        let pages = if matches!(
+            state,
+            bot_browser::RoundSpaceState::Ready | bot_browser::RoundSpaceState::Finished
+        ) {
+            Some(
+                sp.tabs
+                    .into_iter()
+                    .map(|t| bot_browser::RoundStatusPage {
+                        label: t.label,
+                        title: t.target_id.clone(),
+                        target_id: t.target_id,
+                        opened_by: t.opened_by,
+                        created_in_task: t.opened_by == bot_browser::PageOrigin::Agent,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        tracker.record_space_status(
+            sp.ledger_space_id,
+            bot_browser::RoundSpaceStatus {
+                state,
+                pages,
+                created_by_user: false,
+            },
+        );
+    }
+    tracker.format_line(&[])
+}
+
+async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let raw_code = args
+        .get("code")
+        .or_else(|| args.get("script"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw_code.is_empty() {
+        return HermesToolResult::err(
+            "browser_code",
+            "Missing required non-empty 'code' (or 'script') JavaScript snippet",
+        );
+    }
+    if raw_code.len() > bot_browser::MAX_CODE_RUNNER_SCRIPT_BYTES {
+        return HermesToolResult::err(
+            "browser_code",
+            format!(
+                "browser_code script size ({} bytes) exceeds maximum {} bytes",
+                raw_code.len(),
+                bot_browser::MAX_CODE_RUNNER_SCRIPT_BYTES
+            ),
+        );
+    }
+    let wait_for_takeover = args
+        .get("wait_for_takeover")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| ms.clamp(500, bot_browser::MAX_CODE_RUNNER_TIMEOUT_MS));
+    let space_id = args
+        .get("space_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0);
+    let space_name = args
+        .get("space_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let tab_label = args
+        .get("tab_label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let record_trace = args
+        .get("record_trace")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_rpc_calls = args
+        .get("max_rpc_calls")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, bot_browser::MAX_CODE_RUNNER_RPC_CALLS));
+
+    let (backend, sess_opt, gate_opt, session_id) = if ctx.browser_sessions.is_some() {
+        let acquired = match resolve_and_lock_session("browser_code", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
+        let sess = Arc::clone(acquired.session());
+        let gate_info = match sess.prepare_step("browser_code", None, None).await {
+            Ok(g) => g,
+            Err(e) => return HermesToolResult::err("browser_code", e.to_string()),
+        };
+        let sid = sess.session_id().to_string();
+        let backend = sess.backend();
+        (backend, Some((acquired, sess)), Some(gate_info), sid)
+    } else {
+        let backend = match resolve_fallback_backend("browser_code", &args, ctx).await {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        let sid = resolve_session_id(&args, ctx);
+        (backend, None, None, sid)
+    };
+
+    let req = bot_browser::BrowserCodeRequest {
+        code: raw_code.to_string(),
+        timeout_ms,
+        space_id,
+        space_name,
+        tab_label,
+        session_id: Some(session_id.clone()),
+        record_trace,
+        max_rpc_calls,
+    };
+
+    let sandbox_opt = ctx.browser_sandbox.clone().or_else(|| {
+        sess_opt.as_ref().and_then(|(_, sess)| {
+            resolve_orchestrator_for_session(ctx, sess)
+                .and_then(|orch| orch.session_sandbox(sess.session_id()))
+        })
+    });
+    let mut code_host = bot_browser::SingleBackendCodeHost::new(Arc::clone(&backend));
+    if let Some(sb) = sandbox_opt {
+        code_host = code_host.with_sandbox(sb);
+    }
+    if let Some(ref facts) = ctx.browser_host_facts {
+        code_host = code_host.with_host_facts(Arc::clone(facts));
+    }
+
+    let runner = bot_browser::BrowserCodeRunner::new();
+    let (code_res, advisory_notices) = if let Some((_, ref sess)) = sess_opt {
+        let guard = HostBrowserRunGuard {
+            sess,
+            ctx,
+            wait_for_takeover,
+            advisory_notices: std::sync::Mutex::new(Vec::new()),
+        };
+        let res = runner.execute_with_host(&code_host, &req, &guard).await;
+        let notices = guard
+            .advisory_notices
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        (res, notices)
+    } else {
+        let res = runner
+            .execute_with_host(&code_host, &req, &bot_browser::NoopBrowserRunGuard)
+            .await;
+        (res, Vec::new())
+    };
+
+    let mut result = match code_res {
+        Ok(r) => r,
+        Err(e) => {
+            if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                sess.emit_step_failed(gate_info.step_index, "browser_code", 0, e.to_string());
+            }
+            return HermesToolResult::err("browser_code", e.to_string());
+        }
+    };
+
+    // HardStopQuarantine: discard all partial stdout/receipts and return ONE canonical receipt.
+    if let Some(ref hs) = result.hard_stop {
+        if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+            sess.emit_step_completed(
+                gate_info.step_index,
+                "browser_code",
+                result.duration_ms,
+                None,
+                hs.current_url.clone(),
+            );
+        }
+        return format_hard_stop_tool_result(
+            "browser_code",
+            hs,
+            result.rpc_calls,
+            result.duration_ms,
+            gate_opt.as_ref(),
+        );
+    }
+
+    if let Some(ref mut snap) = result.final_snapshot {
+        redact_snapshot_for_observation(snap);
+    }
+    let redactor = SecretRedactor::new();
+    result.output = redactor.redact_text(&result.output).0;
+    for line in &mut result.output_lines {
+        *line = redactor.redact_text(line).0;
+    }
+
+    if let (Some((_, sess)), Some(recorded)) = (&sess_opt, &result.recorded_trace) {
+        if result.ok && !recorded.actions.is_empty() {
+            sess.append_trace(recorded);
+        }
+    }
+
+    let final_url = result
+        .final_snapshot
+        .as_ref()
+        .map(|s| s.url.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            result
+                .receipts
+                .iter()
+                .rev()
+                .find_map(|r| r.url.clone())
+                .map(|u| redact_url_for_trace(&u))
+        });
+    let final_title = result
+        .final_snapshot
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty());
+
+    let mut out = String::with_capacity(1024);
+    out.push_str(&format!(
+        "Executed browser_code: {} RPC call(s) in {}ms",
+        result.rpc_calls, result.duration_ms
+    ));
+    if let Some(ref err) = result.error {
+        out.push_str(&format!(" — error: {err}"));
+    }
+    out.push('\n');
+    let trimmed_output = result.output.trim();
+    if !trimmed_output.is_empty() {
+        out.push_str(trimmed_output);
+        out.push('\n');
+    }
+    if let Some(ref ret) = result.return_value {
+        if !ret.is_null() {
+            let ret_raw = serde_json::to_string(ret).unwrap_or_else(|_| ret.to_string());
+            let ret_str = redactor.redact_text(&ret_raw).0;
+            out.push_str(&format!("Return value: {ret_str}\n"));
+        }
+    }
+    if let Some(ref snap) = result.final_snapshot {
+        out.push('\n');
+        out.push_str(&format_snapshot_compact_for_llm(snap, 80, 2400, false));
+    }
+    for note in &advisory_notices {
+        out.push_str(&format!("\n{note}\n"));
+    }
+    if let Some(ref line) = result.round_status_line {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed_output.contains(trimmed) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+
+    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+        if result.ok {
+            sess.emit_step_completed(
+                gate_info.step_index,
+                "browser_code",
+                result.duration_ms,
+                None,
+                final_url.clone(),
+            );
+        } else {
+            sess.emit_step_failed(
+                gate_info.step_index,
+                "browser_code",
+                result.duration_ms,
+                result
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "browser_code failed".to_string()),
+            );
+        }
+        emit_session_live_frame_with_title(
+            sess,
+            final_url.as_deref(),
+            final_title.as_deref(),
+            "浏览器运行中",
+            false,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    let structured = serde_json::to_value(&result).unwrap_or_else(|_| {
+        json!({
+            "ok": result.ok,
+            "rpc_calls": result.rpc_calls,
+            "duration_ms": result.duration_ms,
+        })
+    });
+    let res = if result.ok {
+        HermesToolResult::ok("browser_code", out.trim_end().to_string(), Some(structured))
+    } else {
+        HermesToolResult {
+            tool_call_id: String::new(),
+            tool_name: "browser_code".to_string(),
             success: false,
             output: out.trim_end().to_string(),
             structured: Some(structured),
@@ -7023,12 +8132,26 @@ async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesTo
 }
 
 async fn tool_browser_dialog(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(accept) = args.get("accept").and_then(Value::as_bool) else {
+    let explicit_action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let inspect_only = matches!(explicit_action.as_deref(), Some("status" | "inspect"));
+    let accept_opt = args.get("accept").and_then(Value::as_bool).or_else(|| {
+        match explicit_action.as_deref() {
+            Some("accept" | "ok" | "confirm") => Some(true),
+            Some("dismiss" | "cancel" | "reject") => Some(false),
+            _ => None,
+        }
+    });
+    if !inspect_only && accept_opt.is_none() {
         return HermesToolResult::err(
             "browser_dialog",
-            "Missing required boolean 'accept' parameter",
+            "Missing required boolean 'accept' parameter (or action='accept'|'dismiss'|'status')",
         );
-    };
+    }
+    let accept = accept_opt.unwrap_or(false);
     let prompt_text = args
         .get("prompt_text")
         .or_else(|| args.get("text"))
@@ -7048,12 +8171,14 @@ async fn tool_browser_dialog(args: Value, ctx: &HermesToolContext) -> HermesTool
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_dialog", e.to_string()),
         };
-        let label = if accept {
-            "Accepting page dialog..."
-        } else {
-            "Dismissing page dialog..."
-        };
-        sess.emit_action_status(label, None, None);
+        if !inspect_only {
+            let label = if accept {
+                "Accepting page dialog..."
+            } else {
+                "Dismissing page dialog..."
+            };
+            sess.emit_action_status(label, None, None);
+        }
         let backend = sess.backend();
         (backend, Some((acquired, sess)), Some(gate_info))
     } else {
@@ -7063,6 +8188,27 @@ async fn tool_browser_dialog(args: Value, ctx: &HermesToolContext) -> HermesTool
         };
         (backend, None, None)
     };
+
+    if inspect_only {
+        let active = backend.active_js_dialog();
+        let summary = match &active {
+            Some(dlg) => format!("Active JavaScript dialog: {}", dlg.summary()),
+            None => "No active JavaScript dialog.".to_string(),
+        };
+        if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+            sess.emit_step_completed(gate_info.step_index, "browser_dialog", 0, None, None);
+        }
+        let res = HermesToolResult::ok(
+            "browser_dialog",
+            summary,
+            Some(json!({ "ok": true, "has_dialog": active.is_some(), "dialog": active })),
+        );
+        return if let Some(ref gate_info) = gate_opt {
+            attach_resumed_context(res, gate_info)
+        } else {
+            res
+        };
+    }
 
     let baseline = capture_pre_action_baseline(backend.as_ref()).await;
     let start = Instant::now();
@@ -7951,7 +9097,8 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         }
         "list_spaces" => {
             let spaces = registry.list_task_spaces(ctx.chat_id);
-            let output = if spaces.is_empty() {
+            let round_status_line = format_registry_round_status_line(&registry, ctx.chat_id);
+            let mut output = if spaces.is_empty() {
                 "No active TaskSpaces.".to_string()
             } else {
                 let lines: Vec<String> = spaces
@@ -7969,10 +9116,50 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     .collect();
                 format!("TaskSpaces ({}):\n{}", spaces.len(), lines.join("\n"))
             };
+            if let Some(ref line) = round_status_line {
+                output.push('\n');
+                output.push_str(line);
+            }
             HermesToolResult::ok(
                 "browser_tabs",
                 output,
-                Some(json!({ "ok": true, "action": "list_spaces", "spaces": spaces })),
+                Some(json!({
+                    "ok": true,
+                    "action": "list_spaces",
+                    "spaces": spaces,
+                    "round_status_line": round_status_line,
+                })),
+            )
+        }
+        "popups" => {
+            let sid = raw_tab_id
+                .map(|t| registry.resolve_tab_or_label(space_id_opt, t))
+                .or_else(|| registry.active_session_id())
+                .unwrap_or_else(|| resolve_session_id(&args, ctx));
+            let popups = registry
+                .get_session(&sid)
+                .map(|s| s.backend().take_recent_popups())
+                .unwrap_or_default();
+            let summary = if popups.is_empty() {
+                format!("No recent popups recorded for tab '{sid}'.")
+            } else {
+                let lines: Vec<String> = popups
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "- target={} url={} title={:?}",
+                            p.target_id,
+                            redact_url_for_trace(&p.url),
+                            p.title
+                        )
+                    })
+                    .collect();
+                format!("Recent popups ({}):\n{}", popups.len(), lines.join("\n"))
+            };
+            HermesToolResult::ok(
+                "browser_tabs",
+                summary,
+                Some(json!({ "ok": true, "action": "popups", "session_id": sid, "popups": popups })),
             )
         }
         "hand_off" => {
@@ -7981,14 +9168,28 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             };
             let reason = args.get("reason").and_then(Value::as_str);
             match registry.hand_off_task_space(sid, reason) {
-                Ok(rec) => HermesToolResult::ok(
-                    "browser_tabs",
-                    format!(
+                Ok(rec) => {
+                    let round_status_line =
+                        format_registry_round_status_line(&registry, ctx.chat_id);
+                    let mut out = format!(
                         "Handed off TaskSpace '{}' ({}) to user control; any tabs opened by the user will be protected.",
                         rec.name, rec.space_id
-                    ),
-                    Some(json!({ "ok": true, "action": "hand_off", "space": rec })),
-                ),
+                    );
+                    if let Some(ref line) = round_status_line {
+                        out.push('\n');
+                        out.push_str(line);
+                    }
+                    HermesToolResult::ok(
+                        "browser_tabs",
+                        out,
+                        Some(json!({
+                            "ok": true,
+                            "action": "hand_off",
+                            "space": rec,
+                            "round_status_line": round_status_line,
+                        })),
+                    )
+                }
                 Err(e) => HermesToolResult::err("browser_tabs", e.to_string()),
             }
         }
@@ -7997,11 +9198,28 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 return HermesToolResult::err("browser_tabs", "Missing 'space_id' for action='take_over'");
             };
             match registry.take_over_task_space(sid) {
-                Ok(rec) => HermesToolResult::ok(
-                    "browser_tabs",
-                    format!("Resumed agent control on TaskSpace '{}' ({})", rec.name, rec.space_id),
-                    Some(json!({ "ok": true, "action": "take_over", "space": rec })),
-                ),
+                Ok(rec) => {
+                    let round_status_line =
+                        format_registry_round_status_line(&registry, ctx.chat_id);
+                    let mut out = format!(
+                        "Resumed agent control on TaskSpace '{}' ({})",
+                        rec.name, rec.space_id
+                    );
+                    if let Some(ref line) = round_status_line {
+                        out.push('\n');
+                        out.push_str(line);
+                    }
+                    HermesToolResult::ok(
+                        "browser_tabs",
+                        out,
+                        Some(json!({
+                            "ok": true,
+                            "action": "take_over",
+                            "space": rec,
+                            "round_status_line": round_status_line,
+                        })),
+                    )
+                }
                 Err(e) => HermesToolResult::err("browser_tabs", e.to_string()),
             }
         }
@@ -8038,17 +9256,29 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                             let _ = orch.close_session(tid).await;
                         }
                     }
+                    let round_status_line =
+                        format_registry_round_status_line(&registry, ctx.chat_id);
+                    let mut out = format!(
+                        "Finished TaskSpace '{}' ({}): closed {} agent tab(s), retained {} result tab(s), preserved {} user tab(s).",
+                        summary.name,
+                        summary.space_id,
+                        summary.plan.close_targets.len(),
+                        summary.plan.retain_targets.len(),
+                        summary.plan.preserved_user_targets.len(),
+                    );
+                    if let Some(ref line) = round_status_line {
+                        out.push('\n');
+                        out.push_str(line);
+                    }
                     HermesToolResult::ok(
                         "browser_tabs",
-                        format!(
-                            "Finished TaskSpace '{}' ({}): closed {} agent tab(s), retained {} result tab(s), preserved {} user tab(s).",
-                            summary.name,
-                            summary.space_id,
-                            summary.plan.close_targets.len(),
-                            summary.plan.retain_targets.len(),
-                            summary.plan.preserved_user_targets.len(),
-                        ),
-                        Some(json!({ "ok": true, "action": "finish", "summary": summary })),
+                        out,
+                        Some(json!({
+                            "ok": true,
+                            "action": "finish",
+                            "summary": summary,
+                            "round_status_line": round_status_line,
+                        })),
                     )
                 }
                 Err(e) => HermesToolResult::err("browser_tabs", e.to_string()),
@@ -8057,7 +9287,7 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         other => HermesToolResult::err(
             "browser_tabs",
             format!(
-                "Unknown browser_tabs action '{other}'; use list, create, switch, close, adopt, release, create_space, list_spaces, hand_off, take_over, or finish"
+                "Unknown browser_tabs action '{other}'; use list, create, switch, close, adopt, release, create_space, list_spaces, hand_off, take_over, finish, or popups"
             ),
         ),
     }
@@ -8434,11 +9664,21 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
         }
     }
 
+    let use_drop = args.get("drop").and_then(Value::as_bool).unwrap_or(false);
+    let use_file_chooser = args
+        .get("use_file_chooser")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chooser_timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(5_000)
+        .clamp(100, 30_000);
     let locator = parse_semantic_locator(&args, false);
-    if locator.is_empty() {
+    if locator.is_empty() && !use_file_chooser {
         return HermesToolResult::err(
             "browser_upload_file",
-            "Provide a ref_id, semantic locator, or selector identifying the <input type=\"file\"> element",
+            "Provide a ref_id, semantic locator, or selector identifying the <input type=\"file\"> or dropzone element (or set use_file_chooser=true)",
         );
     }
 
@@ -8493,8 +9733,9 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
         }
     };
 
+    let opt_loc = (!locator.is_empty()).then(|| locator.clone());
     let gate_info = match sess
-        .prepare_step("browser_upload_file", Some(locator.clone()), None)
+        .prepare_step("browser_upload_file", opt_loc.clone(), None)
         .await
     {
         Ok(g) => g,
@@ -8503,13 +9744,7 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
 
     match pre_action_block_payment_or_captcha("browser_upload_file", sess, ctx).await {
         Ok(Some(resumed_snapshot)) => {
-            sess.emit_step_completed(
-                gate_info.step_index,
-                "browser_upload_file",
-                0,
-                Some(locator),
-                None,
-            );
+            sess.emit_step_completed(gate_info.step_index, "browser_upload_file", 0, opt_loc, None);
             return attach_resumed_context(
                 HermesToolResult::ok(
                     "browser_upload_file",
@@ -8530,9 +9765,41 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
 
     let backend = sess.backend();
     let start = Instant::now();
-    let upload_res = backend
-        .upload_sandboxed_files(&locator, &verified_paths)
-        .await;
+    let (upload_mode, upload_res) = if use_drop {
+        (
+            "drop_files",
+            backend.drop_sandboxed_files(&locator, &verified_paths).await,
+        )
+    } else if use_file_chooser {
+        if !locator.is_empty() {
+            if let Err(e) = backend.click_locator(&locator).await {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_upload_file",
+                    start.elapsed().as_millis() as u64,
+                    e.to_string(),
+                );
+                return HermesToolResult::err("browser_upload_file", e.to_string());
+            }
+        }
+        let chooser_res = match backend.wait_for_file_chooser(chooser_timeout_ms).await {
+            Ok(fc) => match fc.backend_node_id {
+                Some(node_id) => backend.set_file_chooser_files(node_id, &verified_paths).await,
+                None => Err(BotBrowserError::Cdp(
+                    "Intercepted FileChooser did not expose a backend_node_id".to_string(),
+                )),
+            },
+            Err(e) => Err(e),
+        };
+        ("file_chooser", chooser_res)
+    } else {
+        (
+            "upload_files",
+            backend
+                .upload_sandboxed_files(&locator, &verified_paths)
+                .await,
+        )
+    };
     let elapsed_ms = start.elapsed().as_millis() as u64;
     match upload_res {
         Ok(outcome) => {
@@ -8541,11 +9808,11 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                 gate_info.step_index,
                 "browser_upload_file",
                 elapsed_ms,
-                Some(locator),
+                opt_loc,
                 page_url.clone(),
             );
             let mut summary = format!(
-                "Uploaded {} sandboxed file(s) [{}] ({elapsed_ms}ms)",
+                "Uploaded {} sandboxed file(s) via {upload_mode} [{}] ({elapsed_ms}ms)",
                 clean_names.len(),
                 clean_names.join(", ")
             );
@@ -8573,7 +9840,7 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                     return HermesToolResult::err("browser_upload_file", err);
                 }
             }
-            let structured = json!({"ok": outcome.ok, "operation": "upload_files", "files": clean_names, "duration_ms": elapsed_ms, });
+            let structured = json!({"ok": outcome.ok, "operation": upload_mode, "files": clean_names, "duration_ms": elapsed_ms, });
             attach_resumed_context(
                 HermesToolResult::ok("browser_upload_file", summary, Some(structured)),
                 &gate_info,
@@ -8780,6 +10047,100 @@ fn write_confined_workspace_download(
 }
 
 async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let wait_for_browser_download = args
+        .get("wait_for_browser_download")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if wait_for_browser_download {
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(15_000)
+            .clamp(100, 30_000);
+        let (backend, sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
+            let acquired = match resolve_and_lock_session("browser_download", &args, ctx, None).await
+            {
+                Ok(a) => a,
+                Err(err_res) => return err_res,
+            };
+            let sess = Arc::clone(acquired.session());
+            let gate_info = match sess.prepare_step("browser_download", None, None).await {
+                Ok(g) => g,
+                Err(e) => return HermesToolResult::err("browser_download", e.to_string()),
+            };
+            let backend = sess.backend();
+            (backend, Some((acquired, sess)), Some(gate_info))
+        } else {
+            let backend = match resolve_fallback_backend("browser_download", &args, ctx).await {
+                Ok(b) => b,
+                Err(err_res) => return err_res,
+            };
+            (backend, None, None)
+        };
+        let start = Instant::now();
+        return match backend.wait_for_download(timeout_ms).await {
+            Ok(rec) => {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                if is_dangerous_download(&rec.file_name, "") {
+                    return HermesToolResult::err(
+                        "browser_download",
+                        format!(
+                            "Blocked dangerous executable/installer browser download '{}'",
+                            rec.file_name
+                        ),
+                    );
+                }
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.record_download(rec.clone());
+                }
+                if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                    sess.emit_step_completed(
+                        gate_info.step_index,
+                        "browser_download",
+                        elapsed_ms,
+                        None,
+                        rec.source_origin.clone(),
+                    );
+                }
+                let path_str = rec.sandbox_path.display().to_string();
+                let summary = format!(
+                    "Browser download completed: '{}' ({} bytes, sha256={}) saved at {} ({elapsed_ms}ms)",
+                    rec.file_name, rec.size_bytes, rec.sha256, path_str
+                );
+                let res = HermesToolResult::ok(
+                    "browser_download",
+                    summary,
+                    Some(json!({
+                        "downloaded": true,
+                        "browser_triggered": true,
+                        "filename": rec.file_name,
+                        "path": path_str,
+                        "size_bytes": rec.size_bytes,
+                        "sha256": rec.sha256,
+                        "source_origin": rec.source_origin,
+                        "duration_ms": elapsed_ms,
+                    })),
+                );
+                if let Some(ref gate_info) = gate_opt {
+                    attach_resumed_context(res, gate_info)
+                } else {
+                    res
+                }
+            }
+            Err(e) => {
+                if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_download",
+                        start.elapsed().as_millis() as u64,
+                        e.to_string(),
+                    );
+                }
+                HermesToolResult::err("browser_download", e.to_string())
+            }
+        };
+    }
+
     let explicit_url = args
         .get("url")
         .and_then(Value::as_str)

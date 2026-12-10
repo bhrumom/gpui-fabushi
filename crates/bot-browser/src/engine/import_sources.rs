@@ -34,6 +34,24 @@ pub struct DetectedBrowserProfile {
     pub used_ms: u128,
 }
 
+impl DetectedBrowserProfile {
+    /// Returns `<profile>/Local Storage/leveldb` when present on disk (Chromium-family profiles).
+    pub fn local_storage_leveldb_dir(&self) -> Option<PathBuf> {
+        let dir = self.directory.join("Local Storage").join("leveldb");
+        dir.is_dir().then_some(dir)
+    }
+
+    /// Returns the Chromium `Local State` JSON file adjacent to or one directory above the profile.
+    pub fn local_state_path(&self) -> Option<PathBuf> {
+        let direct = self.directory.join("Local State");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let parent = self.directory.parent()?.join("Local State");
+        parent.is_file().then_some(parent)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedBrowserSource {
     pub id: String,
@@ -454,4 +472,23 @@ pub fn parse_cookie_file_to_wire(path: &Path) -> Result<Vec<WireCookie>, String>
             },
         })
         .collect())
+}
+
+/// Imports cookies and Chromium `Local Storage` from a discovered external browser profile using
+/// browser-specific OS Keychain / Secret Service / Windows DPAPI credentials without mutating or
+/// locking the source browser.
+pub fn import_login_from_detected_profile(
+    source: &DetectedBrowserSource,
+    profile: &DetectedBrowserProfile,
+    options: &crate::session_import::ChromeImportOptions,
+) -> Result<crate::session_import::FullBrowserImportReport, crate::types::BotBrowserError> {
+    let key_provider = crate::session_import::SystemChromeKeyProvider::for_browser(&source.id);
+    crate::session_import::import_browser_profile_full(
+        &source.id,
+        source.engine,
+        &profile.directory,
+        profile.cookies_db.as_deref(),
+        &key_provider,
+        options,
+    )
 }

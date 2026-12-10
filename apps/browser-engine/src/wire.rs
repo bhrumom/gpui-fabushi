@@ -123,6 +123,11 @@ pub enum HostMsg {
         /// via macOS `AuthenticationServices` anchored to its key `NSWindow`.
         #[serde(default)]
         host_passkeys: bool,
+        /// Opt-in daily-driver mode on non-agent, non-preview human tabs (enables bookmarks,
+        /// DevTools, print, save page, view source, reload, history, downloads, and local autofill
+        /// while keeping agent-driven and preview tabs hardened).
+        #[serde(default)]
+        daily_driver: bool,
     },
     OpenTab {
         tab_id: u64,
@@ -452,6 +457,9 @@ pub enum EngineMsg {
         /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
         #[serde(default)]
         x11_clipboard: bool,
+        /// The engine supports opt-in daily-driver mode on non-agent human tabs (`Hello.daily_driver` / `--daily-driver`).
+        #[serde(default)]
+        daily_driver: bool,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },
@@ -490,6 +498,14 @@ pub enum EngineMsg {
     DialogsReset { tab_id: u64 },
     PermissionRequest { tab_id: u64, request: PermissionPrompt },
     PermissionDismissed { tab_id: u64, id: u64 },
+    /// A browser permission prompt or hardware device chooser appeared that requires user control
+    /// (classified into the canonical 18-key `browser_policy::BrowserPermissionPromptReason`,
+    /// including non-allowlisted prompts dismissed fail-closed on agent-driven or hardened tabs).
+    PermissionPromptBlocked {
+        tab_id: u64,
+        origin: String,
+        reason: browser_policy::BrowserPermissionPromptReason,
+    },
     AuthRequest { tab_id: u64, challenge: AuthChallenge },
     AuthReset { tab_id: u64 },
     AuthAgentRequired { tab_id: u64, origin: String },
@@ -738,6 +754,10 @@ pub struct PermissionPrompt {
     pub kinds: Vec<PermissionKind>,
     #[serde(default)]
     pub is_media: bool,
+    /// Canonical fine-grained 18-key reason (`browser_policy::BrowserPermissionPromptReason`)
+    /// classifying this browser permission prompt or hardware device chooser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<browser_policy::BrowserPermissionPromptReason>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

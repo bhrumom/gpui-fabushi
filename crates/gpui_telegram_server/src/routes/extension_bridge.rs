@@ -490,10 +490,133 @@ fn origin_matches_block_rule(origin: &NormalizedOrigin, rule: &str) -> bool {
     host == rule_lower
 }
 
-async fn validate_command_navigation_url(
+const MAX_PASTE_RICH_BYTES: usize = 256 * 1024;
+const MAX_DIALOG_PROMPT_BYTES: usize = 8 * 1024;
+const MAX_SELECT_VALUES: usize = 128;
+
+async fn validate_and_sanitize_extension_command(
     command: ExtBrowserCommand,
     blocked_origins: &[String],
 ) -> Result<ExtBrowserCommand, BotBrowserError> {
+    let command = match command {
+        ExtBrowserCommand::Snapshot {
+            tab_id,
+            scope,
+            all_frames,
+        } => {
+            let normalized_scope = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => {
+                    let norm = raw.to_ascii_lowercase().replace('-', "_");
+                    if !matches!(norm.as_str(), "viewport" | "full_page" | "subtree") {
+                        return Err(BotBrowserError::ScriptValidation(format!(
+                            "Invalid snapshot scope '{raw}': expected viewport|full_page|subtree"
+                        )));
+                    }
+                    Some(norm)
+                }
+            };
+            ExtBrowserCommand::Snapshot {
+                tab_id,
+                scope: normalized_scope,
+                all_frames,
+            }
+        }
+        ExtBrowserCommand::WaitForSelector {
+            tab_id,
+            target,
+            state,
+            timeout_ms,
+        } => {
+            let normalized_state = match state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => {
+                    let norm = raw.to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "visible" | "hidden" | "attached" | "detached") {
+                        return Err(BotBrowserError::ScriptValidation(format!(
+                            "Invalid wait_for_selector state '{raw}': expected visible|hidden|attached|detached"
+                        )));
+                    }
+                    Some(norm)
+                }
+            };
+            let clamped_timeout = timeout_ms.map(|ms| {
+                ms.clamp(100, EXTENSION_DEFAULT_COMMAND_TIMEOUT_MS)
+            });
+            ExtBrowserCommand::WaitForSelector {
+                tab_id,
+                target,
+                state: normalized_state,
+                timeout_ms: clamped_timeout,
+            }
+        }
+        ExtBrowserCommand::PasteRich {
+            tab_id,
+            target,
+            text,
+            html,
+        } => {
+            if text.len() > MAX_PASTE_RICH_BYTES {
+                return Err(BotBrowserError::ScriptValidation(format!(
+                    "paste_rich text exceeds {MAX_PASTE_RICH_BYTES} bytes"
+                )));
+            }
+            if html.as_ref().is_some_and(|h| h.len() > MAX_PASTE_RICH_BYTES) {
+                return Err(BotBrowserError::ScriptValidation(format!(
+                    "paste_rich html exceeds {MAX_PASTE_RICH_BYTES} bytes"
+                )));
+            }
+            ExtBrowserCommand::PasteRich {
+                tab_id,
+                target,
+                text,
+                html,
+            }
+        }
+        ExtBrowserCommand::HandleDialog {
+            tab_id,
+            accept,
+            prompt_text,
+        } => {
+            if prompt_text
+                .as_ref()
+                .is_some_and(|p| p.len() > MAX_DIALOG_PROMPT_BYTES)
+            {
+                return Err(BotBrowserError::ScriptValidation(format!(
+                    "handle_dialog prompt_text exceeds {MAX_DIALOG_PROMPT_BYTES} bytes"
+                )));
+            }
+            ExtBrowserCommand::HandleDialog {
+                tab_id,
+                accept,
+                prompt_text,
+            }
+        }
+        ExtBrowserCommand::SelectOption {
+            tab_id,
+            target,
+            value,
+            label,
+            index,
+            values,
+        } => {
+            if values.len() > MAX_SELECT_VALUES {
+                return Err(BotBrowserError::ScriptValidation(format!(
+                    "select_option values exceeds maximum {MAX_SELECT_VALUES} entries"
+                )));
+            }
+            ExtBrowserCommand::SelectOption {
+                tab_id,
+                target,
+                value,
+                label,
+                index,
+                values,
+            }
+        }
+        other => other,
+    };
+
     let Some(raw_url) = command.navigation_url().map(str::to_string) else {
         return Ok(command);
     };
@@ -545,6 +668,17 @@ fn map_browser_err(err: BotBrowserError) -> Response {
         BotBrowserError::InvalidOrigin(msg) => {
             err_resp(StatusCode::BAD_REQUEST, "invalid_origin", &msg)
         }
+        BotBrowserError::ScriptValidation(msg) => {
+            err_resp(StatusCode::BAD_REQUEST, "invalid_command", &msg)
+        }
+        BotBrowserError::DialogBlocked {
+            dialog_type,
+            message,
+        } => err_resp(
+            StatusCode::CONFLICT,
+            "dialog_blocked",
+            &format!("Active JS {dialog_type} dialog blocked execution: {message}"),
+        ),
         BotBrowserError::SidecarTimeout { method, timeout_ms } => err_resp(
             StatusCode::GATEWAY_TIMEOUT,
             "extension_timeout",
@@ -573,11 +707,15 @@ pub async fn extension_exec(
     let member_id = auth.user_id.raw().to_string();
     let member_policy = state.extension_hub.policy_for_member(&member_id);
 
-    let validated_command =
-        match validate_command_navigation_url(req.command, &member_policy.blocked_origins).await {
-            Ok(cmd) => cmd,
-            Err(err) => return map_browser_err(err),
-        };
+    let validated_command = match validate_and_sanitize_extension_command(
+        req.command,
+        &member_policy.blocked_origins,
+    )
+    .await
+    {
+        Ok(cmd) => cmd,
+        Err(err) => return map_browser_err(err),
+    };
 
     let timeout = req.timeout_ms.map(|ms| {
         Duration::from_millis(ms.clamp(MIN_EXEC_TIMEOUT_MS, EXTENSION_DEFAULT_COMMAND_TIMEOUT_MS))

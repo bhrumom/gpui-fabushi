@@ -14,12 +14,15 @@ use bot_browser::engine::{
     PermissionKind,
 };
 use bot_browser::{BrowserControlMode, ChromeImportProbe, TakeoverReason};
+use browser_policy::BrowserPermissionPromptReason;
 use gpui_telegram_desktop::views::browser::{
     collect_importable_profiles, format_concise_action_pill, format_js_dialog_banner,
     format_login_import_feedback, format_manual_takeover_banner, format_permission_banner,
-    format_takeover_overlay_banner, format_tcc_keychain_guidance, project_cursor_to_canvas_px,
-    AgentOverlayState, FinishSpacePolicy, LoginImportFeedback, LoginImportPopoverState,
-    TaskSpaceKind, TaskSpaceStatus, TaskSpacesState, TaskTabOrigin, USER_TASK_SPACE_ID,
+    format_permission_reason_banner, format_permission_reason_banner_from_keys,
+    format_takeover_overlay_banner, format_tcc_keychain_guidance, permission_kind_to_reason,
+    project_cursor_to_canvas_px, AgentOverlayState, FinishSpacePolicy, LoginImportFeedback,
+    LoginImportPopoverState, TaskSpaceKind, TaskSpaceStatus, TaskSpacesState, TaskTabOrigin,
+    USER_TASK_SPACE_ID,
 };
 
 // ============================================================================
@@ -523,13 +526,59 @@ fn test_login_import_profile_discovery_and_tcc_guidance() {
             imported_count: 42,
             skipped_encrypted: 0,
             skipped_expired: 3,
+            local_storage_origins_count: 4,
+            local_storage_entries_count: 18,
+            skipped_app_bound_v20: 0,
+            diagnostic_guidance: None,
         },
         false,
     )
     .expect("imported feedback");
     assert!(!is_err);
     assert!(ok_en.contains("42"));
+    assert!(ok_en.contains("18 LocalStorage"));
+    assert!(ok_en.contains("4 origin(s)"));
     assert!(ok_en.contains("zero cloud upload"));
+
+    // Windows Chrome 127+ App-Bound (v20) cookie guidance must surface transparently.
+    let (is_warn_v20, v20_zh) = format_login_import_feedback(
+        &LoginImportFeedback::Imported {
+            browser_name: "Google Chrome".to_string(),
+            profile_name: "Default".to_string(),
+            imported_count: 0,
+            skipped_encrypted: 0,
+            skipped_expired: 0,
+            local_storage_origins_count: 0,
+            local_storage_entries_count: 0,
+            skipped_app_bound_v20: 19,
+            diagnostic_guidance: Some("App-Bound v20 DPAPI requires elevated IElevator".to_string()),
+        },
+        true,
+    )
+    .expect("v20 guidance");
+    assert!(is_warn_v20);
+    assert!(v20_zh.contains("v20"));
+    assert!(v20_zh.contains("19"));
+    assert!(v20_zh.contains("Fabushi Chrome 扩展"));
+
+    // Firefox profiles are now discovered alongside Chromium-family browsers (Safari remains excluded).
+    let ff_sources = vec![DetectedBrowserSource {
+        id: "firefox".to_string(),
+        name: "Mozilla Firefox".to_string(),
+        engine: ExternalBrowserEngine::Firefox,
+        profiles: vec![DetectedBrowserProfile {
+            id: "default-release".to_string(),
+            name: "default-release".to_string(),
+            directory: PathBuf::from("/tmp/firefox/default-release"),
+            history_db: None,
+            cookies_db: Some(PathBuf::from("/tmp/firefox/default-release/cookies.sqlite")),
+            used_ms: 0,
+        }],
+    }];
+    let ff_options = collect_importable_profiles(&ff_sources);
+    assert_eq!(ff_options.len(), 1);
+    assert_eq!(ff_options[0].browser_id, "firefox");
+    assert_eq!(ff_options[0].engine, ExternalBrowserEngine::Firefox);
 
     let guidance_en = format_tcc_keychain_guidance("", false);
     assert!(guidance_en.contains("Keychain"));
@@ -537,7 +586,7 @@ fn test_login_import_profile_discovery_and_tcc_guidance() {
 }
 
 // ============================================================================
-// 4. Release Notes (`whats_new_releases.json`) v2.20.0 Contract & Branding
+// 4. Release Notes (`whats_new_releases.json`) v2.20.0 & v2.41.0 Contract & Branding
 // ============================================================================
 
 #[test]
@@ -570,4 +619,170 @@ fn test_whats_new_releases_v2_20_0_present_and_branded_fabushi() {
             "v2.20.0 release notes must not introduce legacy brand `{forbidden}`"
         );
     }
+}
+
+#[test]
+fn test_whats_new_releases_v2_41_0_top_entry_and_branded_fabushi() {
+    let raw = include_str!("../assets/whats_new_releases.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).expect("whats_new_releases.json must be valid JSON");
+    let entries = parsed.as_array().expect("root must be JSON array");
+    assert!(!entries.is_empty());
+
+    let top = &entries[0];
+    assert_eq!(top["version"].as_str(), Some("2.41.0"));
+    assert_eq!(
+        top["url"].as_str(),
+        Some("https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.41.0")
+    );
+    assert!(top["zh"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
+    assert!(top["en"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
+
+    let serialized = serde_json::to_string(top).expect("serialize v2.41.0 entry");
+    assert!(serialized.contains("Fabushi"));
+    assert!(serialized.contains("browser_code"));
+    assert!(serialized.contains("TaskSpaces"));
+    assert!(serialized.contains("OOPIF"));
+
+    for forbidden in ["Hermes", "OpenBot", "Orca", "OpenCode", "Magpie"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "v2.41.0 release notes must not introduce legacy brand `{forbidden}`"
+        );
+    }
+}
+
+// ============================================================================
+// 5. TaskSpace-Scoped Top Tab Bar & 18-Reason Permission / Device Chooser Banners
+// ============================================================================
+
+#[test]
+fn test_top_tab_bar_scoping_isolates_user_space_and_parallel_agent_spaces() {
+    let mut state = TaskSpacesState::new(Some("user_tab_1".to_string()));
+    state.upsert_agent_space_event(
+        "space_research",
+        "文献检索",
+        TaskSpaceStatus::Running,
+        Some("agent_r1"),
+        &["agent_r1".to_string(), "agent_r2".to_string()],
+        Some("Reading docs"),
+        true,
+        100,
+    );
+    state.upsert_agent_space_event(
+        "space_checkout",
+        "下单核对",
+        TaskSpaceStatus::Running,
+        Some("agent_c1"),
+        &["agent_c1".to_string()],
+        Some("Inspecting cart"),
+        true,
+        200,
+    );
+
+    let all_open = vec![
+        "user_tab_1".to_string(),
+        "user_tab_new".to_string(),
+        "agent_r1".to_string(),
+        "agent_r2".to_string(),
+        "agent_c1".to_string(),
+    ];
+
+    // In `我的空间`, only user tabs (plus unassigned new user tabs) appear — NEVER agent tabs.
+    assert_eq!(state.active_space_id, USER_TASK_SPACE_ID);
+    assert_eq!(
+        state.visible_tab_ids_for_active_space(&all_open),
+        vec!["user_tab_1".to_string(), "user_tab_new".to_string()]
+    );
+
+    // Switching to `space_research` shows ONLY `agent_r1` and `agent_r2`.
+    state.select_space("space_research");
+    assert_eq!(
+        state.visible_tab_ids_for_active_space(&all_open),
+        vec!["agent_r1".to_string(), "agent_r2".to_string()]
+    );
+
+    // Switching to `space_checkout` shows ONLY `agent_c1`.
+    state.select_space("space_checkout");
+    assert_eq!(
+        state.visible_tab_ids_for_active_space(&all_open),
+        vec!["agent_c1".to_string()]
+    );
+
+    // Finishing `space_checkout` records it in recently_finished_space_ids so an async
+    // `Completed` echo cannot resurrect the removed space.
+    let plan = state
+        .finish_space("space_checkout", FinishSpacePolicy::CloseAllAgentTabs)
+        .expect("finish plan");
+    assert_eq!(plan.tabs_to_close, vec!["agent_c1".to_string()]);
+    assert!(state.space_by_id("space_checkout").is_none());
+    state.upsert_agent_space_event(
+        "space_checkout",
+        "下单核对",
+        TaskSpaceStatus::Completed,
+        None,
+        &[],
+        Some("Finished"),
+        true,
+        300,
+    );
+    assert!(
+        state.space_by_id("space_checkout").is_none(),
+        "async Completed echo must not resurrect a space finished in Desktop UI"
+    );
+}
+
+#[test]
+fn test_all_18_permission_and_device_chooser_reason_banners() {
+    assert_eq!(BrowserPermissionPromptReason::ALL.len(), 18);
+
+    for reason in BrowserPermissionPromptReason::ALL {
+        let zh = format_permission_reason_banner("https://devices.example.com/pair", &[reason], 0, true);
+        let en = format_permission_reason_banner("https://devices.example.com/pair", &[reason], 1, false);
+        assert_eq!(zh.reason_keys, vec![reason.as_key()]);
+        assert_eq!(en.reason_keys, vec![reason.as_key()]);
+        assert_eq!(zh.is_device_chooser, reason.is_device_chooser());
+        assert!(!zh.title.is_empty());
+        assert!(!en.title.is_empty());
+        assert_eq!(en.agent_guidance, reason.agent_guidance());
+        assert!(en.waiting_note.is_some());
+
+        if reason.is_device_chooser() {
+            assert_eq!(zh.badge, "硬件设备选择");
+            assert_eq!(en.badge, "Device Chooser");
+            assert_eq!(zh.accent_rgb, 0x8B5CF6);
+        }
+
+        // TakeoverReason::SensitiveAction carrying any canonical reason key must render its exact label.
+        let takeover = format_takeover_overlay_banner(
+            &TakeoverReason::SensitiveAction {
+                origin: "https://devices.example.com".to_string(),
+                description: reason.as_key().to_string(),
+            },
+            false,
+        );
+        assert!(
+            takeover.title.contains(reason.display_label(false)),
+            "takeover banner should include label for {}: {}",
+            reason.as_key(),
+            takeover.title
+        );
+    }
+
+    // W3C / Chromium aliases normalize cleanly via format_permission_reason_banner_from_keys.
+    let alias_banner = format_permission_reason_banner_from_keys(
+        "https://app.example.com",
+        &["webusb", "geolocation", "local-network"],
+        0,
+        false,
+    );
+    assert_eq!(
+        alias_banner.reason_keys,
+        vec!["usb", "location", "local_network_access"]
+    );
+    assert!(alias_banner.is_device_chooser);
+    assert_eq!(
+        permission_kind_to_reason(PermissionKind::ClipboardRead),
+        BrowserPermissionPromptReason::Clipboard
+    );
 }

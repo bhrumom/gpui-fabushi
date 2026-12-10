@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Fabushi Browser Bridge",
   "short_name": "Fabushi",
-  "version": "2.20.0",
-  "description": "Authenticated local loopback Chrome MV3 bridge for Fabushi Browser v2 (fabushi-client-browser-v1) with value-bound approvals and Emergency Stop.",
+  "version": "2.41.0",
+  "description": "Authenticated local loopback Chrome MV3 bridge for Fabushi Browser v3 (fabushi-client-browser-v1 v1.1) with refcounted CDP trusted input, non-disruptive background capture, cross-iframe support, value-bound approvals, and Emergency Stop.",
   "permissions": [
     "activeTab",
     "tabs",
@@ -24,7 +24,8 @@
     "http://*/*"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "action": {
     "default_popup": "popup.html",

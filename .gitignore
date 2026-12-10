@@ -26,7 +26,9 @@ Thumbs.db
 *.log
 
 # Local runs, release binaries, and upload staging
-/.agents/
+/.agents/*
+!/.agents/plugins/
+!/.agents/plugins/marketplace.json
 /artifacts/
 /dist/
 /crates/gpui_telegram_server/data/

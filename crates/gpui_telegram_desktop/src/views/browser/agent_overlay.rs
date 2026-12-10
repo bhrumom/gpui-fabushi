@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 
-use bot_browser::engine::{host_of, DialogKind, PermissionKind};
+use bot_browser::engine::{host_of, DialogKind, PermissionDecision, PermissionKind};
 use bot_browser::{BrowserControlMode, TakeoverReason};
+use browser_policy::BrowserPermissionPromptReason;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision;
@@ -439,6 +440,45 @@ pub fn format_takeover_overlay_banner(
             } else {
                 host.as_str()
             };
+            if let Some(perm_reason) = BrowserPermissionPromptReason::from_alias(description) {
+                let label = perm_reason.display_label(is_zh);
+                let is_chooser = perm_reason.is_device_chooser();
+                return TakeoverOverlayBannerModel {
+                    code: reason.code(),
+                    accent_rgb: if is_chooser { 0x8B5CF6 } else { 0xF59E0B },
+                    badge: if is_chooser {
+                        if is_zh { "硬件设备选择" } else { "Device Chooser" }
+                    } else if perm_reason == BrowserPermissionPromptReason::ManualTakeover {
+                        if is_zh { "你已接管" } else { "Manual Control" }
+                    } else if is_zh {
+                        "站点权限接管"
+                    } else {
+                        "Site Permission"
+                    }
+                    .to_string(),
+                    title: if is_zh {
+                        format!("{target} 触发「{label}」，已交由你处理")
+                    } else {
+                        format!("{target} requested {label} — handed to you")
+                    },
+                    explanation: if is_zh {
+                        format!(
+                            "原因码：{}。Fabushi 严禁代为授予浏览器权限或选择外设；请在下方页面亲自选择或拒绝，完成后点击「我已完成，交回 Agent」。",
+                            perm_reason.as_key()
+                        )
+                    } else {
+                        format!(
+                            "Reason ({}): {}",
+                            perm_reason.as_key(),
+                            perm_reason.agent_guidance()
+                        )
+                    },
+                    primary_action_label: resume_cta,
+                    secondary_action_label: None,
+                    local_privacy_badge: Some(local_only_login_privacy_badge(is_zh)),
+                    show_login_import_cta: false,
+                };
+            }
             TakeoverOverlayBannerModel {
                 code: reason.code(),
                 accent_rgb: 0xF97316,
@@ -667,6 +707,177 @@ pub fn format_permission_banner(
     }
 }
 
+/// Maps a CEF `PermissionKind` to its canonical 18-reason `BrowserPermissionPromptReason`.
+pub const fn permission_kind_to_reason(kind: PermissionKind) -> BrowserPermissionPromptReason {
+    match kind {
+        PermissionKind::Camera => BrowserPermissionPromptReason::Camera,
+        PermissionKind::Microphone => BrowserPermissionPromptReason::Microphone,
+        PermissionKind::Location => BrowserPermissionPromptReason::Location,
+        PermissionKind::Notifications => BrowserPermissionPromptReason::Notifications,
+        PermissionKind::ClipboardRead => BrowserPermissionPromptReason::Clipboard,
+    }
+}
+
+/// Fine-grained 18-reason Permission / Hardware Device Chooser overlay banner model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionReasonBannerModel {
+    pub reason_keys: Vec<&'static str>,
+    pub is_device_chooser: bool,
+    pub accent_rgb: u32,
+    pub badge: String,
+    pub title: String,
+    pub message: String,
+    pub agent_guidance: String,
+    pub allow_label: String,
+    pub deny_label: String,
+    pub waiting_note: Option<String>,
+}
+
+/// Formats a fine-grained Permission / Device Chooser banner covering all 18 canonical
+/// [`BrowserPermissionPromptReason`] variants (`notifications`, `location`, `camera`, `microphone`,
+/// `pan_tilt_zoom_microphone`, `midi`, `bluetooth`, `usb`, `serial`, `hid`, `protocol_handler`,
+/// `clipboard`, `local_network_access`, `storage_access`, `window_management`, `local_fonts`,
+/// `permission_prompt`, `manual_takeover`).
+pub fn format_permission_reason_banner(
+    origin: &str,
+    reasons: &[BrowserPermissionPromptReason],
+    waiting_count: usize,
+    is_zh: bool,
+) -> PermissionReasonBannerModel {
+    let host = short_origin_host(origin);
+    let source = if host.is_empty() {
+        if is_zh { "当前网站" } else { "This site" }
+    } else {
+        host.as_str()
+    };
+
+    let effective: Vec<BrowserPermissionPromptReason> = if reasons.is_empty() {
+        vec![BrowserPermissionPromptReason::PermissionPrompt]
+    } else {
+        let mut deduped = Vec::with_capacity(reasons.len());
+        for &r in reasons {
+            if !deduped.contains(&r) {
+                deduped.push(r);
+            }
+        }
+        deduped
+    };
+
+    let primary = effective[0];
+    let is_device_chooser = effective.iter().any(|r| r.is_device_chooser());
+    let is_manual = effective
+        .iter()
+        .all(|r| *r == BrowserPermissionPromptReason::ManualTakeover);
+    let accent_rgb = if is_device_chooser {
+        0x8B5CF6
+    } else if is_manual {
+        0x6366F1
+    } else {
+        0xF59E0B
+    };
+
+    let reason_keys: Vec<&'static str> = effective.iter().map(|r| r.as_key()).collect();
+    let labels: Vec<&'static str> = effective.iter().map(|r| r.display_label(is_zh)).collect();
+    let joined = if is_zh {
+        labels.join("、")
+    } else {
+        labels.join(" and ")
+    };
+
+    let badge = if is_device_chooser {
+        if is_zh { "硬件设备选择" } else { "Device Chooser" }
+    } else if is_manual {
+        if is_zh { "用户手动接管" } else { "Manual Control" }
+    } else if is_zh {
+        "站点权限"
+    } else {
+        "Site Permission"
+    }
+    .to_string();
+
+    let title = if is_device_chooser {
+        if is_zh {
+            format!("{source} 请求选择外设：{joined}")
+        } else {
+            format!("{source} opened {joined}")
+        }
+    } else if is_manual {
+        if is_zh {
+            format!("{source} 已切换为用户手动控制")
+        } else {
+            format!("Manual control active on {source}")
+        }
+    } else if is_zh {
+        format!("{source} 请求使用：{joined}")
+    } else {
+        format!("{source} wants to use: {joined}")
+    };
+
+    let message = if is_device_chooser {
+        if is_zh {
+            format!(
+                "Agent 已自动暂停并交权（{}）：请亲自在浏览器中选择或取消外设授权，完成后交回 Agent。",
+                reason_keys.join(", ")
+            )
+        } else {
+            format!(
+                "Agent paused ({}): select or cancel the hardware device directly, then hand control back.",
+                reason_keys.join(", ")
+            )
+        }
+    } else if is_manual {
+        if is_zh {
+            "你当前持有该任务空间的控制权；Agent 不会自行抢占。".to_string()
+        } else {
+            "You hold active control of this TaskSpace; the Agent will wait until you hand back."
+                .to_string()
+        }
+    } else if is_zh {
+        format!(
+            "权限原因（{}）：Fabushi 不会替你自动授予浏览器权限，请确认是否允许。",
+            reason_keys.join(", ")
+        )
+    } else {
+        format!(
+            "Permission ({}): Fabushi never auto-grants browser permissions; choose Allow or Cancel.",
+            reason_keys.join(", ")
+        )
+    };
+
+    PermissionReasonBannerModel {
+        reason_keys,
+        is_device_chooser,
+        accent_rgb,
+        badge,
+        title,
+        message,
+        agent_guidance: primary.agent_guidance().to_string(),
+        allow_label: if is_zh { "同意" } else { "Allow" }.to_string(),
+        deny_label: if is_zh { "取消" } else { "Cancel" }.to_string(),
+        waiting_note: (waiting_count > 0).then(|| {
+            if is_zh {
+                format!("另有 {waiting_count} 项权限请求待处理")
+            } else {
+                format!("{waiting_count} more permission request(s) waiting")
+            }
+        }),
+    }
+}
+
+/// Parses raw snake_case keys or W3C/Chromium aliases into [`PermissionReasonBannerModel`].
+pub fn format_permission_reason_banner_from_keys(
+    origin: &str,
+    reason_keys: &[&str],
+    waiting_count: usize,
+    is_zh: bool,
+) -> PermissionReasonBannerModel {
+    let parsed: Vec<BrowserPermissionPromptReason> = reason_keys
+        .iter()
+        .filter_map(|k| BrowserPermissionPromptReason::from_alias(k))
+        .collect();
+    format_permission_reason_banner(origin, &parsed, waiting_count, is_zh)
+}
+
 // ============================================================================
 // BrowserWorkspace GPUI Renderers (Live Agent Cursor + Top Actionable Banners)
 // ============================================================================
@@ -823,8 +1034,18 @@ impl BrowserWorkspace {
         let open_js_dialog = cef_tab
             .as_ref()
             .and_then(|t| t.prompts.dialog.open().map(|d| (t.id, d.clone())));
+        let open_permission = cef_tab.as_ref().and_then(|t| {
+            t.prompts
+                .permission
+                .active()
+                .map(|q| (t.id, q.request.clone(), t.prompts.permission.waiting_count()))
+        });
 
-        if !has_apr && !has_structured_takeover && !is_manual_takeover && open_js_dialog.is_none()
+        if !has_apr
+            && !has_structured_takeover
+            && !is_manual_takeover
+            && open_js_dialog.is_none()
+            && open_permission.is_none()
         {
             return None;
         }
@@ -1196,12 +1417,7 @@ impl BrowserWorkspace {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.active_takeover_reason = None;
-                                            let zh = this.language_id.starts_with("zh");
-                                            let _ = this
-                                                .task_spaces
-                                                .hand_back_space(&active_space_id, zh);
-                                            this.user_resume_ai_from_dock(cx);
+                                            this.hand_back_task_space(&active_space_id, cx);
                                         }),
                                     )
                                     .child(model.primary_action_label),
@@ -1334,6 +1550,162 @@ impl BrowserWorkspace {
                                         }),
                                     )
                                     .child(banner.accept_label),
+                            ),
+                    ),
+            );
+        }
+
+        // 4. Fine-Grained 18-Reason Permission / Device Chooser Banner
+        if let Some((cef_tab_id, req, waiting_count)) = open_permission {
+            let req_id = req.id;
+            let reasons: Vec<BrowserPermissionPromptReason> = req
+                .kinds
+                .iter()
+                .copied()
+                .map(permission_kind_to_reason)
+                .collect();
+            let banner =
+                format_permission_reason_banner(&req.origin, &reasons, waiting_count, is_zh);
+            let accent_hex = banner.accent_rgb;
+            let key_pill = banner.reason_keys.join(", ");
+
+            container = container.child(
+                div()
+                    .id("fabushi-bw-permission-reason-banner")
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(accent_hex, 0.11))
+                    .border_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(accent_hex, 0.55))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                accent_hex, 0.20,
+                                            ))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(accent_hex))
+                                            .child(banner.badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.5))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(ob.bg_surface_raised())
+                                            .text_size(px(9.5))
+                                            .text_color(ob.text_muted())
+                                            .child(key_pill),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .truncate()
+                                            .child(banner.title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_secondary())
+                                    .truncate()
+                                    .child(banner.message),
+                            )
+                            .when_some(banner.waiting_note, |col, note| {
+                                col.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(ob.text_muted())
+                                        .child(note),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("fabushi-bw-permission-deny")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_strong_hairline())
+                                    .hover(|s| s.bg(ob.hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cef_host.answer_permission(
+                                                cef_tab_id,
+                                                req_id,
+                                                PermissionDecision::BlockOnce,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(banner.deny_label),
+                            )
+                            .child(
+                                div()
+                                    .id("fabushi-bw-permission-allow")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(accent_hex))
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cef_host.answer_permission(
+                                                cef_tab_id,
+                                                req_id,
+                                                PermissionDecision::AllowOnce,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(banner.allow_label),
                             ),
                     ),
             );

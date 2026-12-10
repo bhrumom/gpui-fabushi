@@ -156,6 +156,16 @@ fn require_non_empty_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, St
     Ok(trimmed)
 }
 
+/// Pluggable dispatcher enabling an embedding host (or local browser runtime) to serve all 7
+/// canonical `browser.*` IPC methods through [`DaemonServices`].
+pub trait DaemonBrowserRpcDispatcher: Send + Sync + 'static {
+    fn handle_browser_rpc(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> BoxFuture<'_, Result<Value, (String, String)>>;
+}
+
 pub struct DaemonServices {
     pub mode: DaemonRunMode,
     pub embedded: bool,
@@ -170,6 +180,7 @@ pub struct DaemonServices {
     pub cua_runtime: Arc<FabushiCuaRuntime>,
     pub audio: Arc<AudioPipeline>,
     pub file_transfer: Arc<FileTransferManager>,
+    browser_rpc: parking_lot::RwLock<Option<Arc<dyn DaemonBrowserRpcDispatcher>>>,
 }
 
 impl DaemonServices {
@@ -207,6 +218,7 @@ impl DaemonServices {
             cua_runtime,
             audio: Arc::new(AudioPipeline::new()),
             file_transfer: Arc::new(FileTransferManager::new(state_dir)?),
+            browser_rpc: parking_lot::RwLock::new(None),
         })
     }
 
@@ -237,6 +249,7 @@ impl DaemonServices {
             cua_runtime,
             audio: Arc::new(AudioPipeline::new()),
             file_transfer: Arc::new(FileTransferManager::new(state_dir)?),
+            browser_rpc: parking_lot::RwLock::new(None),
         })
     }
 
@@ -246,6 +259,21 @@ impl DaemonServices {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self
+    }
+
+    pub fn with_browser_dispatcher(
+        self,
+        dispatcher: Arc<dyn DaemonBrowserRpcDispatcher>,
+    ) -> Self {
+        self.set_browser_dispatcher(Some(dispatcher));
+        self
+    }
+
+    pub fn set_browser_dispatcher(
+        &self,
+        dispatcher: Option<Arc<dyn DaemonBrowserRpcDispatcher>>,
+    ) {
+        *self.browser_rpc.write() = dispatcher;
     }
 
     /// Enforces kill-switch preemption and active lease authorization before executing
@@ -1216,6 +1244,17 @@ impl LocalIpcHandler for DaemonServices {
                         LocalIpcResponse::err(req.id, "serialization_failed", err.to_string())
                     }
                 },
+                "browser.status"
+                | "browser.spaces"
+                | "browser.tabs"
+                | "browser.snapshot"
+                | "browser.run"
+                | "browser.js"
+                | "browser.code"
+                | "browser.emergency_stop" => {
+                    self.handle_browser_ipc(&req.id, req.method.as_str(), p)
+                        .await
+                }
                 other => LocalIpcResponse::err(
                     req.id,
                     "method_not_found",
@@ -1223,6 +1262,304 @@ impl LocalIpcHandler for DaemonServices {
                 ),
             }
         })
+    }
+}
+
+const DAEMON_UNTRUSTED_BROWSER_FIELDS: &[&str] = &[
+    "allowedRoots",
+    "allowed_roots",
+    "approveNode",
+    "approve_node",
+    "rejectNode",
+    "reject_node",
+    "activeTurnOwner",
+    "active_turn_owner",
+    "userControlled",
+    "user_controlled",
+    "costCredits",
+    "cost_credits",
+    "walletBalance",
+    "wallet_balance",
+    "approvalThreshold",
+    "approval_threshold",
+    "agentsCreditsAllowed",
+    "agents_credits_allowed",
+    "permissionSet",
+    "permission_set",
+    "permissions",
+    "grantPermissions",
+    "grant_permissions",
+    "preApproved",
+    "pre_approved",
+    "preApprovedByCaller",
+    "pre_approved_by_caller",
+    "approvalDecision",
+    "approval_decision",
+    "bypassPolicy",
+    "bypass_policy",
+    "skipGuard",
+    "skip_guard",
+    "allowlistOverride",
+    "allowlist_override",
+    "originPolicyOverride",
+    "origin_policy_override",
+    "ownershipOverride",
+    "ownership_override",
+];
+
+fn scan_daemon_untrusted_browser_keys(val: &Value, path: &str) -> Result<(), (String, String)> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if DAEMON_UNTRUSTED_BROWSER_FIELDS
+                    .iter()
+                    .any(|forbidden| forbidden.eq_ignore_ascii_case(k))
+                {
+                    return Err((
+                        "permission_denied".to_string(),
+                        format!(
+                            "rejected untrusted privilege/ownership field '{k}' at '{path}'"
+                        ),
+                    ));
+                }
+                let next = format!("{path}.{k}");
+                scan_daemon_untrusted_browser_keys(v, &next)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                scan_daemon_untrusted_browser_keys(item, &format!("{path}[{idx}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn probe_daemon_extension_bridge_discovery() -> Value {
+    let path = std::env::var_os("FABUSHI_CONFIG_DIR")
+        .or_else(|| std::env::var_os("FABUSHI_HOME"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".fabushi"))
+        })
+        .map(|dir| dir.join("extension_bridge.json"));
+    let Some(path) = path else {
+        return serde_json::json!({ "present": false });
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return serde_json::json!({ "present": false, "path": path.display().to_string() });
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return serde_json::json!({
+            "present": true,
+            "valid": false,
+            "path": path.display().to_string()
+        });
+    };
+    serde_json::json!({
+        "present": true,
+        "valid": true,
+        "path": path.display().to_string(),
+        "port": parsed.get("port").cloned().unwrap_or(Value::Null),
+        "ws_url": parsed.get("ws_url").cloned().unwrap_or(Value::Null),
+        "host_id": parsed.get("host_id").cloned().unwrap_or(Value::Null),
+        "updated_at": parsed.get("updated_at").cloned().unwrap_or(Value::Null),
+    })
+}
+
+impl DaemonServices {
+    async fn handle_browser_ipc(
+        &self,
+        req_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> LocalIpcResponse {
+        let normalized = match params {
+            Value::Null => serde_json::json!({}),
+            Value::Object(_) => params.clone(),
+            _ => {
+                return LocalIpcResponse::err(
+                    req_id,
+                    "invalid_params",
+                    format!("method '{method}' requires a JSON object payload"),
+                );
+            }
+        };
+        if let Err((code, msg)) = scan_daemon_untrusted_browser_keys(&normalized, method) {
+            return LocalIpcResponse::err(req_id, code, msg);
+        }
+
+        let attached = self.browser_rpc.read().clone();
+        if let Some(dispatcher) = attached {
+            return match dispatcher.handle_browser_rpc(method, normalized).await {
+                Ok(val) => LocalIpcResponse::ok(req_id, val),
+                Err((code, msg)) => LocalIpcResponse::err(req_id, code, msg),
+            };
+        }
+
+        const DAEMON_BROWSER_REMEDIATION: &str = "No local Fabushi Browser runtime is attached to standalone fabushi-remote-daemon. Start Fabushi Desktop (which hosts built-in CEF + TaskSpaces + ExtensionHub on the local IPC socket), attach a DaemonBrowserRpcDispatcher, or pass '--remote' to route through /api/v1/fabushi/rpc.";
+
+        match method {
+            "browser.status" => LocalIpcResponse::ok(
+                req_id,
+                serde_json::json!({
+                    "ok": true,
+                    "version": "2.41.0",
+                    "service": "fabushi-remote-daemon",
+                    "backend": "daemon_standalone",
+                    "cef_available": false,
+                    "connected": false,
+                    "shared_tabs": [],
+                    "spaces": [],
+                    "local_discovery": probe_daemon_extension_bridge_discovery(),
+                    "remediation": DAEMON_BROWSER_REMEDIATION,
+                }),
+            ),
+            "browser.emergency_stop" => {
+                let reason = optional_str(&normalized, "reason")
+                    .ok()
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Emergency stop triggered via daemon local IPC")
+                    .chars()
+                    .take(256)
+                    .collect::<String>();
+                log_daemon_event(
+                    "warn",
+                    "browser_emergency_stop",
+                    serde_json::json!({
+                        "req_id": req_id,
+                        "reason": reason,
+                        "cef_available": false,
+                    }),
+                );
+                LocalIpcResponse::ok(
+                    req_id,
+                    serde_json::json!({
+                        "ok": true,
+                        "affected_sessions": 0,
+                        "affected_extension_sessions": 0,
+                        "affected_cef_sessions": 0,
+                        "cef_available": false,
+                        "reason": reason,
+                    }),
+                )
+            }
+            "browser.spaces" => {
+                let action = optional_str(&normalized, "action")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "list".to_string());
+                if !matches!(
+                    action.as_str(),
+                    "list" | "create" | "claim" | "hand_off" | "hand-off" | "handoff"
+                        | "take_over" | "take-over" | "takeover" | "finish" | "close"
+                ) {
+                    return LocalIpcResponse::err(
+                        req_id,
+                        "invalid_params",
+                        format!("unknown browser.spaces action '{action}'"),
+                    );
+                }
+                LocalIpcResponse::err(
+                    req_id,
+                    "browser_unavailable",
+                    format!("cannot execute 'browser.spaces' ({action}): {DAEMON_BROWSER_REMEDIATION}"),
+                )
+            }
+            "browser.tabs" => LocalIpcResponse::err(
+                req_id,
+                "browser_unavailable",
+                format!("cannot execute 'browser.tabs': {DAEMON_BROWSER_REMEDIATION}"),
+            ),
+            "browser.snapshot" => {
+                let scope = optional_str(&normalized, "scope")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+                    .unwrap_or_else(|| "viewport".to_string());
+                if !matches!(scope.as_str(), "viewport" | "full_page" | "subtree") {
+                    return LocalIpcResponse::err(
+                        req_id,
+                        "invalid_params",
+                        format!("invalid browser.snapshot scope '{scope}'"),
+                    );
+                }
+                if scope == "subtree"
+                    && optional_str(&normalized, "root_ref")
+                        .ok()
+                        .flatten()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return LocalIpcResponse::err(
+                        req_id,
+                        "invalid_params",
+                        "browser.snapshot with scope='subtree' requires non-empty 'root_ref'",
+                    );
+                }
+                LocalIpcResponse::err(
+                    req_id,
+                    "browser_unavailable",
+                    format!("cannot execute 'browser.snapshot': {DAEMON_BROWSER_REMEDIATION}"),
+                )
+            }
+            "browser.run" => {
+                let raw = normalized.get("request").unwrap_or(&normalized);
+                let has_steps = raw
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(|s| !s.is_empty())
+                    || raw.as_array().is_some_and(|s| !s.is_empty());
+                if !has_steps {
+                    return LocalIpcResponse::err(
+                        req_id,
+                        "invalid_params",
+                        "browser.run requires a non-empty 'steps' array",
+                    );
+                }
+                LocalIpcResponse::err(
+                    req_id,
+                    "browser_unavailable",
+                    format!("cannot execute 'browser.run': {DAEMON_BROWSER_REMEDIATION}"),
+                )
+            }
+            "browser.js" | "browser.code" => {
+                let code = normalized
+                    .get("code")
+                    .or_else(|| normalized.get("script"))
+                    .or_else(|| normalized.get("source"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if code.is_empty() {
+                    return LocalIpcResponse::err(
+                        req_id,
+                        "invalid_params",
+                        "browser.js requires a non-empty 'code' (or 'script') string",
+                    );
+                }
+                LocalIpcResponse::err(
+                    req_id,
+                    "browser_unavailable",
+                    format!("cannot execute '{method}': {DAEMON_BROWSER_REMEDIATION}"),
+                )
+            }
+            _ => LocalIpcResponse::err(
+                req_id,
+                "method_not_found",
+                format!("unknown browser IPC method '{method}'"),
+            ),
+        }
     }
 }
 
@@ -1347,3 +1684,116 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod browser_ipc_tests {
+    use super::*;
+
+    struct TestBrowserDispatcher;
+
+    impl DaemonBrowserRpcDispatcher for TestBrowserDispatcher {
+        fn handle_browser_rpc(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> BoxFuture<'_, Result<Value, (String, String)>> {
+            let method = method.to_string();
+            Box::pin(async move {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "dispatched_method": method,
+                    "params": params,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_handles_all_seven_browser_methods_and_rejects_untrusted_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = DaemonServices::headless(DaemonRunMode::Foreground, dir.path().to_path_buf())
+            .expect("daemon services");
+
+        // 1. Standalone status & emergency_stop succeed honestly; engine methods fail closed with browser_unavailable (never method_not_found).
+        let st = svc
+            .handle(LocalIpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: "1".into(),
+                method: "browser.status".into(),
+                params: serde_json::json!({}),
+            })
+            .await;
+        assert!(st.success);
+        assert_eq!(st.data.as_ref().unwrap()["cef_available"], false);
+
+        for (method, params) in [
+            ("browser.spaces", serde_json::json!({ "action": "list" })),
+            ("browser.tabs", serde_json::json!({ "action": "list" })),
+            ("browser.snapshot", serde_json::json!({ "scope": "viewport" })),
+            (
+                "browser.run",
+                serde_json::json!({ "steps": [{ "action": "snapshot" }] }),
+            ),
+            ("browser.js", serde_json::json!({ "code": "console.log(1)" })),
+            ("browser.code", serde_json::json!({ "script": "console.log(1)" })),
+        ] {
+            let resp = svc
+                .handle(LocalIpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: "2".into(),
+                    method: method.into(),
+                    params,
+                })
+                .await;
+            assert!(!resp.success, "expected unavailable for {method}");
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("browser_unavailable"),
+                "method={method}"
+            );
+        }
+
+        let stop = svc
+            .handle(LocalIpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: "3".into(),
+                method: "browser.emergency_stop".into(),
+                params: serde_json::json!({ "reason": "daemon test stop" }),
+            })
+            .await;
+        assert!(stop.success);
+        assert_eq!(stop.data.as_ref().unwrap()["reason"], "daemon test stop");
+
+        // 2. Untrusted privilege/ownership override fields are rejected fail-closed.
+        let rejected = svc
+            .handle(LocalIpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: "4".into(),
+                method: "browser.js".into(),
+                params: serde_json::json!({ "code": "1+1", "allowedRoots": ["/"] }),
+            })
+            .await;
+        assert!(!rejected.success);
+        assert_eq!(
+            rejected.error.as_ref().map(|e| e.code.as_str()),
+            Some("permission_denied")
+        );
+
+        // 3. Attached DaemonBrowserRpcDispatcher handles all 7 methods live.
+        svc.set_browser_dispatcher(Some(Arc::new(TestBrowserDispatcher)));
+        let delegated = svc
+            .handle(LocalIpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: "5".into(),
+                method: "browser.js".into(),
+                params: serde_json::json!({ "code": "console.log('live')" }),
+            })
+            .await;
+        assert!(delegated.success);
+        assert_eq!(
+            delegated.data.as_ref().unwrap()["dispatched_method"],
+            "browser.js"
+        );
+    }
+}
+

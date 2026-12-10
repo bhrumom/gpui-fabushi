@@ -1,0 +1,33 @@
+{
+  "name": "@fabushi/dsh-plugin",
+  "version": "2.41.0",
+  "type": "module",
+  "description": "Fabushi Browser v3 Agent Skill plugin bundle for DeepSeek Harness",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/bhrumom/gpui-fabushi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bhrumom/gpui-fabushi.git",
+    "directory": "sdk/fabushi-browser-skill"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "fabushi",
+    "browser",
+    "automation",
+    "skill"
+  ],
+  "engines": {
+    "dsh": ">=0.2.0"
+  },
+  "exports": {
+    "./dsh": "./dsh/src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "cordis.patch.yml",
+    "dsh/src/index.js",
+    "skills"
+  ]
+}

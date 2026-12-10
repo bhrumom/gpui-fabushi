@@ -2440,16 +2440,64 @@ impl AppShell {
         self.spawn_bot_browser_event_listener(orchestrator, listener_gen, cx);
         self.spawn_bot_browser_registry_listener(listener_gen, cx);
         self.sync_native_browser_backend_factory(cx);
+        self.sync_desktop_ipc_browser_rpc();
         self.ensure_workflow_event_sink_and_scheduler(cx);
     }
 
+    /// Wires (or refreshes) the live [`DesktopBrowserRpcAdapter`] on Desktop's `LocalIpcServer`
+    /// so external `fabushi browser ...` CLI / MCP / agent plugins drive Desktop's running CEF
+    /// engine, `BrowserSessionRegistry`, `ExtensionHub`, and `PageLedgerStore` TaskSpaces live.
+    pub fn sync_desktop_ipc_browser_rpc(&mut self) {
+        let Some(ipc_handler) = self.remote_host.ipc_handler.clone() else {
+            return;
+        };
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness
+            .bot_browser_dir(self.session_sync.user_id)
+            .join("browser_rpc");
+        let member_id = self
+            .session_sync
+            .user_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "local".to_string());
+        let adapter = Arc::new(
+            crate::views::app_shell::desktop_ipc_host::DesktopBrowserRpcAdapter::new(
+                data_dir,
+                member_id,
+                Arc::clone(&self.bot_browser.browser_registry),
+                self.bot_browser.cef_host.clone(),
+                self.bot_browser.orchestrator.clone(),
+                Some(Arc::clone(&self.bot_browser.extension_bridge.hub)),
+            ),
+        );
+        ipc_handler.set_browser_rpc(Some(adapter));
+    }
+
+    /// Returns `true` when the active effective engine on this platform is macOS native `WKWebView`
+    /// (explicit `"wkwebview"`/`"webkit"` preference, OR `"auto"` before CEF has finished installing).
+    pub fn effective_prefers_native_wkwebview(&self) -> bool {
+        let cef_installed = self
+            .bot_browser
+            .cef_host
+            .as_ref()
+            .is_some_and(|h| h.is_installed());
+        matches!(
+            crate::views::browser::BrowserEngineKind::from_preference_with_cef_available(
+                &self.preferences.browser.preferred_engine,
+                BrowserWorkspace::is_headless_or_offline_env(),
+                cef_installed,
+            ),
+            crate::views::browser::BrowserEngineKind::WkWebView
+        )
+    }
+
     /// Synchronizes the macOS native `WKWebView` backend factory on `BrowserSessionRegistry` so
-    /// AI browser tools share real Native WebKit tabs when Native WebKit is preferred, or cleanly
-    /// fall back to `BotBrowserOrchestrator` (CEF / Chrome CDP) when Chromium CEF is selected.
+    /// AI browser tools share real Native WebKit tabs when Native WebKit is active, or cleanly
+    /// use `BotBrowserOrchestrator` (CEF / Chrome CDP) when Chromium CEF is active (default).
     pub fn sync_native_browser_backend_factory(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
-            if self.preferences.browser.prefers_native_wkwebview()
+            if self.effective_prefers_native_wkwebview()
                 && !BrowserWorkspace::is_headless_or_offline_env()
             {
                 if self.bot_browser.browser_registry.has_native_backend_factory() {
@@ -15193,13 +15241,23 @@ impl AppShell {
         host.set_share_sign_ins(self.preferences.browser.share_signins_with_remote);
         host.set_color_scheme(self.theme_state.palette.openbot_palette().scheme.is_dark());
 
-        if !self.preferences.browser.prefers_native_wkwebview()
+        let explicit_wk = matches!(
+            self.preferences
+                .browser
+                .preferred_engine
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "wkwebview" | "webkit" | "safari"
+        );
+        if !explicit_wk
             && self.preferences.browser.background_prefetch_engine
             && !BrowserWorkspace::is_headless_or_offline_env()
         {
             let handle = self.client.runtime().handle().clone();
             host.prefetch_in_background(&handle);
         }
+        self.sync_desktop_ipc_browser_rpc();
         host
     }
 
@@ -15369,9 +15427,8 @@ impl AppShell {
         let is_zh = self.active_lang_id().starts_with("zh");
         match ev {
             SettingsBrowserEvent::UpdatePrefs(prefs) => {
-                let prev_engine = self.preferences.browser.resolved_engine_id();
+                let prev_use_wk = self.effective_prefers_native_wkwebview();
                 let next = prefs.clone();
-                let next_engine = next.resolved_engine_id();
                 self.update_preferences(cx, |p| {
                     p.browser = next.clone();
                 });
@@ -15380,10 +15437,11 @@ impl AppShell {
                     &next.default_search_engine,
                 ));
                 host.set_share_sign_ins(next.share_signins_with_remote);
-                if prev_engine != next_engine {
+                let next_use_wk = self.effective_prefers_native_wkwebview();
+                if prev_use_wk != next_use_wk {
                     self.sync_native_browser_backend_factory(cx);
                     if let Some(ref bw) = self.browser_workspace {
-                        if next.prefers_native_wkwebview() {
+                        if next_use_wk {
                             bw.update(cx, |w, wcx| {
                                 w.switch_to_native_wkwebview_with_cookies(None, wcx);
                             });
@@ -15549,7 +15607,7 @@ impl AppShell {
                     prompt: None,
                 });
                 let host = self.ensure_cef_host();
-                let prefers_wk = self.preferences.browser.prefers_native_wkwebview();
+                let prefers_wk = self.effective_prefers_native_wkwebview();
                 #[cfg(target_os = "macos")]
                 let wk_backend_opt: Option<Arc<dyn bot_browser::BrowserSessionBackend>> =
                     if prefers_wk {

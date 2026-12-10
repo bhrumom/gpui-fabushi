@@ -2695,6 +2695,29 @@ impl BrowserSessionRegistry {
             .collect()
     }
 
+    pub fn tab_ids_for_task_space(&self, space_id: &str) -> Vec<String> {
+        let Some(rec) = self.get_task_space(space_id) else {
+            return Vec::new();
+        };
+        let store = self.page_ledger_store();
+        let mut ids: Vec<String> = store
+            .read(rec.ledger_space_id)
+            .map(|ledger| {
+                ledger
+                    .pages
+                    .values()
+                    .map(|p| p.target_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(active) = rec.active_session_id {
+            if !ids.iter().any(|x| x == &active) {
+                ids.push(active);
+            }
+        }
+        ids
+    }
+
     pub fn hand_off_task_space(
         &self,
         space_id: &str,
@@ -2712,17 +2735,29 @@ impl BrowserSessionRegistry {
                 sess.user_take_over();
             }
         }
-        let label = reason
+        let is_manual_takeover = reason
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| Some("Waiting for user takeover".to_string()));
+            .is_some_and(|r| r.eq_ignore_ascii_case("user_takeover") || r.eq_ignore_ascii_case("user_control"));
+        let label = if is_manual_takeover {
+            Some("User took over control".to_string())
+        } else {
+            reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| Some("Waiting for user takeover".to_string()))
+        };
+        let next_status = if is_manual_takeover {
+            "user_control"
+        } else {
+            "needs_takeover"
+        };
         let updated = {
             let mut map = self.task_spaces.write();
             let entry = map.get_mut(&rec.space_id).ok_or_else(|| {
                 BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
             })?;
-            entry.status = "needs_takeover".to_string();
+            entry.status = next_status.to_string();
             entry.action_label = label;
             entry.clone()
         };

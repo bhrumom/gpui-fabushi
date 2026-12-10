@@ -17,9 +17,10 @@ pub mod workspace;
 
 pub use agent_overlay::{
     format_js_dialog_banner, format_manual_takeover_banner, format_permission_banner,
-    format_takeover_overlay_banner, project_cursor_to_canvas_px, AgentCursorState,
-    AgentOverlayState, JsDialogBannerModel, PermissionBannerModel, ProjectedCursorPx,
-    TakeoverOverlayBannerModel,
+    format_permission_reason_banner, format_permission_reason_banner_from_keys,
+    format_takeover_overlay_banner, permission_kind_to_reason, project_cursor_to_canvas_px,
+    AgentCursorState, AgentOverlayState, JsDialogBannerModel, PermissionBannerModel,
+    PermissionReasonBannerModel, ProjectedCursorPx, TakeoverOverlayBannerModel,
 };
 pub use cdp_surface::{decode_png_to_render_image, map_point_contain, CdpViewportSurface};
 pub use design_mode::{
@@ -76,26 +77,52 @@ pub enum BrowserEngineKind {
 
 impl BrowserEngineKind {
     pub fn default_for_platform() -> Self {
+        Self::default_for_platform_with_cef_available(true)
+    }
+
+    /// Selects the primary browser engine for the platform:
+    /// - `CefEngine` is the primary default whenever available so macOS, Windows, and Linux users
+    ///   get live Agent Cursor Overlay, Hierarchical Snapshot v3, Isolated World, OOPIF, and
+    ///   TaskSpaces out of the box.
+    /// - Falls back cleanly to `WkWebView` on macOS only when the CEF binary is unavailable
+    ///   (outside headless/offline test environments).
+    pub fn default_for_platform_with_cef_available(cef_available: bool) -> Self {
         #[cfg(target_os = "macos")]
         {
-            if !crate::components::bots::EmbeddedWkWebView::is_headless_or_offline_test_env() {
+            if !cef_available
+                && !crate::components::bots::EmbeddedWkWebView::is_headless_or_offline_test_env()
+            {
                 return Self::WkWebView;
             }
         }
+        let _ = cef_available;
         Self::CefEngine
     }
 
     pub fn from_preference(preferred_engine: &str, headless_or_offline: bool) -> Self {
+        Self::from_preference_with_cef_available(preferred_engine, headless_or_offline, true)
+    }
+
+    pub fn from_preference_with_cef_available(
+        preferred_engine: &str,
+        headless_or_offline: bool,
+        cef_available: bool,
+    ) -> Self {
         let normalized = preferred_engine.trim().to_ascii_lowercase();
         #[cfg(target_os = "macos")]
         {
-            if !headless_or_offline && normalized != "cef" && normalized != "chromium" {
-                return Self::WkWebView;
+            if !headless_or_offline {
+                if matches!(normalized.as_str(), "wkwebview" | "webkit" | "safari") {
+                    return Self::WkWebView;
+                }
+                if !cef_available && !matches!(normalized.as_str(), "cef" | "chromium") {
+                    return Self::WkWebView;
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (normalized, headless_or_offline);
+            let _ = (normalized, headless_or_offline, cef_available);
         }
         Self::CefEngine
     }
@@ -138,6 +165,10 @@ mod browser_engine_kind_tests {
     #[test]
     fn from_preference_honors_platform_and_headless_mode() {
         assert_eq!(
+            BrowserEngineKind::default_for_platform(),
+            BrowserEngineKind::CefEngine
+        );
+        assert_eq!(
             BrowserEngineKind::from_preference("cef", false),
             BrowserEngineKind::CefEngine
         );
@@ -149,18 +180,30 @@ mod browser_engine_kind_tests {
             BrowserEngineKind::from_preference("auto", true),
             BrowserEngineKind::CefEngine
         );
+        assert_eq!(
+            BrowserEngineKind::from_preference("auto", false),
+            BrowserEngineKind::CefEngine
+        );
         if cfg!(target_os = "macos") {
-            assert_eq!(
-                BrowserEngineKind::from_preference("auto", false),
-                BrowserEngineKind::WkWebView
-            );
             assert_eq!(
                 BrowserEngineKind::from_preference("wkwebview", false),
                 BrowserEngineKind::WkWebView
             );
+            assert_eq!(
+                BrowserEngineKind::from_preference_with_cef_available("auto", false, false),
+                BrowserEngineKind::WkWebView
+            );
+            assert_eq!(
+                BrowserEngineKind::from_preference_with_cef_available("cef", false, false),
+                BrowserEngineKind::CefEngine
+            );
         } else {
             assert_eq!(
-                BrowserEngineKind::from_preference("auto", false),
+                BrowserEngineKind::from_preference("wkwebview", false),
+                BrowserEngineKind::CefEngine
+            );
+            assert_eq!(
+                BrowserEngineKind::from_preference_with_cef_available("auto", false, false),
                 BrowserEngineKind::CefEngine
             );
         }

@@ -748,3 +748,10 @@ fn build_malicious_targz_link(path: &str, link_target: &str, kind: EntryType) ->
     }
     out
 }
+
+#[test]
+fn canonical_fabushi_user_vault_keyring_service_and_legacy_fallback_constants() {
+    use bot_browser::{LEGACY_USER_VAULT_KEYRING_SERVICE, USER_VAULT_KEYRING_SERVICE};
+    assert_eq!(USER_VAULT_KEYRING_SERVICE, "com.fabushi.user-vault");
+    assert_eq!(LEGACY_USER_VAULT_KEYRING_SERVICE, "com.gpui-telegram.user-vault");
+}

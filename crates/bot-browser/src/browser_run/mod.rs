@@ -1,6 +1,7 @@
 //! Sandboxed multi-step browser workflow execution engine (`browser_run`) with Hard-Stop Output
-//! Quarantine, per-step `BrowserRunGuard` hooks, conditional `if_visible`, variable capture
-//! (`save_as` / `{{var}}`), and `BrowserActionTrace` distillation recording.
+//! Quarantine, per-step `BrowserRunGuard` hooks, conditional `if_visible` / `if_var`, bounded
+//! `for_each` iteration, variable capture (`save_as` / `{{var}}`), real popup/dialog receipts,
+//! compact round-end status summary, and `BrowserActionTrace` distillation recording.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -9,17 +10,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::script_app::BrowserActionTrace;
-
-mod engine;
-pub use engine::BrowserRunEngine;
 use crate::snapshot_v2::SnapshotCaptureOptions;
 use crate::types::{
     BotBrowserError, BrowserSnapshot, BrowserTransientEvent, SemanticLocator, TakeoverReason,
+    WaitElementState,
 };
 
-/// Upper bound on steps executed in a single `browser_run` call.
+mod engine;
+mod steps;
+pub use engine::BrowserRunEngine;
+
+/// Upper bound on top-level steps accepted in a single `browser_run` call.
 pub const MAX_BROWSER_RUN_STEPS: usize = 50;
 
+/// Hard upper bound on iterations executed by a single `ForEach` step.
+pub const MAX_FOR_EACH_ITERATIONS: usize = 25;
+
+/// Maximum nesting depth for control-flow blocks (`ForEach` / `IfVar`).
+pub const MAX_CONTROL_FLOW_DEPTH: usize = 4;
+
+fn default_for_each_item_var() -> String {
+    "item".to_string()
+}
 
 /// Structured reason for immediately aborting a `browser_run` workflow and quarantining output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +185,9 @@ pub enum BrowserRunStepAction {
     Navigate {
         url: String,
     },
+    GoBack,
+    GoForward,
+    Reload,
     Fill {
         locator: SemanticLocator,
         value: String,
@@ -181,6 +196,20 @@ pub enum BrowserRunStepAction {
     },
     Click {
         locator: SemanticLocator,
+    },
+    DblClick {
+        locator: SemanticLocator,
+    },
+    RightClick {
+        locator: SemanticLocator,
+    },
+    ClickCoords {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click_count: Option<u8>,
     },
     Hover {
         locator: SemanticLocator,
@@ -229,6 +258,10 @@ pub enum BrowserRunStepAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         html: Option<String>,
     },
+    UploadFiles {
+        locator: SemanticLocator,
+        paths: Vec<String>,
+    },
     HandleDialog {
         accept: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +269,13 @@ pub enum BrowserRunStepAction {
     },
     WaitForSelector {
         locator: SemanticLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    WaitForSelectorState {
+        locator: SemanticLocator,
+        #[serde(default)]
+        state: WaitElementState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
@@ -249,6 +289,21 @@ pub enum BrowserRunStepAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
+    WaitForFunction {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        polling_ms: Option<u64>,
+    },
+    WaitForDownload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    WaitForPopup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     WaitForNetworkIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_ms: Option<u64>,
@@ -257,6 +312,9 @@ pub enum BrowserRunStepAction {
     },
     ExtractText {
         locator: SemanticLocator,
+    },
+    EvalReadonly {
+        expression: String,
     },
     PageFetch {
         url: String,
@@ -284,31 +342,88 @@ pub enum BrowserRunStepAction {
         #[serde(default)]
         full_page: bool,
     },
+    NewTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    SwitchTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    CloseTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    ForEach {
+        items_var: String,
+        #[serde(default = "default_for_each_item_var")]
+        item_var: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index_var: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_iterations: Option<usize>,
+        steps: Vec<BrowserRunStep>,
+    },
+    IfVar {
+        var: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equals: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contains: Option<String>,
+        #[serde(default)]
+        negate: bool,
+        then_steps: Vec<BrowserRunStep>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        else_steps: Vec<BrowserRunStep>,
+    },
 }
 
 impl BrowserRunStepAction {
     pub fn action_name(&self) -> &'static str {
         match self {
             Self::Navigate { .. } => "navigate",
+            Self::GoBack => "go_back",
+            Self::GoForward => "go_forward",
+            Self::Reload => "reload",
             Self::Fill { .. } => "fill",
             Self::Click { .. } => "click",
+            Self::DblClick { .. } => "dbl_click",
+            Self::RightClick { .. } => "right_click",
+            Self::ClickCoords { .. } => "click_coords",
             Self::Hover { .. } => "hover",
             Self::Drag { .. } => "drag",
             Self::SelectOption { .. } => "select_option",
             Self::PressKey { .. } => "press_key",
             Self::Scroll { .. } => "scroll",
             Self::PasteRich { .. } => "paste_rich",
+            Self::UploadFiles { .. } => "upload_files",
             Self::HandleDialog { .. } => "handle_dialog",
             Self::WaitForSelector { .. } => "wait_for_selector",
+            Self::WaitForSelectorState { .. } => "wait_for_selector_state",
             Self::WaitForUrl { .. } => "wait_for_url",
             Self::WaitForText { .. } => "wait_for_text",
+            Self::WaitForFunction { .. } => "wait_for_function",
+            Self::WaitForDownload { .. } => "wait_for_download",
+            Self::WaitForPopup { .. } => "wait_for_popup",
             Self::WaitForNetworkIdle { .. } => "wait_for_network_idle",
             Self::ExtractText { .. } => "extract_text",
+            Self::EvalReadonly { .. } => "eval_readonly",
             Self::PageFetch { .. } => "page_fetch",
             Self::AssertVisible { .. } => "assert_visible",
             Self::AssertText { .. } => "assert_text",
             Self::Snapshot { .. } => "snapshot",
             Self::Screenshot { .. } => "screenshot",
+            Self::NewTab { .. } => "new_tab",
+            Self::SwitchTab { .. } => "switch_tab",
+            Self::CloseTab { .. } => "close_tab",
+            Self::ForEach { .. } => "for_each",
+            Self::IfVar { .. } => "if_var",
         }
     }
 
@@ -316,25 +431,43 @@ impl BrowserRunStepAction {
         matches!(
             self,
             Self::Navigate { .. }
+                | Self::GoBack
+                | Self::GoForward
+                | Self::Reload
                 | Self::Fill { .. }
                 | Self::Click { .. }
+                | Self::DblClick { .. }
+                | Self::RightClick { .. }
+                | Self::ClickCoords { .. }
                 | Self::Drag { .. }
                 | Self::SelectOption { .. }
                 | Self::PressKey { .. }
                 | Self::PasteRich { .. }
+                | Self::UploadFiles { .. }
                 | Self::HandleDialog { .. }
+                | Self::NewTab { .. }
+                | Self::CloseTab { .. }
         )
     }
 
     pub fn is_navigation(&self) -> bool {
-        matches!(self, Self::Navigate { .. })
+        matches!(
+            self,
+            Self::Navigate { .. } | Self::GoBack | Self::GoForward | Self::Reload
+        )
     }
 
     pub fn default_status_label(&self) -> String {
         match self {
             Self::Navigate { .. } => "Navigating to page".to_string(),
+            Self::GoBack => "Navigating back".to_string(),
+            Self::GoForward => "Navigating forward".to_string(),
+            Self::Reload => "Reloading page".to_string(),
             Self::Fill { .. } => "Filling field".to_string(),
             Self::Click { .. } => "Clicking element".to_string(),
+            Self::DblClick { .. } => "Double-clicking element".to_string(),
+            Self::RightClick { .. } => "Right-clicking element".to_string(),
+            Self::ClickCoords { .. } => "Clicking coordinates".to_string(),
             Self::Hover { .. } => "Hovering element".to_string(),
             Self::Drag { .. } => "Dragging element".to_string(),
             Self::SelectOption { .. } => "Selecting option".to_string(),
@@ -347,6 +480,7 @@ impl BrowserRunStepAction {
             }
             Self::Scroll { .. } => "Scrolling page".to_string(),
             Self::PasteRich { .. } => "Pasting rich content".to_string(),
+            Self::UploadFiles { .. } => "Uploading files".to_string(),
             Self::HandleDialog { accept, .. } => {
                 if *accept {
                     "Accepting dialog".to_string()
@@ -354,16 +488,27 @@ impl BrowserRunStepAction {
                     "Dismissing dialog".to_string()
                 }
             }
-            Self::WaitForSelector { .. } => "Waiting for element".to_string(),
+            Self::WaitForSelector { .. } | Self::WaitForSelectorState { .. } => {
+                "Waiting for element".to_string()
+            }
             Self::WaitForUrl { .. } => "Waiting for URL".to_string(),
             Self::WaitForText { .. } => "Waiting for text".to_string(),
+            Self::WaitForFunction { .. } => "Waiting for condition".to_string(),
+            Self::WaitForDownload { .. } => "Waiting for download".to_string(),
+            Self::WaitForPopup { .. } => "Waiting for popup".to_string(),
             Self::WaitForNetworkIdle { .. } => "Waiting for network idle".to_string(),
             Self::ExtractText { .. } => "Reading text".to_string(),
+            Self::EvalReadonly { .. } => "Evaluating read-only query".to_string(),
             Self::PageFetch { .. } => "Fetching endpoint".to_string(),
             Self::AssertVisible { .. } => "Verifying visibility".to_string(),
             Self::AssertText { .. } => "Verifying text".to_string(),
             Self::Snapshot { .. } => "Capturing page snapshot".to_string(),
             Self::Screenshot { .. } => "Capturing screenshot".to_string(),
+            Self::NewTab { .. } => "Opening tab".to_string(),
+            Self::SwitchTab { .. } => "Switching tab".to_string(),
+            Self::CloseTab { .. } => "Closing tab".to_string(),
+            Self::ForEach { .. } => "Iterating items".to_string(),
+            Self::IfVar { .. } => "Evaluating branch".to_string(),
         }
     }
 }
@@ -419,6 +564,8 @@ pub struct BrowserRunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_trace: Option<BrowserActionTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_status_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -431,7 +578,7 @@ pub enum GuardDecision {
 
 /// Per-step host security guard hook enabling `gpui_telegram_agent` to run
 /// `pre_action_block_payment_or_captcha`, `post_action_host_enforce_and_record`, user-takeover
-/// checks, and live UI cursor/status updates on EVERY step inside `browser_run`.
+/// checks, and live UI cursor/status updates on EVERY step inside `browser_run` and `browser_code`.
 #[async_trait]
 pub trait BrowserRunGuard: Send + Sync {
     async fn before_step(
@@ -466,7 +613,8 @@ pub trait BrowserRunGuard: Send + Sync {
     }
 
     /// Lightweight cooperative cancellation/user-takeover check polled inside long waits
-    /// (`WaitForUrl`, `WaitForNetworkIdle`). Returns `true` when execution must stop immediately.
+    /// (`WaitForUrl`, `WaitForNetworkIdle`, `waitForLoadState`). Returns `true` when execution
+    /// must stop immediately.
     async fn is_cancelled(&self) -> bool {
         false
     }
@@ -477,4 +625,3 @@ pub struct NoopBrowserRunGuard;
 
 #[async_trait]
 impl BrowserRunGuard for NoopBrowserRunGuard {}
-

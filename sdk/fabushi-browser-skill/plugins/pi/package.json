@@ -1,0 +1,29 @@
+{
+  "name": "@fabushi/pi-plugin",
+  "version": "2.41.0",
+  "type": "module",
+  "description": "Fabushi Browser v3 Agent Skill package for Pi",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/bhrumom/gpui-fabushi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bhrumom/gpui-fabushi.git",
+    "directory": "sdk/fabushi-browser-skill"
+  },
+  "keywords": [
+    "pi-package",
+    "fabushi",
+    "browser",
+    "automation",
+    "skill"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "README.md",
+    "skills"
+  ]
+}

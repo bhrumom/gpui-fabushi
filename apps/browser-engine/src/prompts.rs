@@ -368,8 +368,11 @@ impl TabPrompts {
         Some(dialog)
     }
 
-    pub fn clear_agent_js_dialogs(&self) {
-        self.agent_dialogs.lock().unwrap().clear();
+    pub fn take_agent_js_dialogs(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.agent_dialogs.lock().unwrap())
+            .into_iter()
+            .map(|(d, _)| d.id)
+            .collect()
     }
 
     /// Moves any pending agent-held JS dialogs into user-owned dialogs when a tab leaves
@@ -688,13 +691,12 @@ impl TabPrompts {
         self.clear_auth_on_nav(tab_id, out_tx);
     }
 
-    pub fn dismiss_all(&self) {
-        self.trace_pid.store(0, Ordering::Release);
+    /// Dismisses user-owned modals (`dialogs`, `permissions`, `auth`) without disturbing held
+    /// `agent_dialogs`, so reconnecting headless/CLI clients (`Hello { prompts: false }`) never
+    /// silently kill a live agent-owned JS dialog.
+    pub fn dismiss_user_prompts(&self) {
         for (_, cb) in std::mem::take(&mut *self.dialogs.lock().unwrap()) {
             cb.cont(0, None);
-        }
-        for (_, cont) in std::mem::take(&mut *self.agent_dialogs.lock().unwrap()) {
-            cont.cont(false, None);
         }
         for p in std::mem::take(&mut *self.permissions.lock().unwrap()) {
             match p {
@@ -710,6 +712,51 @@ impl TabPrompts {
         }
     }
 
+    pub fn dismiss_all(&self) {
+        self.trace_pid.store(0, Ordering::Release);
+        self.dismiss_user_prompts();
+        for (_, cont) in std::mem::take(&mut *self.agent_dialogs.lock().unwrap()) {
+            cont.cont(false, None);
+        }
+    }
+
+    /// Re-emits `Page.javascriptDialogOpening` for every currently held agent-owned JS dialog
+    /// without consuming or altering ownership, so reconnecting hosts and newly attached CDP
+    /// sessions (`Page.enable`) discover live dialogs immediately instead of timing out.
+    pub fn replay_agent_js_dialogs(&self, tab_id: u64, out_tx: &Output) -> usize {
+        let dialogs: Vec<PageDialog> = self
+            .agent_dialogs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(d, _)| d.clone())
+            .collect();
+        let count = dialogs.len();
+        for dialog in dialogs {
+            let kind_cdp = match dialog.kind {
+                DialogKind::Alert => "alert",
+                DialogKind::Confirm => "confirm",
+                DialogKind::Prompt => "prompt",
+                DialogKind::Leave => "beforeunload",
+            };
+            let _ = out_tx.send(EngineMsg::CdpEvent {
+                tab_id,
+                method: "Page.javascriptDialogOpening".into(),
+                params: serde_json::json!({
+                    "id": dialog.id,
+                    "url": dialog.origin,
+                    "message": dialog.message,
+                    "type": kind_cdp,
+                    "defaultPrompt": dialog.default_text,
+                    "hasBrowserHandler": true,
+                    "replayed": true,
+                }),
+                session_id: None,
+            });
+        }
+        count
+    }
+
     pub fn replay_pending(&self, tab_id: u64, out_tx: &Output) {
         for (dialog, _) in self.dialogs.lock().unwrap().iter() {
             let _ = out_tx.send(EngineMsg::Dialog { tab_id, dialog: dialog.clone() });
@@ -720,6 +767,7 @@ impl TabPrompts {
         for (challenge, _) in self.auth.lock().unwrap().iter() {
             let _ = out_tx.send(EngineMsg::AuthRequest { tab_id, challenge: challenge.clone() });
         }
+        self.replay_agent_js_dialogs(tab_id, out_tx);
     }
 }
 
@@ -868,6 +916,79 @@ pub(crate) fn sanitize_wire_line(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// Classifies a CEF `on_show_permission_prompt` bitmask (`cef_permission_request_types_t`)
+/// into the canonical 18-value [`browser_policy::BrowserPermissionPromptReason`].
+pub fn classify_cef_permission_prompt_reason(
+    requested_permissions: u32,
+) -> browser_policy::BrowserPermissionPromptReason {
+    use browser_policy::BrowserPermissionPromptReason as R;
+    use sys::cef_permission_request_types_t as P;
+    // CEF 136..156 local/loopback network permission bits (`cef_types.h`: 1<<25, 1<<26, 1<<27).
+    const LOCAL_NETWORK_BITS: u32 = (1 << 25) | (1 << 26) | (1 << 27);
+
+    if requested_permissions & (P::CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM as u32) != 0 {
+        R::PanTiltZoomMicrophone
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_CAMERA_STREAM as u32) != 0 {
+        R::Camera
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_MIC_STREAM as u32) != 0 {
+        R::Microphone
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_GEOLOCATION as u32) != 0 {
+        R::Location
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32) != 0 {
+        R::Notifications
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_CLIPBOARD as u32) != 0 {
+        R::Clipboard
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_MIDI_SYSEX as u32) != 0 {
+        R::Midi
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER as u32) != 0 {
+        R::ProtocolHandler
+    } else if requested_permissions & LOCAL_NETWORK_BITS != 0 {
+        R::LocalNetworkAccess
+    } else if requested_permissions
+        & ((P::CEF_PERMISSION_TYPE_STORAGE_ACCESS as u32)
+            | (P::CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS as u32))
+        != 0
+    {
+        R::StorageAccess
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT as u32) != 0 {
+        R::WindowManagement
+    } else if requested_permissions & (P::CEF_PERMISSION_TYPE_LOCAL_FONTS as u32) != 0 {
+        R::LocalFonts
+    } else {
+        R::PermissionPrompt
+    }
+}
+
+/// Classifies media or allowlisted `PermissionKind` slices into the canonical 18-value reason.
+pub fn classify_media_permission_reason(
+    kinds: &[PermissionKind],
+) -> browser_policy::BrowserPermissionPromptReason {
+    use browser_policy::BrowserPermissionPromptReason as R;
+    if kinds.contains(&PermissionKind::Camera) {
+        R::Camera
+    } else if kinds.contains(&PermissionKind::Microphone) {
+        R::Microphone
+    } else if kinds.contains(&PermissionKind::Location) {
+        R::Location
+    } else if kinds.contains(&PermissionKind::Notifications) {
+        R::Notifications
+    } else if kinds.contains(&PermissionKind::ClipboardRead) {
+        R::Clipboard
+    } else {
+        R::PermissionPrompt
+    }
+}
+
+/// Classifies any named browser permission or hardware device chooser (`bluetooth`, `usb`,
+/// `serial`, `hid`, `midi`, `manual_takeover`, etc.) into [`browser_policy::BrowserPermissionPromptReason`].
+#[cfg(test)]
+pub fn classify_permission_or_chooser_name(
+    name: &str,
+) -> browser_policy::BrowserPermissionPromptReason {
+    browser_policy::BrowserPermissionPromptReason::from_alias(name)
+        .unwrap_or(browser_policy::BrowserPermissionPromptReason::PermissionPrompt)
+}
+
 /// Maximum URL byte length emitted in `EngineMsg::PopupBlocked` (prevents multi-MiB query
 /// exfiltration behind a truncated `short_host` popup notice).
 pub const MAX_POPUP_URL_BYTES: usize = 16_384;
@@ -876,6 +997,7 @@ wrap_life_span_handler! {
     pub struct TabLifeSpanHandler {
         tab_id: u64,
         is_preview: bool,
+        daily_driver: Arc<AtomicBool>,
         context_ready: Arc<AtomicBool>,
         prompts: Arc<TabPrompts>,
         out_tx: Output,
@@ -1009,7 +1131,11 @@ wrap_life_span_handler! {
             use_default_window: Option<&mut ::std::os::raw::c_int>,
         ) {
             if let Some(flag) = use_default_window {
-                *flag = 0;
+                *flag = i32::from(
+                    self.daily_driver.load(Ordering::Acquire)
+                        && !self.is_preview
+                        && !self.prompts.agent_driven.load(Ordering::Acquire),
+                );
             }
         }
     }
@@ -1115,8 +1241,10 @@ wrap_jsdialog_handler! {
             callback: Option<&mut JsdialogCallback>,
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
-            // Agent-driven tabs skip "Leave site?" on navigation (`#63002`).
-            if self.prompts.agent_driven.load(Ordering::Relaxed) {
+            // `beforeunload` leave dialogs NEVER enter agent dialog control: they stay strictly
+            // user-owned (on headless/non-prompt agent sessions `self.hold` lets navigation
+            // proceed cleanly without hanging).
+            if self.prompts.agent_owns_dialogs() && !self.shared.enabled.load(Ordering::Relaxed) {
                 callback.cont(1, None);
                 return 1;
             }
@@ -1136,7 +1264,18 @@ wrap_jsdialog_handler! {
 impl TabDialogHandler {
     fn forget(&self) {
         let had = !std::mem::take(&mut *self.prompts.dialogs.lock().unwrap()).is_empty();
-        self.prompts.clear_agent_js_dialogs();
+        for id in self.prompts.take_agent_js_dialogs() {
+            let _ = self.out_tx.send(EngineMsg::CdpEvent {
+                tab_id: self.tab_id,
+                method: "Page.javascriptDialogClosed".into(),
+                params: serde_json::json!({
+                    "id": id,
+                    "result": false,
+                    "userInput": "",
+                }),
+                session_id: None,
+            });
+        }
         if had {
             let _ = self.out_tx.send(EngineMsg::DialogsReset { tab_id: self.tab_id });
         }
@@ -1239,6 +1378,7 @@ wrap_permission_handler! {
             if requested_permissions & audio != 0 {
                 kinds.push(PermissionKind::Microphone);
             }
+            let reason = Some(classify_media_permission_reason(&kinds));
             let id = self.shared.next_id();
             let prompt = PermissionPrompt {
                 id,
@@ -1246,6 +1386,7 @@ wrap_permission_handler! {
                 top_origin: top_orig,
                 kinds,
                 is_media: true,
+                reason,
             };
             self.prompts.permissions.lock().unwrap().push(HeldPermission::Media {
                 prompt: prompt.clone(),
@@ -1281,10 +1422,30 @@ wrap_permission_handler! {
             let notif = P::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32;
             let clip = P::CEF_PERMISSION_TYPE_CLIPBOARD as u32;
             let known_mask = cam | mic | geo | notif | clip;
+            let reason = classify_cef_permission_prompt_reason(requested_permissions);
+            let raw_origin = requesting_origin.map(CefString::to_string).unwrap_or_default();
             if requested_permissions == 0 || (requested_permissions & !known_mask) != 0 {
+                if requested_permissions != 0 {
+                    let clean_origin = origin_of(&raw_origin)
+                        .unwrap_or_else(|| sanitize_wire_line(&raw_origin, 512));
+                    let _ = self.out_tx.send(EngineMsg::PermissionPromptBlocked {
+                        tab_id: self.tab_id,
+                        origin: clean_origin.clone(),
+                        reason,
+                    });
+                    let _ = self.out_tx.send(EngineMsg::PageDiagnostic {
+                        tab_id: self.tab_id,
+                        level: "warn".into(),
+                        event: "permission prompt blocked".into(),
+                        fields: serde_json::json!({
+                            "reason": reason.as_key(),
+                            "origin": crate::diagnostics::log_origin(&clean_origin),
+                            "bits": requested_permissions,
+                        }),
+                    });
+                }
                 return deny();
             }
-            let raw_origin = requesting_origin.map(CefString::to_string).unwrap_or_default();
             let top_url = browser
                 .as_ref()
                 .and_then(|b| b.main_frame())
@@ -1297,6 +1458,13 @@ wrap_permission_handler! {
                 || !is_secure_origin(&req_orig)
                 || req_orig != top_orig
             {
+                if self.prompts.agent_driven.load(Ordering::Acquire) {
+                    let _ = self.out_tx.send(EngineMsg::PermissionPromptBlocked {
+                        tab_id: self.tab_id,
+                        origin: req_orig,
+                        reason,
+                    });
+                }
                 return deny();
             }
             let mut kinds = Vec::new();
@@ -1322,6 +1490,7 @@ wrap_permission_handler! {
                 top_origin: top_orig,
                 kinds,
                 is_media: false,
+                reason: Some(reason),
             };
             self.prompts.permissions.lock().unwrap().push(HeldPermission::Prompt {
                 prompt: prompt.clone(),
@@ -1386,6 +1555,7 @@ wrap_dialog_handler! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use browser_policy::BrowserPermissionPromptReason;
 
     fn sample_dialog(id: u64, kind: DialogKind, message: &str, default_text: &str) -> PageDialog {
         PageDialog {
@@ -1438,6 +1608,47 @@ mod tests {
         assert_eq!(*prompt_slot.lock().unwrap(), Some((true, Some("Bob".to_owned()))));
         assert!(!prompts.has_agent_js_dialog());
         assert!(prompts.answer_agent_js_dialog(true, None).is_none());
+    }
+
+    #[test]
+    fn agent_js_dialogs_survive_user_prompt_dismiss_and_replay_across_cdp_reattach() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+        let (out_tx, mut out_rx) = crate::output::Output::channel();
+
+        let confirm_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(42, DialogKind::Confirm, "Keep open?", ""),
+            AgentDialogContinuation::Test(confirm_slot.clone()),
+        ));
+
+        // Reconnecting with prompts disabled dismisses user modals only; agent dialog stays alive!
+        prompts.dismiss_user_prompts();
+        assert!(prompts.has_agent_js_dialog());
+        assert!(confirm_slot.lock().unwrap().is_none());
+
+        // Re-attaching CDP (Page.enable) / Hello replays Page.javascriptDialogOpening without consuming.
+        let replayed = prompts.replay_agent_js_dialogs(7, &out_tx);
+        assert_eq!(replayed, 1);
+        assert!(prompts.has_agent_js_dialog());
+        let (msg, _) = out_rx.next().expect("replayed event emitted");
+        match msg {
+            EngineMsg::CdpEvent { tab_id, method, params, session_id } => {
+                assert_eq!(tab_id, 7);
+                assert_eq!(method, "Page.javascriptDialogOpening");
+                assert_eq!(session_id, None);
+                assert_eq!(params["id"], 42);
+                assert_eq!(params["type"], "confirm");
+                assert_eq!(params["message"], "Keep open?");
+                assert_eq!(params["replayed"], true);
+            }
+            other => panic!("expected CdpEvent Page.javascriptDialogOpening, got {other:?}"),
+        }
+
+        // Next session can still resolve the live dialog cleanly.
+        let answered = prompts.answer_agent_js_dialog(true, None).expect("answered after reattach");
+        assert_eq!(answered.id, 42);
+        assert_eq!(*confirm_slot.lock().unwrap(), Some((true, None)));
     }
 
     #[test]
@@ -1500,6 +1711,7 @@ mod tests {
             top_origin: "https://example.com".to_owned(),
             kinds: vec![PermissionKind::Camera],
             is_media: true,
+            reason: Some(BrowserPermissionPromptReason::Camera),
         };
         assert!(
             prompts
@@ -1518,6 +1730,92 @@ mod tests {
         prompts.dismiss_all();
         assert!(!prompts.has_agent_js_dialog());
         assert_eq!(*dialog_slot.lock().unwrap(), Some((false, None)));
+    }
+
+    #[test]
+    fn classify_permission_and_chooser_reasons_covers_all_18_canonical_keys() {
+        use sys::cef_permission_request_types_t as P;
+
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32),
+            BrowserPermissionPromptReason::Notifications
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_GEOLOCATION as u32),
+            BrowserPermissionPromptReason::Location
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_CAMERA_STREAM as u32),
+            BrowserPermissionPromptReason::Camera
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_MIC_STREAM as u32),
+            BrowserPermissionPromptReason::Microphone
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(
+                (P::CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM as u32)
+                    | (P::CEF_PERMISSION_TYPE_MIC_STREAM as u32)
+            ),
+            BrowserPermissionPromptReason::PanTiltZoomMicrophone
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_MIDI_SYSEX as u32),
+            BrowserPermissionPromptReason::Midi
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER as u32),
+            BrowserPermissionPromptReason::ProtocolHandler
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_CLIPBOARD as u32),
+            BrowserPermissionPromptReason::Clipboard
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(1 << 26),
+            BrowserPermissionPromptReason::LocalNetworkAccess
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_STORAGE_ACCESS as u32),
+            BrowserPermissionPromptReason::StorageAccess
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT as u32),
+            BrowserPermissionPromptReason::WindowManagement
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(P::CEF_PERMISSION_TYPE_LOCAL_FONTS as u32),
+            BrowserPermissionPromptReason::LocalFonts
+        );
+        assert_eq!(
+            classify_cef_permission_prompt_reason(0),
+            BrowserPermissionPromptReason::PermissionPrompt
+        );
+
+        assert_eq!(
+            classify_permission_or_chooser_name("bluetooth"),
+            BrowserPermissionPromptReason::Bluetooth
+        );
+        assert_eq!(
+            classify_permission_or_chooser_name("usb"),
+            BrowserPermissionPromptReason::Usb
+        );
+        assert_eq!(
+            classify_permission_or_chooser_name("serial"),
+            BrowserPermissionPromptReason::Serial
+        );
+        assert_eq!(
+            classify_permission_or_chooser_name("hid"),
+            BrowserPermissionPromptReason::Hid
+        );
+        assert_eq!(
+            classify_permission_or_chooser_name("manual_takeover"),
+            BrowserPermissionPromptReason::ManualTakeover
+        );
+        assert_eq!(
+            classify_permission_or_chooser_name("unknown_future_prompt"),
+            BrowserPermissionPromptReason::PermissionPrompt
+        );
     }
 
     #[test]

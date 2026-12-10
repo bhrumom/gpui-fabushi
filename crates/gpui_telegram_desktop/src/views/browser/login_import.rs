@@ -13,8 +13,8 @@ use bot_browser::engine::{
     WireCookie,
 };
 use bot_browser::{
-    import_cookies_from_chrome_sqlite, probe_local_chrome_cookies, BotBrowserError,
-    BrowserCookie, BrowserProfileStore, ChromeImportOptions, ChromeImportProbe, SameSitePolicy,
+    import_browser_profile_full, probe_local_chrome_cookies, BotBrowserError, BrowserCookie,
+    BrowserProfileStore, ChromeImportOptions, ChromeImportProbe, SameSitePolicy,
     SystemChromeKeyProvider,
 };
 use gpui::prelude::FluentBuilder;
@@ -29,12 +29,14 @@ use crate::views::browser::workspace::{
 };
 use crate::views::browser::BrowserEngineKind;
 
-/// Single discovered local Chromium-family profile selectable for 1-click login cookie import.
+/// Single discovered local Chromium-family or Firefox profile selectable for 1-click login import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBrowserProfileOption {
     pub browser_id: String,
     pub browser_name: String,
     pub profile_name: String,
+    pub engine: ExternalBrowserEngine,
+    pub profile_dir: PathBuf,
     pub cookies_db_path: PathBuf,
 }
 
@@ -54,6 +56,10 @@ pub enum LoginImportFeedback {
         imported_count: usize,
         skipped_encrypted: usize,
         skipped_expired: usize,
+        local_storage_origins_count: usize,
+        local_storage_entries_count: usize,
+        skipped_app_bound_v20: usize,
+        diagnostic_guidance: Option<String>,
     },
     PermissionDeniedTcc {
         path: String,
@@ -120,18 +126,23 @@ fn browser_priority_rank(browser_id: &str) -> u8 {
         "edge" => 2,
         "brave" => 3,
         "chromium" => 4,
-        _ => 5,
+        "vivaldi" => 5,
+        "firefox" | "zen" => 6,
+        _ => 7,
     }
 }
 
-/// Filters discovered external browser sources down to Chromium-family profiles with a readable
-/// `Cookies` SQLite path, ordered with Chrome / Arc / Edge / Brave first.
+/// Filters discovered external browser sources down to Chromium-family and Firefox profiles with
+/// a readable cookies SQLite path, ordered with Chrome / Arc / Edge / Brave / Chromium / Firefox.
 pub fn collect_importable_profiles(
     sources: &[DetectedBrowserSource],
 ) -> Vec<LocalBrowserProfileOption> {
     let mut out = Vec::new();
     for source in sources {
-        if source.engine != ExternalBrowserEngine::Chromium {
+        if !matches!(
+            source.engine,
+            ExternalBrowserEngine::Chromium | ExternalBrowserEngine::Firefox
+        ) {
             continue;
         }
         for profile in &source.profiles {
@@ -142,6 +153,8 @@ pub fn collect_importable_profiles(
                 browser_id: source.id.clone(),
                 browser_name: source.name.clone(),
                 profile_name: profile.name.clone(),
+                engine: source.engine,
+                profile_dir: profile.directory.clone(),
                 cookies_db_path: cookies_path.clone(),
             });
         }
@@ -160,17 +173,17 @@ pub fn format_tcc_keychain_guidance(raw_guidance: &str, is_zh: bool) -> String {
     let detail = raw_guidance.trim();
     if is_zh {
         if detail.is_empty() {
-            "系统拦截了对本机浏览器 Cookie 或 macOS 钥匙串（Chrome Safe Storage）的读取。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」授权 Fabushi，并在钥匙串弹窗中选择「允许」后重试（所有 Cookie 仅在本机解密写入，零云端上传）。".to_string()
+            "系统拦截了对本机浏览器 Cookie 或 macOS 钥匙串（Safe Storage）的读取。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」授权 Fabushi，并在钥匙串弹窗中选择「允许」后重试（所有 Cookie 仅在本机解密写入，零云端上传）。".to_string()
         } else {
             format!(
-                "需要本机权限授权：{detail}。如在 macOS 上触发钥匙串「Chrome Safe Storage」弹窗，请选择「允许」或「始终允许」（全程仅本机处理，零云端上传）。"
+                "需要本机权限授权：{detail}。如在 macOS 上触发钥匙串「Safe Storage」弹窗，请选择「允许」或「始终允许」（全程仅本机处理，零云端上传）。"
             )
         }
     } else if detail.is_empty() {
-        "Local access to the browser Cookies DB or macOS Keychain (Chrome Safe Storage) was denied. Grant Full Disk Access to Fabushi in System Settings → Privacy & Security and click Allow on the Keychain prompt (100% local-only, zero cloud upload).".to_string()
+        "Local access to the browser Cookies DB or macOS Keychain (Safe Storage) was denied. Grant Full Disk Access to Fabushi in System Settings → Privacy & Security and click Allow on the Keychain prompt (100% local-only, zero cloud upload).".to_string()
     } else {
         format!(
-            "Local permission required: {detail}. On macOS, click Allow on the Keychain \"Chrome Safe Storage\" prompt and retry (100% local-only, zero cloud upload)."
+            "Local permission required: {detail}. On macOS, click Allow on the Keychain \"Safe Storage\" prompt and retry (100% local-only, zero cloud upload)."
         )
     }
 }
@@ -185,9 +198,9 @@ pub fn format_login_import_feedback(
         LoginImportFeedback::Probing => Some((
             false,
             if is_zh {
-                "正在扫描本机 Chrome / Edge / Brave / Arc 配置…".to_string()
+                "正在扫描本机 Chrome / Arc / Edge / Brave / Firefox 配置…".to_string()
             } else {
-                "Scanning local Chrome / Edge / Brave / Arc profiles…".to_string()
+                "Scanning local Chrome / Arc / Edge / Brave / Firefox profiles…".to_string()
             },
         )),
         LoginImportFeedback::Importing {
@@ -196,9 +209,9 @@ pub fn format_login_import_feedback(
         } => Some((
             false,
             if is_zh {
-                format!("正在本机导入 {browser_name}（{profile_name}）登录态…")
+                format!("正在本机导入 {browser_name}（{profile_name}）登录态与 LocalStorage…")
             } else {
-                format!("Importing local logins from {browser_name} ({profile_name})…")
+                format!("Importing local logins & LocalStorage from {browser_name} ({profile_name})…")
             },
         )),
         LoginImportFeedback::Imported {
@@ -207,8 +220,33 @@ pub fn format_login_import_feedback(
             imported_count,
             skipped_encrypted,
             skipped_expired,
+            local_storage_origins_count,
+            local_storage_entries_count,
+            skipped_app_bound_v20,
+            diagnostic_guidance,
         } => {
-            if *imported_count == 0 && *skipped_encrypted > 0 {
+            if *imported_count == 0
+                && *local_storage_entries_count == 0
+                && (*skipped_encrypted > 0 || *skipped_app_bound_v20 > 0)
+            {
+                if *skipped_app_bound_v20 > 0 {
+                    let extra = diagnostic_guidance
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("（{s}）"))
+                        .unwrap_or_default();
+                    let guidance = if is_zh {
+                        format!(
+                            "{browser_name}（{profile_name}）中有 {skipped_app_bound_v20} 条 Cookie 启用了 Windows Chrome 127+ App-Bound（v20）应用绑定加密，第三方程序无法离线解密{extra}。建议安装并连接「Fabushi Chrome 扩展」直接复用登录态，或在内置浏览器中手动登录一次（仅本机保存，零云端上传）。"
+                        )
+                    } else {
+                        format!(
+                            "Skipped {skipped_app_bound_v20} Windows Chrome 127+ App-Bound (v20) encrypted cookie(s) in {browser_name} ({profile_name}){extra}. Connect the Fabushi Chrome Extension to share live sessions or sign in once inside Fabushi (local-only, zero cloud upload)."
+                        )
+                    };
+                    return Some((true, guidance));
+                }
                 let guidance = if is_zh {
                     format!(
                         "从 {browser_name}（{profile_name}）读取到 {skipped_encrypted} 条加密 Cookie，但未能获取系统钥匙串解密密钥。请在 macOS 钥匙串弹窗允许 Fabushi 读取 Safe Storage 密钥后重试（仅本机解密，零云端上传）。"
@@ -222,8 +260,19 @@ pub fn format_login_import_feedback(
             }
             let msg = if is_zh {
                 let mut base = format!(
-                    "已从 {browser_name}（{profile_name}）导入 {imported_count} 条登录 Cookie（仅本机保存 · 零云端上传）"
+                    "已从 {browser_name}（{profile_name}）导入 {imported_count} 条登录 Cookie"
                 );
+                if *local_storage_entries_count > 0 {
+                    base.push_str(&format!(
+                        " 及 {local_storage_origins_count} 个站点的 {local_storage_entries_count} 条 LocalStorage"
+                    ));
+                }
+                base.push_str("（仅本机保存 · 零云端上传）");
+                if *skipped_app_bound_v20 > 0 {
+                    base.push_str(&format!(
+                        "；另有 {skipped_app_bound_v20} 条 Windows App-Bound (v20) 加密 Cookie 已跳过（可用 Fabushi Chrome 扩展复用）"
+                    ));
+                }
                 if *skipped_encrypted > 0 || *skipped_expired > 0 {
                     base.push_str(&format!(
                         "；已跳过 {skipped_encrypted} 条不可解密 / {skipped_expired} 条已过期"
@@ -232,8 +281,21 @@ pub fn format_login_import_feedback(
                 base
             } else {
                 let mut base = format!(
-                    "Imported {imported_count} login cookie(s) from {browser_name} ({profile_name}) — local-only, zero cloud upload"
+                    "Imported {imported_count} login cookie(s)"
                 );
+                if *local_storage_entries_count > 0 {
+                    base.push_str(&format!(
+                        " and {local_storage_entries_count} LocalStorage item(s) across {local_storage_origins_count} origin(s)"
+                    ));
+                }
+                base.push_str(&format!(
+                    " from {browser_name} ({profile_name}) — local-only, zero cloud upload"
+                ));
+                if *skipped_app_bound_v20 > 0 {
+                    base.push_str(&format!(
+                        " (skipped {skipped_app_bound_v20} Windows App-Bound v20 cookie(s); use Fabushi Chrome Extension for live sharing)"
+                    ));
+                }
                 if *skipped_encrypted > 0 || *skipped_expired > 0 {
                     base.push_str(&format!(
                         " (skipped {skipped_encrypted} encrypted / {skipped_expired} expired)"
@@ -241,7 +303,7 @@ pub fn format_login_import_feedback(
                 }
                 base
             };
-            Some((false, msg))
+            Some((*skipped_app_bound_v20 > 0 && *imported_count == 0, msg))
         }
         LoginImportFeedback::PermissionDeniedTcc { guidance, .. } => {
             Some((true, format_tcc_keychain_guidance(guidance, is_zh)))
@@ -249,9 +311,9 @@ pub fn format_login_import_feedback(
         LoginImportFeedback::NotFound => Some((
             true,
             if is_zh {
-                "未检测到本机 Chrome / Edge / Brave / Arc Cookie 数据库。请确认浏览器已安装并登录过网站。".to_string()
+                "未检测到本机 Chrome / Arc / Edge / Brave / Firefox Cookie 数据库。请确认浏览器已安装并登录过网站。".to_string()
             } else {
-                "No local Chrome / Edge / Brave / Arc cookie database was detected.".to_string()
+                "No local Chrome / Arc / Edge / Brave / Firefox cookie database was detected.".to_string()
             },
         )),
         LoginImportFeedback::Error(err) => Some((
@@ -340,13 +402,52 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
-    /// Imports cookies locally from the chosen Chromium profile (or default Chrome probe when
-    /// `db_path` is `None`), writes strictly into local Fabushi browser storage + active engine,
-    /// and reloads the current tab on success.
+    /// Imports cookies + Chromium `localStorage` locally from a discovered Chromium-family or
+    /// Firefox profile, writing strictly into local Fabushi browser storage + active engine.
     pub fn import_login_cookies_from_local_profile(
         &mut self,
         browser_name: String,
         profile_name: String,
+        db_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let inferred_id = db_path
+            .as_deref()
+            .and_then(bot_browser::infer_browser_id_from_cookie_path)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| browser_name.trim().to_ascii_lowercase());
+        let profile_dir = db_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| {
+                if p.file_name().and_then(|n| n.to_str()) == Some("Network") {
+                    p.parent().unwrap_or(p).to_path_buf()
+                } else {
+                    p.to_path_buf()
+                }
+            });
+        self.import_login_profile_full(
+            inferred_id,
+            browser_name,
+            profile_name,
+            ExternalBrowserEngine::Chromium,
+            profile_dir,
+            db_path,
+            cx,
+        );
+    }
+
+    /// Full cross-platform / cross-browser local-only login import (Chromium & Firefox cookies +
+    /// Chromium `Local Storage/leveldb`, per-browser macOS Keychain / Windows DPAPI+AES-GCM /
+    /// Linux Secret Service, and transparent Windows `v20` App-Bound guidance).
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_login_profile_full(
+        &mut self,
+        browser_id: String,
+        browser_name: String,
+        profile_name: String,
+        engine: ExternalBrowserEngine,
+        profile_dir: Option<PathBuf>,
         db_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
@@ -368,6 +469,10 @@ impl BrowserWorkspace {
                 persisted_count: usize,
                 skipped_encrypted: usize,
                 skipped_expired: usize,
+                local_storage_origins_count: usize,
+                local_storage_entries_count: usize,
+                skipped_app_bound_v20: usize,
+                diagnostic_guidance: Option<String>,
             },
             PermissionDeniedTcc {
                 path: String,
@@ -395,17 +500,33 @@ impl BrowserWorkspace {
                             }
                         },
                     };
+                    let effective_profile_dir = profile_dir.unwrap_or_else(|| {
+                        target_path
+                            .parent()
+                            .map(|p| {
+                                if p.file_name().and_then(|n| n.to_str()) == Some("Network") {
+                                    p.parent().unwrap_or(p).to_path_buf()
+                                } else {
+                                    p.to_path_buf()
+                                }
+                            })
+                            .unwrap_or_default()
+                    });
                     let opts = ChromeImportOptions {
                         domain_filter: None,
                         include_expired: false,
                         skip_undecryptable: true,
                     };
-                    match import_cookies_from_chrome_sqlite(
-                        &target_path,
-                        &SystemChromeKeyProvider,
+                    let key_provider = SystemChromeKeyProvider::for_browser(&browser_id);
+                    match import_browser_profile_full(
+                        &browser_id,
+                        engine,
+                        &effective_profile_dir,
+                        Some(&target_path),
+                        &key_provider,
                         &opts,
                     ) {
-                        Ok(report) => Ok(Ok(report)),
+                        Ok(full_report) => Ok(Ok(full_report)),
                         Err(BotBrowserError::PermissionDenied(guidance)) => {
                             Ok(Err(LocalImportOutcome::PermissionDeniedTcc {
                                 path: target_path.display().to_string(),
@@ -424,11 +545,12 @@ impl BrowserWorkspace {
                 .await
                 .map_err(|e| e.to_string())?;
 
-                let report = match blocking_res {
-                    Ok(Ok(report)) => report,
+                let full = match blocking_res {
+                    Ok(Ok(full)) => full,
                     Ok(Err(outcome)) => return Ok::<LocalImportOutcome, String>(outcome),
                     Err(err) => return Ok(LocalImportOutcome::Error(err)),
                 };
+                let report = &full.cookies_report;
 
                 let mut imported_count = report.imported_count;
                 if active_is_cef && !report.cookies.is_empty() {
@@ -436,7 +558,7 @@ impl BrowserWorkspace {
                     if let Ok(cef_imported) = cef_host.import_profile_cookies_async(wire).await {
                         imported_count = cef_imported as usize;
                     }
-                } else if let Some(backend) = active_backend {
+                } else if let Some(ref backend) = active_backend {
                     if !report.cookies.is_empty() {
                         if let Ok(n) = backend.import_cookies(&report.cookies).await {
                             imported_count = n;
@@ -444,20 +566,33 @@ impl BrowserWorkspace {
                     }
                 }
 
+                if !full.local_storage.is_empty() {
+                    if let Some(ref backend) = active_backend {
+                        let _ = backend.import_local_storage(&full.local_storage).await;
+                    }
+                }
+
+                let store = BrowserProfileStore::new(&data_dir);
                 let persisted_count = if !report.cookies.is_empty() {
-                    let store = BrowserProfileStore::new(&data_dir);
                     store
                         .merge_cookies(&profile_id, None, &report.cookies)
                         .unwrap_or(imported_count)
                 } else {
                     0
                 };
+                if !full.local_storage.is_empty() {
+                    let _ = store.save_local_storage(&profile_id, None, &full.local_storage);
+                }
 
                 Ok(LocalImportOutcome::Success {
                     imported_count,
                     persisted_count,
                     skipped_encrypted: report.skipped_encrypted_count,
                     skipped_expired: report.skipped_expired_count,
+                    local_storage_origins_count: full.local_storage_origins_count,
+                    local_storage_entries_count: full.local_storage_entries_count,
+                    skipped_app_bound_v20: report.skipped_app_bound_v20_count,
+                    diagnostic_guidance: report.diagnostic_guidance.clone(),
                 })
             })
             .await;
@@ -470,6 +605,10 @@ impl BrowserWorkspace {
                         persisted_count,
                         skipped_encrypted,
                         skipped_expired,
+                        local_storage_origins_count,
+                        local_storage_entries_count,
+                        skipped_app_bound_v20,
+                        diagnostic_guidance,
                     })) => {
                         this.recorder.last_imported_cookie_count = imported_count;
                         this.recorder.last_persisted_cookie_count = persisted_count;
@@ -479,11 +618,25 @@ impl BrowserWorkspace {
                             imported_count,
                             skipped_encrypted,
                             skipped_expired,
+                            local_storage_origins_count,
+                            local_storage_entries_count,
+                            skipped_app_bound_v20,
+                            diagnostic_guidance,
                         };
-                        if imported_count > 0 {
+                        if imported_count > 0 || local_storage_entries_count > 0 {
                             this.status_banner = Some(if is_zh {
+                                if local_storage_entries_count > 0 {
+                                    format!(
+                                        "已从 {browser_name}（{profile_name}）导入 {imported_count} 条 Cookie 与 {local_storage_entries_count} 条 LocalStorage，正在刷新页面…"
+                                    )
+                                } else {
+                                    format!(
+                                        "已从 {browser_name}（{profile_name}）导入 {imported_count} 条本机登录态，正在刷新页面…"
+                                    )
+                                }
+                            } else if local_storage_entries_count > 0 {
                                 format!(
-                                    "已从 {browser_name}（{profile_name}）导入 {imported_count} 条本机登录态，正在刷新页面…"
+                                    "Imported {imported_count} cookie(s) and {local_storage_entries_count} LocalStorage item(s) from {browser_name} ({profile_name}); reloading…"
                                 )
                             } else {
                                 format!(
@@ -709,8 +862,11 @@ impl BrowserWorkspace {
             );
         } else {
             for (idx, prof) in profiles.into_iter().take(6).enumerate() {
+                let b_id = prof.browser_id.clone();
                 let b_name = prof.browser_name.clone();
                 let p_name = prof.profile_name.clone();
+                let engine = prof.engine;
+                let profile_dir = prof.profile_dir.clone();
                 let path = prof.cookies_db_path.clone();
                 list = list.child(
                     div()
@@ -772,9 +928,12 @@ impl BrowserWorkspace {
                                             this.login_import.feedback,
                                             LoginImportFeedback::Importing { .. }
                                         ) {
-                                            this.import_login_cookies_from_local_profile(
+                                            this.import_login_profile_full(
+                                                b_id.clone(),
                                                 b_name.clone(),
                                                 p_name.clone(),
+                                                engine,
+                                                Some(profile_dir.clone()),
                                                 Some(path.clone()),
                                                 cx,
                                             );
@@ -911,9 +1070,9 @@ impl BrowserWorkspace {
                             .text_size(px(10.5))
                             .text_color(ob.text_secondary())
                             .child(if is_zh {
-                                "只读复制本机 Chrome / Edge / Brave / Arc 登录态到 Fabushi 本地浏览器，全程零云端上传。"
+                                "只读复制本机 Chrome / Arc / Edge / Brave / Firefox Cookie 与 LocalStorage 到 Fabushi 本地浏览器，全程零云端上传。"
                             } else {
-                                "Read-only local copy from Chrome / Edge / Brave / Arc into Fabushi on this device. Zero cloud upload."
+                                "Read-only local copy of Chrome / Arc / Edge / Brave / Firefox cookies & LocalStorage into Fabushi on this device. Zero cloud upload."
                             }),
                     ),
             )

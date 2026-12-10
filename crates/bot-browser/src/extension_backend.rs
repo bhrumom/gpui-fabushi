@@ -32,8 +32,9 @@ use crate::extension_protocol::{
 use crate::host_facts::HostFactsCollector;
 use crate::sandbox::SandboxDownloadRecord;
 use crate::types::{
-    BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot, DomNodeSnapshot,
-    ElementRect, NormalizedOrigin, SemanticLocator, StepTimingMetric, TakeoverReason,
+    BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot, ClickOptions,
+    DomNodeSnapshot, ElementRect, FillOptions, JsDialogState, NormalizedOrigin, SelectChoice,
+    SemanticLocator, SnapshotScope, StepTimingMetric, TakeoverReason, WaitElementState,
 };
 
 const MAX_TELEMETRY_STEPS: usize = 256;
@@ -115,6 +116,7 @@ pub struct ExtensionBridgeBackend {
     dns_precheck_enabled: bool,
     last_known_url: Arc<RwLock<String>>,
     last_known_title: Arc<RwLock<String>>,
+    active_dialog: Arc<RwLock<Option<JsDialogState>>>,
     telemetry: Arc<Mutex<ExtTelemetry>>,
 }
 
@@ -133,6 +135,7 @@ impl ExtensionBridgeBackend {
             dns_precheck_enabled: true,
             last_known_url: Arc::new(RwLock::new(String::new())),
             last_known_title: Arc::new(RwLock::new(String::new())),
+            active_dialog: Arc::new(RwLock::new(None)),
             telemetry: Arc::new(Mutex::new(ExtTelemetry::new())),
         }
     }
@@ -249,7 +252,7 @@ impl ExtensionBridgeBackend {
             .hub
             .execute_command(&self.member_id, Some(&self.session_id), command, Some(self.command_timeout))
             .await?;
-        self.ingest_result_facts(action, &outcome.facts, is_nav);
+        self.ingest_result_facts(action, &outcome.facts, is_nav, outcome.ok);
         if !outcome.ok { return Err(map_outcome_error(&outcome)); }
         Ok(outcome)
     }
@@ -296,22 +299,53 @@ impl ExtensionBridgeBackend {
             .inspect_err(|e| { self.telemetry.lock().record(op, &label, started, false, Some(e.to_string())); })?;
         self.verify_post_action_origin(op, &out, started)?;
         let duration_ms = self.telemetry.lock().record(op, &label, started, true, None);
+        let matched_selector = out
+            .data
+            .as_ref()
+            .and_then(|d| d.get("matched_selector").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .or(selector);
+        let extracted_text = out
+            .data
+            .as_ref()
+            .and_then(|d| {
+                d.get("label")
+                    .or_else(|| d.get("value"))
+                    .or_else(|| d.get("extracted_text"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToString::to_string);
         Ok(ActionOutcome {
             ok: true,
             operation: op.to_string(),
             duration_ms,
             matched_strategy: Some("chrome_extension".into()),
-            matched_selector: selector,
+            matched_selector,
             x: xy.0.or_else(|| out.data.as_ref().and_then(|d| d.get("x")).and_then(Value::as_f64)),
             y: xy.1.or_else(|| out.data.as_ref().and_then(|d| d.get("y")).and_then(Value::as_f64)),
-            extracted_text: None,
+            extracted_text,
         })
     }
 
-    fn ingest_result_facts(&self, action: &str, raw_facts: &ExtResultFacts, is_nav: bool) {
+    fn ingest_result_facts(&self, action: &str, raw_facts: &ExtResultFacts, is_nav: bool, ok: bool) {
         let facts = raw_facts.sanitized();
         if !facts.sanitized_url.is_empty() { *self.last_known_url.write() = facts.sanitized_url.clone(); }
         if !facts.title.is_empty() { *self.last_known_title.write() = facts.title.clone(); }
+        if let Some(dialog) = &facts.dialog_blocked {
+            *self.active_dialog.write() = Some(JsDialogState {
+                dialog_type: dialog.dialog_type.clone(),
+                message: dialog.message.clone(),
+                url: dialog.url.clone().or_else(|| {
+                    let u = self.last_known_url.read();
+                    (!u.is_empty()).then(|| u.clone())
+                }),
+                default_prompt: None,
+                has_browser_handler: true,
+                opened_at_ms: Utc::now().timestamp_millis(),
+            });
+        } else if ok {
+            *self.active_dialog.write() = None;
+        }
         let Some(collector) = self.host_facts() else { return; };
         let origin_ctx = facts.true_origin.clone().or_else(|| collector.current_origin()).unwrap_or_default();
 
@@ -384,6 +418,83 @@ impl ExtensionBridgeBackend {
             _ => {}
         }
     }
+
+    fn refuse_sensitive_field(&self, op: &str, locator: &SemanticLocator, started: Instant) -> BotBrowserError {
+        let origin = self.host_facts().and_then(|f| f.current_origin()).unwrap_or_else(|| self.last_known_url.read().clone());
+        if let Some(collector) = self.host_facts() {
+            collector.record_takeover(TakeoverReason::Login {
+                origin,
+                signal: format!("chrome_extension_password_autofill_refused:{}", locator.display_label()),
+                vault_available: false,
+            });
+        }
+        self.telemetry.lock().record(op, locator.display_label(), started, false, Some("password_autofill_refused".into()));
+        BotBrowserError::PermissionDenied(
+            "Password and secret autofill is disabled on user Chrome extension tabs. Enter credentials directly in Chrome or use Fabushi's built-in CEF browser with User Vault.".into(),
+        )
+    }
+
+    async fn wait_for_locator_snapshot_fallback(
+        &self,
+        locator: &SemanticLocator,
+        state: WaitElementState,
+        bounded_ms: u64,
+        started: Instant,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let label = locator.display_label();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
+        loop {
+            let snapshot = self.snapshot_dom().await?;
+            let found = find_snapshot_node_for_locator(&snapshot, locator);
+            let satisfied = match state {
+                WaitElementState::Visible | WaitElementState::Attached => found.is_some(),
+                WaitElementState::Hidden | WaitElementState::Detached => found.is_none(),
+            };
+            if satisfied {
+                let duration_ms = self.telemetry.lock().record("wait_for", &label, started, true, None);
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "wait_for".into(),
+                    duration_ms,
+                    matched_strategy: Some("chrome_extension_snapshot_fallback".into()),
+                    matched_selector: Some(
+                        found
+                            .filter(|n| !n.selector.is_empty())
+                            .map(|n| n.selector.clone())
+                            .unwrap_or(label),
+                    ),
+                    x: found.and_then(|n| n.rect.as_ref().map(|r| r.x + r.width / 2.0)),
+                    y: found.and_then(|n| n.rect.as_ref().map(|r| r.y + r.height / 2.0)),
+                    extracted_text: None,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let err = BotBrowserError::LocatorNotFound(format!("timed out after {bounded_ms}ms waiting for {label} ({state:?})"));
+                self.telemetry.lock().record("wait_for", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+}
+
+fn wait_state_wire_str(state: WaitElementState) -> &'static str {
+    match state {
+        WaitElementState::Attached => "attached",
+        WaitElementState::Detached => "detached",
+        WaitElementState::Visible => "visible",
+        WaitElementState::Hidden => "hidden",
+    }
+}
+
+fn click_command_for_options(tab_id: u64, target: ExtTarget, options: &ClickOptions) -> (&'static str, ExtBrowserCommand) {
+    if options.button == PointerButton::Right {
+        ("right_click", ExtBrowserCommand::RightClick { tab_id, target })
+    } else if options.click_count >= 2 {
+        ("dblclick", ExtBrowserCommand::DblClick { tab_id, target })
+    } else {
+        ("click_locator", ExtBrowserCommand::Click { tab_id, target })
+    }
 }
 
 #[async_trait]
@@ -405,11 +516,19 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     async fn reload(&self) -> Result<(), BotBrowserError> { self.nav_direction("reload", NavDirection::Reload).await }
 
     async fn current_url(&self) -> Result<String, BotBrowserError> {
+        let cached = self.last_known_url.read().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
         let out = self.dispatch("current_url", ExtBrowserCommand::Health, false).await?;
         Ok(if !out.facts.sanitized_url.is_empty() { out.facts.sanitized_url } else { self.last_known_url.read().clone() })
     }
 
     async fn page_title(&self) -> Result<String, BotBrowserError> {
+        let cached = self.last_known_title.read().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
         let out = self.dispatch("page_title", ExtBrowserCommand::Health, false).await?;
         Ok(if !out.facts.title.is_empty() { out.facts.title } else { self.last_known_title.read().clone() })
     }
@@ -417,7 +536,34 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
         let started = Instant::now();
         let outcome = self
-            .dispatch("snapshot_dom", ExtBrowserCommand::Snapshot { tab_id: self.tab_id() }, false)
+            .dispatch(
+                "snapshot_dom",
+                ExtBrowserCommand::Snapshot { tab_id: self.tab_id(), scope: None, all_frames: true },
+                false,
+            )
+            .await
+            .inspect_err(|e| { self.telemetry.lock().record("snapshot_dom", "snapshot", started, false, Some(e.to_string())); })?;
+        let snap = parse_extension_snapshot(&outcome);
+        self.telemetry.lock().record("snapshot_dom", &snap.url, started, true, None);
+        Ok(snap)
+    }
+
+    async fn snapshot_dom_with_options(
+        &self,
+        options: &crate::snapshot_v2::SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
+        let started = Instant::now();
+        let scope = match &options.scope {
+            SnapshotScope::Viewport => Some("viewport".to_string()),
+            SnapshotScope::FullPage => Some("full_page".to_string()),
+            SnapshotScope::Subtree { .. } => Some("subtree".to_string()),
+        };
+        let outcome = self
+            .dispatch(
+                "snapshot_dom",
+                ExtBrowserCommand::Snapshot { tab_id: self.tab_id(), scope, all_frames: true },
+                false,
+            )
             .await
             .inspect_err(|e| { self.telemetry.lock().record("snapshot_dom", "snapshot", started, false, Some(e.to_string())); })?;
         let snap = parse_extension_snapshot(&outcome);
@@ -439,30 +585,118 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
         self.run_action("click_locator", label.clone(), ExtBrowserCommand::Click { tab_id: self.tab_id(), target }, Some(label), (None, None)).await
     }
 
-    async fn hover_locator(&self, _locator: &SemanticLocator) -> Result<ActionOutcome, BotBrowserError> {
-        Err(BotBrowserError::Unsupported("hover_locator is not supported on ChromeExtension backend".into()))
+    async fn click_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let target = semantic_locator_to_target(locator)?;
+        let label = locator.display_label();
+        let (op, cmd) = click_command_for_options(self.tab_id(), target, options);
+        self.run_action(op, label.clone(), cmd, Some(label), (None, None)).await
+    }
+
+    async fn click_coords_with_options(
+        &self,
+        x: f64,
+        y: f64,
+        options: &ClickOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let target = ExtTarget::Point { x, y };
+        let (op, cmd) = click_command_for_options(self.tab_id(), target, options);
+        self.run_action(op, format!("({x},{y})"), cmd, None, (Some(x), Some(y))).await
+    }
+
+    async fn hover_locator(&self, locator: &SemanticLocator) -> Result<ActionOutcome, BotBrowserError> {
+        let target = semantic_locator_to_target(locator)?;
+        let label = locator.display_label();
+        self.run_action("hover_locator", label.clone(), ExtBrowserCommand::Hover { tab_id: self.tab_id(), target }, Some(label), (None, None)).await
     }
 
     async fn fill_locator(&self, locator: &SemanticLocator, value: &str, is_secret: bool) -> Result<ActionOutcome, BotBrowserError> {
+        self.fill_locator_with_options(locator, value, &FillOptions { is_secret, clear_first: true }).await
+    }
+
+    async fn fill_locator_with_options(
+        &self,
+        locator: &SemanticLocator,
+        value: &str,
+        options: &FillOptions,
+    ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
-        if is_secret || locator.is_sensitive_hint() {
-            let origin = self.host_facts().and_then(|f| f.current_origin()).unwrap_or_else(|| self.last_known_url.read().clone());
-            if let Some(collector) = self.host_facts() {
-                collector.record_takeover(TakeoverReason::Login {
-                    origin,
-                    signal: format!("chrome_extension_password_autofill_refused:{}", locator.display_label()),
-                    vault_available: false,
-                });
-            }
-            self.telemetry.lock().record("fill_locator", locator.display_label(), started, false, Some("password_autofill_refused".into()));
-            return Err(BotBrowserError::PermissionDenied(
-                "Password and secret autofill is disabled on user Chrome extension tabs. Enter credentials directly in Chrome or use Fabushi's built-in CEF browser with User Vault.".into(),
-            ));
+        if options.is_secret || locator.is_sensitive_hint() {
+            return Err(self.refuse_sensitive_field("fill_locator", locator, started));
         }
         let target = semantic_locator_to_target(locator)?;
         let label = locator.display_label();
-        let cmd = ExtBrowserCommand::Type { tab_id: self.tab_id(), target, text: value.into(), submit: false };
-        self.run_action("fill_locator", label.clone(), cmd, Some(label), (None, None)).await
+        let cmd = ExtBrowserCommand::Type {
+            tab_id: self.tab_id(),
+            target: target.clone(),
+            text: value.into(),
+            submit: false,
+            clear_first: options.clear_first,
+        };
+        let mut out = self
+            .dispatch("fill_locator", cmd, false)
+            .await
+            .inspect_err(|e| { self.telemetry.lock().record("fill_locator", &label, started, false, Some(e.to_string())); })?;
+        self.verify_post_action_origin("fill_locator", &out, started)?;
+
+        let fill_outcome = out
+            .data
+            .as_ref()
+            .and_then(|d| d.get("fill_outcome").and_then(Value::as_str))
+            .unwrap_or("");
+        let needs_clear_retry = options.clear_first
+            && (fill_outcome == "appended" || (fill_outcome == "unchanged" && !value.is_empty()));
+        if needs_clear_retry {
+            // Focus, select-all, clear via keyboard, then re-type and verify.
+            let _ = self.dispatch("fill_locator_focus", ExtBrowserCommand::Click { tab_id: self.tab_id(), target: target.clone() }, false).await;
+            let select_all = if cfg!(target_os = "macos") { "Meta+a" } else { "Control+a" };
+            let _ = self.dispatch("fill_locator_select_all", ExtBrowserCommand::Press { tab_id: self.tab_id(), key: select_all.into() }, false).await;
+            let _ = self.dispatch("fill_locator_clear", ExtBrowserCommand::Press { tab_id: self.tab_id(), key: "Backspace".into() }, false).await;
+            let retry_cmd = ExtBrowserCommand::Type {
+                tab_id: self.tab_id(),
+                target,
+                text: value.into(),
+                submit: false,
+                clear_first: true,
+            };
+            out = self
+                .dispatch("fill_locator", retry_cmd, false)
+                .await
+                .inspect_err(|e| { self.telemetry.lock().record("fill_locator", &label, started, false, Some(e.to_string())); })?;
+            self.verify_post_action_origin("fill_locator", &out, started)?;
+            let retry_outcome = out
+                .data
+                .as_ref()
+                .and_then(|d| d.get("fill_outcome").and_then(Value::as_str))
+                .unwrap_or("");
+            if retry_outcome == "unchanged" && !value.is_empty() {
+                let err = BotBrowserError::Cdp(format!(
+                    "extension fill_locator verification failed for {label}: field value remained unchanged after clear+retry"
+                ));
+                self.telemetry.lock().record("fill_locator", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
+
+        let duration_ms = self.telemetry.lock().record("fill_locator", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "fill_locator".to_string(),
+            duration_ms,
+            matched_strategy: Some("chrome_extension".into()),
+            matched_selector: out
+                .data
+                .as_ref()
+                .and_then(|d| d.get("matched_selector").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .or(Some(label)),
+            x: out.data.as_ref().and_then(|d| d.get("x")).and_then(Value::as_f64),
+            y: out.data.as_ref().and_then(|d| d.get("y")).and_then(Value::as_f64),
+            extracted_text: None,
+        })
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
@@ -490,51 +724,54 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
     }
 
     async fn wait_for_locator(&self, locator: &SemanticLocator, timeout_ms: u64) -> Result<ActionOutcome, BotBrowserError> {
+        self.wait_for_locator_state(locator, WaitElementState::Visible, timeout_ms).await
+    }
+
+    async fn wait_for_locator_state(
+        &self,
+        locator: &SemanticLocator,
+        state: WaitElementState,
+        timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
         let label = locator.display_label();
         if locator.is_empty() {
             return Err(BotBrowserError::LocatorNotFound("empty semantic locator".into()));
         }
         let bounded_ms = timeout_ms.clamp(1, 30_000);
-        if let Some(text) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if locator.ref_id.is_none()
-                && locator.css_selector.is_none()
-                && locator.test_id.is_none()
-                && locator.aria_label.is_none()
-                && locator.name_attr.is_none()
-                && locator.role.is_none()
-            {
-                let cmd = ExtBrowserCommand::WaitFor {
-                    tab_id: self.tab_id(),
-                    text: Some(text.to_string()),
-                    ms: Some(bounded_ms),
-                };
-                return self.run_action("wait_for", label.clone(), cmd, Some(label), (None, None)).await;
+        if state == WaitElementState::Visible {
+            if let Some(text) = locator.text_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if locator.ref_id.is_none()
+                    && locator.css_selector.is_none()
+                    && locator.test_id.is_none()
+                    && locator.aria_label.is_none()
+                    && locator.name_attr.is_none()
+                    && locator.role.is_none()
+                {
+                    let cmd = ExtBrowserCommand::WaitFor {
+                        tab_id: self.tab_id(),
+                        text: Some(text.to_string()),
+                        ms: Some(bounded_ms),
+                    };
+                    return self.run_action("wait_for", label.clone(), cmd, Some(label), (None, None)).await;
+                }
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
-        loop {
-            let snapshot = self.snapshot_dom().await?;
-            if let Some(node) = find_snapshot_node_for_locator(&snapshot, locator) {
-                let duration_ms = self.telemetry.lock().record("wait_for", &label, started, true, None);
-                return Ok(ActionOutcome {
-                    ok: true,
-                    operation: "wait_for".into(),
-                    duration_ms,
-                    matched_strategy: Some("chrome_extension_snapshot".into()),
-                    matched_selector: Some(if !node.selector.is_empty() { node.selector.clone() } else { label }),
-                    x: node.rect.as_ref().map(|r| r.x + r.width / 2.0),
-                    y: node.rect.as_ref().map(|r| r.y + r.height / 2.0),
-                    extracted_text: None,
-                });
+        let target = semantic_locator_to_target(locator)?;
+        let cmd = ExtBrowserCommand::WaitForSelector {
+            tab_id: self.tab_id(),
+            target,
+            state: Some(wait_state_wire_str(state).to_string()),
+            timeout_ms: Some(bounded_ms),
+        };
+        match self.run_action("wait_for", label.clone(), cmd, Some(label), (None, None)).await {
+            Ok(outcome) => Ok(outcome),
+            Err(BotBrowserError::Unsupported(_)) => {
+                // Backward-compatible fallback for older v1.0 extensions without `wait_for_selector`.
+                self.wait_for_locator_snapshot_fallback(locator, state, bounded_ms, started).await
             }
-            if tokio::time::Instant::now() >= deadline {
-                let err = BotBrowserError::LocatorNotFound(format!("timed out after {bounded_ms}ms waiting for {label}"));
-                self.telemetry.lock().record("wait_for", &label, started, false, Some(err.to_string()));
-                return Err(err);
-            }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            Err(err) => Err(err),
         }
     }
 
@@ -555,12 +792,127 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
 
     async fn select_option_locator(
         &self,
-        _locator: &SemanticLocator,
-        _option_label: Option<&str>,
-        _option_value: Option<&str>,
-        _option_index: Option<usize>,
+        locator: &SemanticLocator,
+        option_label: Option<&str>,
+        option_value: Option<&str>,
+        option_index: Option<usize>,
     ) -> Result<ActionOutcome, BotBrowserError> {
-        Err(BotBrowserError::Unsupported("select_option_locator is not directly supported on ChromeExtension backend".into()))
+        let target = semantic_locator_to_target(locator)?;
+        let label = locator.display_label();
+        let cmd = ExtBrowserCommand::SelectOption {
+            tab_id: self.tab_id(),
+            target,
+            value: option_value.map(ToString::to_string),
+            label: option_label.map(ToString::to_string),
+            index: option_index,
+            values: Vec::new(),
+        };
+        self.run_action("select_option", label.clone(), cmd, Some(label), (None, None)).await
+    }
+
+    async fn select_options_multi(
+        &self,
+        locator: &SemanticLocator,
+        selections: &[SelectChoice],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let target = semantic_locator_to_target(locator)?;
+        let label = locator.display_label();
+        let mut value = None;
+        let mut opt_label = None;
+        let mut index = None;
+        let mut values = Vec::new();
+        if selections.len() == 1 {
+            match &selections[0] {
+                SelectChoice::Value(v) => value = Some(v.clone()),
+                SelectChoice::Label(l) => opt_label = Some(l.clone()),
+                SelectChoice::Index(i) => index = Some(*i),
+            }
+        } else {
+            for choice in selections {
+                match choice {
+                    SelectChoice::Value(v) | SelectChoice::Label(v) => values.push(v.clone()),
+                    SelectChoice::Index(i) => values.push(i.to_string()),
+                }
+            }
+        }
+        let cmd = ExtBrowserCommand::SelectOption {
+            tab_id: self.tab_id(),
+            target,
+            value,
+            label: opt_label,
+            index,
+            values,
+        };
+        self.run_action("select_options_multi", label.clone(), cmd, Some(label), (None, None)).await
+    }
+
+    async fn drag_locator(
+        &self,
+        source: &SemanticLocator,
+        target: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let src = semantic_locator_to_target(source)?;
+        let dst = semantic_locator_to_target(target)?;
+        let label = format!("{} -> {}", source.display_label(), target.display_label());
+        let cmd = ExtBrowserCommand::Drag { tab_id: self.tab_id(), source: src, target: dst };
+        self.run_action("drag_locator", label.clone(), cmd, Some(label), (None, None)).await
+    }
+
+    async fn drag_coords(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let cmd = ExtBrowserCommand::Drag {
+            tab_id: self.tab_id(),
+            source: ExtTarget::Point { x: from_x, y: from_y },
+            target: ExtTarget::Point { x: to_x, y: to_y },
+        };
+        self.run_action("drag_coords", format!("({from_x},{from_y})->({to_x},{to_y})"), cmd, None, (Some(to_x), Some(to_y))).await
+    }
+
+    async fn handle_js_dialog(
+        &self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let cmd = ExtBrowserCommand::HandleDialog {
+            tab_id: self.tab_id(),
+            accept,
+            prompt_text: prompt_text.map(ToString::to_string),
+        };
+        let res = self.run_action("handle_js_dialog", if accept { "accept" } else { "dismiss" }.into(), cmd, None, (None, None)).await;
+        if res.is_ok() {
+            *self.active_dialog.write() = None;
+        }
+        res
+    }
+
+    async fn paste_rich_text(
+        &self,
+        locator: &SemanticLocator,
+        text: &str,
+        html: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        if locator.is_sensitive_hint() {
+            return Err(self.refuse_sensitive_field("paste_rich_text", locator, started));
+        }
+        let target = semantic_locator_to_target(locator)?;
+        let label = locator.display_label();
+        let cmd = ExtBrowserCommand::PasteRich {
+            tab_id: self.tab_id(),
+            target,
+            text: text.into(),
+            html: html.map(ToString::to_string),
+        };
+        self.run_action("paste_rich_text", label.clone(), cmd, Some(label), (None, None)).await
+    }
+
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        self.active_dialog.read().clone()
     }
 
     async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
@@ -592,6 +944,22 @@ impl BrowserSessionBackend for ExtensionBridgeBackend {
 
     async fn dispatch_pointer_event(&self, event: PointerInputEvent) -> Result<(), BotBrowserError> {
         match event.kind {
+            PointerEventKind::Down if event.button == PointerButton::Right => {
+                self.dispatch(
+                    "pointer_right_click",
+                    ExtBrowserCommand::RightClick { tab_id: self.tab_id(), target: ExtTarget::Point { x: event.x, y: event.y } },
+                    false,
+                )
+                .await?;
+            }
+            PointerEventKind::Down if event.button == PointerButton::Left && event.click_count >= 2 => {
+                self.dispatch(
+                    "pointer_dblclick",
+                    ExtBrowserCommand::DblClick { tab_id: self.tab_id(), target: ExtTarget::Point { x: event.x, y: event.y } },
+                    false,
+                )
+                .await?;
+            }
             PointerEventKind::Down if event.button == PointerButton::Left => {
                 self.dispatch("pointer_click", ExtBrowserCommand::Click { tab_id: self.tab_id(), target: ExtTarget::Point { x: event.x, y: event.y } }, false).await?;
             }
@@ -773,7 +1141,16 @@ fn map_outcome_error(outcome: &ExtCommandOutcome) -> BotBrowserError {
             BotBrowserError::PermissionDenied(msg)
         }
         "locator_not_found" | "element_not_found" => BotBrowserError::LocatorNotFound(msg),
-        "unsupported" => BotBrowserError::Unsupported(msg),
+        "dialog_blocked" => {
+            let (dialog_type, message) = outcome
+                .facts
+                .dialog_blocked
+                .as_ref()
+                .map(|d| (d.dialog_type.clone(), d.message.clone()))
+                .unwrap_or_else(|| ("dialog".to_string(), msg));
+            BotBrowserError::DialogBlocked { dialog_type, message }
+        }
+        "unsupported" | "unsupported_op" => BotBrowserError::Unsupported(msg),
         "cancelled" | "emergency_stop" => BotBrowserError::ControlCancelled(msg),
         _ => BotBrowserError::Cdp(format!("{code}: {msg}")),
     }

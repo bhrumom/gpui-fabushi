@@ -121,6 +121,7 @@ pub fn check_typed_cdp(method: &str, params: &serde_json::Value, engine_has_poli
         | "HeapProfiler.enable"
         | "HeapProfiler.takeHeapSnapshot"
         | "HeapProfiler.disable" => Ok(()),
+        "Page.createIsolatedWorld" => crate::cdp::check_create_isolated_world_params(params),
         "Tracing.start" => {
             if params.get("transferMode").and_then(serde_json::Value::as_str) != Some("ReportEvents") {
                 return Err("DevTools method 'Tracing.start' only permits transferMode 'ReportEvents'.".into());

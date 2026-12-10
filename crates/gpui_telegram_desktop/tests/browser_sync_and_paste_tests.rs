@@ -846,3 +846,152 @@ fn run_headless_subprocess(test_fn_name: &str) {
 fn test_cef_surface_view_transition_and_atomic_visibility_sync() {
     run_headless_subprocess("test_cef_surface_view_transition_and_atomic_visibility_sync");
 }
+
+#[test]
+fn test_desktop_local_ipc_routes_browser_rpc_to_live_registry_and_enforces_trust_boundary() {
+    use fabushi_remote_engine::ipc::LocalIpcHandler;
+    use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
+    use gpui_telegram_client::TelegramClient;
+    use gpui_telegram_desktop::views::app_shell::desktop_ipc_host::{
+        DesktopBrowserRpcAdapter, DesktopLocalIpcHandler,
+    };
+    use gpui_telegram_proto::remote_control_contracts::LocalIpcRequest;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let client = Arc::new(
+        TelegramClient::open_with_dir(gpui_telegram_client::ClientConfig::default(), tmp.path())
+            .expect("open isolated TelegramClient"),
+    );
+    let ipc = DesktopLocalIpcHandler::new(client);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let mk_req = |id: &str, method: &str, params: serde_json::Value| LocalIpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: id.to_string(),
+            method: method.to_string(),
+            params,
+        };
+
+        // 1. Without an attached browser RPC runtime, browser.* fails closed with `browser_unavailable`
+        //    (never `method_not_found`, never fake success).
+        let unattached = ipc
+            .handle(mk_req("req-unattached", "browser.status", serde_json::json!({})))
+            .await;
+        assert!(!unattached.success);
+        assert_eq!(
+            unattached.error.as_ref().map(|e| e.code.as_str()),
+            Some("browser_unavailable")
+        );
+
+        // 2. Attach live DesktopBrowserRpcAdapter backed by BrowserSessionRegistry + mock tab.
+        let registry = Arc::new(BrowserSessionRegistry::new());
+        registry.set_page_ledger_dir(tmp.path().join("ledger"));
+        let backend = Arc::new(LiveSyncMockBackend::new(
+            "https://docs.example.com/start",
+            "Docs",
+            Vec::new(),
+        ));
+        registry.register_active_backend("atab_desktop_1", backend);
+
+        let adapter = Arc::new(DesktopBrowserRpcAdapter::new(
+            tmp.path().join("browser_rpc"),
+            "user-99",
+            Arc::clone(&registry),
+            None,
+            None,
+            None,
+        ));
+        ipc.set_browser_rpc(Some(adapter));
+
+        // 3. `browser.status` reports live desktop session count & connected status.
+        let status = ipc
+            .handle(mk_req("req-status", "browser.status", serde_json::json!({})))
+            .await;
+        assert!(status.success, "browser.status failed: {:?}", status.error);
+        let res = status.data.expect("status data");
+        assert_eq!(res["desktop_session_count"], 1);
+        assert_eq!(res["connected"], true);
+
+        // 4. Untrusted privilege spoofing fields MUST fail closed with `permission_denied`.
+        let spoofed = ipc
+            .handle(mk_req(
+                "req-spoof",
+                "browser.spaces",
+                serde_json::json!({ "action": "list", "allowedRoots": ["/"], "bypassPolicy": true }),
+            ))
+            .await;
+        assert!(!spoofed.success);
+        assert_eq!(
+            spoofed.error.as_ref().map(|e| e.code.as_str()),
+            Some("permission_denied")
+        );
+
+        // 5. `browser.spaces` create -> hand_off -> claim -> finish synchronizes Desktop BrowserSessionRegistry!
+        let created = ipc
+            .handle(mk_req(
+                "req-space-create",
+                "browser.spaces",
+                serde_json::json!({ "action": "create", "name": "Desktop IPC Audit" }),
+            ))
+            .await;
+        assert!(created.success, "browser.spaces create failed: {:?}", created.error);
+        let sp_id = created
+            .data
+            .as_ref()
+            .and_then(|v| v["space"]["space_id"].as_str())
+            .expect("space_id")
+            .to_string();
+        assert!(
+            registry.get_task_space(&sp_id).is_some(),
+            "Desktop BrowserSessionRegistry must mirror TaskSpace created via Local IPC"
+        );
+
+        let handed = ipc
+            .handle(mk_req(
+                "req-space-handoff",
+                "browser.spaces",
+                serde_json::json!({ "action": "hand_off", "space_id": sp_id }),
+            ))
+            .await;
+        assert!(handed.success, "hand_off failed: {:?}", handed.error);
+        assert_eq!(
+            registry.get_task_space(&sp_id).map(|r| r.status),
+            Some("user_control".to_string())
+        );
+
+        // 6. `browser.snapshot` falls back cleanly onto Desktop's live registered tab.
+        let snap = ipc
+            .handle(mk_req(
+                "req-snap",
+                "browser.snapshot",
+                serde_json::json!({ "scope": "viewport" }),
+            ))
+            .await;
+        assert!(snap.success, "browser.snapshot failed: {:?}", snap.error);
+        assert_eq!(
+            snap.data.as_ref().and_then(|v| v["source"].as_str()),
+            Some("desktop_cef")
+        );
+
+        // 7. `browser.emergency_stop` halts active Desktop sessions cleanly.
+        let stop = ipc
+            .handle(mk_req(
+                "req-stop",
+                "browser.emergency_stop",
+                serde_json::json!({ "reason": "operator halt" }),
+            ))
+            .await;
+        assert!(stop.success, "emergency_stop failed: {:?}", stop.error);
+        assert_eq!(
+            stop.data
+                .as_ref()
+                .and_then(|v| v["stopped_desktop_sessions"].as_u64()),
+            Some(1)
+        );
+    });
+}

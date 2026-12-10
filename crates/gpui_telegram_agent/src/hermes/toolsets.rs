@@ -390,6 +390,7 @@ fn default_forbid_toolset_mutation() -> bool {
 pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
     "browser_navigate",
     "browser_snapshot",
+    "browser_code",
     "browser_run",
     "browser_batch",
     "browser_click",
@@ -403,6 +404,7 @@ pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
     "browser_upload_file",
     "browser_download",
     "browser_extract_text",
+    "browser_evaluate",
     "browser_dialog",
     "browser_drag",
     "browser_paste_rich",
@@ -455,7 +457,6 @@ impl LockedToolPolicy {
             "browser_subagent_close",
             "terminal",
             "execute_code",
-            "browser_evaluate",
             "eval_js",
             "read_file",
             "write_file",
@@ -2066,11 +2067,35 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         )
         .with_parallel_safe(false),
         HermesToolSpec::new(
+            "browser_code",
+            ToolsetId::Browser,
+            "Execute a multi-step JavaScript workflow in ONE sandboxed Code-Mode round-trip via Fabushi's BrowserCodeRunner (supports full JS loops, conditionals, Promise.all across pages, in-script JSON/text filtering, page.goto/snapshot/click/dblclick/rightClick/hover/dragAndDrop/fill/selectOption/press/scroll/pasteRich/setInputFiles/waitForFileChooser/acceptDialog/dismissDialog/waitForSelector/waitForURL/waitForFunction/waitForEvent('popup'|'download')/evaluate/fetch, and TaskSpace helpers). Every call is guarded in Rust by BrowserRunGuard, browser-policy, HardStopQuarantine, and HostFactsCollector, records a BrowserActionTrace for 0-token distillation, and appends a compact trailing round status line.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "JavaScript async snippet to run in the sandboxed Fabushi Browser Code-Mode harness (console.log output is buffered and returned unless quarantined by HardStop)" },
+                    "script": { "type": "string", "description": "Alias for code" },
+                    "session_id": { "type": "string" },
+                    "space_id": { "type": "integer", "minimum": 1, "description": "Optional numeric TaskSpace ID to target" },
+                    "space_name": { "type": "string", "description": "Optional TaskSpace display name" },
+                    "tab_label": { "type": "string", "description": "Optional PageLedger tab label (e.g. 'p1')" },
+                    "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 120000, "description": "Hard execution timeout in milliseconds (default 30000, max 120000)" },
+                    "max_rpc_calls": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Maximum browser RPC calls allowed in this script run (default 250)" },
+                    "record_trace": { "type": "boolean", "description": "Record executed actions into session BrowserActionTrace for distill_browser_script_app (default true)" },
+                    "wait_for_takeover": { "type": "boolean", "description": "Default true: suspend on protected page takeover and return quarantined receipt; set false to emit immediate non-blocking HardStop receipt" },
+                    "cdp_url": { "type": "string" }
+                },
+                "required": ["code"]
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
             "browser_run",
             ToolsetId::Browser,
-            "Execute a composable multi-step Fabushi Browser v2 workflow in ONE sandboxed round-trip (navigate, fill, click, hover, drag, select_option, press_key, scroll, paste_rich, handle_dialog, wait_for_selector, wait_for_url, wait_for_text, wait_for_network_idle, extract_text, page_fetch, assert_visible, assert_text, snapshot, screenshot; with optional `if_visible`, `on_error`, and `save_as`). Enforces per-step protected-page/SSRF/origin guards and HardStopQuarantine (discarding partial logs on human takeover) and records a BrowserActionTrace for 0-token script distillation.",
+            "Execute a composable multi-step Fabushi Browser v3 workflow in ONE sandboxed round-trip (navigate, go_back, go_forward, reload, fill, click, dblclick, right_click, click_coords, hover, drag, select_option, press_key, scroll, paste_rich, upload_files, handle_dialog, wait_for_selector, wait_for_selector_state, wait_for_url, wait_for_text, wait_for_function, wait_for_network_idle, wait_for_download, wait_for_popup, extract_text, eval_readonly, page_fetch, assert_visible, assert_text, snapshot, screenshot, new_tab, switch_tab, close_tab, for_each, if_var; with optional `if_visible`, `on_error`, and `save_as`). Enforces per-step protected-page/SSRF/origin guards and HardStopQuarantine, records a BrowserActionTrace for 0-token script distillation, and appends a compact trailing round status line.",
             serde_json::from_str(
-                r#"{"type":"object","properties":{"session_id":{"type":"string"},"cdp_url":{"type":"string"},"steps":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["navigate","fill","click","hover","drag","select_option","press_key","scroll","paste_rich","handle_dialog","wait_for_selector","wait_for_url","wait_for_text","wait_for_network_idle","extract_text","page_fetch","assert_visible","assert_text","snapshot","screenshot"]},"type":{"type":"string","description":"Alias for action"},"label":{"type":"string"},"url":{"type":"string"},"locator":{"type":"object"},"source":{"type":"object"},"target":{"type":"object"},"ref_id":{"type":"string"},"selector":{"type":"string"},"text_anchor":{"type":"string"},"aria_label":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"name_attr":{"type":"string"},"test_id":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"expected":{"type":"string"},"exact":{"type":"boolean"},"pattern":{"type":"string"},"html":{"type":"string"},"key":{"type":"string"},"modifiers":{"type":"array","items":{"type":"string"},"description":"Optional modifier keys for press_key (e.g. ['Control'], ['Meta', 'Shift'])"},"option":{"type":"string"},"index":{"type":"integer"},"accept":{"type":"boolean"},"prompt_text":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"idle_ms":{"type":"integer"},"timeout_ms":{"type":"integer","minimum":50,"maximum":30000},"scope":{"type":"string","enum":["viewport","full_page","subtree"]},"root_ref":{"type":"string"},"full_page":{"type":"boolean"},"if_visible":{"type":"object"},"on_error":{"type":"string","enum":["abort","continue","retry_once"]},"save_as":{"type":"string"}}}},"include_final_snapshot":{"type":"boolean","description":"Attach a trailing viewport snapshot at end of run (default true)"},"snapshot_scope":{"type":"string","enum":["viewport","full_page","subtree"],"description":"Scope for trailing snapshot (default 'viewport')"},"record_trace":{"type":"boolean","description":"Record executed steps into session BrowserActionTrace for distill_browser_script_app (default true)"},"wait_for_takeover":{"type":"boolean","description":"Default true: suspend on protected page takeover and return quarantined receipt; set false to emit immediate non-blocking HardStop receipt"}},"required":["steps"]}"#,
+                r#"{"type":"object","properties":{"session_id":{"type":"string"},"cdp_url":{"type":"string"},"steps":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["navigate","go_back","go_forward","reload","fill","click","dblclick","right_click","click_coords","hover","drag","select_option","press_key","scroll","paste_rich","upload_files","handle_dialog","wait_for_selector","wait_for_selector_state","wait_for_url","wait_for_text","wait_for_function","wait_for_network_idle","wait_for_download","wait_for_popup","extract_text","eval_readonly","page_fetch","assert_visible","assert_text","snapshot","screenshot","new_tab","switch_tab","close_tab","for_each","if_var"]},"type":{"type":"string","description":"Alias for action"},"label":{"type":"string"},"url":{"type":"string"},"locator":{"type":"object"},"source":{"type":"object"},"target":{"type":"object"},"ref_id":{"type":"string"},"selector":{"type":"string"},"text_anchor":{"type":"string"},"aria_label":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"name_attr":{"type":"string"},"test_id":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"expected":{"type":"string"},"exact":{"type":"boolean"},"pattern":{"type":"string"},"html":{"type":"string"},"key":{"type":"string"},"modifiers":{"type":"array","items":{"type":"string"},"description":"Optional modifier keys for press_key (e.g. ['Control'], ['Meta', 'Shift'])"},"button":{"type":"string","enum":["left","right","middle"]},"click_count":{"type":"integer","minimum":1,"maximum":3},"x":{"type":"number"},"y":{"type":"number"},"option":{"type":"string"},"index":{"type":"integer"},"paths":{"type":"array","items":{"type":"string"},"description":"Single-segment sandbox upload filenames for upload_files"},"files":{"type":"array","items":{"type":"string"},"description":"Alias for paths"},"state":{"type":"string","enum":["visible","hidden","attached","detached"]},"expression":{"type":"string","description":"Read-only isolated JS expression for wait_for_function or eval_readonly"},"polling_ms":{"type":"integer","minimum":25,"maximum":5000},"accept":{"type":"boolean"},"prompt_text":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"},"delta_x":{"type":"number"},"delta_y":{"type":"number"},"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"idle_ms":{"type":"integer"},"timeout_ms":{"type":"integer","minimum":50,"maximum":30000},"scope":{"type":"string","enum":["viewport","full_page","subtree"]},"root_ref":{"type":"string"},"full_page":{"type":"boolean"},"target_id":{"type":"string"},"items_var":{"type":"string"},"item_var":{"type":"string"},"index_var":{"type":"string"},"max_iterations":{"type":"integer","minimum":1,"maximum":25},"steps":{"type":"array","items":{"type":"object"}},"var":{"type":"string"},"equals":{"type":"string"},"contains":{"type":"string"},"negate":{"type":"boolean"},"then_steps":{"type":"array","items":{"type":"object"}},"else_steps":{"type":"array","items":{"type":"object"}},"if_visible":{"type":"object"},"on_error":{"type":"string","enum":["abort","continue","retry_once"]},"save_as":{"type":"string"}}}},"include_final_snapshot":{"type":"boolean","description":"Attach a trailing viewport snapshot at end of run (default true)"},"snapshot_scope":{"type":"string","enum":["viewport","full_page","subtree"],"description":"Scope for trailing snapshot (default 'viewport')"},"record_trace":{"type":"boolean","description":"Record executed steps into session BrowserActionTrace for distill_browser_script_app (default true)"},"wait_for_takeover":{"type":"boolean","description":"Default true: suspend on protected page takeover and return quarantined receipt; set false to emit immediate non-blocking HardStop receipt"}},"required":["steps"]}"#,
             )
             .unwrap_or_else(|_| json!({"type": "object", "required": ["steps"]})),
             ToolRiskLevel::Medium,
@@ -2079,8 +2104,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_click",
             ToolsetId::Browser,
-            "Click a DOM element in the active browser session, adaptively settle in-flight requests/DOM updates, and immediately return any transient toast/alert messages, inline validation errors, and a refreshed compact snapshot inline. ALWAYS prefer `ref_id` (e.g. `el_1`) or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport (`x`, `y`) as a last resort.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1', 'el_2')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string", "description": "Alias for text_anchor"}, "name_attr": {"type": "string"}, "x": {"type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)"}, "y": {"type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot after click (default true)"}, "cdp_url": {"type": "string"}}}),
+            "Click a DOM element in the active browser session (supports single click, `dblclick`, `right_click`, `button`, `click_count`, `force` occlusion bypass, `delay_ms`, and element-relative `position: {x, y}`), adaptively settle in-flight requests/DOM updates, and immediately return any transient toast/alert messages, inline validation errors, and a refreshed compact snapshot inline. ALWAYS prefer `ref_id` (e.g. `el_1`) or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport (`x`, `y`) as a last resort.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1', 'el_2')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string", "description": "Alias for text_anchor"}, "name_attr": {"type": "string"}, "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')"}, "click_count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Number of clicks (2 for double-click)"}, "dblclick": {"type": "boolean", "description": "Shortcut for click_count=2 double-click"}, "right_click": {"type": "boolean", "description": "Shortcut for button='right' context-menu click"}, "force": {"type": "boolean", "description": "Bypass hit-test occlusion checks when clicking covered custom controls"}, "delay_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "Optional hold duration between pointer down and up"}, "position": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}, "description": "Optional CSS pixel offset relative to target element's top-left corner"}, "x": {"type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)"}, "y": {"type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot after click (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2096,7 +2121,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_type",
             ToolsetId::Browser,
             "Clear existing editable text and type non-secret text into a focused or selected element (prefer `ref_id` or semantic locator). Refuses password/OTP fields (use vault_request_card / vault_fill). Warns immediately if the input is `[readonly]` or did not accept the text, and surfaces any transient alerts or newly opened autocomplete overlays inline.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "parameter_name_hint": {"type": "string"}, "submit": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["text"]}),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "parameter_name_hint": {"type": "string"}, "clear_first": {"type": "boolean", "description": "Clear existing field text before typing (default true; set false to append)"}, "submit": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["text"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2111,8 +2136,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_dialog",
             ToolsetId::Browser,
-            "Accept, dismiss, or respond to a page-authored JavaScript dialog (`alert`, `confirm`, `prompt`) in the active browser tab without affecting OS/browser permission prompts.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "accept": {"type": "boolean", "description": "True to accept/OK the dialog, false to dismiss/Cancel"}, "prompt_text": {"type": "string", "description": "Optional text to enter for window.prompt() dialogs"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot after handling dialog (default true)"}, "cdp_url": {"type": "string"}}, "required": ["accept"]}),
+            "Inspect (`action='status'`), accept, dismiss, or respond to a page-authored JavaScript dialog (`alert`, `confirm`, `prompt`) in the active browser tab without affecting OS/browser permission prompts.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "action": {"type": "string", "enum": ["accept", "dismiss", "status"], "description": "Optional explicit action ('status' inspects active_js_dialog without dismissing)"}, "accept": {"type": "boolean", "description": "True to accept/OK the dialog, false to dismiss/Cancel"}, "prompt_text": {"type": "string", "description": "Optional text to enter for window.prompt() dialogs"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot after handling dialog (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2127,16 +2152,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_tabs",
             ToolsetId::Browser,
-            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy) backed by PageLedgerStore so user-opened tabs are never accidentally closed.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}}, "required": ["action"]}),
+            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy, `popups`) backed by PageLedgerStore so user-opened tabs are never accidentally closed. Appends a compact trailing round status summary line.",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish", "popups"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "browser_select_option",
             ToolsetId::Browser,
-            "Select an option from a native `<select>` OR a custom enterprise UI dropdown (Element UI, Ant Design, Naive UI, Arco, Radix, MUI, etc.) in ONE call. Opens the dropdown if needed, picks the matching option by `option`/`label`/`value`/`index`, settles, and returns transient alerts plus a refreshed compact snapshot inline. ALWAYS prefer this over typing into `[readonly]` dropdown inputs.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference of the select/combobox trigger (e.g. 'el_5')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string", "description": "Visible option text or value to select (matched cleanly against dropdown items)"}, "label": {"type": "string", "description": "Explicit visible option label to match"}, "value": {"type": "string", "description": "Explicit option value attribute to match"}, "index": {"type": "integer", "minimum": 0, "description": "0-based option index fallback"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot (default true)"}, "cdp_url": {"type": "string"}}}),
+            "Select one or multiple options from a native `<select>` (including `<select multiple>` and clearing via empty `values: []`) OR a custom enterprise UI dropdown (Element UI, Ant Design, Naive UI, Arco, Radix, MUI, etc.) in ONE call. Opens the dropdown if needed, picks matching option(s) by `option`/`label`/`value`/`index` or multi-select `values`/`labels`/`indices`/`selections`, settles, and returns transient alerts plus a refreshed compact snapshot inline. ALWAYS prefer this over typing into `[readonly]` dropdown inputs.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference of the select/combobox trigger (e.g. 'el_5')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string", "description": "Visible option text or value to select (matched cleanly against dropdown items)"}, "label": {"type": "string", "description": "Explicit visible option label to match"}, "value": {"type": "string", "description": "Explicit option value attribute to match"}, "index": {"type": "integer", "minimum": 0, "description": "0-based option index fallback"}, "values": {"type": "array", "items": {"type": "string"}, "description": "Multi-select option values (pass empty [] to clear multi-select)"}, "labels": {"type": "array", "items": {"type": "string"}, "description": "Multi-select visible labels"}, "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Multi-select 0-based option indices"}, "selections": {"type": "array", "items": {"type": "object"}, "description": "Structured multi-select choices ({value|label|index})"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2184,8 +2209,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_wait_for",
             ToolsetId::Browser,
-            "Wait briefly (up to 30s, default 5s) for a UI condition in the active browser tab: an element matching `ref_id`/locator/`selector` to appear, `selector_gone` to disappear, `text_contains` (matches live DOM text OR captured transient toast/alert notifications), `text_absent`, `url_contains`, or `url_changed_from`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires instead of waiting until timeout. Use this (not sleep_and_watch) for short UI waits under 20s.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)"}, "text_contains": {"type": "string", "description": "Wait until page text or a transient toast contains this text"}, "text_absent": {"type": "string", "description": "Wait until this text disappears from page"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)"}, "cdp_url": {"type": "string"}}}),
+            "Wait briefly (up to 30s, default 5s) for a UI condition or browser event in the active tab: element state (`visible`, `hidden`, `attached`, `detached`), `selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern` (glob `*`/`**` or `regex:`), `url_changed_from`, read-only isolated `function` predicate, or `event`: `'popup' | 'download' | 'file_chooser'`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"], "description": "Desired element state when waiting for a locator (default 'visible')"}, "selector_gone": {"type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)"}, "text_contains": {"type": "string", "description": "Wait until page text or a transient toast contains this text"}, "text_absent": {"type": "string", "description": "Wait until this text disappears from page"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string", "description": "Exact URL, glob (* / **), or regex: pattern to wait for"}, "url_changed_from": {"type": "string"}, "function": {"type": "string", "description": "Read-only isolated JS predicate expression to poll until truthy"}, "expression": {"type": "string", "description": "Alias for function"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000, "description": "Polling interval in milliseconds for function wait (default 150)"}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"], "description": "Wait for a live browser popup, download completion, or dynamic file chooser"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2266,16 +2291,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_select",
             ToolsetId::Browser,
-            "Select an option from a native `<select>` or custom dropdown by `ref_id` / semantic locator and `option`/`label`/`value`/`index`.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer", "minimum": 0}, "include_snapshot": {"type": "boolean"}}}),
+            "Select one or multiple options from a native `<select>` or custom dropdown by `ref_id` / semantic locator and `option`/`label`/`value`/`index` or multi-select `values`/`labels`/`indices`/`selections`.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer", "minimum": 0}, "values": {"type": "array", "items": {"type": "string"}}, "labels": {"type": "array", "items": {"type": "string"}}, "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "selections": {"type": "array", "items": {"type": "object"}}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "browser_wait",
             ToolsetId::Browser,
-            "Wait briefly (up to 30s) for a DOM locator or UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_changed_from`).",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
+            "Wait briefly (up to 30s) for a DOM locator state (`visible`/`hidden`/`attached`/`detached`), UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern`, `url_changed_from`), isolated `function` predicate, or `event` (`popup`/`download`/`file_chooser`).",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"]}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string"}, "url_changed_from": {"type": "string"}, "function": {"type": "string"}, "expression": {"type": "string"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"]}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2283,16 +2308,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_upload_file",
             ToolsetId::Browser,
-            "Upload one or more host-staged files from the session `uploads/` sandbox to a `<input type=\"file\">` element. ONLY accepts single-segment filenames (no path separators or `..`).",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "name_attr": {"type": "string"}, "filename": {"type": "string", "description": "Single-segment filename inside session uploads/"}, "files": {"type": "array", "items": {"type": "string"}, "description": "List of single-segment filenames inside session uploads/"}}}),
+            "Upload one or more host-staged files from the session `uploads/` sandbox to a `<input type=\"file\">` element (including Shadow DOM/iframe inputs), via HTML5 drag-and-drop (`drop: true`), or via intercepted dynamic `FileChooser` (`use_file_chooser: true`). ONLY accepts single-segment filenames (no path separators or `..`).",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "name_attr": {"type": "string"}, "filename": {"type": "string", "description": "Single-segment filename inside session uploads/"}, "files": {"type": "array", "items": {"type": "string"}, "description": "List of single-segment filenames inside session uploads/"}, "drop": {"type": "boolean", "description": "Dispatch sandboxed files via HTML5 drag-drop onto the target dropzone"}, "use_file_chooser": {"type": "boolean", "description": "Intercept a dynamic FileChooser (optionally clicking the locator first) and attach sandboxed files"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout for dynamic FileChooser interception (default 5000)"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "browser_download",
             ToolsetId::Browser,
-            "Download a non-executable remote file (XML, TXT, PDF, Markdown, JSON, CSV, images, archives, etc.) from a public http/https URL into the isolated browser sandbox or workspace `downloads/` directory with SSRF protection, interactive chat domain authorization card enforcement, dangerous-executable blocking, and SHA-256 verification. Returns the saved local `path` ready for `read_file` or Mini-App `file_path` sending.",
-            json!({"type": "object", "properties": {"url": {"type": "string", "description": "Public http/https URL to download (if omitted, falls back to the active browser tab's current URL)"}, "filename": {"type": "string", "description": "Optional single-segment filename (e.g. 'T13n0423.xml'); sanitized automatically"}, "session_id": {"type": "string"}}}),
+            "Download a non-executable remote file from a public http/https URL into the isolated browser sandbox or workspace `downloads/` directory with SSRF protection, interactive chat domain authorization card enforcement, dangerous-executable blocking, and SHA-256 verification — OR pass `wait_for_browser_download: true` to await an active browser-initiated download via CDP and return its verified local path.",
+            json!({"type": "object", "properties": {"url": {"type": "string", "description": "Public http/https URL to download (if omitted and wait_for_browser_download is false, falls back to the active browser tab's current URL)"}, "filename": {"type": "string", "description": "Optional single-segment filename (e.g. 'T13n0423.xml'); sanitized automatically"}, "wait_for_browser_download": {"type": "boolean", "description": "When true, wait for a browser-triggered download (via backend.wait_for_download) instead of direct HTTP GET"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout when waiting for a browser-triggered download (default 15000)"}, "session_id": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -4197,6 +4222,7 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_subagent_close",
     "browser_navigate",
     "browser_snapshot",
+    "browser_code",
     "browser_run",
     "browser_batch",
     "browser_click",
@@ -4207,6 +4233,7 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_screenshot",
     "browser_select_option",
     "browser_wait_for",
+    "browser_evaluate",
     "browser_dialog",
     "browser_drag",
     "browser_paste_rich",
@@ -8262,7 +8289,13 @@ mod tests {
             );
         }
 
-        for tool_name in ["browser_press_key", "browser_scroll", "browser_screenshot"] {
+        for tool_name in [
+            "browser_code",
+            "browser_evaluate",
+            "browser_press_key",
+            "browser_scroll",
+            "browser_screenshot",
+        ] {
             assert!(
                 PROGRESSIVE_BROWSER_SCENE_TOOLS.contains(&tool_name),
                 "expected '{tool_name}' in PROGRESSIVE_BROWSER_SCENE_TOOLS"
@@ -8278,6 +8311,8 @@ mod tests {
 
         let policy = LockedToolPolicy::for_browser_subagent();
         for allowed in [
+            "browser_code",
+            "browser_evaluate",
             "browser_select",
             "browser_wait",
             "browser_press_key",
@@ -8287,7 +8322,9 @@ mod tests {
             assert!(BROWSER_SUBAGENT_ALLOWED_TOOLS.contains(&allowed));
             assert!(policy.is_tool_permitted(allowed, Some(ToolsetId::Browser)));
         }
-        assert!(!policy.is_tool_permitted("browser_evaluate", Some(ToolsetId::Browser)));
+        assert!(!policy.is_tool_permitted("eval_js", Some(ToolsetId::Browser)));
+        assert!(!policy.is_tool_permitted("vault_fill", Some(ToolsetId::Browser)));
+        assert!(!policy.is_tool_permitted("human_assist_qr", Some(ToolsetId::Browser)));
         assert!(!policy.is_tool_permitted("sleep_and_watch", Some(ToolsetId::Core)));
     }
 }

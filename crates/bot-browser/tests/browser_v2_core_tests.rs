@@ -38,6 +38,7 @@ fn page_ref_registry_preserves_monotonic_ids_and_fails_closed_on_stale_refs() {
             raw_ref_id: Some("el_1".into()),
             backend_node_id: 101,
             frame_id: Some("main".into()),
+            session_id: None,
             frame_provenance: FrameProvenance::Page,
             document_id: doc1.clone(),
             role: Some("textbox".into()),
@@ -48,6 +49,7 @@ fn page_ref_registry_preserves_monotonic_ids_and_fails_closed_on_stale_refs() {
             raw_ref_id: Some("el_2".into()),
             backend_node_id: 102,
             frame_id: Some("main".into()),
+            session_id: None,
             frame_provenance: FrameProvenance::Page,
             document_id: doc1.clone(),
             role: Some("button".into()),
@@ -66,6 +68,7 @@ fn page_ref_registry_preserves_monotonic_ids_and_fails_closed_on_stale_refs() {
             raw_ref_id: Some("el_1".into()),
             backend_node_id: 102,
             frame_id: Some("main".into()),
+            session_id: None,
             frame_provenance: FrameProvenance::Page,
             document_id: doc1.clone(),
             role: Some("button".into()),
@@ -76,6 +79,7 @@ fn page_ref_registry_preserves_monotonic_ids_and_fails_closed_on_stale_refs() {
             raw_ref_id: Some("el_2".into()),
             backend_node_id: 103,
             frame_id: Some("main".into()),
+            session_id: None,
             frame_provenance: FrameProvenance::Page,
             document_id: doc1.clone(),
             role: Some("link".into()),
@@ -118,6 +122,7 @@ fn page_ref_registry_preserves_monotonic_ids_and_fails_closed_on_stale_refs() {
         raw_ref_id: Some("el_1".into()),
         backend_node_id: 104,
         frame_id: Some("child_f".into()),
+        session_id: None,
         frame_provenance: FrameProvenance::Frame,
         document_id: Some("https://embed.example.com/frame".into()),
         role: Some("button".into()),
@@ -499,6 +504,7 @@ fn page_ledger_store_immutable_versions_user_tab_protection_and_finish_plan() {
             raw_ref_id: Some("el_1".into()),
             backend_node_id: 42,
             frame_id: Some("main".into()),
+            session_id: None,
             frame_provenance: FrameProvenance::Page,
             document_id: Some("https://example.com".into()),
             role: Some("button".into()),
@@ -952,7 +958,8 @@ async fn cdp_bridge_css_pixel_screenshot_and_reliable_click_fill_paste_fetch_eva
     *probe_tr.click_timeout_once.lock() = true;
     probe_tr.probe_seen = true;
     let probe_tr = Arc::new(probe_tr);
-    let backend = CdpBrowserBackend::from_transport(BrowserBackendKind::ChromeCdp, probe_tr.clone());
+    let backend = CdpBrowserBackend::from_transport(BrowserBackendKind::ChromeCdp, probe_tr.clone())
+        .with_offline_dns_resolution(true);
     let click_out = backend
         .click_locator(&SemanticLocator::from_css("#btn"))
         .await

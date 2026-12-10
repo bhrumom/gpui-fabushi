@@ -198,6 +198,75 @@ pub struct CefTabState {
     /// Page-authored JS `alert`/`confirm`/`prompt` currently held in CEF for agent handling via
     /// `Page.handleJavaScriptDialog` (populated from `Page.javascriptDialogOpening`/`Closed`).
     pub agent_dialog: Option<PageDialog>,
+    /// True when this tab runs inside an isolated CEF request context (`ContextKind::Private` or
+    /// other non-default context) so cookies/storage are never shared across parallel TaskSpaces.
+    pub isolated: bool,
+    /// Optional Fabushi TaskSpace identifier owning this tab.
+    pub space_id: Option<String>,
+    /// Optional named profile identifier associated with this tab.
+    pub profile_id: Option<String>,
+    /// Whether extension pages are permitted in this tab.
+    pub allow_extension_pages: bool,
+    /// Most recent blocked permission/device-chooser prompt reported by CEF (`PermissionPromptBlocked`).
+    pub last_permission_prompt_blocked:
+        Option<(String, browser_policy::BrowserPermissionPromptReason)>,
+}
+
+/// Options for opening a CEF tab with optional per-TaskSpace isolation and profile binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenTabOptions {
+    pub from_address: bool,
+    pub agent_driven: bool,
+    pub context: ContextKind,
+    pub isolated: bool,
+    pub space_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub allow_extension_pages: bool,
+}
+
+impl OpenTabOptions {
+    pub fn with_from_address(mut self, from_address: bool) -> Self {
+        self.from_address = from_address;
+        self
+    }
+
+    pub fn with_agent_driven(mut self, agent_driven: bool) -> Self {
+        self.agent_driven = agent_driven;
+        self
+    }
+
+    pub fn with_context(mut self, context: ContextKind) -> Self {
+        if context.is_isolated() {
+            self.isolated = true;
+        }
+        self.context = context;
+        self
+    }
+
+    pub fn with_isolated(mut self, isolated: bool) -> Self {
+        self.isolated = isolated;
+        if isolated && self.context.is_default() {
+            self.context = ContextKind::Private;
+        }
+        self
+    }
+
+    pub fn with_space_id(mut self, space_id: impl Into<String>) -> Self {
+        let trimmed = space_id.into().trim().to_owned();
+        self.space_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_profile_id(mut self, profile_id: impl Into<String>) -> Self {
+        let trimmed = profile_id.into().trim().to_owned();
+        self.profile_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_allow_extension_pages(mut self, allow: bool) -> Self {
+        self.allow_extension_pages = allow;
+        self
+    }
 }
 
 impl CefTabState {
@@ -293,6 +362,17 @@ struct InnerState {
     dark_mode: bool,
     host_passkeys: bool,
     share_sign_ins: bool,
+    /// Configurable MV3 extensions toggle advertised in `HostMsg::Hello`.
+    extensions_enabled: bool,
+    /// Extension directories passed via `--extension <path>` on sidecar launch.
+    extension_paths: Vec<PathBuf>,
+    /// Opt-in daily-driver mode advertised in `HostMsg::Hello` for human tabs.
+    daily_driver: bool,
+    /// Active Linux dmabuf pools `(tab_id, pool_id) -> (width, height, buffers)` for graceful CPU fallback.
+    dmabuf_pools: HashMap<(u64, u64), (u32, u32, u32)>,
+    dmabuf_fallback_sent: bool,
+    shared_frame_count: u64,
+    dmabuf_frame_count: u64,
     pending_opens: Vec<(u64, String)>,
     pending_requests: HashMap<u64, PendingRequest>,
     ui_events: VecDeque<CefHostUiEvent>,
@@ -417,13 +497,19 @@ fn sanitize_cef_observer_text(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Per-tab host-side CDP transient event & in-flight network buffer fed by `EngineMsg::CdpEvent`,
-/// `AuthAgentRequired`, and `FileChooserBlocked`. Immune to webpage main-world JS tampering.
+/// Per-tab host-side CDP transient event, OOPIF session, popup, file chooser, and in-flight
+/// network buffer fed by `EngineMsg::CdpEvent`, `PopupOpen`, `Download`, `AuthAgentRequired`,
+/// and `FileChooserBlocked`. Immune to webpage main-world JS tampering.
 #[derive(Default)]
 struct CefTabObserverBuffer {
     next_seq: u64,
     events: VecDeque<BrowserTransientEvent>,
     network_inflight: NetworkInflightTracker,
+    /// Verified non-extension web OOPIF sessions: `session_id -> frame_id`.
+    oopif_sessions: HashMap<String, String>,
+    recent_popups: VecDeque<crate::types::PopupEvent>,
+    recent_file_choosers: VecDeque<crate::types::FileChooserEvent>,
+    recent_downloads: VecDeque<crate::types::CdpDownloadEvent>,
 }
 
 impl CefTabObserverBuffer {
@@ -564,8 +650,246 @@ impl CefTabObserverBuffer {
                     "cdp:Page.javascriptDialogOpening",
                 );
             }
+            "Target.attachedToTarget" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_info = params.get("targetInfo");
+                let target_type = target_info
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let target_id = target_info
+                    .and_then(|t| t.get("targetId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_url = target_info
+                    .and_then(|t| t.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let is_restricted = target_url.starts_with("chrome-extension://")
+                    || target_url.starts_with("chrome://")
+                    || target_url.starts_with("devtools://");
+                if !session_id.is_empty()
+                    && !target_id.is_empty()
+                    && target_type == "iframe"
+                    && !is_restricted
+                {
+                    if self.oopif_sessions.len() >= 64 {
+                        if let Some(oldest) = self.oopif_sessions.keys().next().cloned() {
+                            self.oopif_sessions.remove(&oldest);
+                        }
+                    }
+                    self.oopif_sessions
+                        .insert(session_id.to_owned(), target_id.to_owned());
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.oopif_sessions.remove(sid);
+                }
+            }
+            "Target.targetCreated" => {
+                if let Some(info) = params.get("targetInfo") {
+                    let target_type = info.get("type").and_then(Value::as_str).unwrap_or("");
+                    let opener = info
+                        .get("openerId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if target_type == "page" && opener.is_some() {
+                        let target_id = info
+                            .get("targetId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let url = info
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let title = info
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let opener_frame = info
+                            .get("openerFrameId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        self.push_popup(crate::types::PopupEvent {
+                            target_id,
+                            url,
+                            title,
+                            opener_target_id: opener.map(ToOwned::to_owned),
+                            opener_frame_id: opener_frame,
+                            opened_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
+            "Page.fileChooserOpened" => {
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mode = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("selectSingle")
+                    .to_owned();
+                let backend_node_id = params.get("backendNodeId").and_then(Value::as_i64);
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if self.recent_file_choosers.len() >= 16 {
+                    self.recent_file_choosers.pop_front();
+                }
+                self.recent_file_choosers.push_back(crate::types::FileChooserEvent {
+                    frame_id,
+                    mode,
+                    backend_node_id,
+                    session_id,
+                    opened_at_ms: now_ms,
+                });
+            }
+            "Page.downloadWillBegin" => {
+                let guid = params
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !guid.is_empty() {
+                    let url = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let suggested_filename = params
+                        .get("suggestedFilename")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.upsert_download_event(crate::types::CdpDownloadEvent {
+                        guid,
+                        url,
+                        suggested_filename,
+                        state: "inProgress".to_owned(),
+                        total_bytes: 0,
+                        received_bytes: 0,
+                        updated_at_ms: now_ms,
+                    });
+                }
+            }
+            "Page.downloadProgress" => {
+                let guid = params
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !guid.is_empty() {
+                    let state = params
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inProgress")
+                        .to_owned();
+                    let total_bytes = params
+                        .get("totalBytes")
+                        .and_then(Value::as_f64)
+                        .map(|v| v.max(0.0) as u64)
+                        .unwrap_or(0);
+                    let received_bytes = params
+                        .get("receivedBytes")
+                        .and_then(Value::as_f64)
+                        .map(|v| v.max(0.0) as u64)
+                        .unwrap_or(0);
+                    if let Some(existing) = self.recent_downloads.iter_mut().find(|d| d.guid == guid) {
+                        existing.state = state;
+                        if total_bytes > 0 {
+                            existing.total_bytes = total_bytes;
+                        }
+                        existing.received_bytes = received_bytes;
+                        existing.updated_at_ms = now_ms;
+                    } else {
+                        self.upsert_download_event(crate::types::CdpDownloadEvent {
+                            guid: guid.to_owned(),
+                            url: String::new(),
+                            suggested_filename: String::new(),
+                            state,
+                            total_bytes,
+                            received_bytes,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn push_popup(&mut self, popup: crate::types::PopupEvent) {
+        if self.recent_popups.len() >= 16 {
+            self.recent_popups.pop_front();
+        }
+        self.recent_popups.push_back(popup);
+    }
+
+    fn upsert_download_event(&mut self, evt: crate::types::CdpDownloadEvent) {
+        if let Some(existing) = self.recent_downloads.iter_mut().find(|d| d.guid == evt.guid) {
+            if !evt.url.is_empty() {
+                existing.url = evt.url;
+            }
+            if !evt.suggested_filename.is_empty() {
+                existing.suggested_filename = evt.suggested_filename;
+            }
+            existing.state = evt.state;
+            if evt.total_bytes > 0 {
+                existing.total_bytes = evt.total_bytes;
+            }
+            existing.received_bytes = evt.received_bytes;
+            existing.updated_at_ms = evt.updated_at_ms;
+        } else {
+            if self.recent_downloads.len() >= 32 {
+                self.recent_downloads.pop_front();
+            }
+            self.recent_downloads.push_back(evt);
+        }
+    }
+
+    fn clear_oopif_sessions(&mut self) {
+        self.oopif_sessions.clear();
+    }
+
+    fn list_oopif_sessions(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .oopif_sessions
+            .iter()
+            .map(|(sid, fid)| (fid.clone(), sid.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn take_recent_popups(&mut self) -> Vec<crate::types::PopupEvent> {
+        self.recent_popups.drain(..).collect()
+    }
+
+    fn take_recent_file_choosers(&mut self) -> Vec<crate::types::FileChooserEvent> {
+        self.recent_file_choosers.drain(..).collect()
+    }
+
+    fn recent_download_events(&self) -> Vec<crate::types::CdpDownloadEvent> {
+        self.recent_downloads.iter().cloned().collect()
     }
 
     fn events_since(&self, since_seq: u64, limit: usize) -> Vec<BrowserTransientEvent> {
@@ -630,6 +954,12 @@ impl std::fmt::Debug for CefEngineHost {
     }
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 impl CefEngineHost {
     pub fn new(data_dir: impl AsRef<Path>) -> Arc<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
@@ -675,6 +1005,8 @@ impl CefEngineHost {
         let site_zoom = SiteZoomStore::open(data_dir.join("browser-site-zoom.json"));
         let site_permissions = SitePermissions::open(data_dir.join("browser-site-permissions.json"));
         let (state_watch, _) = watch::channel(1u64);
+        let extensions_enabled = env_flag_enabled("FABUSHI_CEF_EXTENSIONS");
+        let daily_driver = env_flag_enabled("FABUSHI_CEF_DAILY_DRIVER");
 
         Arc::new_cyclic(|self_weak| Self {
             self_weak: self_weak.clone(),
@@ -701,6 +1033,13 @@ impl CefEngineHost {
                 dark_mode: true,
                 host_passkeys: false,
                 share_sign_ins: false,
+                extensions_enabled,
+                extension_paths: Vec::new(),
+                daily_driver,
+                dmabuf_pools: HashMap::new(),
+                dmabuf_fallback_sent: false,
+                shared_frame_count: 0,
+                dmabuf_frame_count: 0,
                 pending_opens: Vec::new(),
                 pending_requests: HashMap::new(),
                 ui_events: VecDeque::new(),
@@ -744,6 +1083,138 @@ impl CefEngineHost {
             .ok()
             .and_then(|map| map.get(&tab_id).map(|buf| buf.events_since(since_seq, limit)))
             .unwrap_or_default()
+    }
+
+    /// Returns verified non-extension web OOPIF `(frame_id, session_id)` pairs tracked for `tab_id`.
+    pub fn list_oopif_sessions(&self, tab_id: u64) -> Vec<(String, String)> {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tab_id).map(CefTabObserverBuffer::list_oopif_sessions))
+            .unwrap_or_default()
+    }
+
+    /// Returns the currently open JS dialog on `tab_id` (checking both `prompts.dialog` and
+    /// CDP-tracked `agent_dialog`).
+    pub fn active_js_dialog(&self, tab_id: u64) -> Option<crate::types::JsDialogState> {
+        let guard = self.inner.lock().ok()?;
+        let tab = guard.tabs.iter().find(|t| t.id == tab_id)?;
+        let (dlg, has_browser_handler) = if let Some(d) = tab.prompts.dialog.open() {
+            (d, true)
+        } else if let Some(d) = tab.agent_dialog.as_ref() {
+            (d, false)
+        } else {
+            return None;
+        };
+        let dialog_type = match dlg.kind {
+            DialogKind::Alert => "alert",
+            DialogKind::Confirm => "confirm",
+            DialogKind::Prompt => "prompt",
+            DialogKind::Leave => "beforeunload",
+        };
+        Some(crate::types::JsDialogState {
+            dialog_type: dialog_type.to_owned(),
+            message: dlg.message.clone(),
+            url: (!dlg.origin.is_empty()).then(|| dlg.origin.clone()),
+            default_prompt: (!dlg.default_text.is_empty()).then(|| dlg.default_text.clone()),
+            has_browser_handler,
+            opened_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+    }
+
+    /// Drains popup events recorded for `tab_id` (from both `EngineMsg::PopupOpen` and CDP
+    /// `Target.targetCreated`).
+    pub fn take_recent_popups(&self, tab_id: u64) -> Vec<crate::types::PopupEvent> {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get_mut(&tab_id).map(CefTabObserverBuffer::take_recent_popups))
+            .unwrap_or_default()
+    }
+
+    /// Drains dynamic file chooser events recorded for `tab_id` (`Page.fileChooserOpened`).
+    pub fn take_recent_file_choosers(&self, tab_id: u64) -> Vec<crate::types::FileChooserEvent> {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|mut map| {
+                map.get_mut(&tab_id)
+                    .map(CefTabObserverBuffer::take_recent_file_choosers)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns recent CDP/engine download lifecycle events recorded for `tab_id`.
+    pub fn recent_download_events(&self, tab_id: u64) -> Vec<crate::types::CdpDownloadEvent> {
+        self.observers
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&tab_id)
+                    .map(CefTabObserverBuffer::recent_download_events)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Consumes the most recent blocked permission/device-chooser reason for `tab_id`.
+    pub fn take_permission_prompt_blocked(
+        &self,
+        tab_id: u64,
+    ) -> Option<(String, browser_policy::BrowserPermissionPromptReason)> {
+        let mut guard = self.inner.lock().ok()?;
+        let tab = guard.tabs.iter_mut().find(|t| t.id == tab_id)?;
+        tab.last_permission_prompt_blocked.take()
+    }
+
+    pub fn set_extensions_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.extensions_enabled = enabled;
+        }
+    }
+
+    pub fn extensions_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.extensions_enabled || !g.extension_paths.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn set_extension_paths(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.extension_paths = paths;
+            if !guard.extension_paths.is_empty() {
+                guard.extensions_enabled = true;
+            }
+        }
+    }
+
+    pub fn extension_paths(&self) -> Vec<PathBuf> {
+        self.inner
+            .lock()
+            .map(|g| g.extension_paths.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_daily_driver(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.daily_driver = enabled;
+        }
+    }
+
+    pub fn daily_driver(&self) -> bool {
+        self.inner.lock().map(|g| g.daily_driver).unwrap_or(false)
+    }
+
+    pub fn shared_frame_count(&self) -> u64 {
+        self.inner.lock().map(|g| g.shared_frame_count).unwrap_or(0)
+    }
+
+    pub fn dmabuf_frame_count(&self) -> u64 {
+        self.inner.lock().map(|g| g.dmabuf_frame_count).unwrap_or(0)
+    }
+
+    pub fn focused_tab_id(&self) -> Option<u64> {
+        self.inner.lock().ok().and_then(|g| g.focused_tab)
     }
 
     pub fn inflight_network_count(&self, tab_id: u64) -> usize {
@@ -1437,7 +1908,18 @@ impl CefEngineHost {
             ),
         );
 
-        let mut child = match spawn_engine_process(&installed, &sock_path, &profile_dir, &locale) {
+        let extension_paths = self
+            .inner
+            .lock()
+            .map(|g| g.extension_paths.clone())
+            .unwrap_or_default();
+        let mut child = match spawn_engine_process(
+            &installed,
+            &sock_path,
+            &profile_dir,
+            &locale,
+            &extension_paths,
+        ) {
             Ok(child) => child,
             Err(e) => {
                 let fault = classify_spawn_error(&installed, &e);
@@ -1656,17 +2138,30 @@ impl CefEngineHost {
 
         let (outbox_tx, outbox_rx) = mpsc::channel::<HostMsg>();
 
-        let host_passkeys = self.inner.lock().map(|g| g.host_passkeys).unwrap_or(false);
+        let (host_passkeys, extensions_enabled, daily_driver) = self
+            .inner
+            .lock()
+            .map(|mut g| {
+                g.dmabuf_pools.clear();
+                g.dmabuf_fallback_sent = false;
+                (
+                    g.host_passkeys,
+                    g.extensions_enabled || !g.extension_paths.is_empty(),
+                    g.daily_driver,
+                )
+            })
+            .unwrap_or((false, false, false));
 
         // Queue Hello + color scheme immediately.
         let _ = outbox_tx.send(HostMsg::Hello {
             mach_service,
             pid: std::process::id(),
             prompts: true,
-            extensions: false,
+            extensions: extensions_enabled,
             download_save: true,
             tab_lifecycle: true,
             host_passkeys,
+            daily_driver,
         });
         let _ = outbox_tx.send(HostMsg::SetColorScheme { dark: dark_mode });
 
@@ -1951,8 +2446,8 @@ impl CefEngineHost {
                         context: tab.context.clone(),
                         preview: None,
                         agent_driven: is_agent,
-                        isolated: tab.context.is_isolated(),
-                        allow_extension_pages: false,
+                        isolated: tab.isolated || tab.context.is_isolated(),
+                        allow_extension_pages: tab.allow_extension_pages,
                         is_popup: false,
                         ext_open_request_id: None,
                     });
@@ -2212,12 +2707,26 @@ impl CefEngineHost {
                     should_wake = any_changed;
                 }
                 EngineMsg::TabUpdate { tab } => {
+                    let prev_doc = guard
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab.tab_id)
+                        .map(|t| t.document);
+                    let doc_changed = prev_doc.is_some_and(|d| d != tab.document);
+                    let tid = tab.tab_id;
                     should_wake = Self::apply_tab_snapshot(
                         &mut guard,
                         tab,
                         &mut followups,
                         &mut history_records,
                     );
+                    if doc_changed {
+                        if let Ok(mut obs) = self.observers.lock() {
+                            if let Some(buf) = obs.get_mut(&tid) {
+                                buf.clear_oopif_sessions();
+                            }
+                        }
+                    }
                 }
                 EngineMsg::TabClosed { tab_id } => {
                     let existing_meta = guard.tabs.iter().find(|t| t.id == tab_id).map(|prev| {
@@ -2503,6 +3012,19 @@ impl CefEngineHost {
                             last_reload_attempt: None,
                             document: 0,
                             agent_dialog: None,
+                            isolated: false,
+                            space_id: guard
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .and_then(|t| t.space_id.clone()),
+                            profile_id: guard
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .and_then(|t| t.profile_id.clone()),
+                            allow_extension_pages: false,
+                            last_permission_prompt_blocked: None,
                         };
                         let eff_zoom = popup_tab.effective_zoom();
                         popup_tab.applied_zoom = eff_zoom;
@@ -2540,6 +3062,18 @@ impl CefEngineHost {
                     }
                     if adopted_tab_id.is_some() {
                         cancel_idle_shutdown = true;
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id).or_default().push_popup(crate::types::PopupEvent {
+                            target_id: adopted_tab_id
+                                .map(|id| format!("cef-tab-{id}"))
+                                .unwrap_or_else(|| format!("popup-{tab_id}")),
+                            url: url.clone(),
+                            title: String::new(),
+                            opener_target_id: Some(format!("cef-tab-{tab_id}")),
+                            opener_frame_id: None,
+                            opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
                     }
                     guard.push_ui_event(CefHostUiEvent::PopupOpened {
                         opener_tab_id: tab_id,
@@ -2640,6 +3174,23 @@ impl CefEngineHost {
                             let excess = tab.downloads.len() - 64;
                             tab.downloads.drain(0..excess);
                         }
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id).or_default().upsert_download_event(
+                            crate::types::CdpDownloadEvent {
+                                guid: file.id.clone(),
+                                url: file.source_url.clone().unwrap_or_default(),
+                                suggested_filename: file.name.clone(),
+                                state: match file.state {
+                                    DownloadState::Pending => "inProgress".to_owned(),
+                                    DownloadState::Completed => "completed".to_owned(),
+                                    DownloadState::Failed => "canceled".to_owned(),
+                                },
+                                total_bytes: file.total_bytes.unwrap_or(file.bytes),
+                                received_bytes: file.bytes,
+                                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                            },
+                        );
                     }
                     upsert_recent_download(&mut guard.recent_downloads, file.clone());
                     guard.push_ui_event(CefHostUiEvent::DownloadUpdated { tab_id, file });
@@ -2868,11 +3419,108 @@ impl CefEngineHost {
                     }
                     should_wake = true;
                 }
+                EngineMsg::PermissionPromptBlocked {
+                    tab_id,
+                    origin,
+                    reason,
+                } => {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.last_permission_prompt_blocked = Some((origin.clone(), reason));
+                        tab.recent_diagnostics.push(format!(
+                            "[warn] permission_prompt_blocked ({}): {} — {}",
+                            reason.as_key(),
+                            origin,
+                            reason.agent_guidance()
+                        ));
+                        if tab.recent_diagnostics.len() > 12 {
+                            let excess = tab.recent_diagnostics.len() - 12;
+                            tab.recent_diagnostics.drain(0..excess);
+                        }
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        obs.entry(tab_id).or_default().push(
+                            "permission_prompt_blocked",
+                            "warning",
+                            &format!(
+                                "Permission/device prompt blocked ({}) on {origin}: {}",
+                                reason.as_key(),
+                                reason.agent_guidance()
+                            ),
+                            "cef:PermissionPromptBlocked",
+                        );
+                    }
+                    should_wake = true;
+                }
+                EngineMsg::SharedFrame {
+                    tab_id,
+                    frame_id,
+                    width,
+                    height,
+                    texture,
+                    release_fence,
+                } => {
+                    guard.shared_frame_count = guard.shared_frame_count.saturating_add(1);
+                    if guard.shared_frame_count == 1 {
+                        tracing::debug!(
+                            tab_id,
+                            frame_id,
+                            width,
+                            height,
+                            has_texture = !texture.is_empty(),
+                            has_fence = !release_fence.is_empty(),
+                            "received D3D11 SharedFrame from CEF sidecar (CPU BGRA fallback remains active when no GPU importer is bound)"
+                        );
+                    }
+                    should_wake = false;
+                }
+                EngineMsg::DmabufPool {
+                    tab_id,
+                    pool,
+                    buffers,
+                    width,
+                    height,
+                    ..
+                } => {
+                    guard
+                        .dmabuf_pools
+                        .insert((tab_id, pool), (width, height, buffers));
+                    if !guard.dmabuf_fallback_sent {
+                        guard.dmabuf_fallback_sent = true;
+                        followups.push(HostMsg::DmabufFailed {
+                            reason: "host_gpu_dmabuf_importer_not_attached_using_cpu_fallback"
+                                .to_owned(),
+                        });
+                    }
+                    should_wake = false;
+                }
+                EngineMsg::DmabufFrame {
+                    tab_id,
+                    frame_id,
+                    pool,
+                    ..
+                } => {
+                    guard.dmabuf_frame_count = guard.dmabuf_frame_count.saturating_add(1);
+                    // Acknowledge immediately so the engine's dmabuf ring never stalls while
+                    // transitioning to CPU readback frames.
+                    followups.push(HostMsg::FrameRead {
+                        tab_id,
+                        pool,
+                        frame_id,
+                    });
+                    if !guard.dmabuf_fallback_sent {
+                        guard.dmabuf_fallback_sent = true;
+                        followups.push(HostMsg::DmabufFailed {
+                            reason: "host_gpu_dmabuf_importer_not_attached_using_cpu_fallback"
+                                .to_owned(),
+                        });
+                    }
+                    should_wake = false;
+                }
                 EngineMsg::CdpEvent {
                     tab_id,
                     method,
                     params,
-                    ..
+                    session_id,
                 } => {
                     let mut wake_tab = false;
                     if method == "Page.javascriptDialogOpening" {
@@ -2918,9 +3566,24 @@ impl CefEngineHost {
                         }
                     }
                     if let Ok(mut obs) = self.observers.lock() {
+                        let enriched_params = if method == "Page.fileChooserOpened"
+                            && session_id.is_some()
+                            && params.get("sessionId").is_none()
+                        {
+                            let mut obj = params.clone();
+                            if let Some(map) = obj.as_object_mut() {
+                                map.insert(
+                                    "sessionId".to_owned(),
+                                    Value::String(session_id.unwrap_or_default()),
+                                );
+                            }
+                            obj
+                        } else {
+                            params
+                        };
                         obs.entry(tab_id)
                             .or_default()
-                            .ingest_cdp_event(&method, &params);
+                            .ingest_cdp_event(&method, &enriched_params);
                     }
                     should_wake = wake_tab;
                 }
@@ -3070,6 +3733,35 @@ impl CefEngineHost {
 
     /// Opens a new browser tab, enforcing `browser_policy::refusal` and starting the CEF engine if needed.
     pub fn open_tab(self: &Arc<Self>, raw_url: &str, from_address: bool, agent_driven: bool) -> u64 {
+        self.open_tab_with_options(
+            raw_url,
+            OpenTabOptions {
+                from_address,
+                agent_driven,
+                ..OpenTabOptions::default()
+            },
+        )
+    }
+
+    /// Opens a new browser tab with explicit isolation/context/TaskSpace options (`ContextKind::Private`
+    /// + `isolated: true` for isolated TaskSpaces so cookies/storage never bleed across spaces).
+    pub fn open_tab_with_options(
+        self: &Arc<Self>,
+        raw_url: &str,
+        options: OpenTabOptions,
+    ) -> u64 {
+        let from_address = options.from_address;
+        let agent_driven = options.agent_driven;
+        let isolated = options.isolated || options.context.is_isolated();
+        let context = if isolated && options.context.is_default() {
+            ContextKind::Private
+        } else {
+            options.context
+        };
+        let allow_extension_pages = options.allow_extension_pages;
+        let space_id = options.space_id;
+        let profile_id = options.profile_id;
+
         let search_engine = self.search_engine();
         let candidate = if from_address {
             resolve_address_with_search_engine(raw_url, search_engine)
@@ -3138,7 +3830,7 @@ impl CefEngineHost {
                 cursor: CursorKind::Default,
                 load_error: None,
                 favicon: None,
-                context: ContextKind::Default,
+                context: context.clone(),
                 inspecting: false,
                 picked_element: None,
                 device: None,
@@ -3165,6 +3857,11 @@ impl CefEngineHost {
                 last_reload_attempt: None,
                 document: 0,
                 agent_dialog: None,
+                isolated,
+                space_id,
+                profile_id,
+                allow_extension_pages,
+                last_permission_prompt_blocked: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -3215,11 +3912,11 @@ impl CefEngineHost {
                 scale,
                 focused: should_focus,
                 file_roots: Vec::new(),
-                context: ContextKind::Default,
+                context,
                 preview: None,
                 agent_driven,
-                isolated: false,
-                allow_extension_pages: false,
+                isolated,
+                allow_extension_pages,
                 is_popup: false,
                 ext_open_request_id: None,
             });
@@ -3411,6 +4108,9 @@ impl CefEngineHost {
             was_unthrottled,
             should_focus,
             visible_ids,
+            tab_context,
+            tab_isolated,
+            tab_allow_ext,
         ) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return false;
@@ -3451,6 +4151,18 @@ impl CefEngineHost {
                 .map(|t| t.prompts.agent_driven)
                 .or_else(|| remembered.as_ref().map(|(_, a)| *a))
                 .unwrap_or(false);
+            let tab_context = existing
+                .as_ref()
+                .map(|t| t.context.clone())
+                .unwrap_or_default();
+            let tab_isolated = existing
+                .as_ref()
+                .map(|t| t.isolated || t.context.is_isolated())
+                .unwrap_or(false);
+            let tab_allow_ext = existing
+                .as_ref()
+                .map(|t| t.allow_extension_pages)
+                .unwrap_or(false);
             let ((w, h), sc) = guard
                 .ui_viewport
                 .or_else(|| existing.as_ref().map(|t| (t.viewport_pt, t.scale)))
@@ -3490,7 +4202,7 @@ impl CefEngineHost {
                 cursor: CursorKind::Default,
                 load_error: None,
                 favicon: existing.as_ref().and_then(|t| t.favicon.clone()),
-                context: ContextKind::Default,
+                context: tab_context.clone(),
                 inspecting: false,
                 picked_element: None,
                 device: existing.as_ref().and_then(|t| t.device.clone()),
@@ -3520,6 +4232,11 @@ impl CefEngineHost {
                 last_reload_attempt: None,
                 document: 0,
                 agent_dialog: None,
+                isolated: tab_isolated,
+                space_id: existing.as_ref().and_then(|t| t.space_id.clone()),
+                profile_id: existing.as_ref().and_then(|t| t.profile_id.clone()),
+                allow_extension_pages: tab_allow_ext,
+                last_permission_prompt_blocked: None,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -3556,6 +4273,9 @@ impl CefEngineHost {
                 was_unthrottled,
                 should_focus,
                 visible_ids,
+                tab_context,
+                tab_isolated,
+                tab_allow_ext,
             )
         };
 
@@ -3575,11 +4295,11 @@ impl CefEngineHost {
                 scale,
                 focused: should_focus,
                 file_roots: Vec::new(),
-                context: ContextKind::Default,
+                context: tab_context,
                 preview: None,
                 agent_driven,
-                isolated: false,
-                allow_extension_pages: false,
+                isolated: tab_isolated,
+                allow_extension_pages: tab_allow_ext,
                 is_popup: false,
                 ext_open_request_id: None,
             });
@@ -3710,9 +4430,136 @@ impl CefEngineHost {
         }
     }
 
-    /// Requests Tier 2 Chromium Page Lifecycle freeze/unfreeze for a hidden tab.
+    /// Dynamically switches `tab_id` between agent-driven automation mode and human takeover mode,
+    /// propagating `HostMsg::SetAgentDriven` so CEF restores or enforces agent/human gates cleanly.
+    pub fn set_agent_driven(&self, tab_id: u64, agent_driven: bool) -> bool {
+        let updated = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return false;
+            };
+            tab.prompts.agent_driven = agent_driven;
+            if agent_driven {
+                guard.unthrottled_tabs.insert(tab_id);
+            } else {
+                guard.unthrottled_tabs.remove(&tab_id);
+            }
+            true
+        };
+        if !updated {
+            return false;
+        }
+        self.send(HostMsg::SetAgentDriven {
+            tab_id,
+            agent_driven,
+        });
+        self.send(HostMsg::SetTabUnthrottled {
+            tab_id,
+            active: agent_driven,
+        });
+        self.wake();
+        true
+    }
+
+    /// Requests Tier 2 Chromium Page Lifecycle freeze/unfreeze for a hidden tab, updating the
+    /// explicit [`TabResidency`] state machine via [`step_residency`].
     pub fn freeze_tab(&self, tab_id: u64, frozen: bool) {
-        self.send(HostMsg::FreezeTab { tab_id, frozen });
+        let now = Instant::now();
+        let send_freeze = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return;
+            };
+            if frozen && matches!(tab.residency, TabResidency::Active) {
+                step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
+            }
+            let eff = step_residency(&mut tab.residency, ResidencyEvent::SetFrozen { frozen, now });
+            eff.send_freeze.unwrap_or(frozen)
+        };
+        self.send(HostMsg::FreezeTab {
+            tab_id,
+            frozen: send_freeze,
+        });
+        self.wake();
+    }
+
+    /// Requests Tier 3 renderer hibernation (`HostMsg::HibernateTab`) for an idle background tab
+    /// via [`step_residency`]. Refuses to hibernate currently visible, audible, dialog-blocked, or
+    /// actively unthrottled tabs.
+    pub fn hibernate_tab(&self, tab_id: u64) -> bool {
+        let now = Instant::now();
+        let should_send = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let is_visible = guard.ui_visible
+                && (guard.focused_tab == Some(tab_id) || guard.user_visible_tab == Some(tab_id));
+            if is_visible || guard.unthrottled_tabs.contains(&tab_id) {
+                return false;
+            }
+            let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                return false;
+            };
+            if tab.audible || tab.prompts.dialog.open().is_some() || tab.agent_dialog.is_some() {
+                return false;
+            }
+            if matches!(tab.residency, TabResidency::Active) {
+                step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
+            }
+            let eff = step_residency(&mut tab.residency, ResidencyEvent::Hibernate { now });
+            if eff.send_hibernate {
+                tab.has_engine_tab = false;
+                tab.sent_viewport_pt = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            self.send(HostMsg::HibernateTab { tab_id });
+            self.wake();
+        }
+        should_send
+    }
+
+    /// Hibernates all idle hidden/frozen background tabs inactive for at least `idle_threshold`,
+    /// returning the list of hibernated tab IDs.
+    pub fn hibernate_idle_background_tabs(&self, idle_threshold: Duration) -> Vec<u64> {
+        let now = Instant::now();
+        let candidates: Vec<u64> = {
+            let Ok(guard) = self.inner.lock() else {
+                return Vec::new();
+            };
+            guard
+                .tabs
+                .iter()
+                .filter(|t| {
+                    let is_visible = guard.ui_visible
+                        && (guard.focused_tab == Some(t.id)
+                            || guard.user_visible_tab == Some(t.id));
+                    !is_visible
+                        && !guard.unthrottled_tabs.contains(&t.id)
+                        && !t.audible
+                        && t.prompts.dialog.open().is_none()
+                        && t.agent_dialog.is_none()
+                        && t.residency
+                            .inactive_since()
+                            .is_some_and(|since| now.saturating_duration_since(since) >= idle_threshold)
+                })
+                .map(|t| t.id)
+                .collect()
+        };
+        let mut hibernated = Vec::new();
+        for tid in candidates {
+            if self.hibernate_tab(tid) {
+                hibernated.push(tid);
+            }
+        }
+        hibernated
     }
 
     pub fn focus_tab(&self, tab_id: u64) {
@@ -3721,6 +4568,7 @@ impl CefEngineHost {
         let mut resend_zoom: Option<f64> = None;
         let mut visible_ids: Vec<u64> = Vec::new();
         let mut tab_missing_with_history = false;
+        let mut wake_hibernated = false;
         if let Ok(mut guard) = self.inner.lock() {
             guard.user_visible_tab = Some(tab_id);
             guard.focused_tab = Some(tab_id);
@@ -3731,7 +4579,12 @@ impl CefEngineHost {
             for tab in &mut guard.tabs {
                 if tab.id == tab_id {
                     found = true;
-                    step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
+                    if tab.residency.is_hibernated() {
+                        step_residency(&mut tab.residency, ResidencyEvent::BeginWake);
+                        wake_hibernated = !tab.has_engine_tab;
+                    } else {
+                        step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
+                    }
                     if tab.device.is_none() {
                         if let Some(((uw, uh), usc)) = ui_vp {
                             tab.viewport_pt = (uw, uh);
@@ -3766,7 +4619,7 @@ impl CefEngineHost {
                 visible_ids.push(tab_id);
             }
         }
-        if tab_missing_with_history {
+        if tab_missing_with_history || wake_hibernated {
             let _ = self.respawn_tab(tab_id, None);
             return;
         }
@@ -4892,35 +5745,113 @@ impl CefEngineHost {
         self.wake();
     }
 
-    /// Force-dismisses any active JS dialog (`alert`/`confirm`/`prompt`) on `tab_id` for bot self-healing.
+    /// Force-dismisses any active JS dialog (`alert`/`confirm`/`prompt`) on `tab_id` for bot self-healing,
+    /// handling both host-prompted `prompts.dialog` and CDP-held `agent_dialog`.
     pub fn dismiss_active_dialog(&self, tab_id: u64) -> bool {
-        let replies = {
+        enum DismissAction {
+            PromptReplies(Vec<(u64, bool, String)>),
+            AgentCdp { use_typed: bool },
+            None,
+        }
+        let action = {
             let Ok(mut guard) = self.inner.lock() else {
                 return false;
             };
+            let use_typed = guard.caps.agent_tools;
             let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) else {
                 return false;
             };
-            let Some(id) = tab.prompts.dialog.open().map(|d| d.id) else {
-                return false;
-            };
-            tab.prompts
-                .dialog
-                .answer(id, false, String::new(), true, Instant::now())
+            if let Some(id) = tab.prompts.dialog.open().map(|d| d.id) {
+                let replies =
+                    tab.prompts
+                        .dialog
+                        .answer(id, false, String::new(), true, Instant::now());
+                if !replies.is_empty() {
+                    DismissAction::PromptReplies(replies)
+                } else {
+                    DismissAction::None
+                }
+            } else if tab.agent_dialog.take().is_some() {
+                DismissAction::AgentCdp { use_typed }
+            } else {
+                DismissAction::None
+            }
         };
-        if replies.is_empty() {
-            return false;
+        match action {
+            DismissAction::PromptReplies(replies) => {
+                for (did, acc, reply) in replies {
+                    self.send(HostMsg::AnswerDialog {
+                        tab_id,
+                        id: did,
+                        accept: acc,
+                        text: reply,
+                    });
+                }
+                self.wake();
+                true
+            }
+            DismissAction::AgentCdp { use_typed } => {
+                let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                let params = serde_json::json!({ "accept": false });
+                if use_typed {
+                    self.send(HostMsg::TypedCdpCall {
+                        tab_id,
+                        request_id,
+                        method: "Page.handleJavaScriptDialog".to_owned(),
+                        params,
+                        session_id: None,
+                        frame_id: None,
+                    });
+                } else {
+                    self.send(HostMsg::CdpCall {
+                        tab_id,
+                        request_id,
+                        method: "Page.handleJavaScriptDialog".to_owned(),
+                        params,
+                        session_id: None,
+                    });
+                }
+                self.wake();
+                true
+            }
+            DismissAction::None => false,
         }
-        for (did, acc, reply) in replies {
-            self.send(HostMsg::AnswerDialog {
-                tab_id,
-                id: did,
-                accept: acc,
-                text: reply,
-            });
+    }
+
+    /// Async variant of [`Self::dismiss_active_dialog`] that awaits CDP confirmation when
+    /// dismissing a CDP-held `agent_dialog` on a live engine connection.
+    pub async fn dismiss_active_dialog_async(&self, tab_id: u64) -> Result<bool, String> {
+        let has_prompt = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| (t.prompts.dialog.open().is_some(), t.agent_dialog.is_some(), g.conn.is_some()))
+            })
+            .unwrap_or((false, false, false));
+        match has_prompt {
+            (true, _, _) => Ok(self.dismiss_active_dialog(tab_id)),
+            (false, true, true) => {
+                self.send_cdp_async(
+                    tab_id,
+                    "Page.handleJavaScriptDialog",
+                    serde_json::json!({ "accept": false }),
+                )
+                .await?;
+                if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.agent_dialog = None;
+                    }
+                }
+                self.wake();
+                Ok(true)
+            }
+            (false, true, false) => Ok(self.dismiss_active_dialog(tab_id)),
+            (false, false, _) => Ok(false),
         }
-        self.wake();
-        true
     }
 
     /// Registers a pending request with an RAII cancellation guard, dispatches `msg`, and awaits
@@ -5361,6 +6292,28 @@ impl CefEngineHost {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        self.send_cdp_in_session_async(tab_id, method, params, None, None)
+            .await
+    }
+
+    /// Sends a CDP call targeting an optional OOPIF `session_id` and/or `frame_id` over the CEF
+    /// engine socket and awaits its correlated response.
+    pub async fn send_cdp_in_session_async(
+        &self,
+        tab_id: u64,
+        method: &str,
+        params: Value,
+        session_id: Option<String>,
+        frame_id: Option<String>,
+    ) -> Result<Value, String> {
+        let session_id = session_id.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        let frame_id = frame_id.and_then(|f| {
+            let t = f.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
         let use_typed = {
             let guard = self
                 .inner
@@ -5369,7 +6322,13 @@ impl CefEngineHost {
             if guard.conn.is_none() {
                 return Err("CEF browser engine is not connected".to_string());
             }
-            should_use_typed_cdp(method, &params, &guard.caps)
+            should_use_typed_cdp_for_target(
+                method,
+                &params,
+                &guard.caps,
+                session_id.as_deref(),
+                frame_id.as_deref(),
+            )
         };
 
         let op_label = format!("CDP call '{method}'");
@@ -5386,8 +6345,8 @@ impl CefEngineHost {
                         request_id,
                         method: method_owned,
                         params,
-                        session_id: None,
-                        frame_id: None,
+                        session_id,
+                        frame_id,
                     }
                 } else {
                     HostMsg::CdpCall {
@@ -5395,7 +6354,7 @@ impl CefEngineHost {
                         request_id,
                         method: method_owned,
                         params,
-                        session_id: None,
+                        session_id,
                     }
                 }
             },
@@ -5850,6 +6809,7 @@ fn spawn_engine_process(
     sock_path: &Path,
     profile_dir: &Path,
     locale: &str,
+    extension_paths: &[PathBuf],
 ) -> Result<Child, std::io::Error> {
     let mut cmd = Command::new(&installed.executable);
     cmd.arg("--socket")
@@ -5861,12 +6821,21 @@ fn spawn_engine_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(engine_log::stderr_stdio());
-    // Windows host renders BGRA CpuFrame; force CPU paint frames so pages never appear blank.
+    for ext_path in extension_paths {
+        if !ext_path.as_os_str().is_empty() {
+            cmd.arg("--extension").arg(ext_path);
+        }
+    }
+    // Windows host renders BGRA CpuFrame by default unless FABUSHI_CEF_GPU_FRAMES=1 opts into
+    // D3D11 SharedFrame delivery; keeping CPU fallback avoids blank panes when no GPU importer is bound.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.arg("--cpu-frames").creation_flags(CREATE_NO_WINDOW);
+        if !env_flag_enabled("FABUSHI_CEF_GPU_FRAMES") {
+            cmd.arg("--cpu-frames");
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(target_os = "linux")]
     {
@@ -6473,6 +7442,7 @@ fn should_use_typed_cdp(method: &str, params: &Value, caps: &EngineCapabilities)
         method,
         "DOM.getNodeForLocation"
             | "Page.enable"
+            | "Page.createIsolatedWorld"
             | "Page.handleJavaScriptDialog"
             | "Runtime.enable"
             | "Runtime.releaseObjectGroup"
@@ -6486,6 +7456,22 @@ fn should_use_typed_cdp(method: &str, params: &Value, caps: &EngineCapabilities)
     // `Accessibility.*` calls, whereas `HostMsg::TypedCdpCall` mediates them via frame authority.
     caps.extensions
         && (method.starts_with("DOM.") || method.starts_with("Accessibility."))
+}
+
+fn should_use_typed_cdp_for_target(
+    method: &str,
+    params: &Value,
+    caps: &EngineCapabilities,
+    session_id: Option<&str>,
+    frame_id: Option<&str>,
+) -> bool {
+    if !caps.agent_tools {
+        return false;
+    }
+    if session_id.is_some() || frame_id.is_some() {
+        return true;
+    }
+    should_use_typed_cdp(method, params, caps)
 }
 
 fn upsert_recent_download(list: &mut Vec<DownloadFile>, file: DownloadFile) {
@@ -6769,6 +7755,204 @@ mod download_path_tests {
             (got - 0.5).abs() < 0.01,
             "expected Device::fit scale ~0.5, not Retina DPR 2.0; got {got}"
         );
+    }
+
+    fn attach_mock_outbox(
+        host: &Arc<CefEngineHost>,
+        tmp: &tempfile::TempDir,
+        agent_tools: bool,
+    ) -> mpsc::Receiver<HostMsg> {
+        let (tx, rx) = mpsc::channel::<HostMsg>();
+        let mut guard = host.inner.lock().unwrap();
+        guard.caps.agent_tools = agent_tools;
+        guard.conn = Some(ConnectionHandle {
+            _generation: 1,
+            outbox: tx,
+            child_pid: None,
+            child_exited: None,
+            sock_path: tmp.path().join("mock.sock"),
+            stderr_tail: None,
+            _writer_thread: None,
+            _reader_thread: None,
+            #[cfg(target_os = "macos")]
+            _mach_receiver: None,
+        });
+        rx
+    }
+
+    #[test]
+    fn test_typed_cdp_routes_isolated_world_and_oopif_sessions_and_isolation_lifecycle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        // 1. Page.createIsolatedWorld + OOPIF session_id/frame_id route via TypedCdpCall.
+        let caps = EngineCapabilities {
+            agent_tools: true,
+            ..Default::default()
+        };
+        assert!(should_use_typed_cdp(
+            "Page.createIsolatedWorld",
+            &serde_json::json!({ "frameId": "F1", "worldName": "fabushi_observer" }),
+            &caps,
+        ));
+        assert!(should_use_typed_cdp_for_target(
+            "DOM.getDocument",
+            &serde_json::json!({}),
+            &caps,
+            Some("sess-oopif-1"),
+            None,
+        ));
+
+        // 2. OpenTabOptions opens isolated ContextKind::Private tab with space_id & profile_id.
+        let opts = OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_isolated(true)
+            .with_space_id("space-42")
+            .with_profile_id("prof-work");
+        let isolated_tid = host.open_tab_with_options("https://example.com/", opts);
+        let tab = host.tab(isolated_tid).unwrap();
+        assert!(tab.isolated);
+        assert_eq!(tab.context, ContextKind::Private);
+        assert_eq!(tab.space_id.as_deref(), Some("space-42"));
+        assert_eq!(tab.profile_id.as_deref(), Some("prof-work"));
+
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::OpenTab { tab_id, context: ContextKind::Private, isolated: true, .. } if *tab_id == isolated_tid
+        )));
+
+        // 3. set_agent_driven toggles dynamically and emits HostMsg::SetAgentDriven.
+        assert!(host.set_agent_driven(isolated_tid, false));
+        assert!(!host.tab(isolated_tid).unwrap().prompts.agent_driven);
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetAgentDriven { tab_id, agent_driven: false } if *tab_id == isolated_tid
+        )));
+
+        // 4. Freeze + Hibernate residency transitions & focus wake.
+        let fg_tid = host.open_tab("https://fg.example.com/", false, false);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        assert_eq!(host.focused_tab_id(), Some(fg_tid));
+
+        host.freeze_tab(isolated_tid, true);
+        assert!(host.tab(isolated_tid).unwrap().residency.is_frozen());
+        assert!(host.hibernate_tab(isolated_tid));
+        assert!(host.tab(isolated_tid).unwrap().residency.is_hibernated());
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(m, HostMsg::FreezeTab { tab_id, frozen: true } if *tab_id == isolated_tid)));
+        assert!(msgs.iter().any(|m| matches!(m, HostMsg::HibernateTab { tab_id } if *tab_id == isolated_tid)));
+
+        // Focusing hibernated tab wakes it via respawn_tab preserving ContextKind::Private + isolated=true!
+        host.focus_tab(isolated_tid);
+        assert!(!host.tab(isolated_tid).unwrap().residency.is_hibernated());
+        assert!(host.tab(isolated_tid).unwrap().isolated);
+        assert_eq!(host.tab(isolated_tid).unwrap().context, ContextKind::Private);
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::OpenTab { tab_id, context: ContextKind::Private, isolated: true, .. } if *tab_id == isolated_tid
+        )));
+
+        // 5. dismiss_active_dialog handles CDP-held agent_dialog and sends Page.handleJavaScriptDialog.
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id: isolated_tid,
+            method: "Page.javascriptDialogOpening".into(),
+            params: serde_json::json!({
+                "id": 9,
+                "type": "alert",
+                "url": "https://example.com/",
+                "message": "Agent modal"
+            }),
+            session_id: None,
+        });
+        assert!(host.active_js_dialog(isolated_tid).is_some());
+        assert!(host.dismiss_active_dialog(isolated_tid));
+        assert!(host.active_js_dialog(isolated_tid).is_none());
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::TypedCdpCall { tab_id, method, .. } if *tab_id == isolated_tid && method == "Page.handleJavaScriptDialog"
+        )));
+
+        // 6. Web OOPIF sessions tracked while chrome-extension:// targets are strictly ignored.
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id: isolated_tid,
+            method: "Target.attachedToTarget".into(),
+            params: serde_json::json!({
+                "sessionId": "sid-web-1",
+                "targetInfo": { "targetId": "frame-web-1", "type": "iframe", "url": "https://pay.example.com/frame" }
+            }),
+            session_id: None,
+        });
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id: isolated_tid,
+            method: "Target.attachedToTarget".into(),
+            params: serde_json::json!({
+                "sessionId": "sid-ext-9",
+                "targetInfo": { "targetId": "frame-ext-9", "type": "iframe", "url": "chrome-extension://abcdef/bg.html" }
+            }),
+            session_id: None,
+        });
+        assert_eq!(
+            host.list_oopif_sessions(isolated_tid),
+            vec![("frame-web-1".to_owned(), "sid-web-1".to_owned())]
+        );
+        host.handle_engine_msg(EngineMsg::CdpEvent {
+            tab_id: isolated_tid,
+            method: "Target.detachedFromTarget".into(),
+            params: serde_json::json!({ "sessionId": "sid-web-1" }),
+            session_id: None,
+        });
+        assert!(host.list_oopif_sessions(isolated_tid).is_empty());
+
+        // 7. PermissionPromptBlocked, SharedFrame, DmabufPool/DmabufFrame CPU fallback, and config flags.
+        host.handle_engine_msg(EngineMsg::PermissionPromptBlocked {
+            tab_id: isolated_tid,
+            origin: "https://meet.example.com".into(),
+            reason: browser_policy::BrowserPermissionPromptReason::Camera,
+        });
+        let (orig, reason) = host.take_permission_prompt_blocked(isolated_tid).unwrap();
+        assert_eq!(orig, "https://meet.example.com");
+        assert_eq!(reason, browser_policy::BrowserPermissionPromptReason::Camera);
+
+        host.handle_engine_msg(EngineMsg::SharedFrame {
+            tab_id: isolated_tid,
+            frame_id: 1,
+            width: 800,
+            height: 600,
+            texture: "handle".into(),
+            release_fence: "fence".into(),
+        });
+        assert_eq!(host.shared_frame_count(), 1);
+
+        host.handle_engine_msg(EngineMsg::DmabufPool {
+            tab_id: isolated_tid,
+            pool: 3,
+            buffers: 2,
+            width: 800,
+            height: 600,
+            stride: 3200,
+            offset: 0,
+            modifier: 0,
+        });
+        host.handle_engine_msg(EngineMsg::DmabufFrame {
+            tab_id: isolated_tid,
+            frame_id: 7,
+            pool: 3,
+            slot: 0,
+        });
+        assert_eq!(host.dmabuf_frame_count(), 1);
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(msgs.iter().any(|m| matches!(m, HostMsg::DmabufFailed { .. })));
+        assert!(msgs.iter().any(|m| matches!(m, HostMsg::FrameRead { tab_id, pool: 3, frame_id: 7 } if *tab_id == isolated_tid)));
+
+        host.set_extensions_enabled(true);
+        host.set_daily_driver(true);
+        assert!(host.extensions_enabled());
+        assert!(host.daily_driver());
     }
 }
 

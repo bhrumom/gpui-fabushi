@@ -35,10 +35,15 @@ pub const EXTENSION_DEFAULT_POLICY: &str = "ask_on_new_site";
 
 pub const EXTENSION_HOST_CAPABILITIES: &[&str] = &[
     "atomic_commands_v1",
+    "atomic_commands_v1_1",
     "approval_sync_v1",
     "policy_sync_v1",
     "emergency_stop_v1",
 ];
+
+fn is_false(v: &bool) -> bool { !*v }
+fn default_true() -> bool { true }
+fn is_true(v: &bool) -> bool { *v }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +58,7 @@ pub enum ExtTarget {
     Point { x: f64, y: f64 },
 }
 
-/// Strictly bounded 12-operation atomic command surface (no `eval_js`, no `cookies`).
+/// Strictly bounded atomic command surface (v1 + v1.1; zero `eval_js`, zero `cookies`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ExtBrowserCommand {
@@ -67,10 +72,63 @@ pub enum ExtBrowserCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<NavDirection>,
     },
-    Snapshot { tab_id: u64 },
+    Snapshot {
+        tab_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        all_frames: bool,
+    },
     Screenshot { tab_id: u64, #[serde(default)] full_page: bool },
     Click { tab_id: u64, target: ExtTarget },
-    Type { tab_id: u64, target: ExtTarget, text: String, #[serde(default)] submit: bool },
+    #[serde(rename = "dblclick", alias = "dbl_click")]
+    DblClick { tab_id: u64, target: ExtTarget },
+    RightClick { tab_id: u64, target: ExtTarget },
+    Hover { tab_id: u64, target: ExtTarget },
+    Type {
+        tab_id: u64,
+        target: ExtTarget,
+        text: String,
+        #[serde(default)]
+        submit: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        clear_first: bool,
+    },
+    #[serde(alias = "select")]
+    SelectOption {
+        tab_id: u64,
+        target: ExtTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        values: Vec<String>,
+    },
+    Drag { tab_id: u64, source: ExtTarget, target: ExtTarget },
+    HandleDialog {
+        tab_id: u64,
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_text: Option<String>,
+    },
+    PasteRich {
+        tab_id: u64,
+        target: ExtTarget,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+    },
+    WaitForSelector {
+        tab_id: u64,
+        target: ExtTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     Press { tab_id: u64, key: String },
     Scroll { tab_id: u64, delta_x: f64, delta_y: f64 },
     WaitFor {
@@ -93,7 +151,15 @@ impl ExtBrowserCommand {
             Self::Snapshot { .. } => "snapshot",
             Self::Screenshot { .. } => "screenshot",
             Self::Click { .. } => "click",
+            Self::DblClick { .. } => "dblclick",
+            Self::RightClick { .. } => "right_click",
+            Self::Hover { .. } => "hover",
             Self::Type { .. } => "type",
+            Self::SelectOption { .. } => "select_option",
+            Self::Drag { .. } => "drag",
+            Self::HandleDialog { .. } => "handle_dialog",
+            Self::PasteRich { .. } => "paste_rich",
+            Self::WaitForSelector { .. } => "wait_for_selector",
             Self::Press { .. } => "press",
             Self::Scroll { .. } => "scroll",
             Self::WaitFor { .. } => "wait_for",
@@ -104,10 +170,22 @@ impl ExtBrowserCommand {
     pub const fn tab_id(&self) -> Option<u64> {
         match self {
             Self::ListTabs | Self::Health | Self::Open { .. } => None,
-            Self::Navigate { tab_id, .. } | Self::Snapshot { tab_id }
-            | Self::Screenshot { tab_id, .. } | Self::Click { tab_id, .. }
-            | Self::Type { tab_id, .. } | Self::Press { tab_id, .. }
-            | Self::Scroll { tab_id, .. } | Self::WaitFor { tab_id, .. }
+            Self::Navigate { tab_id, .. }
+            | Self::Snapshot { tab_id, .. }
+            | Self::Screenshot { tab_id, .. }
+            | Self::Click { tab_id, .. }
+            | Self::DblClick { tab_id, .. }
+            | Self::RightClick { tab_id, .. }
+            | Self::Hover { tab_id, .. }
+            | Self::Type { tab_id, .. }
+            | Self::SelectOption { tab_id, .. }
+            | Self::Drag { tab_id, .. }
+            | Self::HandleDialog { tab_id, .. }
+            | Self::PasteRich { tab_id, .. }
+            | Self::WaitForSelector { tab_id, .. }
+            | Self::Press { tab_id, .. }
+            | Self::Scroll { tab_id, .. }
+            | Self::WaitFor { tab_id, .. }
             | Self::CloseTab { tab_id } => Some(*tab_id),
         }
     }
@@ -123,10 +201,28 @@ impl ExtBrowserCommand {
     pub fn with_tab_id(&self, tab_id: u64) -> Self {
         match self.clone() {
             Self::Navigate { url, direction, .. } => Self::Navigate { tab_id, url, direction },
-            Self::Snapshot { .. } => Self::Snapshot { tab_id },
+            Self::Snapshot { scope, all_frames, .. } => Self::Snapshot { tab_id, scope, all_frames },
             Self::Screenshot { full_page, .. } => Self::Screenshot { tab_id, full_page },
             Self::Click { target, .. } => Self::Click { tab_id, target },
-            Self::Type { target, text, submit, .. } => Self::Type { tab_id, target, text, submit },
+            Self::DblClick { target, .. } => Self::DblClick { tab_id, target },
+            Self::RightClick { target, .. } => Self::RightClick { tab_id, target },
+            Self::Hover { target, .. } => Self::Hover { tab_id, target },
+            Self::Type { target, text, submit, clear_first, .. } => {
+                Self::Type { tab_id, target, text, submit, clear_first }
+            }
+            Self::SelectOption { target, value, label, index, values, .. } => {
+                Self::SelectOption { tab_id, target, value, label, index, values }
+            }
+            Self::Drag { source, target, .. } => Self::Drag { tab_id, source, target },
+            Self::HandleDialog { accept, prompt_text, .. } => {
+                Self::HandleDialog { tab_id, accept, prompt_text }
+            }
+            Self::PasteRich { target, text, html, .. } => {
+                Self::PasteRich { tab_id, target, text, html }
+            }
+            Self::WaitForSelector { target, state, timeout_ms, .. } => {
+                Self::WaitForSelector { tab_id, target, state, timeout_ms }
+            }
             Self::Press { key, .. } => Self::Press { tab_id, key },
             Self::Scroll { delta_x, delta_y, .. } => Self::Scroll { tab_id, delta_x, delta_y },
             Self::WaitFor { text, ms, .. } => Self::WaitFor { tab_id, text, ms },

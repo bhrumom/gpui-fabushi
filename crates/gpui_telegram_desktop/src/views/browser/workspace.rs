@@ -838,11 +838,6 @@ impl BrowserWorkspace {
     }
 
     pub fn new(config: BrowserWorkspaceConfig, cx: &mut Context<Self>) -> Self {
-        let initial_engine = BrowserEngineKind::from_preference(
-            &config.preferred_engine,
-            Self::is_headless_or_offline_env(),
-        );
-
         let mut store = StorePanelState::default();
         if let Some(ref client) = config.client {
             store.installed_apps = client.list_installed_automation_apps_cached();
@@ -860,6 +855,13 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         cef_host.set_host_passkeys(
             crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+        );
+
+        let cef_available = cef_host.is_installed() || cfg!(not(target_os = "macos"));
+        let initial_engine = BrowserEngineKind::from_preference_with_cef_available(
+            &config.preferred_engine,
+            Self::is_headless_or_offline_env(),
+            cef_available,
         );
 
         cx.on_release(|this: &mut Self, cx: &mut gpui::App| {
@@ -1283,6 +1285,16 @@ impl BrowserWorkspace {
             for sid in &tab_session_ids {
                 self.agent_overlay.hide_cursor(sid);
             }
+        }
+        let mut affected_tabs = tab_session_ids;
+        if let Some(ref sid) = active_session_id {
+            if !affected_tabs.iter().any(|x| x == sid) {
+                affected_tabs.push(sid.clone());
+            }
+        }
+        if !affected_tabs.is_empty() {
+            let agent_driven = matches!(parsed_status, TaskSpaceStatus::Running);
+            self.sync_cef_agent_driven_for_tabs(&affected_tabs, agent_driven);
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
@@ -4472,6 +4484,12 @@ impl BrowserWorkspace {
         let active_space_id = self.task_spaces.active_space_id.clone();
         let is_zh = self.language_id.starts_with("zh");
         let _ = self.task_spaces.take_over_space(&active_space_id, is_zh);
+        if active_space_id != crate::views::browser::USER_TASK_SPACE_ID {
+            let _ = self
+                .session_registry
+                .hand_off_task_space(&active_space_id, Some("user_takeover"));
+        }
+        self.sync_cef_agent_driven_for_tabs(std::slice::from_ref(&self.active_session_id), false);
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = true;
         }
@@ -4536,6 +4554,10 @@ impl BrowserWorkspace {
         let active_space_id = self.task_spaces.active_space_id.clone();
         let is_zh = self.language_id.starts_with("zh");
         let _ = self.task_spaces.hand_back_space(&active_space_id, is_zh);
+        if active_space_id != crate::views::browser::USER_TASK_SPACE_ID {
+            let _ = self.session_registry.take_over_task_space(&active_space_id);
+            self.sync_cef_agent_driven_for_tabs(std::slice::from_ref(&self.active_session_id), true);
+        }
         self.agent_overlay
             .on_control_mode_changed(&self.active_session_id, &self.control_mode);
         if let Some(tab) = self.session.active_tab_mut() {

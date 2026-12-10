@@ -73,6 +73,10 @@ pub enum ScenesWorkspaceEvent {
         summary: String,
         url: Option<String>,
     },
+    ReportScene {
+        scene_id: String,
+        title: String,
+    },
     OpenExternalUrl(String),
     RequireAuth {
         zh_reason: &'static str,
@@ -719,6 +723,16 @@ impl ScenesWorkspace {
             title: scene.title,
             summary,
             url: scene.source_repo_url.or(scene.video_url),
+        });
+    }
+
+    pub fn handle_report_click(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = self.state.active_scene().cloned() else {
+            return;
+        };
+        cx.emit(ScenesWorkspaceEvent::ReportScene {
+            scene_id: scene.id,
+            title: scene.title,
         });
     }
 
@@ -1463,6 +1477,22 @@ impl ScenesWorkspace {
                                 0xF8FAFC,
                                 0xFFFFFF14,
                                 tr_str(lang, "分享", "Share").to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.handle_report_click(cx);
+                                }),
+                            )
+                            .child(action_btn(
+                                "scenes-action-report",
+                                IconName::ShieldMod,
+                                0xFCA5A5,
+                                0xEF444422,
+                                tr_str(lang, "举报", "Report").to_string(),
                             )),
                     )
                     .when(has_video, |el| {

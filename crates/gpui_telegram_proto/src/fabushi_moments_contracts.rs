@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fabushi_harness_contracts::{FabushiFeedPreviewCardDto, FabushiFeedSourceLinkDto};
+use crate::moderation_contracts::ContentVisibility;
 
 fn default_cover_preset() -> String {
     "cosmic_nebula".to_string()
@@ -209,6 +210,12 @@ pub struct FabushiMomentPostDto {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 /// Response payload for `GET /api/v1/fabushi/moments`.
@@ -246,6 +253,8 @@ pub struct FabushiMomentPublishRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub source_origin: FabushiMomentOriginDto,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 /// Response payload for `POST /api/v1/fabushi/moments`.

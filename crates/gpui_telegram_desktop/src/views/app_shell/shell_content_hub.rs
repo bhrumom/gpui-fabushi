@@ -1264,6 +1264,7 @@ impl AppShell {
                 | ContentHubEvent::SubmitGameScore { .. }
                 | ContentHubEvent::RemoveSavedOnlineMiniApp { .. }
                 | ContentHubEvent::ReportStoreMiniApp { .. }
+                | ContentHubEvent::OpenContentReportModal { .. }
                 | ContentHubEvent::ForkStoreMiniAppWithBot { .. }
                 | ContentHubEvent::OpenMiniAppPublishStudio { .. }
                 | ContentHubEvent::MiniAppStudioInspectWebsite { .. }
@@ -1657,6 +1658,18 @@ impl AppShell {
             }
             ContentHubEvent::ReportStoreMiniApp { app_id, name } => {
                 self.miniapp_studio_report_app(app_id.clone(), name.clone(), cx);
+            }
+            ContentHubEvent::OpenContentReportModal {
+                domain,
+                target_id,
+                target_title,
+            } => {
+                self.open_content_report_modal(
+                    *domain,
+                    target_id.clone(),
+                    target_title.clone(),
+                    cx,
+                );
             }
             ContentHubEvent::ForkStoreMiniAppWithBot {
                 app_id,
@@ -2500,7 +2513,7 @@ impl AppShell {
                             == ReviewerAccessState::Unknown
                     {
                         shell.miniapp_studio_refresh_admin_queue(
-                            Some("pending_admin_review".to_string()),
+                            Some("published".to_string()),
                             false,
                             cx,
                         );
@@ -2805,10 +2818,28 @@ impl AppShell {
             });
             return;
         };
+        let switching_to_private =
+            req.visibility == Some(gpui_telegram_proto::creations::CreationVisibility::Private);
         let client = self.client.clone();
         let lang = self.active_lang_id().to_string();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = client.update_creation(&creation_id, &req).await;
+            let mut did_unpublish = false;
+            let res = match client.update_creation(&creation_id, &req).await {
+                Ok(updated)
+                    if switching_to_private
+                        && (updated.review_status == CreationReviewStatus::Published
+                            || updated.has_live_published_version) =>
+                {
+                    match client.unpublish_creation(&creation_id).await {
+                        Ok(unpub) => {
+                            did_unpublish = true;
+                            Ok(unpub)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                other => other,
+            };
             let _ = weak.update(app, |shell, cx| {
                 if !hub_session_fence_matches(&fence, shell) {
                     return;
@@ -2816,6 +2847,7 @@ impl AppShell {
                 match res {
                     Ok(updated) => {
                         let cid = updated.creation_id.clone();
+                        let updated_kind = updated.kind;
                         let (was_selected, was_in_review_queue) = {
                             let h = shell.content_hub.read(cx);
                             let selected = h.selected_creation_id.as_deref() == Some(cid.as_str())
@@ -2830,16 +2862,27 @@ impl AppShell {
                             (selected, in_queue)
                         };
                         shell.content_hub_state.bump_creations_gen();
-                        if was_in_review_queue {
+                        if was_in_review_queue || did_unpublish {
                             shell.content_hub_state.bump_review_queue_gen();
                         }
+                        let bumped_active_catalog = if did_unpublish {
+                            shell.bump_catalog_fences_for_kind(updated_kind)
+                        } else {
+                            false
+                        };
                         if was_selected {
                             shell.content_hub_state.bump_detail_gen();
                         }
                         shell.content_hub.update(cx, |h, hcx| {
                             h.is_loading_creations = false;
-                            if was_in_review_queue {
+                            if was_in_review_queue || did_unpublish {
                                 h.publish_modal.is_loading_queue = false;
+                            }
+                            if bumped_active_catalog {
+                                h.is_loading_catalog = false;
+                            }
+                            if did_unpublish {
+                                h.evict_public_catalog_item(&cid);
                             }
                             h.upsert_my_creation(updated);
                             let same_modal = h.publish_modal.is_open
@@ -2848,13 +2891,30 @@ impl AppShell {
                             if same_modal {
                                 h.publish_modal.is_submitting = false;
                                 h.publish_modal.server_error = None;
-                                h.publish_modal.status_notice = Some(
+                                h.publish_modal.status_notice = Some(if did_unpublish {
+                                    tr_str(
+                                        &lang,
+                                        "已下架并转为私密 · 仅自己可见（免审核）",
+                                        "Unpublished & switched to Private — Only visible to you (no review)",
+                                    )
+                                    .to_string()
+                                } else if switching_to_private {
+                                    tr_str(
+                                        &lang,
+                                        "私密发布 · 仅自己可见（免审核）",
+                                        "Private publish · Only visible to you (no review)",
+                                    )
+                                    .to_string()
+                                } else {
                                     tr_str(&lang, "云端草稿已保存", "Cloud draft saved")
-                                        .to_string(),
-                                );
+                                        .to_string()
+                                });
                             }
                             hcx.notify();
                         });
+                        if did_unpublish {
+                            shell.sync_moments_vertical_snapshots(cx);
+                        }
                         shell.sync_apple_sidebar_badges(cx);
                     }
                     Err(err) => {
@@ -2957,6 +3017,21 @@ impl AppShell {
                         if was_selected {
                             shell.content_hub_state.bump_detail_gen();
                         }
+                        let is_published = submitted.creation.review_status
+                            == CreationReviewStatus::Published;
+                        let is_private = submitted.creation.visibility
+                            == gpui_telegram_proto::creations::CreationVisibility::Private;
+                        let verdict_summary = submitted
+                            .moderation_verdict
+                            .as_ref()
+                            .map(|v| {
+                                if lang.starts_with("zh") {
+                                    format!("{}（{}，{}/100）", v.summary_zh, v.model_id, v.overall_score)
+                                } else {
+                                    format!("{} ({}, {}/100)", v.summary_en, v.model_id, v.overall_score)
+                                }
+                            });
+                        let creation_kind = submitted.creation.kind;
                         let same_modal = shell.content_hub.update(cx, |h, hcx| {
                             h.is_loading_creations = false;
                             h.upsert_my_creation(submitted.creation);
@@ -2967,20 +3042,51 @@ impl AppShell {
                                 h.publish_modal.is_submitting = false;
                                 h.publish_modal.server_error = None;
                                 h.publish_modal.validation_errors = submitted.validation_errors;
-                                h.publish_modal.status_notice = Some(
+                                h.publish_modal.status_notice = Some(if is_private {
                                     tr_str(
                                         &lang,
-                                        "已提交审核，审核通过后将自动上架至对应苹果板块",
-                                        "Submitted for review (PendingReview)",
+                                        "私密发布 · 仅自己可见（免审核）",
+                                        "Published privately — Only visible to you (no AI review required)",
                                     )
-                                    .to_string(),
-                                );
+                                    .to_string()
+                                } else if is_published {
+                                    if let Some(ref sum) = verdict_summary {
+                                        if lang.starts_with("zh") {
+                                            format!("官方订阅模型 AI 审核通过 · 已自动上架：{sum}")
+                                        } else {
+                                            format!("Approved by Official AI Reviewer · Auto-Published: {sum}")
+                                        }
+                                    } else {
+                                        tr_str(
+                                            &lang,
+                                            "官方订阅模型 AI 审核通过 · 已自动上架",
+                                            "Approved by Official Subscription AI Reviewer · Auto-Published",
+                                        )
+                                        .to_string()
+                                    }
+                                } else {
+                                    verdict_summary.unwrap_or_else(|| {
+                                        tr_str(
+                                            &lang,
+                                            "AI 审核未通过 · 请按建议修改后重新提交",
+                                            "AI review did not pass — please revise according to feedback",
+                                        )
+                                        .to_string()
+                                    })
+                                });
                             }
                             hcx.notify();
                             same_modal
                         });
                         if same_modal {
                             shell.fetch_creation_audit_fenced(cid, cx);
+                        }
+                        if is_published {
+                            shell.refresh_content_hub_catalog(
+                                ContentHubSection::from_creation_kind(creation_kind),
+                                cx,
+                            );
+                            shell.sync_moments_vertical_snapshots(cx);
                         }
                         if shell.content_hub.read(cx).publish_modal.reviewer_access
                             == ReviewerAccessState::Allowed

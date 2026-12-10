@@ -59,6 +59,7 @@ pub struct CloudMiniAppStudioBridge {
     public_base_url: String,
     allowed_workspace_root: Option<PathBuf>,
     domain_verify_key_path: Option<PathBuf>,
+    state_weak: Option<std::sync::Weak<AppState>>,
 }
 
 impl std::fmt::Debug for CloudMiniAppStudioBridge {
@@ -92,6 +93,7 @@ impl CloudMiniAppStudioBridge {
             public_base_url: public_base_url.into().trim().trim_end_matches('/').to_string(),
             allowed_workspace_root: None,
             domain_verify_key_path: None,
+            state_weak: None,
         }
     }
 
@@ -119,7 +121,7 @@ impl CloudMiniAppStudioBridge {
             Arc::clone(state.harness.approvals()),
         ));
         let is_admin = crate::routes::hermes::caller_is_admin(state, user_id);
-        Self::new(
+        let mut bridge = Self::new(
             Arc::clone(&state.db),
             submission_service,
             user_id,
@@ -128,7 +130,9 @@ impl CloudMiniAppStudioBridge {
             state.config.normalized_public_base_url(),
         )
         .with_allowed_workspace_root(state.harness.user_workspace_root(user_id))
-        .with_domain_verify_key_path(resolve_server_domain_verify_key_path(&state.config))
+        .with_domain_verify_key_path(resolve_server_domain_verify_key_path(&state.config));
+        bridge.state_weak = state.self_weak.get().cloned();
+        bridge
     }
 
     fn actor_uid(&self) -> i64 {
@@ -407,7 +411,16 @@ impl MiniAppStudioHostBridge for CloudMiniAppStudioBridge {
         &self,
         req: &SubmitStoreAppRequest,
     ) -> Result<SubmitStoreAppResponse, String> {
-        match execute_store_submission(&self.db, self.user_id, self.is_admin, req.clone()).await {
+        let state_arc = self.state_weak.as_ref().and_then(|w| w.upgrade());
+        match execute_store_submission(
+            state_arc.as_ref(),
+            &self.db,
+            self.user_id,
+            self.is_admin,
+            req.clone(),
+        )
+        .await
+        {
             Ok(resp) => Ok(resp),
             Err(resp) => {
                 let status = resp.status();

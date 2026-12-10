@@ -313,6 +313,72 @@ async fn handle_create_post_inner(
     if let Err(e) = validate_community_media_access_db(&state.db, &allowed_uids, &media_ids) {
         return bot_map_err(e);
     }
+
+    let mut create_mod_verdict: Option<gpui_telegram_proto::ModerationVerdictDto> = None;
+    if req.status == PostStatus::Published
+        && req.visibility == gpui_telegram_proto::ContentVisibility::Public
+    {
+        let billing_uid = (bot.owner_user_id > 0)
+            .then_some(gpui_telegram_core::types::UserId(bot.owner_user_id as u64))
+            .or_else(|| {
+                bot_actor
+                    .owner_user_id
+                    .and_then(|u| u64::try_from(u).ok())
+                    .filter(|&u| u > 0)
+                    .map(gpui_telegram_core::types::UserId)
+            });
+        let Some(uid) = billing_uid else {
+            return bot_err(
+                StatusCode::FORBIDDEN,
+                403,
+                "Public community bot publishing requires an owner user account for official AI moderation quota",
+            );
+        };
+        let mut combined_body = req.body.clone();
+        for tp in &req.thread_parts {
+            if !tp.body.trim().is_empty() {
+                combined_body.push_str("\n\n");
+                combined_body.push_str(&tp.body);
+            }
+        }
+        let urls: Vec<String> = req
+            .link_preview
+            .as_ref()
+            .map(|lp| vec![lp.url.clone()])
+            .unwrap_or_default();
+        let sub = fabushi_harness::moderation::ModerationSubmission {
+            domain: gpui_telegram_proto::ModerationContentDomain::CommunityPost,
+            target_id: format!("bot_post_pending_{}", bot.bot_user_id),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(uid.0 as i64),
+            title: req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| combined_body.chars().take(60).collect()),
+            summary_or_body: combined_body,
+            urls,
+            artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                name: "tags.json".to_string(),
+                content: serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_string()),
+            }],
+            metadata_json: Some(json!({
+                "community_slug": req.community_slug,
+                "author_actor_id": bot_actor.actor_id,
+                "format": req.format.as_str(),
+            })),
+        };
+        let outcome = match crate::routes::moderation::moderate_public_content(state, uid, &sub)
+            .await
+        {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        };
+        create_mod_verdict = Some(outcome.verdict().clone());
+    }
+
     let res = state.db.pool().with_transaction(|tx| {
         validate_create_post_references_conn(tx, &req)?;
         let mut created = ops::create_post_tx(tx, &bot_actor.actor_id, &req, now_ms)?;
@@ -320,12 +386,25 @@ async fn handle_create_post_inner(
         Ok(created)
     });
     match res {
-        Ok(created) => {
-            if created.post.status == PostStatus::Published && !created.post.is_removed {
+        Ok(mut created) => {
+            if let Some(ref v) = create_mod_verdict {
+                let _ = state.db.stamp_community_post_moderation(
+                    &created.post.post_id,
+                    created.post.visibility,
+                    v,
+                );
+                created.post.moderation_status = Some(v.outcome.as_str().to_string());
+                created.post.moderation_summary = Some(if v.summary_zh.trim().is_empty() {
+                    v.summary_en.clone()
+                } else {
+                    v.summary_zh.clone()
+                });
+            }
+            if is_post_publicly_interactable(&created.post) {
                 let _ = state.community_search_indexer.index_post(&created.post);
                 let _ = sync_post_to_pds(state, bot_actor, &created.post).await;
                 for tp in &created.thread_posts {
-                    if tp.status == PostStatus::Published && !tp.is_removed {
+                    if is_post_publicly_interactable(tp) {
                         let _ = state.community_search_indexer.index_post(tp);
                         let _ = sync_post_to_pds(state, bot_actor, tp).await;
                     }

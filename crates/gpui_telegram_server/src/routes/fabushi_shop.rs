@@ -69,10 +69,13 @@ struct VerifiedShopSeller {
 /// `GET /api/v1/fabushi/shop/goods`
 async fn shop_goods_list(
     State(state): State<Arc<AppState>>,
-    _auth: AuthBearer,
+    auth: AuthBearer,
     Query(query): Query<ShopGoodsListQuery>,
 ) -> Response {
-    match state.db.list_shop_goods(&query) {
+    match state
+        .db
+        .list_shop_goods_for_viewer(&query, auth.user_id.0 as i64)
+    {
         Ok((goods, total)) => Json(ShopGoodsListResponse { goods, total }).into_response(),
         Err(err) => map_telegram_err(err),
     }
@@ -81,7 +84,7 @@ async fn shop_goods_list(
 /// `GET /api/v1/fabushi/shop/goods/{id}`
 async fn shop_goods_get(
     State(state): State<Arc<AppState>>,
-    _auth: AuthBearer,
+    auth: AuthBearer,
     Path(goods_id): Path<String>,
 ) -> Response {
     let gid = goods_id.trim();
@@ -92,7 +95,10 @@ async fn shop_goods_get(
             "Goods id cannot be empty",
         );
     }
-    match state.db.get_shop_goods(gid) {
+    match state
+        .db
+        .get_shop_goods_for_viewer(gid, auth.user_id.0 as i64)
+    {
         Ok(Some(goods)) => Json(ShopGoodsMutationResponse { goods }).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Shop goods not found"),
         Err(err) => map_telegram_err(err),
@@ -153,6 +159,65 @@ async fn shop_goods_create(
         Err(resp) => return resp,
     };
 
+    let status = req.status.unwrap_or(FabushiShopGoodsStatus::OnSale);
+    let visibility = req.visibility;
+    let effective_mod_vis = if visibility.is_private()
+        || matches!(
+            status,
+            FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+        ) {
+        gpui_telegram_proto::ContentVisibility::Private
+    } else {
+        gpui_telegram_proto::ContentVisibility::Public
+    };
+
+    let mut urls = Vec::new();
+    if let Some(ref c) = cover_image_url {
+        urls.push(c.clone());
+    }
+    for u in &images {
+        if !urls.contains(u) {
+            urls.push(u.clone());
+        }
+    }
+    let submission = fabushi_harness::moderation::ModerationSubmission {
+        domain: gpui_telegram_proto::ModerationContentDomain::Product,
+        target_id: format!("fgoods_pending_{}", auth.user_id.0),
+        visibility: effective_mod_vis,
+        author_user_id: Some(seller.owner_user_id),
+        title: title.clone(),
+        summary_or_body: description.clone(),
+        urls,
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "shop_goods_listing.json".to_string(),
+            content: serde_json::json!({
+                "seller_name": seller.seller_name,
+                "price_cents": req.price_cents,
+                "currency": currency,
+                "stock": req.stock,
+                "category": category,
+                "status": status.as_str(),
+            })
+            .to_string(),
+        }],
+        metadata_json: Some(serde_json::json!({
+            "category": category,
+            "price_cents": req.price_cents,
+            "currency": currency,
+        })),
+    };
+
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        &state,
+        auth.user_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let verdict = mod_outcome.verdict();
     let input = NewShopGoodsInput {
         owner_user_id: seller.owner_user_id,
         seller_actor_id: seller.seller_actor_id,
@@ -165,10 +230,15 @@ async fn shop_goods_create(
         price_cents: req.price_cents,
         currency,
         stock: req.stock,
-        status: req.status.unwrap_or(FabushiShopGoodsStatus::OnSale),
+        status,
         category,
         cover_image_url,
         images,
+        visibility,
+        moderation_status: verdict.outcome.as_str().to_string(),
+        moderation_summary: Some(mod_outcome.summary_text()),
+        moderation_model: Some(verdict.model_id.clone()),
+        moderation_sha256: Some(verdict.content_sha256.clone()),
     };
 
     match state.db.create_shop_goods(&input) {
@@ -253,6 +323,112 @@ async fn shop_goods_update(
         None => None,
     };
 
+    let existing = match state.db.get_shop_goods(gid) {
+        Ok(Some(g)) => g,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Shop goods not found"),
+        Err(err) => return map_telegram_err(err),
+    };
+    if existing.owner_user_id != auth.user_id.0 as i64 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the goods owner can update this listing",
+        );
+    }
+
+    let next_visibility = req.visibility.unwrap_or(existing.visibility);
+    let next_status = req.status.unwrap_or(existing.status);
+    let next_title = title.clone().unwrap_or_else(|| existing.title.clone());
+    let next_desc = description
+        .clone()
+        .unwrap_or_else(|| existing.description.clone());
+    let next_price = req.price_cents.unwrap_or(existing.price_cents);
+    let next_currency = currency
+        .clone()
+        .unwrap_or_else(|| existing.currency.clone());
+    let next_category = category
+        .clone()
+        .unwrap_or_else(|| existing.category.clone());
+    let next_images = images.clone().unwrap_or_else(|| existing.images.clone());
+    let next_cover = match &cover_image_url {
+        Some(c) => c.clone(),
+        None => existing.cover_image_url.clone(),
+    };
+
+    let needs_public_review = next_visibility.is_public()
+        && !matches!(
+            next_status,
+            FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+        )
+        && (title.is_some()
+            || description.is_some()
+            || req.price_cents.is_some()
+            || images.is_some()
+            || cover_image_url.is_some()
+            || req.visibility == Some(gpui_telegram_proto::ContentVisibility::Public)
+            || existing.visibility.is_private()
+            || matches!(
+                existing.status,
+                FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+            ));
+
+    let (mod_status, mod_summary, mod_model, mod_sha) = if next_visibility.is_private()
+        || matches!(
+            next_status,
+            FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+        ) {
+        (Some("private_exempt".to_string()), None, None, None)
+    } else if needs_public_review {
+        let mut urls = Vec::new();
+        if let Some(ref c) = next_cover {
+            urls.push(c.clone());
+        }
+        for u in &next_images {
+            if !urls.contains(u) {
+                urls.push(u.clone());
+            }
+        }
+        let submission = fabushi_harness::moderation::ModerationSubmission {
+            domain: gpui_telegram_proto::ModerationContentDomain::Product,
+            target_id: gid.to_string(),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(existing.owner_user_id),
+            title: next_title,
+            summary_or_body: next_desc,
+            urls,
+            artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                name: "shop_goods_listing.json".to_string(),
+                content: serde_json::json!({
+                    "price_cents": next_price,
+                    "currency": next_currency,
+                    "category": next_category,
+                    "status": next_status.as_str(),
+                })
+                .to_string(),
+            }],
+            metadata_json: None,
+        };
+        let mod_outcome = match crate::routes::moderation::moderate_public_content(
+            &state,
+            auth.user_id,
+            &submission,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        };
+        let v = mod_outcome.verdict();
+        (
+            Some(v.outcome.as_str().to_string()),
+            Some(Some(mod_outcome.summary_text())),
+            Some(Some(v.model_id.clone())),
+            Some(Some(v.content_sha256.clone())),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
     let patch = ShopGoodsPatchInput {
         title,
         description,
@@ -263,6 +439,11 @@ async fn shop_goods_update(
         category,
         cover_image_url,
         images,
+        visibility: req.visibility,
+        moderation_status: mod_status,
+        moderation_summary: mod_summary,
+        moderation_model: mod_model,
+        moderation_sha256: mod_sha,
     };
 
     match state
@@ -848,6 +1029,7 @@ mod tests {
             category: Some("Lifestyle".to_string()),
             cover_image_url: Some("https://cdn.example.com/tea.png".to_string()),
             images: vec!["https://cdn.example.com/tea.png".to_string()],
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
         })
         .unwrap();
         let resp = app

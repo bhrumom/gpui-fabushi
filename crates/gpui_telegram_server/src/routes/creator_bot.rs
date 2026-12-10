@@ -2040,7 +2040,7 @@ fn handle_editwork_reply(
     }
 }
 
-fn handle_submitwork_reply(
+async fn handle_submitwork_reply(
     state: &Arc<AppState>,
     sender_id: UserId,
     raw_args: &str,
@@ -2057,38 +2057,72 @@ fn handle_submitwork_reply(
         visibility: Some(CreationVisibility::Public),
         notes: None,
     };
-    match state
+    let (candidate, target_vis) = match state
         .db
-        .submit_creation_for_review(creation_id, sender_id, &req, now_ms)
+        .validate_creation_submission_candidate(creation_id, sender_id, &req)
     {
-        Ok(dto) => {
+        Ok(pair) => pair,
+        Err(err) => {
+            return build_error_card("Submit Review Rejected", &format_creation_op_error(&err));
+        }
+    };
+    let submission = crate::routes::creations::build_creation_moderation_submission(
+        &candidate,
+        gpui_telegram_proto::ContentVisibility::Public,
+    );
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        state,
+        sender_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(_) => {
+            return build_error_card(
+                "AI 审核未通过",
+                "官方订阅模型 AI 审核未通过或额度不足，详情已通过 @FabushiReviewBot 发送给您。",
+            );
+        }
+    };
+    match state.db.publish_creation_with_ai_verdict(
+        creation_id,
+        sender_id,
+        target_vis,
+        None,
+        mod_outcome.verdict(),
+        now_ms,
+    ) {
+        Ok(res) => {
+            let dto = res.creation;
             emit_user_creation_changed_to_hub(&state.gateway_hub, &dto);
             let link = creation_deep_link(&dto.creation_id);
             CreatorBotReply {
                 card: GenerativeCard {
-                    card_id: new_card_id("submitted"),
-                    title: format!("已推送审核上架：{} ({})", dto.title, dto.creation_id),
+                    card_id: new_card_id("published"),
+                    title: format!("官方 AI 审核通过并已自动上架：{} ({})", dto.title, dto.creation_id),
                     subtitle: Some(format!(
-                        "审核状态: {} · rev {}",
+                        "审核状态: {} · 模型: {} · rev {}",
                         dto.review_status.as_str(),
+                        mod_outcome.verdict().model_id,
                         dto.cloud_revision
                     )),
                     layout: GenerativeCardLayout::VerticalStack,
                     components: vec![
                         GenerativeComponent::Badge {
-                            label: "pending_review".into(),
-                            color: "#D97706".into(),
+                            label: "published".into(),
+                            color: "#059669".into(),
                         },
                         GenerativeComponent::Text {
                             text: format!(
-                                "作品 {} 已通过结构校验并进入审核队列，审核通过后将公开上架至对应板块。\n直达链接: {}",
+                                "作品 {} 已通过官方 AI 审核并自动公开上架至对应板块。\n直达链接: {}",
                                 dto.creation_id, link
                             ),
                             bold: false,
                             color: None,
                         },
                     ],
-                    status: Some("pending_review".into()),
+                    status: Some("published".into()),
                 },
                 keyboard: vec![vec![
                     InlineKeyboardButton {
@@ -2941,7 +2975,7 @@ pub async fn handle_creator_studio_message(
             }
             "/mycreations" => return handle_mycreations_reply(state, sender_id, rest),
             "/editwork" => return handle_editwork_reply(state, sender_id, rest),
-            "/submitwork" => return handle_submitwork_reply(state, sender_id, rest),
+            "/submitwork" => return handle_submitwork_reply(state, sender_id, rest).await,
             "/withdraw" => return handle_withdraw_reply(state, sender_id, rest),
             "/unpublish" => return handle_unpublish_reply(state, sender_id, rest),
             "/deletework" => return handle_deletework_reply(state, sender_id, rest),

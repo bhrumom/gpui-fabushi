@@ -36,9 +36,8 @@ use gpui_telegram_proto::miniapp_repo_contracts::{
     MiniAppForkRequest, MiniAppGitHubLinkRequest, MiniAppReleaseChannel, MiniAppRevertRequest,
     SemVerBumpKind,
 };
-use gpui_telegram_proto::miniapp_submission_contracts::{
-    ReportAppRequest, SubmitStoreAppResponse,
-};
+use gpui_telegram_proto::miniapp_submission_contracts::SubmitStoreAppResponse;
+use gpui_telegram_proto::moderation_contracts::ModerationContentDomain;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
@@ -99,6 +98,102 @@ pub(crate) fn read_bounded_fapp_bytes(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     fs::read(path).map_err(|e| format!("读取 .fapp 文件 '{}' 失败: {e}", path.display()))
+}
+
+/// Builds a [`SubmitStoreAppRequest`] for a **Private** (`仅自己可见 · 免审核`) Mini-App draft
+/// directly from Stage-1 preflight + bounded `.fapp` bytes without running local AI review or
+/// requiring a configured AI provider.
+fn build_private_exempt_submit_request(
+    draft: &SubmissionDraft,
+    target_channel: MiniAppReleaseChannel,
+    source_rev_id: Option<String>,
+) -> Result<gpui_telegram_proto::miniapp_submission_contracts::SubmitStoreAppRequest, String> {
+    use base64::Engine as _;
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppSourceTrack as ProtoSourceTrack, FabushiAppManifestV1 as ProtoManifestV1,
+    };
+    use gpui_telegram_proto::miniapp_submission_contracts::{
+        LocalAiReviewAttestationDto, PreflightReportDto, ReviewDecisionDto,
+        ReviewDimensionScoresDto, ReviewTokenUsageDto, ReviewVerdictDto, SubmitStoreAppRequest,
+    };
+    use gpui_telegram_proto::moderation_contracts::ContentVisibility;
+
+    let distribution_kind: ProtoDistributionKind = serde_json::from_value(
+        serde_json::to_value(draft.distribution_kind)
+            .map_err(|e| format!("序列化分发类型失败: {e}"))?,
+    )
+    .map_err(|e| format!("转换分发类型失败: {e}"))?;
+    let source_track: ProtoSourceTrack = serde_json::from_value(
+        serde_json::to_value(draft.source_track)
+            .map_err(|e| format!("序列化来源通道失败: {e}"))?,
+    )
+    .map_err(|e| format!("转换来源通道失败: {e}"))?;
+    let manifest: ProtoManifestV1 = serde_json::from_value(
+        serde_json::to_value(&draft.manifest)
+            .map_err(|e| format!("序列化应用清单失败: {e}"))?,
+    )
+    .map_err(|e| format!("转换应用清单失败: {e}"))?;
+    let preflight_report: PreflightReportDto = serde_json::from_value(
+        serde_json::to_value(&draft.preflight_report)
+            .map_err(|e| format!("序列化预检报告失败: {e}"))?,
+    )
+    .map_err(|e| format!("转换预检报告失败: {e}"))?;
+
+    let fapp_package_base64 = match draft.distribution_kind {
+        HarnessDistributionKind::HostedUrl => None,
+        HarnessDistributionKind::FappBundle => {
+            let fapp_path = draft.fapp_path.as_ref().ok_or_else(|| {
+                "草稿缺少已打包的 .fapp 文件路径，请重新打包预检。".to_string()
+            })?;
+            let bytes = read_bounded_fapp_bytes(fapp_path)?;
+            let actual_sha = sha256_hex(&bytes);
+            if !actual_sha.eq_ignore_ascii_case(&draft.content_sha256) {
+                return Err(format!(
+                    ".fapp 文件 '{}' 内容与预检摘要不一致，请重新预检后再私密保存。",
+                    fapp_path.display()
+                ));
+            }
+            Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+        }
+    };
+
+    let review_attestation = LocalAiReviewAttestationDto {
+        rubric_version: "private_exempt".to_string(),
+        rubric_prompt_sha256: String::new(),
+        content_sha256: draft.content_sha256.clone(),
+        provider_name: "private_exempt".to_string(),
+        model_id: "private_exempt".to_string(),
+        token_usage: ReviewTokenUsageDto::default(),
+        stage1_report_hash: String::new(),
+        verdict: ReviewVerdictDto {
+            decision: ReviewDecisionDto::Approve,
+            rubric_version: "private_exempt".to_string(),
+            content_sha256: draft.content_sha256.clone(),
+            dimensions: ReviewDimensionScoresDto::default(),
+            overall_score: 0,
+            blocking_issues: Vec::new(),
+            warnings: Vec::new(),
+            summary: "Private publish (only visible to owner, exempt from AI review)".to_string(),
+            fix_hints: Vec::new(),
+        },
+        reviewed_at: chrono::Utc::now().to_rfc3339(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        publisher_public_key_hex: String::new(),
+        attestation_signature_hex: String::new(),
+    };
+
+    Ok(SubmitStoreAppRequest {
+        distribution_kind,
+        manifest,
+        fapp_package_base64,
+        preflight_report,
+        review_attestation,
+        source_track,
+        source_rev_id,
+        channel: Some(target_channel.as_str().to_string()),
+        upgrade_diff_summary: None,
+        visibility: ContentVisibility::Private,
+    })
 }
 
 /// Stages a packed `.fapp` archive inside `<studio_root>/.staged/<slug>-<sha12>.fapp` so it
@@ -769,6 +864,16 @@ impl AppShell {
             }
         }
 
+        let (target_channel, target_visibility, source_rev_id) = {
+            let m = &self.content_hub.read(cx).miniapp_publish_modal;
+            (
+                m.pending_publish_channel,
+                m.pending_publish_visibility,
+                m.pending_source_rev_id.clone(),
+            )
+        };
+        let is_private_publish = target_visibility.is_private();
+
         let already_approved = draft.status == SubmissionStatus::ReviewApproved
             && draft
                 .attestation
@@ -787,7 +892,7 @@ impl AppShell {
                 });
             card.update_provider(&provider_info);
             card.auto_publish = true;
-            if already_approved {
+            if already_approved || is_private_publish {
                 card.apply_progress(
                     &ReviewProgressEvent::PublishingStarted {
                         draft_id: draft.draft_id.clone(),
@@ -804,7 +909,75 @@ impl AppShell {
         let bridge_opt = self.bot_browser.miniapp_studio_bridge.clone();
         let tokio_handle = self.client.runtime().handle().clone();
 
-        // Fast-path: already passed Official AI Review & signed attestation; only retry store upload
+        // Fast-path A: Private publish (`仅自己可见 · 免审核`) bypasses local AI review &
+        // AI provider configuration completely while preserving manifest/SSRF/package checks.
+        if is_private_publish {
+            let draft_for_private = draft.clone();
+            let draft_id_sub = draft.draft_id.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let submit_join = tokio_handle
+                    .spawn(async move {
+                        let req = build_private_exempt_submit_request(
+                            &draft_for_private,
+                            target_channel,
+                            source_rev_id,
+                        )?;
+                        let resp = if let Some(ref bridge) = bridge_opt {
+                            MiniAppStudioHostBridge::submit_to_official_store(bridge.as_ref(), &req)
+                                .await?
+                        } else {
+                            client
+                                .submit_fapp_store_submission(&req)
+                                .await
+                                .map_err(|e| format!("私密保存小程序失败: {e}"))?
+                        };
+                        let next_status = if resp.status.eq_ignore_ascii_case("published")
+                            || resp.status.eq_ignore_ascii_case("approved")
+                            || resp.status.eq_ignore_ascii_case("private")
+                            || resp.status.eq_ignore_ascii_case("private_exempt")
+                        {
+                            SubmissionStatus::Published
+                        } else {
+                            SubmissionStatus::ReviewChangesRequested
+                        };
+                        let _ = svc.mark_submission_outcome(
+                            &draft_id_sub,
+                            next_status,
+                            Some(resp.audit_id.clone()),
+                            None,
+                        );
+                        Ok::<SubmitStoreAppResponse, String>(resp)
+                    })
+                    .await;
+                let outcome = match submit_join {
+                    Ok(inner) => inner,
+                    Err(e) => Err(format!("私密发布任务异常中断: {e}")),
+                };
+                let _ = weak.update(app, |shell, cx| {
+                    match outcome {
+                        Ok(resp) => {
+                            shell.handle_miniapp_store_published_in_chat(&resp, cx);
+                            shell.sync_fapp_contributions(cx);
+                            shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                        }
+                        Err(err) => {
+                            shell.mark_miniapp_card_failed(
+                                &draft_id,
+                                target_chat_id,
+                                format_review_error_message_friendly(&err),
+                                Some(true),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Fast-path B: already passed Official AI Review & signed attestation; only retry store upload
         // with ZERO additional AI quota spent!
         if already_approved {
             let draft_id_sub = draft.draft_id.clone();
@@ -814,7 +987,8 @@ impl AppShell {
                         let payload = svc
                             .get_approved_submission_payload(&draft_id_sub)
                             .map_err(|e| format!("审核证明校验失败: {e}"))?;
-                        let req = approved_payload_to_submit_request(&payload)?;
+                        let mut req = approved_payload_to_submit_request(&payload)?;
+                        req.visibility = target_visibility;
                         let resp = if let Some(ref bridge) = bridge_opt {
                             MiniAppStudioHostBridge::submit_to_official_store(bridge.as_ref(), &req)
                                 .await?
@@ -824,10 +998,14 @@ impl AppShell {
                                 .await
                                 .map_err(|e| format!("提交官方应用商店失败: {e}"))?
                         };
-                        let next_status = if resp.status.eq_ignore_ascii_case("published") {
+                        let next_status = if resp.status.eq_ignore_ascii_case("published")
+                            || resp.status.eq_ignore_ascii_case("approved")
+                            || resp.status.eq_ignore_ascii_case("private")
+                            || resp.status.eq_ignore_ascii_case("private_exempt")
+                        {
                             SubmissionStatus::Published
                         } else {
-                            SubmissionStatus::PendingAdminReview
+                            SubmissionStatus::ReviewChangesRequested
                         };
                         let _ = svc.mark_submission_outcome(
                             &draft_id_sub,
@@ -925,14 +1103,12 @@ impl AppShell {
             return;
         }
 
-        let (live_inspection, target_channel, source_rev_id) = {
-            let m = &self.content_hub.read(cx).miniapp_publish_modal;
-            (
-                m.inspected_report.clone(),
-                m.pending_publish_channel,
-                m.pending_source_rev_id.clone(),
-            )
-        };
+        let live_inspection = self
+            .content_hub
+            .read(cx)
+            .miniapp_publish_modal
+            .inspected_report
+            .clone();
         let uid = self
             .session_sync
             .user_id
@@ -1084,6 +1260,7 @@ impl AppShell {
                         .map_err(|e| format!("审核证明校验失败: {e}"))?;
                     let mut req = approved_payload_to_submit_request(&payload)?;
                     req.channel = Some(target_channel.as_str().to_string());
+                    req.visibility = target_visibility;
                     if req.source_rev_id.is_none() {
                         req.source_rev_id = source_rev_id;
                     }
@@ -1110,10 +1287,14 @@ impl AppShell {
                         }
                         r
                     };
-                    let next_status = if resp.status.eq_ignore_ascii_case("published") {
+                    let next_status = if resp.status.eq_ignore_ascii_case("published")
+                        || resp.status.eq_ignore_ascii_case("approved")
+                        || resp.status.eq_ignore_ascii_case("private")
+                        || resp.status.eq_ignore_ascii_case("private_exempt")
+                    {
                         SubmissionStatus::Published
                     } else {
-                        SubmissionStatus::PendingAdminReview
+                        SubmissionStatus::ReviewChangesRequested
                     };
                     let _ = svc_submit.mark_submission_outcome(
                         &draft_id_sub,
@@ -1507,55 +1688,14 @@ impl AppShell {
         .detach();
     }
 
-    /// Reports a published Store MiniApp (`POST /api/v1/fabushi/apps/{app_id}/report`).
+    /// Opens the unified Reporter-Quota Content Reporting modal for a published Store MiniApp.
     pub fn miniapp_studio_report_app(
         &mut self,
         app_id: String,
         name: String,
         cx: &mut Context<Self>,
     ) {
-        let client = Arc::clone(&self.client);
-        let tokio_handle = self.client.runtime().handle().clone();
-        let req = ReportAppRequest {
-            reason: "user_reported_from_app_store".to_string(),
-            detail: Some(format!(
-                "Reported `{name}` (`{app_id}`) from Desktop App Store"
-            )),
-        };
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = tokio_handle
-                .spawn(async move {
-                    client
-                        .report_fapp_app(&app_id, &req)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(e) => Err(format!("Report request failed: {e}")),
-            };
-            let _ = weak.update(app, |shell, cx| {
-                match outcome {
-                    Ok(resp) => {
-                        let msg = if resp.quarantined {
-                            format!("已提交对「{name}」的举报，系统已自动触发隔离审查")
-                        } else {
-                            format!("已提交对「{name}」的举报，感谢反馈")
-                        };
-                        shell.show_non_chat_toast(msg, 3_500, cx);
-                        if resp.quarantined {
-                            shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
-                        }
-                    }
-                    Err(err) => {
-                        shell.show_non_chat_toast(format!("提交举报失败: {err}"), 4_000, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.open_content_report_modal(ModerationContentDomain::MiniApp, app_id, name, cx);
     }
 
     fn find_miniapp_review_card(
@@ -3254,12 +3394,12 @@ impl AppShell {
                             updated_card.phase = MiniAppReviewCardPhase::AwaitingConsent;
                             updated_card.live_step_label = if is_zh {
                                 format!(
-                                    "✓ 域名 {} 所有权验证成功，请继续授权 AI 辅助评估并提交人工审核",
+                                    "✓ 域名 {} 所有权验证成功，请继续确认提交 Fabushi 官方订阅模型 AI 审核并自动上架",
                                     resp.normalized_host
                                 )
                             } else {
                                 format!(
-                                    "✓ Domain {} verified — authorize advisory AI screening to submit for human review",
+                                    "✓ Domain {} verified — submit for Official Subscription AI Review & auto-publish",
                                     resp.normalized_host
                                 )
                             };

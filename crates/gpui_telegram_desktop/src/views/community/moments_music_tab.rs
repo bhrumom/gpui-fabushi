@@ -363,6 +363,86 @@ fn render_music_publish_form(
             mode,
             cx,
         ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .child(tr_str(lang, "发布范围", "Visibility")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(super::moments_header::render_moments_filter_pill(
+                                    "moments-music-vis-public",
+                                    tr_str(
+                                        lang,
+                                        "公开（官方 AI 审核通过即上架）",
+                                        "Public (Official AI Auto-Publish)",
+                                    ),
+                                    draft.visibility.is_public(),
+                                    &pal,
+                                    Box::new(|this, cx| {
+                                        this.state.moments.music_publish_draft.visibility =
+                                            gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                ))
+                                .child(super::moments_header::render_moments_filter_pill(
+                                    "moments-music-vis-private",
+                                    tr_str(
+                                        lang,
+                                        "仅自己可见（免审核）",
+                                        "Private · Only Me (No Review)",
+                                    ),
+                                    draft.visibility.is_private(),
+                                    &pal,
+                                    Box::new(|this, cx| {
+                                        this.state.moments.music_publish_draft.visibility =
+                                            gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(ob.text_muted())
+                        .child(if draft.visibility.is_private() {
+                            tr_str(
+                                lang,
+                                "仅自己可见：免审核、零额度消耗，不会展示在公开音乐列表。",
+                                "Private: no AI review required, zero quota spent, hidden from public feeds.",
+                            )
+                        } else {
+                            tr_str(
+                                lang,
+                                "公开发布由 Fabushi 官方订阅模型 AI 审核，通过即自动上架（不支持本地/免费模型）。",
+                                "Public publishing is audited by Fabushi official subscription models and auto-published upon pass.",
+                            )
+                        }),
+                ),
+        )
         .when_some(draft.error.clone(), |col, err| {
             col.child(div().text_size(px(11.5)).text_color(ob.danger()).child(err))
         })
@@ -376,7 +456,13 @@ fn render_music_publish_form(
                     "moments-music-form-cancel",
                     "moments-music-form-submit",
                     if draft.submitting {
-                        tr_str(lang, "发布中…", "Publishing…")
+                        if draft.visibility.is_private() {
+                            tr_str(lang, "私密保存中…", "Saving…")
+                        } else {
+                            tr_str(lang, "官方 AI 审核中…", "AI Reviewing…")
+                        }
+                    } else if draft.visibility.is_private() {
+                        tr_str(lang, "私密发表（免审核）", "Publish Privately")
                     } else {
                         tr_str(lang, "立即发表", "Publish")
                     },
@@ -604,6 +690,39 @@ fn render_music_track_row(
                         .child(subtitle),
                 ),
         )
+        .when(!track.is_mine, |row| {
+            let cid_rep = track.creation_id.clone();
+            let title_rep = track.title.clone();
+            row.child(
+                div()
+                    .id(SharedString::from(format!("moments-music-report-{idx}")))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .px(px(7.5))
+                    .py(px(3.5))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_muted())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenContentReportModal {
+                                    domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::Music,
+                                    target_id: cid_rep.clone(),
+                                    target_title: title_rep.clone(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(tr_str(lang, "举报", "Report")),
+            )
+        })
         .when(is_active, |row| {
             row.child(
                 div()

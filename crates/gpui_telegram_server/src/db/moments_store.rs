@@ -375,6 +375,11 @@ pub struct ServerMomentPostInput {
     pub tags: Vec<String>,
     pub source_origin: FabushiMomentOriginDto,
     pub created_at_ms: Option<i64>,
+    pub visibility: gpui_telegram_proto::ContentVisibility,
+    pub moderation_status: String,
+    pub moderation_summary: Option<String>,
+    pub moderation_model: Option<String>,
+    pub moderation_sha256: Option<String>,
 }
 
 /// Sanitized input for adding an inline Moment comment or reply.
@@ -471,6 +476,9 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
     let source_origin_raw: String = row.get(12)?;
     let created_at_ms: i64 = row.get(13)?;
     let updated_at_ms: i64 = row.get(14)?;
+    let vis_raw: String = row.get(15)?;
+    let moderation_status: Option<String> = row.get(16)?;
+    let moderation_summary: Option<String> = row.get(17)?;
 
     let author_kind = parse_author_kind(&author_kind_raw);
     let source_origin = parse_origin(&source_origin_raw);
@@ -534,6 +542,10 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
         trigger_kind,
         created_at_ms,
         updated_at_ms,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status,
+        moderation_summary,
     })
 }
 
@@ -618,7 +630,8 @@ fn row_to_profile_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMoment
 
 const POST_SELECT_COLS: &str = "id, author_id, author_kind, author_name, author_bot_id, \
     author_avatar_shape, author_avatar_color, author_avatar_url, title, body, \
-    media_json, tags_json, source_origin, created_at_ms, updated_at_ms";
+    media_json, tags_json, source_origin, created_at_ms, updated_at_ms, \
+    visibility, moderation_status, moderation_summary";
 
 fn build_placeholders(count: usize) -> String {
     (1..=count)
@@ -760,7 +773,7 @@ fn fetch_profiles_batch_conn(
     Ok(out)
 }
 
-const VIEWER_VISIBLE_MOMENT_SQL: &str = "(source_origin != 'bot_autonomous' OR owner_user_id = ?2 OR owner_user_id <= 0) AND (author_id NOT LIKE 'bot:777000:u:%' OR owner_user_id = ?2)";
+const VIEWER_VISIBLE_MOMENT_SQL: &str = "moderation_status != 'taken_down' AND (visibility != 'private' OR owner_user_id = ?2) AND (source_origin != 'bot_autonomous' OR owner_user_id = ?2 OR owner_user_id <= 0) AND (author_id NOT LIKE 'bot:777000:u:%' OR owner_user_id = ?2)";
 
 fn fetch_single_post_conn(
     conn: &Connection,
@@ -802,7 +815,7 @@ fn fetch_single_post_visible_conn(
         let sql = format!(
             "SELECT {POST_SELECT_COLS}
              FROM fabushi_moments_posts
-             WHERE id = ?1 AND deleted_at_ms IS NULL"
+             WHERE id = ?1 AND deleted_at_ms IS NULL AND visibility != 'private' AND moderation_status != 'taken_down'"
         );
         conn.query_row(&sql, params![post_id], row_to_post_dto)
             .optional()
@@ -830,7 +843,7 @@ fn is_post_visible_to_viewer_conn(
             .map_db()
     } else {
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fabushi_moments_posts WHERE id = ?1 AND deleted_at_ms IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM fabushi_moments_posts WHERE id = ?1 AND deleted_at_ms IS NULL AND visibility != 'private' AND moderation_status != 'taken_down')",
             params![post_id],
             |r| r.get(0),
         )
@@ -853,7 +866,10 @@ impl ServerDatabase {
         let clamped_limit = raw_limit.clamp(1, MAX_SERVER_MOMENTS_LIMIT);
         let sql_limit = i64::try_from(clamped_limit).unwrap_or(DEFAULT_SERVER_MOMENTS_LIMIT as i64);
 
-        let mut clauses = vec!["deleted_at_ms IS NULL".to_string()];
+        let mut clauses = vec![
+            "deleted_at_ms IS NULL".to_string(),
+            "moderation_status != 'taken_down'".to_string(),
+        ];
         let mut filter_bound: Vec<SqlValue> = Vec::new();
 
         let trimmed_author_id = query
@@ -872,8 +888,11 @@ impl ServerDatabase {
         if query.viewer_user_id > 0 {
             filter_bound.push(SqlValue::Integer(query.viewer_user_id));
             let vuid_idx = filter_bound.len();
-            // Multi-tenant isolation: per-user BotAutonomous insights and user-scoped official
-            // default-bot rows are strictly private to their owner_user_id.
+            // Multi-tenant isolation: private moments, per-user BotAutonomous insights, and
+            // user-scoped official default-bot rows are strictly private to their owner_user_id.
+            clauses.push(format!(
+                "(visibility != 'private' OR owner_user_id = ?{vuid_idx})"
+            ));
             clauses.push(format!(
                 "(source_origin != 'bot_autonomous' OR owner_user_id = ?{vuid_idx} OR owner_user_id <= 0)"
             ));
@@ -888,6 +907,8 @@ impl ServerDatabase {
                       AND (vf.hidden = 1 OR vf.not_interested = 1)
                 )"
             ));
+        } else {
+            clauses.push("visibility != 'private'".to_string());
         }
 
         let where_clause = clauses.join(" AND ");
@@ -1186,7 +1207,12 @@ impl ServerDatabase {
                              body = ?7,
                              media_json = ?8,
                              tags_json = ?9,
-                             updated_at_ms = ?10
+                             visibility = ?10,
+                             moderation_status = ?11,
+                             moderation_summary = COALESCE(?12, moderation_summary),
+                             moderation_model = COALESCE(?13, moderation_model),
+                             moderation_sha256 = COALESCE(?14, moderation_sha256),
+                             updated_at_ms = ?15
                          WHERE id = ?1",
                         params![
                             post_id,
@@ -1198,6 +1224,11 @@ impl ServerDatabase {
                             input.body,
                             media_json,
                             tags_json,
+                            input.visibility.as_str(),
+                            input.moderation_status,
+                            input.moderation_summary,
+                            input.moderation_model,
+                            input.moderation_sha256,
                             now_ms,
                         ],
                     )
@@ -1289,12 +1320,14 @@ impl ServerDatabase {
                     id, owner_user_id, author_id, author_kind, author_name, author_bot_id,
                     author_avatar_shape, author_avatar_color, author_avatar_url,
                     title, body, media_json, tags_json, source_origin,
-                    created_at_ms, updated_at_ms, deleted_at_ms
+                    created_at_ms, updated_at_ms, deleted_at_ms,
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, NULL
+                    ?15, ?16, NULL,
+                    ?17, ?18, ?19, ?20, ?21
                  )",
                 params![
                     post_id,
@@ -1313,6 +1346,11 @@ impl ServerDatabase {
                     origin_to_str(input.source_origin),
                     created_at_ms,
                     now_ms,
+                    input.visibility.as_str(),
+                    input.moderation_status,
+                    input.moderation_summary,
+                    input.moderation_model,
+                    input.moderation_sha256,
                 ],
             )
             .map_db()?;
@@ -1868,6 +1906,11 @@ mod tests {
                 tags: vec!["life".to_string()],
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: Some(1_700_000_001_000),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("insert alice post");
 
@@ -1888,6 +1931,11 @@ mod tests {
                 tags: vec!["sqlite".to_string()],
                 source_origin: FabushiMomentOriginDto::BotUserRequested,
                 created_at_ms: Some(1_700_000_002_000),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("insert bob bot post");
 
@@ -1976,6 +2024,11 @@ mod tests {
                 tags: vec!["rust".to_string()],
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: Some(1_700_000_000_000),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("insert fixed id");
         assert_eq!(p1.id, "fpost_fixed_1");
@@ -1998,6 +2051,11 @@ mod tests {
                 tags: vec!["rust".to_string()],
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: Some(1_700_000_999_000),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("idempotent update by owner");
         assert_eq!(p2.body, "Updated body");
@@ -2021,6 +2079,11 @@ mod tests {
                 tags: Vec::new(),
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: None,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect_err("must reject foreign overwrite");
         assert!(matches!(err, TelegramError::PermissionDenied(_)));
@@ -2056,6 +2119,11 @@ mod tests {
             tags: vec!["async".to_string()],
             source_origin: FabushiMomentOriginDto::BotAutonomous,
             created_at_ms: None,
+            visibility: gpui_telegram_proto::ContentVisibility::Private,
+            moderation_status: "private_exempt".to_string(),
+            moderation_summary: None,
+            moderation_model: None,
+            moderation_sha256: None,
         };
         let first = db.upsert_moment_post(&bot_input).expect("first bot post");
         let second = db.upsert_moment_post(&bot_input).expect("dedup bot post");
@@ -2077,6 +2145,8 @@ mod tests {
         let public_bot_post = db
             .upsert_moment_post(&ServerMomentPostInput {
                 source_origin: FabushiMomentOriginDto::BotUserRequested,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
                 ..bot_input
             })
             .expect("public bot post");
@@ -2140,6 +2210,11 @@ mod tests {
                 tags: Vec::new(),
                 source_origin: FabushiMomentOriginDto::BotUserRequested,
                 created_at_ms: Some(1_700_000_010_000),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("insert 777 post");
 
@@ -2249,6 +2324,11 @@ mod tests {
             tags: vec!["sqlite".to_string(), "rust".to_string()],
             source_origin: FabushiMomentOriginDto::BotAutonomous,
             created_at_ms: None,
+            visibility: gpui_telegram_proto::ContentVisibility::Private,
+            moderation_status: "private_exempt".to_string(),
+            moderation_summary: None,
+            moderation_model: None,
+            moderation_sha256: None,
         };
 
         // 1. Brand-new explicit `?id=` MUST NOT bypass 7-day BotAutonomous dedup!
@@ -2329,6 +2409,11 @@ mod tests {
                 tags: vec!["release".to_string()],
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: None,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .unwrap();
 

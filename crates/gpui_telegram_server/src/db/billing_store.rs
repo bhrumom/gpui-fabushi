@@ -2769,6 +2769,8 @@ pub fn normalize_caller_kind(raw: &str) -> &'static str {
         "bot_im" | "bot" | "im" => "bot_im",
         "feed" | "community" => "feed",
         "workflow" | "cron" | "automation" => "workflow",
+        "moderation_publish" => "moderation_publish",
+        "moderation_report" => "moderation_report",
         _ => "gateway",
     }
 }

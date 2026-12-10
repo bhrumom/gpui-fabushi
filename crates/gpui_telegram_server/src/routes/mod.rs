@@ -45,6 +45,7 @@ pub mod media;
 pub mod messages;
 pub mod miniapp_auth;
 pub mod miniapp_payments;
+pub mod moderation;
 pub mod moments_reco_bridge;
 pub mod official_mcp;
 pub mod official_mcp_connectors;

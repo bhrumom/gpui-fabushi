@@ -42,6 +42,10 @@ pub struct ServerConfig {
     pub rate_limit_burst: u32,
     #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: usize,
+    /// Forces strict server-side live official AI moderation even in `:memory:` mode.
+    /// Always `true` in production (`ServerConfig::from_env()` and all file-backed DBs).
+    #[serde(skip)]
+    pub require_live_moderation: bool,
 }
 
 fn default_agent_model() -> String {
@@ -157,11 +161,31 @@ impl Default for ServerConfig {
             rate_limit_rps: default_rate_limit_rps(),
             rate_limit_burst: default_rate_limit_burst(),
             max_upload_bytes: default_max_upload_bytes(),
+            require_live_moderation: false,
         }
     }
 }
 
 impl ServerConfig {
+    /// Returns `true` when server-side live official AI moderation MUST run fail-closed.
+    /// Always `true` in production (`ServerConfig::from_env()` sets `require_live_moderation = true`,
+    /// and any persistent non-temp DB path enforces live moderation).
+    pub fn enforces_live_moderation(&self) -> bool {
+        if self.require_live_moderation {
+            return true;
+        }
+        if self.is_in_memory() {
+            return false;
+        }
+        let raw = self
+            .database_url
+            .strip_prefix("sqlite://")
+            .unwrap_or(&self.database_url);
+        let temp_dir = std::env::temp_dir();
+        let db = std::path::Path::new(raw);
+        !db.starts_with(&temp_dir) && !raw.starts_with("/tmp/") && !raw.starts_with("/var/folders/")
+    }
+
     /// Loads environment variables from standard `.env` files if not already present
     /// in the process environment. Called from `main.rs` (kept separate from `from_env`
     /// so unit tests stay isolated).
@@ -216,6 +240,8 @@ impl ServerConfig {
     /// for production and standalone daemon execution.
     pub fn from_env() -> Self {
         let mut config = Self::default();
+        // Production/daemon mode ALWAYS enforces live official AI moderation fail-closed.
+        config.require_live_moderation = true;
         // Default bind host in daemon mode is 0.0.0.0 unless HOST explicitly overrides it
         config.host = std::env::var("HOST")
             .ok()

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::miniapp_package_contracts::{
     AppDistributionKind, AppSourceTrack, AppTrustTier, FabushiAppManifestV1,
 };
+use crate::moderation_contracts::ContentVisibility;
 
 // ---------------------------------------------------------------------------
 // Stage-1 Deterministic Preflight Wire DTOs
@@ -216,6 +217,8 @@ pub struct SubmitStoreAppRequest {
     pub channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_diff_summary: Option<UpgradeDiffSummaryDto>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 /// Response body for `POST /api/v1/fabushi/apps/submissions`.
@@ -305,6 +308,12 @@ pub struct MyAppSubmissionItemDto {
     pub ai_advisory_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_advisory_summary: Option<String>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/submissions/mine`.
@@ -697,6 +706,7 @@ mod tests {
                 lines_added: 18,
                 lines_removed: 4,
             }),
+            visibility: ContentVisibility::Public,
         };
 
         let wire = serde_json::to_value(&req).expect("serialize submit req");

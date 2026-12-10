@@ -133,6 +133,14 @@ pub use net::{
     UpsertByokProviderRequest, UsageCostEnvelope, UsageExportJsonResponse, UsageLimitsInfo,
     UsageWorkspaceInfo, VerifyIapRequest, VerifyIapResponse, WorkspaceByokProvider,
     DEFAULT_API_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_REQUESTS, HEADER_OPENCODE_ORG_ID,
+    ContentReportDto, ContentReportsListResponse, ContentVisibility,
+    FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USER_ID,
+    FABUSHI_MODERATION_BOT_USERNAME, MODERATION_RUBRIC_VERSION_V1, ModerationAuditDto,
+    ModerationAuditsListResponse, ModerationContentDomain, ModerationDimensionScoreDto,
+    ModerationOutcomeStatus, ModerationVerdictDto, ModerationViolationDto,
+    OfficialModerationDomainPolicyDto, OfficialModerationModelDescriptorDto,
+    OfficialModerationModelsResponse, ReportReasonCategory, SubmitContentReportRequest,
+    SubmitContentReportResponse, UpdateContentVisibilityRequest, UpdateContentVisibilityResponse,
 };
 pub use net::m2_dtos::*;
 pub use session_persistence::{

@@ -118,6 +118,8 @@ fn catalog_item_to_music_creation(item: &PublicCatalogItemDto) -> UserCreationDt
         rating_count: item.rating_count,
         engagement_count: item.engagement_count,
         save_or_install_count: item.save_or_install_count,
+        moderation_model: None,
+        moderation_verdict: None,
     }
 }
 
@@ -493,7 +495,28 @@ fn render_music_album_detail(
                                             });
                                         }),
                                     ),
-                                ),
+                                )
+                                .when(!is_own && is_published, |row| {
+                                    let cid_rep = cid.clone();
+                                    let title_rep = detail.title.clone();
+                                    row.child(
+                                        openbot_secondary_btn(
+                                            "music-detail-report-btn",
+                                            tr_str(&lang, "举报", "Report"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_this, _, _, cx| {
+                                                cx.emit(ContentHubEvent::OpenContentReportModal {
+                                                    domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::Music,
+                                                    target_id: cid_rep.clone(),
+                                                    target_title: title_rep.clone(),
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                }),
                         ),
                 ),
         )

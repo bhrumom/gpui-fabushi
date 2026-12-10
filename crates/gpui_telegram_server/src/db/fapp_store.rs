@@ -192,7 +192,8 @@ const FAPP_PACKAGE_META_COLS: &str = "app_id, version, slug, title, description,
     distribution_kind, launch_url, canonical_origin, status, source_track, \
     review_attestation_json, review_score, rubric_version, updated_at, \
     domain_verified, verified_domain_host, domain_verified_at, domain_verification_method, \
-    reverify_due_at, review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at";
+    reverify_due_at, review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at, \
+    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256";
 
 /// Structured storage error returned by `.fapp` persistence operations.
 #[derive(Debug, Error)]
@@ -253,6 +254,11 @@ pub struct FappPackageMeta {
     pub review_reason_codes: Vec<String>,
     pub reviewed_by_user_id: Option<i64>,
     pub reviewed_at: Option<String>,
+    pub visibility: gpui_telegram_proto::ContentVisibility,
+    pub moderation_status: Option<String>,
+    pub moderation_summary: Option<String>,
+    pub moderation_model: Option<String>,
+    pub moderation_sha256: Option<String>,
 }
 
 /// Package catalog metadata paired with the raw `.fapp` archive bytes.
@@ -306,6 +312,11 @@ pub struct NewStoreSubmission<'a> {
     pub domain_verified_at: Option<&'a str>,
     pub domain_verification_method: Option<&'a str>,
     pub reverify_due_at: Option<&'a str>,
+    pub visibility: gpui_telegram_proto::ContentVisibility,
+    pub moderation_status: &'a str,
+    pub moderation_summary: Option<&'a str>,
+    pub moderation_model: Option<&'a str>,
+    pub moderation_sha256: Option<&'a str>,
 }
 
 /// Immutable server-verified AI review audit row stored in `fapp_review_audits`.
@@ -427,6 +438,7 @@ fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageM
     let reason_codes_raw: String = row.get(28)?;
     let review_reason_codes: Vec<String> =
         serde_json::from_str(&reason_codes_raw).unwrap_or_default();
+    let vis_raw: String = row.get(31)?;
     Ok(FappPackageMeta {
         app_id: row.get(0)?,
         version: row.get(1)?,
@@ -459,6 +471,12 @@ fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageM
         review_reason_codes,
         reviewed_by_user_id: row.get(29)?,
         reviewed_at: row.get(30)?,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status: row.get(32)?,
+        moderation_summary: row.get(33)?,
+        moderation_model: row.get(34)?,
+        moderation_sha256: row.get(35)?,
     })
 }
 
@@ -883,6 +901,11 @@ impl ServerDatabase {
                 review_reason_codes: Vec::new(),
                 reviewed_by_user_id: None,
                 reviewed_at: None,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: Some("approved".to_string()),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             });
             Ok(())
         });
@@ -945,6 +968,7 @@ impl ServerDatabase {
                              WHERE distribution_kind = 'hostedUrl'
                                AND LOWER(canonical_origin) = LOWER(?1)
                                AND status IN ('published', 'pending_admin_review')
+                               AND visibility != 'private'
                              ORDER BY published_at_ms DESC
                              LIMIT 1",
                             params![origin],
@@ -1082,8 +1106,9 @@ impl ServerDatabase {
                     review_attestation_json, review_score, rubric_version, updated_at,
                     domain_verified, verified_domain_host, domain_verified_at,
                     domain_verification_method, reverify_due_at,
-                    review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, NULL, '[]', NULL, NULL)
+                    review_notes, review_reason_codes_json, reviewed_by_user_id, reviewed_at,
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, NULL, '[]', NULL, NULL, ?28, ?29, ?30, ?31, ?32)
                  ON CONFLICT(app_id, version) DO UPDATE SET
                     slug = excluded.slug,
                     title = excluded.title,
@@ -1111,7 +1136,12 @@ impl ServerDatabase {
                     review_notes = NULL,
                     review_reason_codes_json = '[]',
                     reviewed_by_user_id = NULL,
-                    reviewed_at = NULL",
+                    reviewed_at = NULL,
+                    visibility = excluded.visibility,
+                    moderation_status = excluded.moderation_status,
+                    moderation_summary = excluded.moderation_summary,
+                    moderation_model = excluded.moderation_model,
+                    moderation_sha256 = excluded.moderation_sha256",
                 params![
                     input.app_id,
                     input.version,
@@ -1140,6 +1170,11 @@ impl ServerDatabase {
                     input.domain_verified_at,
                     input.domain_verification_method,
                     input.reverify_due_at,
+                    input.visibility.as_str(),
+                    input.moderation_status,
+                    input.moderation_summary,
+                    input.moderation_model,
+                    input.moderation_sha256,
                 ],
             ) {
                 outcome = Err(FappStoreError::from(e));
@@ -1166,7 +1201,7 @@ impl ServerDatabase {
                 install_count: preserved_installs,
                 distribution_kind: input.distribution_kind,
                 launch_url: input.launch_url.map(str::to_string),
-                canonical_origin: normalized_origin.clone(),
+                canonical_origin: normalized_origin,
                 status: input.status.to_string(),
                 source_track: input.source_track,
                 review_attestation_json: Some(input.review_attestation_json.to_string()),
@@ -1182,6 +1217,11 @@ impl ServerDatabase {
                 review_reason_codes: Vec::new(),
                 reviewed_by_user_id: None,
                 reviewed_at: None,
+                visibility: input.visibility,
+                moderation_status: Some(input.moderation_status.to_string()),
+                moderation_summary: input.moderation_summary.map(str::to_string),
+                moderation_model: input.moderation_model.map(str::to_string),
+                moderation_sha256: input.moderation_sha256.map(str::to_string),
             });
             Ok(())
         });
@@ -1215,7 +1255,7 @@ impl ServerDatabase {
             .map_err(|e| FappStoreError::Database(e.to_string()))
     }
 
-    /// Lists published catalog package metadata rows (`status = 'published'`),
+    /// Lists published catalog package metadata rows (`status = 'published'`, `visibility != 'private'`),
     /// optionally filtered by `distribution_kind`.
     pub fn list_published_fapp_packages_meta(
         &self,
@@ -1227,7 +1267,8 @@ impl ServerDatabase {
                     Some(kind) => {
                         let sql = format!(
                             "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
-                             WHERE status = 'published' AND distribution_kind = ?1 \
+                             WHERE status = 'published' AND visibility != 'private' \
+                               AND moderation_status != 'taken_down' AND distribution_kind = ?1 \
                              ORDER BY app_id ASC, published_at_ms DESC"
                         );
                         let mut stmt = conn.prepare(&sql).map_err(|e| {
@@ -1247,7 +1288,8 @@ impl ServerDatabase {
                     None => {
                         let sql = format!(
                             "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
-                             WHERE status = 'published' \
+                             WHERE status = 'published' AND visibility != 'private' \
+                               AND moderation_status != 'taken_down' \
                              ORDER BY app_id ASC, published_at_ms DESC"
                         );
                         let mut stmt = conn.prepare(&sql).map_err(|e| {
@@ -1313,6 +1355,7 @@ impl ServerDatabase {
              WHERE distribution_kind = 'hostedUrl' \
                AND LOWER(canonical_origin) = LOWER(?1) \
                AND status IN ('published', 'pending_admin_review') \
+               AND visibility != 'private' \
              ORDER BY published_at_ms DESC LIMIT 1"
         );
         self.pool
@@ -1536,6 +1579,9 @@ impl ServerDatabase {
                 ai_advisory_score: latest.review_score,
                 ai_advisory_verdict,
                 ai_advisory_summary: review_summary,
+                visibility: latest.visibility,
+                moderation_status: latest.moderation_status.clone(),
+                moderation_summary: latest.moderation_summary.clone(),
             });
         }
 
@@ -2148,6 +2194,7 @@ impl ServerDatabase {
                              WHERE distribution_kind = 'hostedUrl'
                                AND LOWER(canonical_origin) = LOWER(?1)
                                AND status IN ('published', 'pending_admin_review')
+                               AND visibility != 'private'
                                AND app_id != ?2
                              LIMIT 1",
                             params![origin, app_id],
@@ -2446,7 +2493,7 @@ impl ServerDatabase {
                 let row = conn
                     .query_row(&sql, params![app_id, version], |r| {
                         let meta = row_to_package_meta(r)?;
-                        let package_bytes: Vec<u8> = r.get(31)?;
+                        let package_bytes: Vec<u8> = r.get(36)?;
                         Ok(FappPackageBlob { meta, package_bytes })
                     })
                     .optional()

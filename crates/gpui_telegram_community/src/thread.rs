@@ -444,6 +444,9 @@ mod tests {
             scheduled_at_ms: None,
             created_at_ms: 1000 + i64::from(idx),
             updated_at_ms: 1000 + i64::from(idx),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         }
     }
 

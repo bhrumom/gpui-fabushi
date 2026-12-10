@@ -92,6 +92,20 @@ impl ShopClient {
             .request_json(Method::DELETE, &path, Some(token), None::<&()>)
             .await
     }
+
+    pub async fn update_visibility(
+        &self,
+        token: &str,
+        goods_id: &str,
+        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
+    ) -> Result<
+        gpui_telegram_proto::moderation_contracts::UpdateContentVisibilityResponse,
+        HttpClientError,
+    > {
+        self.http
+            .update_shop_goods_visibility(token, goods_id, visibility)
+            .await
+    }
 }
 
 fn validate_shop_goods_id(goods_id: &str) -> Result<&str, HttpClientError> {

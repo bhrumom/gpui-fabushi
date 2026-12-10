@@ -13334,6 +13334,7 @@ impl AppShell {
             effective_maximized,
             panel_height_px,
             false,
+            false,
             cx,
         )
     }
@@ -13350,6 +13351,7 @@ impl AppShell {
         effective_maximized: bool,
         panel_height_px: f32,
         native_bot_dock_occluded: bool,
+        mount_floating_dock: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ob = pal.openbot_palette();
@@ -13723,6 +13725,16 @@ impl AppShell {
         let floating_bot_dock = maximized.then(|| {
             self.render_full_view_floating_bot_dock(pal, &lang, need_native_bot_dock_overlay, cx)
         });
+        let floating_dock_overlay = mount_floating_dock
+            .then(|| {
+                let metrics =
+                    crate::views::app_shell::shell_floating_dock::compute_floating_dock_layout_metrics(
+                        clamped_w,
+                        maximized,
+                    );
+                self.render_global_floating_dock_overlay_in_host(metrics, cx)
+            })
+            .flatten();
 
         let side_drop_border = rgb(pal.accent);
         let side_drop_tint = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.08);
@@ -13772,6 +13784,7 @@ impl AppShell {
             )
             .when_some(pull_fullscreen_hint, |p, hint| p.child(hint))
             .when_some(floating_bot_dock, |p, dock| p.child(dock))
+            .when_some(floating_dock_overlay, |p, dock_ov| p.child(dock_ov))
             .into_any_element()
     }
 

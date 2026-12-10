@@ -124,6 +124,11 @@ pub struct NewCodeSceneInput {
     pub video_url: Option<String>,
     pub cover_image_url: Option<String>,
     pub html_bundle: String,
+    pub visibility: gpui_telegram_proto::ContentVisibility,
+    pub moderation_status: String,
+    pub moderation_summary: Option<String>,
+    pub moderation_model: Option<String>,
+    pub moderation_sha256: Option<String>,
 }
 
 const SCENE_SELECT_COLS: &str = "s.id, s.slug, s.title, s.subtitle, s.description, \
@@ -131,7 +136,8 @@ const SCENE_SELECT_COLS: &str = "s.id, s.slug, s.title, s.subtitle, s.descriptio
     s.runtime_kind, s.aspect_ratio, s.duration_secs, s.tags_json, s.controls_hint, \
     s.tech_stack_json, s.source_repo_url, s.video_url, s.cover_image_url, \
     s.is_builtin, s.featured, s.pinned_order, s.likes_count, s.bookmarks_count, \
-    s.views_count, s.comments_count, s.created_at_ms, s.updated_at_ms";
+    s.views_count, s.comments_count, s.created_at_ms, s.updated_at_ms, \
+    s.visibility, s.moderation_status, s.moderation_summary";
 
 fn ensure_builtin_scenes_seeded_conn(conn: &Connection) -> Result<()> {
     let base_ts: i64 = 1_765_000_000_000;
@@ -203,6 +209,7 @@ fn row_to_scene_dto(
     let tech_json: String = row.get(14)?;
     let is_builtin_i: i64 = row.get(18)?;
     let featured_i: i64 = row.get(19)?;
+    let vis_raw: String = row.get(27)?;
     let bundle_url = Some(format!("/api/v1/fabushi/scenes/{id}/bundle"));
 
     Ok(CodeSceneDto {
@@ -240,6 +247,10 @@ fn row_to_scene_dto(
         bookmarked_by_me,
         created_at_ms: row.get(25)?,
         updated_at_ms: row.get(26)?,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status: row.get(28)?,
+        moderation_summary: row.get(29)?,
     })
 }
 
@@ -288,9 +299,19 @@ impl ServerDatabase {
                 return Ok((Vec::new(), 0));
             }
 
-            let mut where_parts = vec!["s.deleted_at_ms IS NULL".to_string()];
+            let mut where_parts = vec![
+                "s.deleted_at_ms IS NULL".to_string(),
+                "s.moderation_status != 'taken_down'".to_string(),
+            ];
             let mut sql_params: Vec<SqlValue> = Vec::new();
             let mut join_clause = String::new();
+
+            if let Some(vuid) = viewer_user_id.filter(|&u| u > 0) {
+                where_parts.push("(s.visibility != 'private' OR s.owner_user_id = ?)".to_string());
+                sql_params.push(SqlValue::Integer(vuid));
+            } else {
+                where_parts.push("s.visibility != 'private'".to_string());
+            }
 
             match tab {
                 CodeSceneFeedTab::Featured => {
@@ -371,7 +392,7 @@ impl ServerDatabase {
         })
     }
 
-    /// Fetches a single code scene by ID or slug.
+    /// Fetches a single code scene by ID or slug, enforcing private-owner isolation.
     pub fn get_code_scene(
         &self,
         id_or_slug: &str,
@@ -381,15 +402,26 @@ impl ServerDatabase {
         self.pool.with_conn(|conn| {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let sql = format!(
-                "SELECT {SCENE_SELECT_COLS} FROM fabushi_code_scenes s \
-                 WHERE (s.id = ?1 OR s.slug = ?1) AND s.deleted_at_ms IS NULL LIMIT 1"
+                "SELECT {SCENE_SELECT_COLS}, s.owner_user_id FROM fabushi_code_scenes s \
+                 WHERE (s.id = ?1 OR s.slug = ?1) AND s.deleted_at_ms IS NULL \
+                   AND s.moderation_status != 'taken_down' LIMIT 1"
             );
             let opt = conn
-                .query_row(&sql, [key], |row| row_to_scene_dto(row, false, false))
+                .query_row(&sql, [key], |row| {
+                    let dto = row_to_scene_dto(row, false, false)?;
+                    let owner_uid: i64 = row.get(30)?;
+                    Ok((dto, owner_uid))
+                })
                 .optional()
                 .db_err("get code scene")?;
             match opt {
-                Some(mut dto) => {
+                Some((mut dto, owner_uid)) => {
+                    let is_owner = viewer_user_id.is_some_and(|v| v > 0 && v == owner_uid);
+                    if dto.visibility == gpui_telegram_proto::ContentVisibility::Private
+                        && !is_owner
+                    {
+                        return Ok(None);
+                    }
                     let (liked, bookmarked) = load_user_flags(conn, &dto.id, viewer_user_id)?;
                     dto.liked_by_me = liked;
                     dto.bookmarked_by_me = bookmarked;
@@ -400,19 +432,47 @@ impl ServerDatabase {
         })
     }
 
-    /// Fetches the raw HTML bundle + slug for a code scene by ID or slug.
+    /// Fetches the raw HTML bundle + slug for a public code scene by ID or slug.
     pub fn get_code_scene_html_bundle(&self, id_or_slug: &str) -> Result<Option<(String, String)>> {
+        self.get_code_scene_html_bundle_for_viewer(id_or_slug, None)
+    }
+
+    /// Fetches the raw HTML bundle + slug respecting private-owner isolation.
+    pub fn get_code_scene_html_bundle_for_viewer(
+        &self,
+        id_or_slug: &str,
+        viewer_user_id: Option<i64>,
+    ) -> Result<Option<(String, String)>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
             ensure_builtin_scenes_seeded_conn(conn)?;
-            conn.query_row(
-                "SELECT slug, html_bundle FROM fabushi_code_scenes \
-                 WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                [key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .db_err("get code scene html bundle")
+            let row = conn
+                .query_row(
+                    "SELECT slug, html_bundle, visibility, owner_user_id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' LIMIT 1",
+                    [key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .db_err("get code scene html bundle")?;
+            let Some((slug, html, vis_raw, owner_uid)) = row else {
+                return Ok(None);
+            };
+            let is_private = gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+                .is_some_and(|v| v.is_private());
+            let is_owner = viewer_user_id.is_some_and(|v| v > 0 && v == owner_uid);
+            if is_private && !is_owner {
+                return Ok(None);
+            }
+            Ok(Some((slug, html)))
         })
     }
 
@@ -444,14 +504,16 @@ impl ServerDatabase {
                     aspect_ratio, duration_secs, tags_json, controls_hint, tech_stack_json,
                     source_repo_url, video_url, cover_image_url, html_bundle,
                     is_builtin, featured, pinned_order, likes_count, bookmarks_count,
-                    views_count, comments_count, created_at_ms, updated_at_ms, deleted_at_ms
+                    views_count, comments_count, created_at_ms, updated_at_ms, deleted_at_ms,
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16,
                     ?17, ?18, ?19, ?20,
                     0, 0, 0, 0, 0,
-                    1, 0, ?21, ?21, NULL
+                    1, 0, ?21, ?21, NULL,
+                    ?22, ?23, ?24, ?25, ?26
                  )",
                 params![
                     id,
@@ -475,6 +537,11 @@ impl ServerDatabase {
                     input.cover_image_url,
                     input.html_bundle,
                     now_ms,
+                    input.visibility.as_str(),
+                    input.moderation_status,
+                    input.moderation_summary,
+                    input.moderation_model,
+                    input.moderation_sha256,
                 ],
             )
             .db_err("insert code scene")?;
@@ -498,8 +565,11 @@ impl ServerDatabase {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
-                    "SELECT id FROM fabushi_code_scenes WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                    [key],
+                    "SELECT id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' \
+                       AND (visibility != 'private' OR owner_user_id = ?2) LIMIT 1",
+                    params![key, user_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -562,8 +632,11 @@ impl ServerDatabase {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
-                    "SELECT id FROM fabushi_code_scenes WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                    [key],
+                    "SELECT id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' \
+                       AND (visibility != 'private' OR owner_user_id = ?2) LIMIT 1",
+                    params![key, user_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -615,19 +688,23 @@ impl ServerDatabase {
         })
     }
 
-    /// Increments the view counter for a code scene.
+    /// Increments the view counter for a code scene, enforcing private-owner and taken-down isolation.
     pub fn record_code_scene_view(
         &self,
         id_or_slug: &str,
         viewer_user_id: Option<i64>,
     ) -> Result<Option<SceneEngagementResponse>> {
         let key = id_or_slug.trim().to_string();
+        let vuid = viewer_user_id.filter(|&u| u > 0).unwrap_or(-1);
         self.pool.with_conn(|conn| {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
-                    "SELECT id FROM fabushi_code_scenes WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                    [key],
+                    "SELECT id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' \
+                       AND (visibility != 'private' OR owner_user_id = ?2) LIMIT 1",
+                    params![key, vuid],
                     |r| r.get(0),
                 )
                 .optional()
@@ -660,18 +737,31 @@ impl ServerDatabase {
         })
     }
 
-    /// Lists comments for a code scene newest-first.
+    /// Lists comments for a public code scene newest-first.
     pub fn list_code_scene_comments(
         &self,
         id_or_slug: &str,
     ) -> Result<Option<(Vec<CodeSceneCommentDto>, usize)>> {
+        self.list_code_scene_comments_for_viewer(id_or_slug, None)
+    }
+
+    /// Lists comments for a code scene newest-first, enforcing private-owner and taken-down isolation.
+    pub fn list_code_scene_comments_for_viewer(
+        &self,
+        id_or_slug: &str,
+        viewer_user_id: Option<i64>,
+    ) -> Result<Option<(Vec<CodeSceneCommentDto>, usize)>> {
         let key = id_or_slug.trim().to_string();
+        let vuid = viewer_user_id.filter(|&u| u > 0).unwrap_or(-1);
         self.pool.with_conn(|conn| {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
-                    "SELECT id FROM fabushi_code_scenes WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                    [key],
+                    "SELECT id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' \
+                       AND (visibility != 'private' OR owner_user_id = ?2) LIMIT 1",
+                    params![key, vuid],
                     |r| r.get(0),
                 )
                 .optional()
@@ -715,7 +805,7 @@ impl ServerDatabase {
         })
     }
 
-    /// Creates a new comment on a code scene and returns `(comment, updated_comments_count)`.
+    /// Creates a new comment on a code scene, enforcing private-owner and taken-down isolation.
     pub fn create_code_scene_comment(
         &self,
         id_or_slug: &str,
@@ -730,8 +820,11 @@ impl ServerDatabase {
             ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
-                    "SELECT id FROM fabushi_code_scenes WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL LIMIT 1",
-                    [key],
+                    "SELECT id FROM fabushi_code_scenes \
+                     WHERE (id = ?1 OR slug = ?1) AND deleted_at_ms IS NULL \
+                       AND moderation_status != 'taken_down' \
+                       AND (visibility != 'private' OR owner_user_id = ?2) LIMIT 1",
+                    params![key, user_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -908,6 +1001,11 @@ mod tests {
                 video_url: None,
                 cover_image_url: None,
                 html_bundle: "<!doctype html><html><body><canvas></canvas></body></html>".to_string(),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("create community scene");
         assert_eq!(created.slug, "neon-cube");

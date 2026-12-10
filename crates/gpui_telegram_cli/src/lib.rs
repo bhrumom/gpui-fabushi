@@ -13,6 +13,7 @@ pub mod help;
 pub mod http_client;
 pub mod ipc_client;
 pub mod mcp_config;
+pub mod moderation_cmd;
 pub mod registry;
 pub mod session_store;
 pub mod ui_eval;
@@ -28,6 +29,7 @@ use crate::envelope::{CliOutcome, format_json, ok_envelope};
 use crate::error::CliError;
 use crate::help::{format_actions_table, format_topic_help};
 use crate::http_client::{ActionHttpClient, ActionHttpOutcome};
+use crate::moderation_cmd::execute_moderation_command;
 use crate::registry::{PROGRAM_NAME, build_default_registry, default_cli_schema, resolve_action};
 use crate::ui_eval::execute_ui_eval;
 use crate::unified_commands::execute_unified;
@@ -109,6 +111,7 @@ pub async fn execute_command_outcome(
         CliCommand::Unified(unified) => execute_unified(&opts, unified).await,
         CliCommand::UiEval(ui_cmd) => execute_ui_eval(&opts, ui_cmd).await,
         CliCommand::Workflow(wf_cmd) => execute_workflow_command(&opts, wf_cmd).await,
+        CliCommand::Moderation(mod_cmd) => execute_moderation_command(&opts, mod_cmd).await,
         CliCommand::ExportSchema { format } => {
             let val = match format {
                 ExportFormat::Cli => {

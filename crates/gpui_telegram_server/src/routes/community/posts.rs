@@ -47,7 +47,10 @@ pub fn is_post_visible_to_viewer_conn(
         return false;
     }
     let is_author = viewer_actor_id.is_some_and(|v| v == post.author_actor_id);
-    if matches!(post.status, PostStatus::Draft | PostStatus::Scheduled) && !is_author {
+    if (matches!(post.status, PostStatus::Draft | PostStatus::Scheduled)
+        || post.visibility == gpui_telegram_proto::ContentVisibility::Private)
+        && !is_author
+    {
         return false;
     }
     if post.is_removed && !is_author {
@@ -66,33 +69,40 @@ pub fn is_post_visible_to_viewer_conn(
     true
 }
 
-/// Returns `true` iff a post is publicly published and not removed.
+/// Returns `true` iff a post is publicly published, public-visibility, and not removed.
 pub fn is_post_publicly_interactable(post: &CommunityPostDto) -> bool {
-    post.status == PostStatus::Published && !post.is_removed
+    post.status == PostStatus::Published
+        && !post.is_removed
+        && post.visibility == gpui_telegram_proto::ContentVisibility::Public
 }
 
 /// Fast PK check inside a reader or write `tx` (eliminates TOCTOU).
-/// Returns `Ok(community_id)` iff post exists with `status == 'published'` AND `is_removed == 0`.
-/// Returns `Err(TelegramError::NotFound)` for Draft, Scheduled, Deleted, Removed, or nonexistent.
+/// Returns `Ok(community_id)` iff post exists with `status == 'published'`, `visibility != 'private'`, AND `is_removed == 0`.
+/// Returns `Err(TelegramError::NotFound)` for Draft, Scheduled, Private, Deleted, Removed, or nonexistent.
 pub fn ensure_post_publicly_interactable_conn(
     conn: &Connection,
     post_id: &str,
 ) -> Result<Option<String>, TelegramError> {
-    let row: Option<(String, i64, Option<String>)> = conn
+    let row: Option<(String, i64, Option<String>, String)> = conn
         .query_row(
-            "SELECT status, is_removed, community_id FROM community_posts WHERE post_id = ?1",
+            "SELECT status, is_removed, community_id, visibility FROM community_posts WHERE post_id = ?1",
             params![post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| TelegramError::Database(e.to_string()))?;
-    let Some((status_str, is_removed, comm_id)) = row else {
+    let Some((status_str, is_removed, comm_id, vis_str)) = row else {
         return Err(TelegramError::NotFound(format!(
             "Post '{post_id}' not found"
         )));
     };
     let status = PostStatus::parse(&status_str).unwrap_or(PostStatus::Deleted);
-    if status != PostStatus::Published || is_removed != 0 {
+    let vis = gpui_telegram_proto::ContentVisibility::parse(&vis_str)
+        .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+    if status != PostStatus::Published
+        || is_removed != 0
+        || vis == gpui_telegram_proto::ContentVisibility::Private
+    {
         return Err(TelegramError::NotFound(format!(
             "Post '{post_id}' not found"
         )));
@@ -126,9 +136,9 @@ pub fn ensure_comment_publicly_interactable_conn(
     conn: &Connection,
     comment_id: &str,
 ) -> Result<(String, Option<String>), TelegramError> {
-    let row: Option<(String, i64, i64, String, i64, Option<String>)> = conn
+    let row: Option<(String, i64, i64, String, i64, Option<String>, String)> = conn
         .query_row(
-            "SELECT c.post_id, c.is_deleted, c.is_removed, p.status, p.is_removed, p.community_id
+            "SELECT c.post_id, c.is_deleted, c.is_removed, p.status, p.is_removed, p.community_id, p.visibility
              FROM community_comments c
              JOIN community_posts p ON p.post_id = c.post_id
              WHERE c.comment_id = ?1",
@@ -141,18 +151,26 @@ pub fn ensure_comment_publicly_interactable_conn(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| TelegramError::Database(e.to_string()))?;
-    let Some((post_id, c_del, c_rem, p_status_str, p_rem, comm_id)) = row else {
+    let Some((post_id, c_del, c_rem, p_status_str, p_rem, comm_id, p_vis_str)) = row else {
         return Err(TelegramError::NotFound(format!(
             "Comment '{comment_id}' not found"
         )));
     };
     let p_status = PostStatus::parse(&p_status_str).unwrap_or(PostStatus::Deleted);
-    if c_del != 0 || c_rem != 0 || p_status != PostStatus::Published || p_rem != 0 {
+    let p_vis = gpui_telegram_proto::ContentVisibility::parse(&p_vis_str)
+        .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+    if c_del != 0
+        || c_rem != 0
+        || p_status != PostStatus::Published
+        || p_rem != 0
+        || p_vis == gpui_telegram_proto::ContentVisibility::Private
+    {
         return Err(TelegramError::NotFound(format!(
             "Comment '{comment_id}' not found"
         )));
@@ -343,6 +361,68 @@ pub async fn create_post(
         return resp;
     }
 
+    let billing_uid = auth.caller_user_id.or_else(|| {
+        auth.owner_user_id
+            .and_then(|u| u64::try_from(u).ok())
+            .filter(|&u| u > 0)
+            .map(gpui_telegram_core::types::UserId)
+    });
+    let mut create_mod_verdict: Option<gpui_telegram_proto::ModerationVerdictDto> = None;
+    if req.status == PostStatus::Published
+        && req.visibility == gpui_telegram_proto::ContentVisibility::Public
+    {
+        let Some(uid) = billing_uid else {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "moderation_actor_unbilled",
+                "Public community publishing requires an authenticated user account for official AI moderation quota",
+            );
+        };
+        let mut combined_body = req.body.clone();
+        for tp in &req.thread_parts {
+            if !tp.body.trim().is_empty() {
+                combined_body.push_str("\n\n");
+                combined_body.push_str(&tp.body);
+            }
+        }
+        let urls: Vec<String> = req
+            .link_preview
+            .as_ref()
+            .map(|lp| vec![lp.url.clone()])
+            .unwrap_or_default();
+        let sub = fabushi_harness::moderation::ModerationSubmission {
+            domain: gpui_telegram_proto::ModerationContentDomain::CommunityPost,
+            target_id: format!("post_pending_{}", uid.0),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(uid.0 as i64),
+            title: req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| combined_body.chars().take(60).collect()),
+            summary_or_body: combined_body,
+            urls,
+            artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                name: "tags.json".to_string(),
+                content: serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_string()),
+            }],
+            metadata_json: Some(json!({
+                "community_slug": req.community_slug,
+                "author_actor_id": auth.actor_id,
+                "format": req.format.as_str(),
+            })),
+        };
+        let outcome = match crate::routes::moderation::moderate_public_content(&state, uid, &sub)
+            .await
+        {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        };
+        create_mod_verdict = Some(outcome.verdict().clone());
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
         validate_create_post_references_conn(tx, &req)?;
@@ -352,12 +432,25 @@ pub async fn create_post(
     });
 
     match res {
-        Ok(created) => {
-            if created.post.status == PostStatus::Published && !created.post.is_removed {
+        Ok(mut created) => {
+            if let Some(ref v) = create_mod_verdict {
+                let _ = state.db.stamp_community_post_moderation(
+                    &created.post.post_id,
+                    created.post.visibility,
+                    v,
+                );
+                created.post.moderation_status = Some(v.outcome.as_str().to_string());
+                created.post.moderation_summary = Some(if v.summary_zh.trim().is_empty() {
+                    v.summary_en.clone()
+                } else {
+                    v.summary_zh.clone()
+                });
+            }
+            if is_post_publicly_interactable(&created.post) {
                 let _ = state.community_search_indexer.index_post(&created.post);
                 let _ = sync_post_to_pds(&state, &auth.actor, &created.post).await;
                 for tp in &created.thread_posts {
-                    if tp.status == PostStatus::Published && !tp.is_removed {
+                    if is_post_publicly_interactable(tp) {
                         let _ = state.community_search_indexer.index_post(tp);
                         let _ = sync_post_to_pds(&state, &auth.actor, tp).await;
                     }
@@ -431,21 +524,114 @@ pub async fn update_post(
     Path(post_id): Path<String>,
     Json(req): Json<UpdatePostRequest>,
 ) -> Response {
+    let prior_meta: Option<(String, i64, String, String, Option<String>, String)> = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT status, is_removed, author_actor_id, visibility, title, body_markdown
+                 FROM community_posts WHERE post_id = ?1",
+                params![&post_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))
+        })
+        .ok()
+        .flatten();
+
+    let mut update_mod_verdict: Option<gpui_telegram_proto::ModerationVerdictDto> = None;
+    if let Some((prior_st_str, prior_removed, prior_author, prior_vis_str, prior_title, prior_body)) =
+        prior_meta
+    {
+        let prior_st = PostStatus::parse(&prior_st_str).unwrap_or(PostStatus::Deleted);
+        let prior_vis = gpui_telegram_proto::ContentVisibility::parse(&prior_vis_str)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+        let next_st = req.status.unwrap_or(prior_st);
+        let next_vis = req.visibility.unwrap_or(prior_vis);
+        let becoming_or_editing_public = next_st == PostStatus::Published
+            && prior_removed == 0
+            && next_vis == gpui_telegram_proto::ContentVisibility::Public
+            && (prior_author == auth.actor_id)
+            && (prior_vis.is_private()
+                || prior_st != PostStatus::Published
+                || req.title.is_some()
+                || req.body.is_some()
+                || req.visibility == Some(gpui_telegram_proto::ContentVisibility::Public));
+        if becoming_or_editing_public {
+            let billing_uid = auth.caller_user_id.or_else(|| {
+                auth.owner_user_id
+                    .and_then(|u| u64::try_from(u).ok())
+                    .filter(|&u| u > 0)
+                    .map(gpui_telegram_core::types::UserId)
+            });
+            let Some(uid) = billing_uid else {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "moderation_actor_unbilled",
+                    "Public community publishing requires an authenticated user account for official AI moderation quota",
+                );
+            };
+            let next_body = req.body.clone().unwrap_or(prior_body);
+            let next_title = req
+                .title
+                .clone()
+                .or(prior_title)
+                .unwrap_or_else(|| next_body.chars().take(60).collect());
+            let sub = fabushi_harness::moderation::ModerationSubmission {
+                domain: gpui_telegram_proto::ModerationContentDomain::CommunityPost,
+                target_id: post_id.clone(),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                author_user_id: Some(uid.0 as i64),
+                title: next_title,
+                summary_or_body: next_body,
+                urls: Vec::new(),
+                artifacts: Vec::new(),
+                metadata_json: None,
+            };
+            let outcome =
+                match crate::routes::moderation::moderate_public_content(&state, uid, &sub).await {
+                    Ok(o) => o,
+                    Err(resp) => return resp,
+                };
+            update_mod_verdict = Some(outcome.verdict().clone());
+        }
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
-        let prior: Option<(String, i64, String)> = tx.query_row(
-                "SELECT status, is_removed, author_actor_id FROM community_posts WHERE post_id = ?1",
+        let prior: Option<(String, i64, String, String)> = tx
+            .query_row(
+                "SELECT status, is_removed, author_actor_id, visibility FROM community_posts WHERE post_id = ?1",
                 params![&post_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
-        let Some((prior_status_str, prior_removed, prior_author)) = prior else {
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        let Some((prior_status_str, prior_removed, prior_author, prior_vis_str)) = prior else {
             return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
         };
         let prior_status = PostStatus::parse(&prior_status_str).unwrap_or(PostStatus::Deleted);
-        if matches!(prior_status, PostStatus::Draft | PostStatus::Scheduled)
+        let prior_vis = gpui_telegram_proto::ContentVisibility::parse(&prior_vis_str)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+        if (matches!(prior_status, PostStatus::Draft | PostStatus::Scheduled)
+            || prior_vis == gpui_telegram_proto::ContentVisibility::Private)
             && prior_author != auth.actor_id
-        { return Err(TelegramError::NotFound(format!("Post '{post_id}' not found"))); }
-        let was_public = prior_status == PostStatus::Published && prior_removed == 0;
+        {
+            return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+        }
+        let was_public = prior_status == PostStatus::Published
+            && prior_removed == 0
+            && prior_vis == gpui_telegram_proto::ContentVisibility::Public;
         let mut updated = ops::update_post_tx(tx, &post_id, &auth.actor_id, &req, now_ms)?;
         sanitize_post_embedded_refs_conn(tx, &mut updated);
         if !was_public && is_post_publicly_interactable(&updated) {
@@ -453,7 +639,20 @@ pub async fn update_post(
         }
         Ok((updated, was_public))
     }) {
-        Ok((updated, was_public)) => {
+        Ok((mut updated, was_public)) => {
+            if let Some(ref v) = update_mod_verdict {
+                let _ = state.db.stamp_community_post_moderation(
+                    &updated.post_id,
+                    updated.visibility,
+                    v,
+                );
+                updated.moderation_status = Some(v.outcome.as_str().to_string());
+                updated.moderation_summary = Some(if v.summary_zh.trim().is_empty() {
+                    v.summary_en.clone()
+                } else {
+                    v.summary_zh.clone()
+                });
+            }
             sync_post_in_search(&state, &updated);
             if is_post_publicly_interactable(&updated) {
                 if !was_public { let _ = sync_post_to_pds(&state, &auth.actor, &updated).await; }

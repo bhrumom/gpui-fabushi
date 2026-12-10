@@ -177,6 +177,7 @@ pub struct MomentsMusicPublishDraft {
     pub album_title: String,
     pub genre: String,
     pub lyrics_or_style: String,
+    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub error: Option<String>,
     pub submitting: bool,
 }
@@ -210,6 +211,7 @@ pub struct MomentsBookPublishDraft {
     pub summary: String,
     pub chapter_title: String,
     pub chapter_content: String,
+    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub error: Option<String>,
     pub submitting: bool,
 }
@@ -262,6 +264,7 @@ pub struct MomentsShopEditorState {
     pub cover_image_url: String,
     pub description: String,
     pub status: FabushiShopGoodsStatus,
+    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub error: Option<String>,
     pub submitting: bool,
 }
@@ -278,6 +281,7 @@ impl Default for MomentsShopEditorState {
             cover_image_url: String::new(),
             description: String::new(),
             status: FabushiShopGoodsStatus::OnSale,
+            visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
             error: None,
             submitting: false,
         }
@@ -317,6 +321,7 @@ impl MomentsShopEditorState {
         self.cover_image_url = goods.cover_image_url.clone().unwrap_or_default();
         self.description = goods.description.clone();
         self.status = editable_status;
+        self.visibility = goods.visibility;
         self.error = None;
         self.submitting = false;
     }
@@ -519,6 +524,7 @@ pub struct MomentsUiState {
     pub composer_body_draft: String,
     pub composer_tags_draft: String,
     pub composer_media: Vec<MomentDraftMediaItem>,
+    pub composer_visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub composer_error: Option<String>,
     pub commenting_post_id: Option<String>,
     pub comment_reply_to_id: Option<String>,

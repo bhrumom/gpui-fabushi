@@ -262,6 +262,9 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
         })
         .collect();
 
+    // Unmoderated harness callback mirrors are strictly Private (owner-only).
+    // Public Moments MUST enter via moderated `POST /api/v1/fabushi/moments` or `PATCH /moments/{id}/visibility`.
+    let callback_visibility = gpui_telegram_proto::ContentVisibility::Private;
     let input = ServerMomentPostInput {
         id: Some(post.id.clone()),
         owner_user_id,
@@ -283,6 +286,11 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
         tags,
         source_origin,
         created_at_ms: Some(post.created_at_ms),
+        visibility: callback_visibility,
+        moderation_status: "private_exempt".to_string(),
+        moderation_summary: None,
+        moderation_model: None,
+        moderation_sha256: None,
     };
 
     if let Err(err) = db.upsert_moment_post(&input) {
@@ -459,6 +467,57 @@ async fn moments_publish(
         }
     }
 
+    // Per-user BotAutonomous insights and user-scoped default-bot moments are always private.
+    let effective_visibility = if req.visibility.is_private()
+        || source_origin == FabushiMomentOriginDto::BotAutonomous
+        || actor.actor_id.starts_with("bot:777000:u:")
+    {
+        gpui_telegram_proto::ContentVisibility::Private
+    } else {
+        gpui_telegram_proto::ContentVisibility::Public
+    };
+
+    let media_urls: Vec<String> = media
+        .iter()
+        .filter_map(|m| m.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .collect();
+    let submission = fabushi_harness::moderation::ModerationSubmission {
+        domain: gpui_telegram_proto::ModerationContentDomain::Moment,
+        target_id: explicit_id
+            .clone()
+            .unwrap_or_else(|| format!("fpost_pending_{}", auth.user_id.0)),
+        visibility: effective_visibility,
+        author_user_id: Some(actor.owner_user_id),
+        title: if title.trim().is_empty() {
+            body.chars().take(60).collect()
+        } else {
+            title.clone()
+        },
+        summary_or_body: body.to_string(),
+        urls: media_urls,
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "tags.json".to_string(),
+            content: serde_json::to_string(&sanitized_tags).unwrap_or_else(|_| "[]".to_string()),
+        }],
+        metadata_json: Some(json!({
+            "author_id": actor.actor_id,
+            "author_name": actor.display_name,
+            "source_origin": source_origin,
+        })),
+    };
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        &state,
+        auth.user_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let verdict = mod_outcome.verdict();
+
     let input = ServerMomentPostInput {
         id: explicit_id,
         owner_user_id: actor.owner_user_id,
@@ -475,6 +534,11 @@ async fn moments_publish(
         tags: sanitized_tags,
         source_origin,
         created_at_ms: None,
+        visibility: effective_visibility,
+        moderation_status: verdict.outcome.as_str().to_string(),
+        moderation_summary: Some(mod_outcome.summary_text()),
+        moderation_model: Some(verdict.model_id.clone()),
+        moderation_sha256: Some(verdict.content_sha256.clone()),
     };
 
     match state.db.upsert_moment_post(&input) {

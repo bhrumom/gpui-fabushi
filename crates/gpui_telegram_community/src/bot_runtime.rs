@@ -664,6 +664,9 @@ mod tests {
             scheduled_at_ms: None,
             created_at_ms: 1000,
             updated_at_ms: 1000,
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         };
 
         let woken = BotWakeSelector::select_bots_for_event(
@@ -823,6 +826,9 @@ mod tests {
                     scheduled_at_ms: None,
                     created_at_ms: 1000,
                     updated_at_ms: 1000,
+                    visibility: gpui_telegram_proto::ContentVisibility::Public,
+                    moderation_status: None,
+                    moderation_summary: None,
                 };
 
                 // Mode A: 5 consecutive turns with identical trigger; Mode B: 5 turns with short triggers

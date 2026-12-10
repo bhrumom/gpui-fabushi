@@ -177,6 +177,20 @@ impl ScenesClient {
             .request_json(Method::DELETE, &path, Some(token), None::<&()>)
             .await
     }
+
+    pub async fn update_visibility(
+        &self,
+        token: &str,
+        scene_id: &str,
+        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
+    ) -> Result<
+        gpui_telegram_proto::moderation_contracts::UpdateContentVisibilityResponse,
+        HttpClientError,
+    > {
+        self.http
+            .update_code_scene_visibility(token, scene_id, visibility)
+            .await
+    }
 }
 
 fn validate_scene_id(scene_id: &str) -> Result<&str, HttpClientError> {

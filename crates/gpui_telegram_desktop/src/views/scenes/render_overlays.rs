@@ -896,7 +896,97 @@ pub(super) fn render_publish_scene_modal(
                             active_field,
                             false,
                             cx,
-                        )),
+                        ))
+                        .child({
+                            let vis = draft.visibility;
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xCBD5E1))
+                                        .child(tr_str(lang, "发布可见性", "Visibility")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("scenes-pub-vis-public")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(999.0))
+                                                .cursor_pointer()
+                                                .bg(if vis.is_public() {
+                                                    rgb(0xFE2C55)
+                                                } else {
+                                                    rgba(0xFFFFFF10)
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.publish_draft.visibility =
+                                                        gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                                                    cx.notify();
+                                                }))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "公开（官方 AI 审核通过即上架）",
+                                                    "Public (Official AI Auto-Publish)",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("scenes-pub-vis-private")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(999.0))
+                                                .cursor_pointer()
+                                                .bg(if vis.is_private() {
+                                                    rgb(0xFE2C55)
+                                                } else {
+                                                    rgba(0xFFFFFF10)
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.publish_draft.visibility =
+                                                        gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                                                    cx.notify();
+                                                }))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "仅自己可见（免审核）",
+                                                    "Private · Only Me (No Review)",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x94A3B8))
+                                        .child(if vis.is_private() {
+                                            tr_str(
+                                                lang,
+                                                "私密场景仅自己可见，免审核且不消耗官方订阅 AI 额度。",
+                                                "Private scenes bypass AI review and stay visible only to you.",
+                                            )
+                                        } else {
+                                            tr_str(
+                                                lang,
+                                                "公开代码场景由 Fabushi 官方订阅模型 AI 审核，通过即自动上架视界。",
+                                                "Public code scenes are audited by Fabushi official subscription models and go live automatically.",
+                                            )
+                                        }),
+                                )
+                        }),
                 )
                 .child(
                     // Modal footer
@@ -948,6 +1038,8 @@ pub(super) fn render_publish_scene_modal(
                                 }))
                                 .child(if draft.submitting {
                                     tr_str(lang, "正在上架...", "Publishing...")
+                                } else if draft.visibility.is_private() {
+                                    tr_str(lang, "私密保存（免审核）", "Save Privately")
                                 } else {
                                     tr_str(lang, "立即上架到视界", "Publish to Feed")
                                 }),

@@ -452,7 +452,83 @@ pub async fn execute_community_im_tool(
             if let Err(e) = validate_community_media_access_db(ctx.db, &allowed_uids, &media_ids) {
                 return Err(format!("Forbidden: {e}"));
             }
-            let created = ctx
+
+            let mut create_mod_verdict: Option<gpui_telegram_proto::ModerationVerdictDto> = None;
+            if req.status == PostStatus::Published
+                && req.visibility == gpui_telegram_proto::ContentVisibility::Public
+            {
+                let billing_uid = session_uid.or_else(|| {
+                    actor
+                        .owner_user_id
+                        .and_then(|u| u64::try_from(u).ok())
+                        .filter(|&u| u > 0)
+                        .map(UserId)
+                });
+                let Some(uid) = billing_uid else {
+                    return Err("Forbidden: public community publishing requires an authenticated user account for official AI moderation quota".to_string());
+                };
+                let Some(state) = ctx.state_weak.get().and_then(|w| w.upgrade()) else {
+                    return Err("Moderation service unavailable: server AppState not initialized".to_string());
+                };
+                let mut combined_body = req.body.clone();
+                for tp in &req.thread_parts {
+                    if !tp.body.trim().is_empty() {
+                        combined_body.push_str("\n\n");
+                        combined_body.push_str(&tp.body);
+                    }
+                }
+                let urls: Vec<String> = req
+                    .link_preview
+                    .as_ref()
+                    .map(|lp| vec![lp.url.clone()])
+                    .unwrap_or_default();
+                let sub = fabushi_harness::moderation::ModerationSubmission {
+                    domain: gpui_telegram_proto::ModerationContentDomain::CommunityPost,
+                    target_id: format!("hermes_post_pending_{}", uid.0),
+                    visibility: gpui_telegram_proto::ContentVisibility::Public,
+                    author_user_id: Some(uid.0 as i64),
+                    title: req
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| combined_body.chars().take(60).collect()),
+                    summary_or_body: combined_body,
+                    urls,
+                    artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                        name: "tags.json".to_string(),
+                        content: serde_json::to_string(&req.tags)
+                            .unwrap_or_else(|_| "[]".to_string()),
+                    }],
+                    metadata_json: Some(json!({
+                        "community_slug": req.community_slug,
+                        "author_actor_id": actor.actor_id,
+                        "format": req.format.as_str(),
+                    })),
+                };
+                match crate::routes::moderation::moderate_public_content(&state, uid, &sub).await {
+                    Ok(o) => create_mod_verdict = Some(o.verdict().clone()),
+                    Err(resp) => {
+                        let status = resp.status();
+                        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                            .await
+                            .unwrap_or_default();
+                        let msg = serde_json::from_slice::<Value>(&bytes)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("message")
+                                    .or_else(|| v.get("summary_zh"))
+                                    .and_then(|m| m.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| format!("AI moderation failed (HTTP {})", status.as_u16()));
+                        return Err(msg);
+                    }
+                }
+            }
+
+            let mut created = ctx
                 .db
                 .pool()
                 .with_transaction(|tx| {
@@ -463,11 +539,25 @@ pub async fn execute_community_im_tool(
                 })
                 .map_err(|e| e.to_string())?;
 
-            if created.post.status == PostStatus::Published && !created.post.is_removed {
+            if let Some(ref v) = create_mod_verdict {
+                let _ = ctx.db.stamp_community_post_moderation(
+                    &created.post.post_id,
+                    created.post.visibility,
+                    v,
+                );
+                created.post.moderation_status = Some(v.outcome.as_str().to_string());
+                created.post.moderation_summary = Some(if v.summary_zh.trim().is_empty() {
+                    v.summary_en.clone()
+                } else {
+                    v.summary_zh.clone()
+                });
+            }
+
+            if is_post_publicly_interactable(&created.post) {
                 if let Some(idx) = ctx.community_search.upgrade() {
                     let _ = idx.index_post(&created.post);
                     for tp in &created.thread_posts {
-                        if tp.status == PostStatus::Published && !tp.is_removed {
+                        if is_post_publicly_interactable(tp) {
                             let _ = idx.index_post(tp);
                         }
                     }
@@ -476,7 +566,7 @@ pub async fn execute_community_im_tool(
                 if let Some(state) = ctx.state_weak.get().and_then(|w| w.upgrade()) {
                     let _ = sync_post_to_pds(&state, &actor, &created.post).await;
                     for tp in &created.thread_posts {
-                        if tp.status == PostStatus::Published && !tp.is_removed {
+                        if is_post_publicly_interactable(tp) {
                             let _ = sync_post_to_pds(&state, &actor, tp).await;
                         }
                     }

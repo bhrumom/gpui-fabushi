@@ -1117,6 +1117,7 @@ fn test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_a
     assert_eq!(insp.bot_access_level, "workspace");
     assert!(!insp.bot_computer_use);
     assert!(!insp.bot_allow_automation);
+    assert!(!insp.bot_allow_autonomous_moments);
     assert!(!insp.bot_backup_models_auto);
     assert_eq!(insp.bot_backup_models, vec!["claude-sonnet-4"]);
     assert_eq!(insp.bot_additional_folders, vec!["/tmp/shared-docs"]);

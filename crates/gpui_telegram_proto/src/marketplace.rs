@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::moderation_contracts::ContentVisibility;
+
 /// Full schema of an executable tool discovered from a real MCP server or verified native connector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +116,12 @@ pub struct MarketplaceAppListingDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_user_id: Option<u64>,
     pub published_at_ms: i64,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +237,8 @@ pub struct PublishMarketplaceAppRequest {
     pub auth_fields: Vec<MarketplaceAuthFieldDto>,
     #[serde(default)]
     pub verify_before_publish: bool,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 /// Request body for `POST /api/v1/marketplace/connections/connect`.

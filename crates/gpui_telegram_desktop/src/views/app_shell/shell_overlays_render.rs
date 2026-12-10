@@ -857,6 +857,7 @@ impl AppShell {
             });
 
         let has_full_window_modal = self.overlays.login_modal_open
+            || self.overlays.content_report_modal.is_some()
             || contacts_open
             || creation_modal_open
             || self.main_menu_drawer.read(cx).is_open
@@ -2466,6 +2467,29 @@ impl AppShell {
                             ),
                     )
                     .into_any_element(),
+            );
+        }
+        if let Some(report_modal) = self.overlays.content_report_modal.clone() {
+            layers.push(
+                modal_backdrop_shell(
+                    "content-report-modal-backdrop",
+                    macos_modal_backdrop_rgba(pal),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_content_report_modal(cx);
+                    }),
+                )
+                .child(
+                    crate::views::content_hub::content_report_modal::render_content_report_modal_card(
+                        &report_modal,
+                        pal,
+                        lang,
+                        cx,
+                    ),
+                )
+                .into_any_element(),
             );
         }
         layers

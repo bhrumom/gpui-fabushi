@@ -3527,16 +3527,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "create_book",
             ToolsetId::PlatformIm,
-            "Create a rich multi-chapter book draft saved to the caller's Fabushi cloud creations (Fabushi Books format, ready for reading and review submission).",
-            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Book title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string", "description": "Book synopsis (10..=2000 chars for review readiness)."}, "author": {"type": "string", "description": "Optional author display name; defaults to caller's user profile name."}, "language": {"type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)."}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "series_name": {"type": "string"}, "series_index": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "blurb": {"type": "string"}, "cover": {"type": "object"}, "chapters": {"type": "array", "description": "Rich multi-chapter array (BookChapter objects or { title, paragraphs/content } objects with >=50 chars of real readable prose; never placeholders).", "items": {"type": "object"}}}, "required": ["title"]}),
+            "Create a rich multi-chapter book saved to the caller's Fabushi cloud creations (Fabushi Books format). Supports optional visibility ('private' = 仅自己可见，免审核; 'public' = reviewed server-side by Fabushi's built-in Book Official AI Reviewer using official subscription models and auto-published upon approval).",
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Book title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string", "description": "Book synopsis (10..=2000 chars for public publishing)."}, "author": {"type": "string", "description": "Optional author display name; defaults to caller's user profile name."}, "language": {"type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)."}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "series_name": {"type": "string"}, "series_index": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "blurb": {"type": "string"}, "cover": {"type": "object"}, "visibility": {"type": "string", "enum": ["public", "private"], "description": "Audience visibility: 'public' (server-side Book Official AI Review auto-publish) or 'private' (仅自己可见，免审核)."}, "chapters": {"type": "array", "description": "Rich multi-chapter array (BookChapter objects or { title, paragraphs/content } objects with >=50 chars of real readable prose; never placeholders).", "items": {"type": "object"}}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "create_music",
             ToolsetId::PlatformIm,
-            "Compose a playable music creation draft saved to the caller's Fabushi cloud creations (Fabushi Music format with melody, chords, synced lyrics, automatically synthesized WAV audio & 5-bit waveform).",
-            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Track or album title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "artist": {"type": "string"}, "album_title": {"type": "string"}, "primary_genre": {"type": "string"}, "mood_tags": {"type": "array", "items": {"type": "string"}}, "bpm": {"type": "integer", "minimum": 30, "maximum": 300}, "musical_key": {"type": "string"}, "time_signature": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "tracks": {"type": "array", "description": "Structured track list with title, lyrics, melody_notes, and chord_progression (automatically synthesizes playable PCM/WAV audio and 5-bit waveform).", "items": {"type": "object"}}, "synthesize_audio": {"type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)."}}, "required": ["title"]}),
+            "Compose a playable music creation saved to the caller's Fabushi cloud creations (Fabushi Music format with melody, chords, synced lyrics, automatically synthesized WAV audio & 5-bit waveform). Supports optional visibility ('private' = 仅自己可见，免审核; 'public' = reviewed server-side by Fabushi's built-in Music Official AI Reviewer using official subscription models and auto-published upon approval).",
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Track or album title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "artist": {"type": "string"}, "album_title": {"type": "string"}, "primary_genre": {"type": "string"}, "mood_tags": {"type": "array", "items": {"type": "string"}}, "bpm": {"type": "integer", "minimum": 30, "maximum": 300}, "musical_key": {"type": "string"}, "time_signature": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "visibility": {"type": "string", "enum": ["public", "private"], "description": "Audience visibility: 'public' (server-side Music Official AI Review auto-publish) or 'private' (仅自己可见，免审核)."}, "tracks": {"type": "array", "description": "Structured track list with title, lyrics, melody_notes, and chord_progression (automatically synthesizes playable PCM/WAV audio and 5-bit waveform).", "items": {"type": "object"}}, "synthesize_audio": {"type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)."}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3559,8 +3559,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "submit_creation_for_review",
             ToolsetId::PlatformIm,
-            "Validate and submit one of the caller's own Fabushi cloud creations for publishing review (transitions Draft/Rejected/Published-update to PendingReview; returns structured validation_errors if incomplete).",
-            json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "visibility": {"type": "string", "enum": ["public", "unlisted"]}, "notes": {"type": "string"}}, "required": ["creation_id"]}),
+            "Publish one of the caller's own Fabushi cloud creations: 'public' (default) or 'unlisted' runs Fabushi's server-side domain-specialized Official AI Reviewer (official subscription designated models only; local/BYOK/free models are never accepted) and automatically publishes upon approval (自动上架); 'private' (仅自己可见) bypasses AI review completely and remains visible only to the owner.",
+            json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "visibility": {"type": "string", "enum": ["public", "private", "unlisted"], "description": "Audience visibility: 'public' (default, server-side Official AI Review auto-publish), 'unlisted' (Official AI Review auto-publish without catalog listing), or 'private' (仅自己可见，免审核)."}, "notes": {"type": "string"}}, "required": ["creation_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3592,7 +3592,25 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
 fn fabushi_goods_tool_specs() -> Vec<HermesToolSpec> {
     fabushi_harness::feed::goods_tools::goods_tool_specs()
         .into_iter()
-        .map(|spec| {
+        .map(|mut spec| {
+            if matches!(
+                spec.name,
+                "fabushi_goods_create" | "fabushi_goods_update"
+            ) {
+                if let Some(props) = spec
+                    .parameters_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.entry("visibility".to_string()).or_insert_with(|| {
+                        json!({
+                            "type": "string",
+                            "enum": ["public", "private"],
+                            "description": "Audience visibility: 'public' (default — reviewed server-side by Fabushi's Official Product AI Reviewer using official subscription models and auto-listed upon approval) or 'private' (仅自己可见 — bypasses AI review completely and stays visible only to the owner)."
+                        })
+                    });
+                }
+            }
             let risk_level = if spec.read_only {
                 ToolRiskLevel::ReadOnly
             } else {
@@ -4933,7 +4951,9 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "验证域名",
         "域名所有权",
         "个人网页快捷方式",
-        "人工审核",
+        "AI审核",
+        "官方审核",
+        "私密发布",
     ];
     if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
         return true;
@@ -6821,6 +6841,21 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
             if !has_title {
                 return Err(format!("{spec_name} requires non-empty 'title'"));
             }
+            if let Some(vis) = obj
+                .get("visibility")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if gpui_telegram_proto::moderation_contracts::ContentVisibility::parse(vis)
+                    .is_none()
+                    && !vis.eq_ignore_ascii_case("unlisted")
+                {
+                    return Err(format!(
+                        "{spec_name} 'visibility' must be 'public' or 'private' (got '{vis}')"
+                    ));
+                }
+            }
             if spec_name == "create_music" {
                 if let Some(bpm_val) = obj.get("bpm").filter(|v| !v.is_null()) {
                     let Some(bpm) = bpm_val.as_i64() else {
@@ -6841,6 +6876,21 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_id {
                 return Err(format!("{spec_name} requires non-empty 'creation_id'"));
+            }
+            if let Some(vis) = obj
+                .get("visibility")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if gpui_telegram_proto::moderation_contracts::ContentVisibility::parse(vis)
+                    .is_none()
+                    && !vis.eq_ignore_ascii_case("unlisted")
+                {
+                    return Err(format!(
+                        "{spec_name} 'visibility' must be 'public', 'private', or 'unlisted' (got '{vis}')"
+                    ));
+                }
             }
             if spec_name == "update_my_creation" {
                 if let Some(rev_val) = obj.get("expected_revision").filter(|v| !v.is_null()) {

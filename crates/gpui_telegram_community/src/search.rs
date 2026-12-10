@@ -481,9 +481,12 @@ impl CommunitySearchIndexer {
         })
     }
 
-    /// Upserts a `CommunityPostDto` into the index (or deletes it if unpublished/removed).
+    /// Upserts a `CommunityPostDto` into the index (or deletes it if unpublished/removed/private).
     pub fn index_post(&self, post: &CommunityPostDto) -> Result<()> {
-        if post.status != PostStatus::Published || post.is_removed {
+        if post.status != PostStatus::Published
+            || post.is_removed
+            || post.visibility == gpui_telegram_proto::ContentVisibility::Private
+        {
             return self.delete_post(&post.post_id);
         }
         let doc = CommunityIndexDoc::from_post(post);

@@ -1622,6 +1622,7 @@ mod tests {
             source_rev_id: None,
             channel: None,
             upgrade_diff_summary: None,
+            visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
         };
 
         let sub_resp = client

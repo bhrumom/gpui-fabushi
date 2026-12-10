@@ -4973,7 +4973,7 @@ impl CommunityWorkspace {
             ("detach-quote", "解绑引用", "Detach quote", true),
             ("mute-acct", "静音该账户", "Mute account", !is_author),
             ("block-acct", "拉黑该账户", "Block account", !is_author),
-            ("report", "举报帖子 (Ozone)", "Report post", true),
+            ("report", "举报帖子", "Report post", true),
             ("delete", "删除帖子", "Delete post", is_author),
         ];
 
@@ -5062,11 +5062,14 @@ impl CommunityWorkspace {
                                         Some(CommunityPopover::DeletePostConfirm(pid_act.clone()));
                                 }
                                 "report" => {
-                                    this.report_post_or_comment(
-                                        pid_act.clone(),
-                                        author_act.clone(),
-                                        comm_act.clone(),
-                                        "Reported via Bluesky Ozone menu".to_string(),
+                                    let title_preview: String =
+                                        text_act.trim().chars().take(60).collect();
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::OpenContentReportModal {
+                                            domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::CommunityPost,
+                                            target_id: pid_act.clone(),
+                                            target_title: title_preview,
+                                        },
                                         cx,
                                     );
                                 }

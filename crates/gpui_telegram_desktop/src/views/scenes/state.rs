@@ -43,6 +43,7 @@ pub struct PublishSceneDraft {
     pub video_url: String,
     pub source_repo_url: String,
     pub runtime_kind: CodeSceneRuntimeKind,
+    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -121,6 +122,7 @@ impl PublishSceneDraft {
             video_url,
             cover_image_url: None,
             source_repo_url,
+            visibility: self.visibility,
         })
     }
 }
@@ -195,6 +197,9 @@ pub fn seed_to_code_scene_dto(seed: &BuiltinCodeSceneSeed, idx: usize) -> CodeSc
         bookmarked_by_me: false,
         created_at_ms: base_ts,
         updated_at_ms: base_ts,
+        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
+        moderation_status: None,
+        moderation_summary: None,
     }
 }
 

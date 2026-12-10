@@ -36,6 +36,7 @@ pub(crate) enum ShellInputTarget {
     OrcaJumpPalette,
     ComputerTerminal(Entity<crate::views::ComputerWorkbench>),
     ComputerDesktop(Entity<crate::views::ComputerWorkbench>),
+    ContentReportModal,
     PublishReviewModal,
     ModalContainer,
     StudioInput,
@@ -144,6 +145,10 @@ impl AppShell {
         // Z #14.5: Consented Teleport modal
         if self.cua_runtime.pending_teleport_modal.is_some() {
             return ShellInputTarget::Absorbed;
+        }
+        // Z #14.2: Unified ContentReportModal
+        if self.overlays.content_report_modal.is_some() {
+            return ShellInputTarget::ContentReportModal;
         }
         // Z #14: PublishReviewModal
         if self.is_publish_review_modal_active(cx) {
@@ -816,7 +821,8 @@ impl AppShell {
             }
             ShellInputTarget::ComputerDesktop(_)
             | ShellInputTarget::FloatingCuaStream(_) => ImeAnchorKey::Generic,
-            ShellInputTarget::PublishReviewModal
+            ShellInputTarget::ContentReportModal
+            | ShellInputTarget::PublishReviewModal
             | ShellInputTarget::ContentHubInput => ImeAnchorKey::ContentHubInput,
             ShellInputTarget::ModalContainer
             | ShellInputTarget::CreateBotBox(_)
@@ -862,6 +868,11 @@ impl AppShell {
         crate::components::ui::clear_active_shell_ime_preedit();
         if had_shell_preedit {
             cx.notify();
+        }
+        if let Some(m) = self.overlays.content_report_modal.as_mut() {
+            if m.clear_ime_preedit() {
+                cx.notify();
+            }
         }
         self.bot_browser.ime_preedit_input_gen = None;
         self.community_ime_preedit_input_gen = None;
@@ -971,6 +982,11 @@ impl AppShell {
     fn target_accepts_ime_text(&self, target: &ShellInputTarget, cx: &App) -> bool {
         match target {
             ShellInputTarget::Absorbed | ShellInputTarget::OrcaSecurityModal => false,
+            ShellInputTarget::ContentReportModal => self
+                .overlays
+                .content_report_modal
+                .as_ref()
+                .is_some_and(|m| m.has_focused_input()),
             ShellInputTarget::PublishReviewModal => self.is_publish_review_modal_input_active(cx),
             ShellInputTarget::ModalContainer => {
                 self.modal_container.read(cx).dialog.has_text_input()
@@ -1020,6 +1036,12 @@ impl AppShell {
                 (String::new(), ov.read(cx).desktop_ime_preedit.clone().or_else(pre))
             }
             ShellInputTarget::FloatingCuaStream(_) => (String::new(), pre()),
+            ShellInputTarget::ContentReportModal => self
+                .overlays
+                .content_report_modal
+                .as_ref()
+                .map(|m| m.active_text_and_preedit(&self.ime))
+                .unwrap_or_else(|| (String::new(), None)),
             ShellInputTarget::PublishReviewModal => self
                 .content_hub
                 .read(cx)
@@ -1194,6 +1216,12 @@ impl AppShell {
             }
             ShellInputTarget::ComputerDesktop(_)
             | ShellInputTarget::FloatingCuaStream(_) => {}
+            ShellInputTarget::ContentReportModal => {
+                if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                    let _ = m.clear_active_field();
+                    cx.notify();
+                }
+            }
             ShellInputTarget::PublishReviewModal => {
                 self.content_hub.update(cx, |h, hcx| {
                     let _ = h.publish_modal.clear_active_field();
@@ -1428,6 +1456,15 @@ impl AppShell {
                         Vec::new(),
                         cx,
                     );
+                }
+            }
+            ShellInputTarget::ContentReportModal => {
+                if !clean_multiline.is_empty() {
+                    if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                        if m.insert_text(&clean_multiline) {
+                            cx.notify();
+                        }
+                    }
                 }
             }
             ShellInputTarget::PublishReviewModal => {
@@ -1784,6 +1821,11 @@ impl AppShell {
         // Step 1.5 — Z #14.5: Consented Teleport modal
         if self.cua_runtime.pending_teleport_modal.take().is_some() {
             cx.notify();
+            return true;
+        }
+        // Step 1.8 — Z #14.2: ContentReportModal
+        if self.overlays.content_report_modal.is_some() {
+            self.close_content_report_modal(cx);
             return true;
         }
         // Step 2 — Z #14: PublishReviewModal
@@ -2585,6 +2627,24 @@ impl AppShell {
                     mods,
                     cx,
                 );
+                cx.notify();
+                true
+            }
+            ShellInputTarget::ContentReportModal => {
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                {
+                    self.clear_all_ime_preedits(cx);
+                    cx.notify();
+                    return true;
+                }
+                if key == "enter"
+                    && (self.take_ime_preedit_commit(cx) || self.ime.take_just_committed())
+                {
+                    return true;
+                }
+                if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                    let _ = m.handle_non_char_key(key, is_shift, is_alt);
+                }
                 cx.notify();
                 true
             }
@@ -3900,6 +3960,24 @@ impl AppShell {
                 self.ime.clear_commit_fence();
                 crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
             }
+            ShellInputTarget::ContentReportModal => {
+                if self
+                    .overlays
+                    .content_report_modal
+                    .as_ref()
+                    .is_some_and(|m| m.has_focused_input())
+                {
+                    self.ime.ime_preedit = Some(new_text.to_string());
+                    self.ime.clear_commit_fence();
+                    crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
+                    if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                        m.set_ime_preedit(Some(new_text));
+                    }
+                    cx.notify();
+                } else {
+                    self.clear_all_ime_preedits(cx);
+                }
+            }
             ShellInputTarget::PublishReviewModal => {
                 if self.is_publish_review_modal_input_active(cx) {
                     self.ime.ime_preedit = Some(new_text.to_string());
@@ -4166,6 +4244,7 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::ComputerTerminal(_)
             | ShellInputTarget::ComputerDesktop(_)
             | ShellInputTarget::FloatingCuaStream(_)
+            | ShellInputTarget::ContentReportModal
             | ShellInputTarget::PublishReviewModal
             | ShellInputTarget::ModalContainer
             | ShellInputTarget::StudioInput

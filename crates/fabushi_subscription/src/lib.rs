@@ -13,6 +13,7 @@ pub mod error;
 pub mod fx;
 pub mod miniapp_auth;
 pub mod miniapp_payments;
+pub mod moderation_models;
 pub mod payments;
 pub mod routing;
 pub(crate) mod routing_presets;

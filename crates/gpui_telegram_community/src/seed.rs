@@ -298,6 +298,9 @@ fn mk_post(
         scheduled_at_ms: None,
         created_at_ms,
         updated_at_ms: created_at_ms,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
+        moderation_status: Some("approved".to_string()),
+        moderation_summary: None,
     }
 }
 

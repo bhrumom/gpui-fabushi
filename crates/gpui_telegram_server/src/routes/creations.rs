@@ -956,6 +956,59 @@ pub async fn creations_delete(
     }
 }
 
+fn creation_kind_to_moderation_domain(kind: CreationKind) -> gpui_telegram_proto::ModerationContentDomain {
+    match kind {
+        CreationKind::Music => gpui_telegram_proto::ModerationContentDomain::Music,
+        CreationKind::Book => gpui_telegram_proto::ModerationContentDomain::Book,
+        CreationKind::Game => gpui_telegram_proto::ModerationContentDomain::Game,
+        CreationKind::App => gpui_telegram_proto::ModerationContentDomain::MiniApp,
+    }
+}
+
+pub(crate) fn build_creation_moderation_submission(
+    dto: &UserCreationDto,
+    visibility: gpui_telegram_proto::ContentVisibility,
+) -> fabushi_harness::moderation::ModerationSubmission {
+    let domain = creation_kind_to_moderation_domain(dto.kind);
+    let payload_json = serde_json::to_string(&dto.payload).unwrap_or_else(|_| "{}".to_string());
+    let payload_snippet: String = payload_json.chars().take(24_000).collect();
+    let mut urls = Vec::new();
+    if let CreationPayload::App(ref app) = dto.payload {
+        if let Some(ref linked) = app.linked_miniapp {
+            if let Some(ref wu) = linked.web_url {
+                if !wu.trim().is_empty() {
+                    urls.push(wu.trim().to_string());
+                }
+            }
+        }
+    }
+    fabushi_harness::moderation::ModerationSubmission {
+        domain,
+        target_id: dto.creation_id.clone(),
+        visibility,
+        author_user_id: Some(dto.owner_user_id),
+        title: dto.title.clone(),
+        summary_or_body: if dto.subtitle.trim().is_empty() {
+            dto.summary.clone()
+        } else {
+            format!("{}\n\n{}", dto.subtitle, dto.summary)
+        },
+        urls,
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: format!("{}_payload.json", dto.kind.as_str()),
+            content: payload_snippet,
+        }],
+        metadata_json: Some(json!({
+            "kind": dto.kind.as_str(),
+            "author_display_name": dto.author_display_name,
+            "language": dto.language,
+            "genres": dto.genres,
+            "tags": dto.tags,
+            "age_rating": dto.age_rating,
+        })),
+    }
+}
+
 pub async fn creations_submit_review(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -966,18 +1019,121 @@ pub async fn creations_submit_review(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let now_ms = Utc::now().timestamp_millis();
-    match state
+    let (candidate, target_vis) = match state
         .db
-        .submit_creation_for_review(&creation_id, auth.user_id, &req, now_ms)
+        .validate_creation_submission_candidate(&creation_id, auth.user_id, &req)
     {
-        Ok(creation) => {
-            emit_user_creation_changed(&state, &creation);
+        Ok(pair) => pair,
+        Err(err) => return map_creation_err(err),
+    };
+
+    let submission = build_creation_moderation_submission(
+        &candidate,
+        gpui_telegram_proto::ContentVisibility::Public,
+    );
+    let now_ms = Utc::now().timestamp_millis();
+    let run = match crate::routes::moderation::run_official_moderation_with_failover(
+        &state,
+        auth.user_id,
+        "moderation_publish",
+        fabushi_harness::moderation::ModerationMode::PublishReview,
+        &submission,
+        None,
+        now_ms,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return crate::routes::moderation::map_moderation_engine_error(err),
+    };
+
+    let _ = state.db.insert_content_moderation_audit(
+        &crate::db::moderation_store::NewContentModerationAudit {
+            domain: submission.domain,
+            target_id: &submission.target_id,
+            mode: fabushi_harness::moderation::ModerationMode::PublishReview.as_str(),
+            actor_user_id: auth.user_id.0 as i64,
+            billed_user_id: auth.user_id.0 as i64,
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            verdict: &run.verdict,
+            input_tokens: run.input_tokens,
+            output_tokens: run.output_tokens,
+            created_at_ms: now_ms,
+        },
+    );
+
+    if run.verdict.outcome != gpui_telegram_proto::ModerationOutcomeStatus::Approved {
+        if let Ok(rejected_dto) = state.db.record_creation_ai_rejection(
+            &creation_id,
+            auth.user_id,
+            &run.verdict,
+            now_ms,
+        ) {
+            emit_user_creation_changed(&state, &rejected_dto);
+        }
+        let notif = fabushi_harness::moderation::build_publish_rejected_notification(
+            &candidate.title,
+            &run.verdict,
+        );
+        let _ = crate::routes::moderation::deliver_moderation_notification(
+            &state,
+            auth.user_id,
+            &notif,
+            None,
+        )
+        .await;
+        let msg = if run.verdict.summary_zh.trim().is_empty() {
+            run.verdict.summary_en.clone()
+        } else {
+            run.verdict.summary_zh.clone()
+        };
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "moderation_rejected",
+                "message": msg,
+                "summary_zh": run.verdict.summary_zh,
+                "summary_en": run.verdict.summary_en,
+                "remediation_hints": run.verdict.remediation_hints,
+                "verdict": run.verdict,
+            })),
+        )
+            .into_response();
+    }
+
+    match state.db.publish_creation_with_ai_verdict(
+        &creation_id,
+        auth.user_id,
+        target_vis,
+        req.notes.as_deref(),
+        &run.verdict,
+        now_ms,
+    ) {
+        Ok(res) => {
+            if res.creation.review_status == CreationReviewStatus::Published
+                && res.creation.visibility == CreationVisibility::Public
+            {
+                if let Err(err) = on_creation_approved(&state, &res.creation).await {
+                    tracing::warn!(
+                        creation_id = %res.creation.creation_id,
+                        error = %err,
+                        "Failed publishing AI-approved creation to ATProto/Ozone"
+                    );
+                }
+            }
+            emit_user_creation_changed(&state, &res.creation);
+            emit_public_catalog_changed(
+                &state,
+                &res.creation.creation_id,
+                res.creation.kind,
+                res.catalog_ws_action,
+            );
             (
                 StatusCode::OK,
                 Json(SubmitReviewResponse {
-                    creation,
+                    creation: res.creation,
                     validation_errors: Vec::new(),
+                    moderation_verdict: Some(run.verdict),
                 }),
             )
                 .into_response()
@@ -1583,7 +1739,7 @@ mod music_synth_tests {
         assert_ne!(media_id_1, media_id_2);
         assert!(!upd_music.tracks[1].melody_notes.is_empty());
 
-        // 3. Submit for review preserves canonical PendingReview FSM transition.
+        // 3. Submit for review executes official AI moderation and auto-publishes immediately.
         let sub_resp = app
             .oneshot(
                 Request::builder()
@@ -1602,7 +1758,8 @@ mod music_synth_tests {
         let sub_dto: SubmitReviewResponse = read_json(sub_resp).await;
         assert_eq!(
             sub_dto.creation.review_status,
-            CreationReviewStatus::PendingReview
+            CreationReviewStatus::Published
         );
+        assert!(sub_dto.moderation_verdict.is_some());
     }
 }

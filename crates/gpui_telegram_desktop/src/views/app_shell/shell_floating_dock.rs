@@ -37,6 +37,70 @@ const BOOK_AMBER: u32 = 0xD97706;
 const GAME_INDIGO: u32 = 0x6366F1;
 const PROGRESS_SCRUB_SEGMENTS: usize = 40;
 
+/// Target tab-page surface hosting the 3-State Floating Dock (never the window root or left rail).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatingDockHostSurface {
+    /// Inside `#app-shell-unified-openbot-sidepanel` (tabbed right area where `动态` lives).
+    UnifiedSidePanel,
+    /// Inside `#app-shell-chat-column` when in `Chats` with the right tabbed panel closed.
+    ChatColumn,
+    /// Inside `#app-shell-workspace-card` for standalone `Community`/`动态`, `ContentHub`,
+    /// `Browser`, `Scenes`, `OpenBot`, etc.
+    WorkspaceCard,
+}
+
+/// Resolves which tab-page container hosts the 3-State Floating Dock so it always renders
+/// inside the active content tab page and never overlaps the left nav rail or chat list.
+pub fn resolve_floating_dock_host_surface(
+    show_chat_sidebar: bool,
+    show_side_panel_pane: bool,
+    has_unified_side_panel: bool,
+    show_chat_pane: bool,
+) -> FloatingDockHostSurface {
+    if show_chat_sidebar && show_side_panel_pane && has_unified_side_panel {
+        FloatingDockHostSurface::UnifiedSidePanel
+    } else if show_chat_sidebar && show_chat_pane {
+        FloatingDockHostSurface::ChatColumn
+    } else {
+        FloatingDockHostSurface::WorkspaceCard
+    }
+}
+
+/// Responsive layout metrics for rendering the 3-State Floating Dock inside its tab-page host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatingDockLayoutMetrics {
+    pub host_width_px: f32,
+    pub bottom_inset_px: f32,
+    pub compact_full_view: bool,
+    pub bar_max_width_px: f32,
+}
+
+/// Computes tab-page-scoped bottom clearance and responsive sizing for Stage 1 (FAB),
+/// Stage 2 (horizontal pill bar), and Stage 3 (full standard player).
+pub fn compute_floating_dock_layout_metrics(
+    host_width_px: f32,
+    avoid_bottom_bot_dock: bool,
+) -> FloatingDockLayoutMetrics {
+    let safe_w = if host_width_px.is_finite() && host_width_px > 0.0 {
+        host_width_px
+    } else {
+        0.0
+    };
+    let bottom_inset_px = if avoid_bottom_bot_dock { 84.0 } else { 18.0 };
+    let compact_full_view = safe_w > 0.0 && safe_w < 460.0;
+    let bar_max_width_px = if safe_w > 0.0 {
+        (safe_w - 24.0).clamp(260.0, 520.0)
+    } else {
+        420.0
+    };
+    FloatingDockLayoutMetrics {
+        host_width_px: safe_w,
+        bottom_inset_px,
+        compact_full_view,
+        bar_max_width_px,
+    }
+}
+
 impl AppShell {
     /// Synchronizes host flags whenever the Global Floating Dock changes mode or active session:
     /// suppresses duplicate bottom music bar / inline reader takeover in `ContentHubWorkspace`,
@@ -114,6 +178,33 @@ impl AppShell {
             self.sync_floating_dock_host_flags(cx);
             cx.notify();
         }
+    }
+
+    /// Folds State 3 (`FullView`) back to State 2 (`ExpandedBar`), keeping Music playing,
+    /// saving Book reading progress, and hiding any live Game WebView.
+    pub fn floating_dock_collapse_to_bar(&mut self, cx: &mut Context<Self>) {
+        if !self.overlays.floating_dock.is_full_view() {
+            return;
+        }
+        match self.overlays.floating_dock.kind {
+            Some(GlobalFloatingMediaKind::Book) => {
+                self.persist_active_book_reader_progress(cx);
+            }
+            Some(GlobalFloatingMediaKind::Game) => {
+                self.content_hub_state.bump_game_tick_gen();
+                if let Some(ref wv) = self.overlays.floating_dock.game_webview {
+                    wv.update(cx, |w, wcx| {
+                        w.hide_native_webview();
+                        w.focused_input = None;
+                        wcx.notify();
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.overlays.floating_dock.mode = GlobalFloatingDockMode::ExpandedBar;
+        self.sync_floating_dock_host_flags(cx);
+        cx.notify();
     }
 
     /// Handles `Escape` key for the Global Floating Dock (`FullView -> EdgeButton`,
@@ -738,10 +829,22 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Renders the active Global 3-State Floating Dock layer (State 1 `EdgeButton`,
-    /// State 2 `ExpandedBar`, or State 3 `FullView`) for mounting in `AppShell::render`.
+    /// Renders the active Global 3-State Floating Dock layer with default layout metrics.
     pub fn render_global_floating_dock_overlay(
         &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.render_global_floating_dock_overlay_in_host(
+            compute_floating_dock_layout_metrics(0.0, false),
+            cx,
+        )
+    }
+
+    /// Renders the active 3-State Floating Dock layer (State 1 `EdgeButton`, State 2
+    /// `ExpandedBar`, or State 3 `FullView`) scoped to its tab-page host container.
+    pub fn render_global_floating_dock_overlay_in_host(
+        &self,
+        metrics: FloatingDockLayoutMetrics,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
@@ -750,22 +853,27 @@ impl AppShell {
         let kind = self.overlays.floating_dock.kind?;
         match self.overlays.floating_dock.mode {
             GlobalFloatingDockMode::Hidden => None,
-            GlobalFloatingDockMode::EdgeButton => Some(self.render_floating_edge_button(kind, cx)),
+            GlobalFloatingDockMode::EdgeButton => {
+                Some(self.render_floating_edge_button(kind, metrics, cx))
+            }
             GlobalFloatingDockMode::ExpandedBar => {
-                Some(self.render_floating_expanded_bar(kind, cx))
+                Some(self.render_floating_expanded_bar(kind, metrics, cx))
             }
             GlobalFloatingDockMode::FullView => Some(match kind {
-                GlobalFloatingMediaKind::Music => self.render_floating_music_full_view(cx),
+                GlobalFloatingMediaKind::Music => {
+                    self.render_floating_music_full_view(metrics, cx)
+                }
                 GlobalFloatingMediaKind::Book => self.render_floating_book_full_view(cx),
                 GlobalFloatingMediaKind::Game => self.render_floating_game_full_view(cx),
             }),
         }
     }
 
-    /// State 1 — Global right-edge Floating Button (matches Reference Image 3).
+    /// State 1 — Circular Floating Button anchored inside the active tab page (bottom-right).
     fn render_floating_edge_button(
         &self,
         kind: GlobalFloatingMediaKind,
+        metrics: FloatingDockLayoutMetrics,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = self.theme_state.palette;
@@ -786,32 +894,34 @@ impl AppShell {
         } else {
             rgb(0xF6F7F9)
         };
-        let border_col = if is_dark {
-            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.12)
+        let border_col = if is_active {
+            TdesktopThemePalette::rgba_with_alpha(accent, if is_dark { 0.42 } else { 0.30 })
+        } else if is_dark {
+            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.14)
         } else {
-            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.08)
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.10)
         };
+        let inner_tint =
+            TdesktopThemePalette::rgba_with_alpha(accent, if is_dark { 0.22 } else { 0.14 });
 
         div()
             .id("global-floating-dock-edge-btn")
             .absolute()
-            .right(px(0.0))
-            .bottom(px(186.0))
+            .right(px(16.0))
+            .bottom(px(metrics.bottom_inset_px))
             .w(px(46.0))
-            .h(px(44.0))
-            .rounded_tl(px(22.0))
-            .rounded_bl(px(22.0))
+            .h(px(46.0))
+            .rounded_full()
             .bg(bg)
             .hover(move |s| s.bg(hover_bg))
             .border_1()
-            .border_r_0()
             .border_color(border_col)
             .shadow(pal.popover_shadows())
+            .occlude()
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
-            .relative()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -819,26 +929,39 @@ impl AppShell {
                     this.floating_dock_expand_bar(cx);
                 }),
             )
-            .child(tg_icon(icon, 19.0, accent))
+            .child(
+                div()
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded_full()
+                    .bg(inner_tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(tg_icon(icon, 18.0, accent)),
+            )
             .when(is_active, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(8.0))
-                        .right(px(8.0))
-                        .w(px(6.0))
-                        .h(px(6.0))
+                        .top(px(5.0))
+                        .right(px(5.0))
+                        .w(px(8.0))
+                        .h(px(8.0))
                         .rounded_full()
-                        .bg(rgb(accent)),
+                        .bg(rgb(accent))
+                        .border_1()
+                        .border_color(bg),
                 )
             })
             .into_any_element()
     }
 
-    /// State 2 — Global Floating Horizontal Bar (matches Reference Image 4).
+    /// State 2 — Long Horizontal Floating Mini-Player Bar inside the active tab page.
     fn render_floating_expanded_bar(
         &self,
         kind: GlobalFloatingMediaKind,
+        metrics: FloatingDockLayoutMetrics,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = self.theme_state.palette;
@@ -869,48 +992,67 @@ impl AppShell {
             self.overlays.floating_dock.title.clone()
         };
 
-        let (music_is_playing, status_line) = match kind {
-            GlobalFloatingMediaKind::Music => {
-                let h = self.content_hub.read(cx);
-                let snap = h.music_engine.snapshot();
-                let playing = snap.state == MusicPlaybackState::Playing;
-                let time_str = format!(
-                    "{} / {}",
-                    format_duration_ms(snap.position_ms),
-                    format_duration_ms(snap.duration_ms)
-                );
-                let line = if playing {
-                    format!("{} · {time_str}", tr_str(lang, "播放中", "Playing"))
-                } else {
-                    format!("{} · {time_str}", tr_str(lang, "已暂停", "Paused"))
-                };
-                (playing, line)
-            }
-            GlobalFloatingMediaKind::Book => {
-                let h = self.content_hub.read(cx);
-                let line = if let Some(ref r) = h.book_reader {
-                    format!(
-                        "{} {}% · {} {}/{}",
-                        tr_str(lang, "已读", "Read"),
-                        r.progress_percent().round() as u8,
-                        tr_str(lang, "第", "Ch"),
-                        r.current_chapter_index + 1,
-                        r.payload.chapters.len().max(1)
-                    )
-                } else {
-                    self.overlays.floating_dock.subtitle.clone()
-                };
-                (false, line)
-            }
-            GlobalFloatingMediaKind::Game => {
-                let line = if !self.overlays.floating_dock.subtitle.trim().is_empty() {
-                    self.overlays.floating_dock.subtitle.clone()
-                } else {
-                    tr_str(lang, "点击展开游戏画面", "Tap to open game").to_string()
-                };
-                (false, line)
-            }
-        };
+        let (music_is_playing, music_progress_ratio, music_queue_len, music_cover, status_line) =
+            match kind {
+                GlobalFloatingMediaKind::Music => {
+                    let h = self.content_hub.read(cx);
+                    let snap = h.music_engine.snapshot();
+                    let tr = h.music_engine.current_track();
+                    let playing = snap.state == MusicPlaybackState::Playing;
+                    let ratio = snap.progress_ratio.clamp(0.0, 1.0);
+                    let q_len = snap.queue_len;
+                    let cid = tr
+                        .and_then(|t| t.creation_id.clone())
+                        .or_else(|| h.music_now_playing_creation_id.clone())
+                        .or_else(|| self.overlays.floating_dock.active_item_id.clone());
+                    let cov = resolve_cover_artwork_for_creation(
+                        h,
+                        cid.as_deref(),
+                        GlobalFloatingMediaKind::Music,
+                    );
+                    let artist = tr
+                        .map(|t| t.artist.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let time_str = format!(
+                        "{} / {}",
+                        format_duration_ms(snap.position_ms),
+                        format_duration_ms(snap.duration_ms)
+                    );
+                    let line = if let Some(artist_str) = artist {
+                        format!("{artist_str} · {time_str}")
+                    } else if playing {
+                        format!("{} · {time_str}", tr_str(lang, "播放中", "Playing"))
+                    } else {
+                        format!("{} · {time_str}", tr_str(lang, "已暂停", "Paused"))
+                    };
+                    (playing, ratio, q_len, Some(cov), line)
+                }
+                GlobalFloatingMediaKind::Book => {
+                    let h = self.content_hub.read(cx);
+                    let line = if let Some(ref r) = h.book_reader {
+                        format!(
+                            "{} {}% · {} {}/{}",
+                            tr_str(lang, "已读", "Read"),
+                            r.progress_percent().round() as u8,
+                            tr_str(lang, "第", "Ch"),
+                            r.current_chapter_index + 1,
+                            r.payload.chapters.len().max(1)
+                        )
+                    } else {
+                        self.overlays.floating_dock.subtitle.clone()
+                    };
+                    (false, 0.0, 0, None, line)
+                }
+                GlobalFloatingMediaKind::Game => {
+                    let line = if !self.overlays.floating_dock.subtitle.trim().is_empty() {
+                        self.overlays.floating_dock.subtitle.clone()
+                    } else {
+                        tr_str(lang, "点击展开游戏画面", "Tap to open game").to_string()
+                    };
+                    (false, 0.0, 0, None, line)
+                }
+            };
 
         let surface_bg = if is_dark {
             rgb(0x24262C)
@@ -920,237 +1062,344 @@ impl AppShell {
         let border_col = if is_dark {
             TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.14)
         } else {
-            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.09)
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.10)
         };
         let btn_hover = if is_dark {
             TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.10)
         } else {
             TdesktopThemePalette::rgba_with_alpha(0x000000, 0.06)
         };
+        let progress_track_bg = if is_dark {
+            TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.08)
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.07)
+        };
         let fg_primary = rgb(pal.text_primary);
         let fg_muted = rgb(pal.text_secondary);
 
-        div()
+        let artwork_el: AnyElement = if let Some(ref cov) = music_cover {
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .overflow_hidden()
+                .child(cover_artwork_box(cov, 36.0, 36.0, 18.0, MUSIC_GREEN))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tg_icon(icon, 16.0, accent))
+                .into_any_element()
+        };
+
+        let mut bar = div()
             .id("global-floating-dock-expanded-bar")
             .absolute()
-            .right(px(14.0))
-            .bottom(px(184.0))
-            .min_w(px(268.0))
-            .max_w(px(360.0))
-            .h(px(50.0))
-            .px(px(10.0))
-            .rounded(px(25.0))
+            .bottom(px(metrics.bottom_inset_px))
+            .h(px(56.0))
+            .rounded(px(28.0))
             .bg(surface_bg)
             .border_1()
             .border_color(border_col)
             .shadow(pal.popover_shadows())
+            .occlude()
+            .overflow_hidden()
             .flex()
-            .items_center()
-            .gap(px(10.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.stop_propagation();
-                }),
-            )
-            // Left: clickable type icon + title/status body -> opens State 3 FullView
-            .child(
+            .flex_col();
+
+        if metrics.host_width_px > metrics.bar_max_width_px + 24.0 {
+            let left_px = ((metrics.host_width_px - metrics.bar_max_width_px) * 0.5).max(12.0);
+            bar = bar.left(px(left_px)).w(px(metrics.bar_max_width_px));
+        } else if metrics.host_width_px > 0.0 {
+            bar = bar.left(px(12.0)).right(px(12.0));
+        } else {
+            bar = bar.right(px(14.0)).w(px(metrics.bar_max_width_px));
+        }
+
+        bar.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                // Left: clickable artwork + title/status body -> opens State 3 FullView
+                .child(
+                    div()
+                        .id("global-floating-bar-body-open-full")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.floating_dock_open_full_view(cx);
+                            }),
+                        )
+                        .child(artwork_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg_primary)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(fg_muted)
+                                        .truncate()
+                                        .child(status_line),
+                                ),
+                        ),
+                )
+                // Right controls: Primary transport + optional Next + Collapse-to-FAB + Close
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(match kind {
+                            GlobalFloatingMediaKind::Music => div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("global-floating-bar-music-toggle")
+                                        .cursor_pointer()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .rounded_full()
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
+                                        .hover(move |s| {
+                                            s.bg(TdesktopThemePalette::rgba_with_alpha(
+                                                accent, 0.26,
+                                            ))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let next_playing =
+                                                    this.content_hub.update(cx, |h, hcx| {
+                                                        let _ = h.music_engine.toggle_play_pause();
+                                                        hcx.notify();
+                                                        h.music_engine.state()
+                                                            == MusicPlaybackState::Playing
+                                                    });
+                                                this.overlays.floating_dock.is_playing_or_active =
+                                                    next_playing;
+                                                this.sync_music_playback_loop(cx);
+                                                this.sync_moments_active_media_status(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tg_icon(
+                                            if music_is_playing {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            },
+                                            13.0,
+                                            accent,
+                                        )),
+                                )
+                                .when(music_queue_len > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .id("global-floating-bar-music-next")
+                                            .cursor_pointer()
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .hover(move |s| s.bg(btn_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(12.5))
+                                            .text_color(fg_primary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.content_hub.update(cx, |h, hcx| {
+                                                        h.music_engine.next();
+                                                        h.music_now_playing_creation_id = h
+                                                            .music_engine
+                                                            .current_track()
+                                                            .and_then(|t| t.creation_id.clone());
+                                                        hcx.notify();
+                                                    });
+                                                    this.refresh_floating_music_metadata_from_hub(
+                                                        cx,
+                                                    );
+                                                    this.sync_music_playback_loop(cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("⏭"),
+                                    )
+                                })
+                                .into_any_element(),
+                            GlobalFloatingMediaKind::Book => div()
+                                .id("global-floating-bar-book-open")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
+                                .hover(move |s| {
+                                    s.bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.26))
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.floating_dock_open_full_view(cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "继续阅读", "Read"))
+                                .into_any_element(),
+                            GlobalFloatingMediaKind::Game => div()
+                                .id("global-floating-bar-game-open")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
+                                .hover(move |s| {
+                                    s.bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.26))
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.floating_dock_open_full_view(cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "进入", "Play"))
+                                .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .id("global-floating-bar-collapse-btn")
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(btn_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.0))
+                                .text_color(fg_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.floating_dock_collapse_to_edge(cx);
+                                    }),
+                                )
+                                .child("›"),
+                        )
+                        .child(
+                            div()
+                                .id("global-floating-bar-close-btn")
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(btn_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .text_color(fg_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.floating_dock_close_session(cx);
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                ),
+        )
+        .when(kind == GlobalFloatingMediaKind::Music, |el| {
+            el.child(
                 div()
-                    .id("global-floating-bar-body-open-full")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.floating_dock_open_full_view(cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.14))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(tg_icon(icon, 16.0, accent)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg_primary)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(fg_muted)
-                                    .truncate()
-                                    .child(status_line),
-                            ),
-                    ),
-            )
-            // Right controls: Primary action + Collapse-to-edge + Close
-            .child(
-                div()
+                    .w_full()
+                    .h(px(2.5))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(match kind {
-                        GlobalFloatingMediaKind::Music => div()
-                            .id("global-floating-bar-music-toggle")
-                            .cursor_pointer()
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .rounded_full()
-                            .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.14))
-                            .hover(move |s| {
-                                s.bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.24))
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let next_playing = this.content_hub.update(cx, |h, hcx| {
-                                        let _ = h.music_engine.toggle_play_pause();
-                                        hcx.notify();
-                                        h.music_engine.state() == MusicPlaybackState::Playing
-                                    });
-                                    this.overlays.floating_dock.is_playing_or_active = next_playing;
-                                    this.sync_music_playback_loop(cx);
-                                    this.sync_moments_active_media_status(cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tg_icon(
-                                if music_is_playing {
-                                    IconName::Pause
-                                } else {
-                                    IconName::Play
-                                },
-                                13.0,
-                                accent,
-                            ))
-                            .into_any_element(),
-                        GlobalFloatingMediaKind::Book => div()
-                            .id("global-floating-bar-book-open")
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(999.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
-                            .hover(move |s| {
-                                s.bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.26))
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.floating_dock_open_full_view(cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "继续阅读", "Read"))
-                            .into_any_element(),
-                        GlobalFloatingMediaKind::Game => div()
-                            .id("global-floating-bar-game-open")
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(999.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
-                            .hover(move |s| {
-                                s.bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.26))
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.floating_dock_open_full_view(cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "进入", "Play"))
-                            .into_any_element(),
-                    })
+                    .bg(progress_track_bg)
                     .child(
                         div()
-                            .id("global-floating-bar-collapse-btn")
-                            .cursor_pointer()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .hover(move |s| s.bg(btn_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(14.0))
-                            .text_color(fg_muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.floating_dock_collapse_to_edge(cx);
-                                }),
-                            )
-                            .child("›"),
-                    )
-                    .child(
-                        div()
-                            .id("global-floating-bar-close-btn")
-                            .cursor_pointer()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .hover(move |s| s.bg(btn_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(fg_muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.floating_dock_close_session(cx);
-                                }),
-                            )
-                            .child("×"),
+                            .h_full()
+                            .w(relative(music_progress_ratio))
+                            .bg(rgb(MUSIC_GREEN)),
                     ),
             )
-            .into_any_element()
+        })
+        .into_any_element()
     }
 
-    /// State 3A — Full Music Player Overlay (matches Reference Image 5).
-    fn render_floating_music_full_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// State 3A — Standard Full Music Player Interface scoped inside the active tab page.
+    fn render_floating_music_full_view(
+        &self,
+        metrics: FloatingDockLayoutMetrics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let lang = self.active_lang_id().to_string();
         let show_lyrics = self.overlays.floating_dock.music_lyrics_open;
         let show_queue = self.overlays.floating_dock.music_queue_open;
+        let compact = metrics.compact_full_view;
+        let hdr_px = if compact { 12.0 } else { 20.0 };
+        let body_px = if compact { 16.0 } else { 28.0 };
+        let cover_sz = if compact { 184.0 } else { 240.0 };
+        let title_sz = if compact { 18.0 } else { 21.0 };
+        let transport_gap = if compact { 20.0 } else { 28.0 };
+        let play_btn_sz = if compact { 52.0 } else { 58.0 };
 
         let (snap, current_track, queue, active_lyric_idx, now_cid, cover, is_loved, play_count) = {
             let h = self.content_hub.read(cx);
@@ -1235,6 +1484,7 @@ impl AppShell {
             .id("global-floating-music-full-view")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(linear_gradient(
                 160.0,
                 linear_color_stop(rgb(blend_dark_atmosphere(cover_tint, 0.24)), 0.0),
@@ -1249,43 +1499,77 @@ impl AppShell {
                     cx.stop_propagation();
                 }),
             )
-            // Top bar: `<` Minimize-to-EdgeButton | centered "音乐 · <Artist/Album>" | Queue + Close
+            // Top bar: `<` Minimize-to-FAB + Mini-bar | centered "音乐 · <Artist/Album>" | Queue + Close
             .child(
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .h(px(58.0))
-                    .px(px(20.0))
+                    .h(px(54.0))
+                    .px(px(hdr_px))
                     .border_b_1()
                     .border_color(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.08))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(if compact { 8.0 } else { 12.0 }))
                     .child(
                         div()
-                            .id("floating-music-minimize-btn")
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(subtle_glass)
-                            .hover(move |s| s.bg(hover_glass))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text_white)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.floating_dock_collapse_to_edge(cx);
-                                }),
+                            .child(
+                                div()
+                                    .id("floating-music-minimize-btn")
+                                    .cursor_pointer()
+                                    .px(px(if compact { 10.0 } else { 12.0 }))
+                                    .py(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(subtle_glass)
+                                    .hover(move |s| s.bg(hover_glass))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_white)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.floating_dock_collapse_to_edge(cx);
+                                        }),
+                                    )
+                                    .child(tg_icon(IconName::BackArrow, 13.5, 0xF8FAFC))
+                                    .child(tr_str(&lang, "收起", "Minimize")),
                             )
-                            .child(tg_icon(IconName::BackArrow, 14.0, 0xF8FAFC))
-                            .child(tr_str(&lang, "收起", "Minimize")),
+                            .child(
+                                div()
+                                    .id("floating-music-to-bar-btn")
+                                    .cursor_pointer()
+                                    .px(px(if compact { 8.0 } else { 10.0 }))
+                                    .py(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(subtle_glass)
+                                    .hover(move |s| s.bg(hover_glass))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .text_color(text_muted)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.floating_dock_collapse_to_bar(cx);
+                                        }),
+                                    )
+                                    .child(if compact {
+                                        "—"
+                                    } else {
+                                        tr_str(&lang, "横条", "Bar")
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -1295,7 +1579,7 @@ impl AppShell {
                             .justify_center()
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(text_muted)
                                     .truncate()
@@ -1308,14 +1592,15 @@ impl AppShell {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(if compact { 6.0 } else { 8.0 }))
                             .child(
                                 div()
                                     .id("floating-music-top-queue-btn")
                                     .cursor_pointer()
-                                    .px(px(10.0))
+                                    .px(px(if compact { 8.0 } else { 10.0 }))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(if show_queue { active_glass } else { subtle_glass })
@@ -1334,17 +1619,18 @@ impl AppShell {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(format!(
-                                        "≡ {}",
-                                        tr_str(&lang, "列表", "Queue")
-                                    )),
+                                    .child(if compact {
+                                        "≡".to_string()
+                                    } else {
+                                        format!("≡ {}", tr_str(&lang, "列表", "Queue"))
+                                    }),
                             )
                             .child(
                                 div()
                                     .id("floating-music-close-btn")
                                     .cursor_pointer()
-                                    .w(px(30.0))
-                                    .h(px(30.0))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
                                     .rounded_full()
                                     .bg(subtle_glass)
                                     .hover(move |s| s.bg(hover_glass))
@@ -1370,13 +1656,13 @@ impl AppShell {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .px(px(28.0))
-                    .py(px(20.0))
+                    .px(px(body_px))
+                    .py(px(if compact { 12.0 } else { 20.0 }))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(18.0))
+                    .gap(px(if compact { 14.0 } else { 18.0 }))
                     .overflow_hidden()
                     .when(!show_lyrics && !show_queue, |center| {
                         center
@@ -1384,7 +1670,13 @@ impl AppShell {
                                 div()
                                     .rounded(px(18.0))
                                     .shadow_lg()
-                                    .child(cover_artwork_box(&cover, 240.0, 240.0, 18.0, MUSIC_GREEN)),
+                                    .child(cover_artwork_box(
+                                        &cover,
+                                        cover_sz,
+                                        cover_sz,
+                                        18.0,
+                                        MUSIC_GREEN,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1393,10 +1685,12 @@ impl AppShell {
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(21.0))
+                                            .w_full()
+                                            .text_center()
+                                            .text_size(px(title_sz))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(text_white)
                                             .truncate()
@@ -1404,7 +1698,9 @@ impl AppShell {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
+                                            .w_full()
+                                            .text_center()
+                                            .text_size(px(13.0))
                                             .text_color(text_muted)
                                             .truncate()
                                             .child(artist_name.clone()),
@@ -1413,10 +1709,13 @@ impl AppShell {
                             // Action row: Love / Play count / Shuffle / Repeat
                             .child(
                                 div()
+                                    .w_full()
+                                    .max_w(px(420.0))
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(12.0))
+                                    .gap(px(if compact { 8.0 } else { 12.0 }))
                                     .when_some(now_cid.clone(), |row, cid_love| {
                                         row.child(
                                             div()
@@ -1785,13 +2084,13 @@ impl AppShell {
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(28.0))
-                    .pb(px(26.0))
+                    .px(px(body_px))
+                    .pb(px(if compact { 18.0 } else { 26.0 }))
                     .pt(px(8.0))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap(px(if compact { 12.0 } else { 16.0 }))
                     // Interactive segmented progress bar + MM:SS timestamps
                     .child(
                         div()
@@ -1862,7 +2161,7 @@ impl AppShell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(28.0))
+                            .gap(px(transport_gap))
                             .child(
                                 div()
                                     .id("floating-music-prev-btn")
@@ -1900,8 +2199,8 @@ impl AppShell {
                                 div()
                                     .id("floating-music-play-pause-btn")
                                     .cursor_pointer()
-                                    .w(px(58.0))
-                                    .h(px(58.0))
+                                    .w(px(play_btn_sz))
+                                    .h(px(play_btn_sz))
                                     .rounded_full()
                                     .bg(rgb(0xFFFFFF))
                                     .hover(|s| s.bg(rgb(0xE2E8F0)))
@@ -1933,7 +2232,7 @@ impl AppShell {
                                         } else {
                                             IconName::Play
                                         },
-                                        24.0,
+                                        if compact { 22.0 } else { 24.0 },
                                         0x111318,
                                     )),
                             )
@@ -1971,7 +2270,7 @@ impl AppShell {
                                     .child("⏭"),
                             ),
                     )
-                    // Bottom utility row: Lyrics (`词`), Queue (`≡`), Mute, Minimize
+                    // Bottom utility row: Lyrics (`词`), Mute, Queue (`≡`)
                     .child(
                         div()
                             .w_full()
@@ -1979,12 +2278,13 @@ impl AppShell {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(if compact { 6.0 } else { 12.0 }))
                             .pt(px(4.0))
                             .child(
                                 div()
                                     .id("floating-music-lyrics-toggle-btn")
                                     .cursor_pointer()
-                                    .px(px(12.0))
+                                    .px(px(if compact { 10.0 } else { 12.0 }))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(if show_lyrics {
@@ -1993,7 +2293,7 @@ impl AppShell {
                                         subtle_glass
                                     })
                                     .hover(move |s| s.bg(hover_glass))
-                                    .text_size(px(12.5))
+                                    .text_size(px(if compact { 12.0 } else { 12.5 }))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if show_lyrics {
                                         rgb(MUSIC_GREEN)
@@ -2020,12 +2320,12 @@ impl AppShell {
                                 div()
                                     .id("floating-music-mute-btn")
                                     .cursor_pointer()
-                                    .px(px(12.0))
+                                    .px(px(if compact { 10.0 } else { 12.0 }))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(subtle_glass)
                                     .hover(move |s| s.bg(hover_glass))
-                                    .text_size(px(12.5))
+                                    .text_size(px(if compact { 12.0 } else { 12.5 }))
                                     .text_color(text_white)
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2049,7 +2349,7 @@ impl AppShell {
                                 div()
                                     .id("floating-music-bottom-queue-btn")
                                     .cursor_pointer()
-                                    .px(px(12.0))
+                                    .px(px(if compact { 10.0 } else { 12.0 }))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(if show_queue {
@@ -2058,7 +2358,7 @@ impl AppShell {
                                         subtle_glass
                                     })
                                     .hover(move |s| s.bg(hover_glass))
-                                    .text_size(px(12.5))
+                                    .text_size(px(if compact { 12.0 } else { 12.5 }))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if show_queue {
                                         rgb(MUSIC_GREEN)
@@ -2124,6 +2424,7 @@ impl AppShell {
             .id("global-floating-book-full-view")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgb(paper_bg))
             .flex()
             .flex_col()
@@ -2785,6 +3086,7 @@ impl AppShell {
             .id("global-floating-game-full-view")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgb(0x0E1016))
             .flex()
             .flex_col()
@@ -3606,6 +3908,7 @@ impl AppShell {
             .id("global-floating-fallback-full-view")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgb(0x12141A))
             .flex()
             .flex_col()
@@ -3759,6 +4062,8 @@ pub(crate) fn catalog_item_to_temp_creation(
         rating_count: item.rating_count,
         engagement_count: item.engagement_count,
         save_or_install_count: item.save_or_install_count,
+        moderation_model: None,
+        moderation_verdict: None,
     }
 }
 
@@ -4048,5 +4353,114 @@ mod tests {
         );
         assert_eq!(dock.mode, GlobalFloatingDockMode::EdgeButton);
         assert!(dock.is_visible());
+    }
+
+    #[std::prelude::v1::test]
+    fn resolve_host_surface_mounts_in_tab_page_never_left_sidebar() {
+        // Chats + right tabbed side panel open (e.g. `动态` tab) -> UnifiedSidePanel
+        assert_eq!(
+            resolve_floating_dock_host_surface(true, true, true, true),
+            FloatingDockHostSurface::UnifiedSidePanel
+        );
+        // Maximized right tabbed side panel (chat pane hidden) -> UnifiedSidePanel
+        assert_eq!(
+            resolve_floating_dock_host_surface(true, true, true, false),
+            FloatingDockHostSurface::UnifiedSidePanel
+        );
+        // Chats with right tabbed side panel closed -> ChatColumn (still right of left rail + chat list)
+        assert_eq!(
+            resolve_floating_dock_host_surface(true, false, false, true),
+            FloatingDockHostSurface::ChatColumn
+        );
+        // Chats maximized showing bot chat -> ChatColumn
+        assert_eq!(
+            resolve_floating_dock_host_surface(true, false, false, true),
+            FloatingDockHostSurface::ChatColumn
+        );
+        // Standalone `动态` (Community), ContentHub, Browser, Scenes, OpenBot -> WorkspaceCard
+        assert_eq!(
+            resolve_floating_dock_host_surface(false, false, false, false),
+            FloatingDockHostSurface::WorkspaceCard
+        );
+        assert_eq!(
+            resolve_floating_dock_host_surface(false, true, true, false),
+            FloatingDockHostSurface::WorkspaceCard
+        );
+        // Degenerate Chats state with neither side panel nor chat pane -> WorkspaceCard fallback
+        assert_eq!(
+            resolve_floating_dock_host_surface(true, false, false, false),
+            FloatingDockHostSurface::WorkspaceCard
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn layout_metrics_adapt_for_docked_wide_and_maximized_tab_pages() {
+        // Narrow docked side panel (`380px`): compact full view, horizontal bar fits with 12px margins
+        let docked = compute_floating_dock_layout_metrics(380.0, false);
+        assert!(docked.compact_full_view);
+        assert!((docked.bottom_inset_px - 18.0).abs() < f32::EPSILON);
+        assert!((docked.bar_max_width_px - 356.0).abs() < f32::EPSILON);
+
+        // Wide standalone `动态` / workspace card (`960px`): non-compact, capped 520px horizontal bar
+        let wide = compute_floating_dock_layout_metrics(960.0, false);
+        assert!(!wide.compact_full_view);
+        assert!((wide.bottom_inset_px - 18.0).abs() < f32::EPSILON);
+        assert!((wide.bar_max_width_px - 520.0).abs() < f32::EPSILON);
+
+        // Maximized side panel (`900px`) clears bottom `floating_bot_dock` (`bottom: 20px, h: 52px`)
+        let maximized = compute_floating_dock_layout_metrics(900.0, true);
+        assert!(!maximized.compact_full_view);
+        assert!((maximized.bottom_inset_px - 84.0).abs() < f32::EPSILON);
+        assert!((maximized.bar_max_width_px - 520.0).abs() < f32::EPSILON);
+
+        // Ultra-narrow clamps bar min width to 260px
+        let ultra_narrow = compute_floating_dock_layout_metrics(240.0, false);
+        assert!(ultra_narrow.compact_full_view);
+        assert!((ultra_narrow.bar_max_width_px - 260.0).abs() < f32::EPSILON);
+
+        // Zero / non-finite fallback produces safe defaults
+        for bad_w in [0.0_f32, -50.0, f32::NAN, f32::INFINITY] {
+            let fallback = compute_floating_dock_layout_metrics(bad_w, false);
+            assert!((fallback.host_width_px - 0.0).abs() < f32::EPSILON);
+            assert!(!fallback.compact_full_view);
+            assert!((fallback.bar_max_width_px - 420.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn music_three_stage_flow_fab_bar_fullview_and_step_back() {
+        let mut dock = GlobalFloatingDockState::new();
+        // Stage 1: Floating button inside tab page
+        activate_sample(
+            &mut dock,
+            GlobalFloatingMediaKind::Music,
+            "music_stage_flow",
+            GlobalFloatingDockMode::EdgeButton,
+        );
+        assert!(dock.is_edge_button());
+        assert!(!global_floating_dock_allows_occlusion(&dock));
+
+        // Stage 1 -> Stage 2: Click floating button expands horizontal bar
+        assert!(dock.expand_from_edge());
+        assert!(dock.is_expanded_bar());
+        assert!(!global_floating_dock_allows_occlusion(&dock));
+
+        // Stage 2 -> Stage 3: Click horizontal bar opens standard full music player
+        assert!(dock.open_full_view());
+        assert!(dock.is_full_view());
+        assert!(global_floating_dock_allows_occlusion(&dock));
+
+        // Step back to Stage 2 horizontal bar -> then collapse to Stage 1 FAB
+        dock.mode = GlobalFloatingDockMode::ExpandedBar;
+        assert!(dock.is_expanded_bar());
+        assert!(dock.collapse_to_edge());
+        assert!(dock.is_edge_button());
+
+        // Re-expand to FullView and verify Escape folds cleanly back to Stage 1 FAB
+        assert!(dock.expand_from_edge());
+        assert!(dock.open_full_view());
+        assert!(dock.handle_escape());
+        assert!(dock.is_edge_button());
+        assert!(dock.is_playing_or_active);
     }
 }

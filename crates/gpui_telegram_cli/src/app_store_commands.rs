@@ -51,9 +51,11 @@ use gpui_telegram_proto::miniapp_package_contracts::{
 use gpui_telegram_proto::miniapp_submission_contracts::{
     AdminReviewDecisionRequest, AdminReviewDecisionResponse, AdminReviewQueueResponse,
     DomainChallengeDto, LocalAiReviewAttestationDto, ManageSubmissionStatusResponse,
-    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, SubmitStoreAppRequest,
+    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, ReviewDecisionDto,
+    ReviewDimensionScoresDto, ReviewTokenUsageDto, ReviewVerdictDto, SubmitStoreAppRequest,
     SubmitStoreAppResponse, VerifyDomainChallengeResponse,
 };
+use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 use serde_json::{Value, json};
 
 use crate::app_commands::{build_verification_policy, read_and_check_archive_for_signing};
@@ -671,6 +673,7 @@ pub async fn execute_app_store_op(
             release_notes,
             channel,
             source_rev_id,
+            visibility,
             confirm_review_quota,
             provider,
             model,
@@ -700,6 +703,7 @@ pub async fn execute_app_store_op(
                 overrides,
                 channel,
                 source_rev_id,
+                visibility,
                 confirm_review_quota,
                 provider_overrides,
                 data_dir.as_deref(),
@@ -834,6 +838,7 @@ async fn execute_publish(
     overrides: WebsiteDraftOverrides,
     channel: Option<String>,
     source_rev_id: Option<String>,
+    visibility: Option<String>,
     confirm_review_quota: bool,
     provider_overrides: CliReviewProviderOverrides,
     explicit_data_dir: Option<&str>,
@@ -850,13 +855,25 @@ async fn execute_publish(
         }
         None => None,
     };
+    let parsed_visibility = match visibility
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => ContentVisibility::parse(raw).ok_or_else(|| {
+            CliError::Validation(format!(
+                "Invalid --visibility '{raw}' (expected: public or private)"
+            ))
+        })?,
+        None => ContentVisibility::Public,
+    };
     let normalized_source_rev_id = source_rev_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // 1. Validate authentication BEFORE running AI review so user quota is never wasted on 401.
+    // 1. Validate authentication BEFORE running pre-check so user quota is never wasted on 401.
     let token = backend.require_token()?.to_string();
     let server_url = backend.server_url().to_string();
     validate_server_http_url(&server_url)?;
@@ -931,6 +948,7 @@ async fn execute_publish(
             "appId": draft.app_id,
             "slug": draft.slug,
             "distributionKind": draft.distribution_kind,
+            "visibility": parsed_visibility.as_str(),
             "passed": false,
             "contentSha256": draft.content_sha256,
             "blockers": draft.preflight_report.blockers,
@@ -952,96 +970,129 @@ async fn execute_publish(
         );
     }
 
-    // 3. Resolve user's active local LLM provider (fail-closed; zero stubbing).
-    let provider_cfg = resolve_cli_review_provider(&provider_overrides)?;
-    let driver = CliReviewAiDriver::new(provider_cfg.clone());
-
-    // 4. Value-bound explicit user consent (ApprovalLedger ApproveOnce bound to draft_id + content_sha256 + rubric_version).
-    let session_id = format!("cli-publish-{}", draft.draft_id);
-    let challenge = service
-        .issue_review_consent_request(&session_id, &draft.draft_id)
-        .map_err(map_submission_err)?;
-
-    confirm_local_review_quota(
-        opts,
-        confirm_review_quota,
-        &provider_cfg,
-        &challenge.draft_id,
-        &challenge.content_sha256,
-        challenge.estimated_input_tokens,
-        challenge.estimated_output_tokens,
-    )?;
-
-    service
-        .confirm_review_consent(&session_id, &draft.draft_id, &challenge.content_sha256)
-        .map_err(map_submission_err)?;
-
-    // 5. Execute isolated zero-tool Official Local AI Review Bot & sign Ed25519 attestation.
-    let reviewed = service
-        .run_official_review_for_draft(
-            &session_id,
-            &draft.draft_id,
-            &driver,
-            dev_key.signing_key(),
-            env!("CARGO_PKG_VERSION"),
+    // Private visibility (`--visibility private`) bypasses client & server AI moderation with 0 tokens,
+    // keeping Stage-1 manifest/SSRF/package safety checks intact.
+    let (submit_req, review_provider, review_model, review_usage) = if parsed_visibility.is_private()
+    {
+        let req = build_private_submit_store_request(
+            &draft,
             fapp_bytes_opt.as_deref(),
-            fapp_policy_opt.as_ref(),
-            inspection_opt.as_ref(),
-        )
-        .await
-        .map_err(map_submission_err)?;
-
-    let attestation = reviewed.attestation.clone().ok_or_else(|| {
-        CliError::Execution("Official AI review completed without producing an attestation".into())
-    })?;
-
-    if attestation.verdict.decision != ReviewDecision::Approve {
-        let data = json!({
-            "stage": "aiReview",
-            "published": false,
-            "draftId": reviewed.draft_id,
-            "appId": reviewed.app_id,
-            "slug": reviewed.slug,
-            "distributionKind": reviewed.distribution_kind,
-            "providerName": attestation.provider_name,
-            "modelId": attestation.model_id,
-            "tokenUsage": attestation.token_usage,
-            "verdict": attestation.verdict,
-        });
-        let msg = format!(
-            "Official AI Review returned '{}' (overall score {}/100, {} blocking issue(s)); app was NOT submitted.",
-            attestation.verdict.decision.as_str(),
-            attestation.verdict.overall_score,
-            attestation.verdict.blocking_issues.len()
-        );
-        return render_store_outcome(
-            opts,
-            data,
-            1,
-            Some(("review_not_approved", msg)),
-            |_| {
-                format_review_rejection_text(
-                    &reviewed.manifest.name,
-                    &reviewed.app_id,
-                    &attestation.provider_name,
-                    &attestation.model_id,
-                    &attestation.token_usage,
-                    &attestation.verdict,
-                )
+            normalized_source_rev_id,
+            normalized_channel,
+        )?;
+        (
+            req,
+            "private_bypass".to_string(),
+            "none".to_string(),
+            ReviewTokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
             },
-        );
-    }
+        )
+    } else {
+        // 3. Resolve local pre-check LLM provider for client attestation packaging (non-authoritative;
+        //    authoritative public moderation ALWAYS runs server-side on Fabushi official subscription models).
+        let provider_cfg = resolve_cli_review_provider(&provider_overrides)?;
+        let driver = CliReviewAiDriver::new(provider_cfg.clone());
 
-    // 6. Retrieve verified kernel-persisted payload and submit to Official App Store Server.
-    let approved = service
-        .get_approved_submission_payload(&reviewed.draft_id)
-        .map_err(map_submission_err)?;
-    let submit_req = build_submit_store_request(
-        &approved,
-        fapp_bytes_opt.as_deref(),
-        normalized_source_rev_id,
-        normalized_channel,
-    )?;
+        // 4. Value-bound explicit user consent (ApprovalLedger ApproveOnce bound to draft_id + content_sha256 + rubric_version).
+        let session_id = format!("cli-publish-{}", draft.draft_id);
+        let challenge = service
+            .issue_review_consent_request(&session_id, &draft.draft_id)
+            .map_err(map_submission_err)?;
+
+        confirm_local_review_quota(
+            opts,
+            confirm_review_quota,
+            &provider_cfg,
+            &challenge.draft_id,
+            &challenge.content_sha256,
+            challenge.estimated_input_tokens,
+            challenge.estimated_output_tokens,
+        )?;
+
+        service
+            .confirm_review_consent(&session_id, &draft.draft_id, &challenge.content_sha256)
+            .map_err(map_submission_err)?;
+
+        // 5. Execute isolated pre-submission verification & sign Ed25519 attestation.
+        let reviewed = service
+            .run_official_review_for_draft(
+                &session_id,
+                &draft.draft_id,
+                &driver,
+                dev_key.signing_key(),
+                env!("CARGO_PKG_VERSION"),
+                fapp_bytes_opt.as_deref(),
+                fapp_policy_opt.as_ref(),
+                inspection_opt.as_ref(),
+            )
+            .await
+            .map_err(map_submission_err)?;
+
+        let attestation = reviewed.attestation.clone().ok_or_else(|| {
+            CliError::Execution(
+                "Pre-submission verification completed without producing an attestation".into(),
+            )
+        })?;
+
+        if attestation.verdict.decision != ReviewDecision::Approve {
+            let data = json!({
+                "stage": "aiReview",
+                "published": false,
+                "visibility": parsed_visibility.as_str(),
+                "draftId": reviewed.draft_id,
+                "appId": reviewed.app_id,
+                "slug": reviewed.slug,
+                "distributionKind": reviewed.distribution_kind,
+                "providerName": attestation.provider_name,
+                "modelId": attestation.model_id,
+                "tokenUsage": attestation.token_usage,
+                "verdict": attestation.verdict,
+            });
+            let msg = format!(
+                "Pre-submission verification returned '{}' (overall score {}/100, {} blocking issue(s)); app was NOT submitted.",
+                attestation.verdict.decision.as_str(),
+                attestation.verdict.overall_score,
+                attestation.verdict.blocking_issues.len()
+            );
+            return render_store_outcome(
+                opts,
+                data,
+                1,
+                Some(("review_not_approved", msg)),
+                |_| {
+                    format_review_rejection_text(
+                        &reviewed.manifest.name,
+                        &reviewed.app_id,
+                        &attestation.provider_name,
+                        &attestation.model_id,
+                        &attestation.token_usage,
+                        &attestation.verdict,
+                    )
+                },
+            );
+        }
+
+        // 6. Retrieve verified kernel-persisted payload and build public submission request.
+        let approved = service
+            .get_approved_submission_payload(&reviewed.draft_id)
+            .map_err(map_submission_err)?;
+        let req = build_submit_store_request(
+            &approved,
+            fapp_bytes_opt.as_deref(),
+            normalized_source_rev_id,
+            normalized_channel,
+            parsed_visibility,
+        )?;
+        (
+            req,
+            attestation.provider_name,
+            attestation.model_id,
+            attestation.token_usage,
+        )
+    };
 
     let http = HttpClient::new_with_timeout(
         server_url,
@@ -1049,28 +1100,37 @@ async fn execute_publish(
     );
     match http.submit_fapp_store_submission(&token, &submit_req).await {
         Ok(resp) => {
-            let is_pending_review = resp.status.eq_ignore_ascii_case("pending_admin_review")
-                || resp.status.eq_ignore_ascii_case("pendingAdminReview")
-                || resp.status.eq_ignore_ascii_case("pending_human_review");
             let is_live_published = resp.status.eq_ignore_ascii_case("published");
-            let final_status = if is_pending_review {
-                SubmissionStatus::PendingAdminReview
-            } else if is_live_published {
+            let final_status = if is_live_published {
                 SubmissionStatus::Published
+            } else if resp.status.eq_ignore_ascii_case("rejected")
+                || resp.status.eq_ignore_ascii_case("server_rejected")
+            {
+                SubmissionStatus::ServerRejected
+            } else if resp.status.eq_ignore_ascii_case("changes_requested") {
+                SubmissionStatus::ReviewChangesRequested
             } else {
                 SubmissionStatus::PendingAdminReview
             };
             let _ = service.mark_submission_outcome(
-                &reviewed.draft_id,
+                &draft.draft_id,
                 final_status,
                 Some(resp.audit_id.clone()),
                 None,
             );
+            let moderation_authority = if parsed_visibility.is_private() {
+                "private_bypass"
+            } else {
+                "server_official_ai_reviewer"
+            };
             let data = json!({
                 "submitted": true,
                 "published": is_live_published,
-                "pendingAdminReview": is_pending_review,
-                "draftId": reviewed.draft_id,
+                "autoPublished": is_live_published && parsed_visibility.is_public(),
+                "privateExempt": is_live_published && parsed_visibility.is_private(),
+                "visibility": parsed_visibility.as_str(),
+                "moderationAuthority": moderation_authority,
+                "draftId": draft.draft_id,
                 "appId": resp.app_id,
                 "slug": resp.slug,
                 "version": resp.version,
@@ -1084,22 +1144,23 @@ async fn execute_publish(
                 "auditId": resp.audit_id,
                 "publishedAt": resp.published_at,
                 "message": resp.message,
-                "reviewProvider": attestation.provider_name,
-                "reviewModel": attestation.model_id,
-                "reviewTokenUsage": attestation.token_usage,
+                "reviewProvider": review_provider,
+                "reviewModel": review_model,
+                "reviewTokenUsage": review_usage,
             });
             render_store_outcome(opts, data, 0, None, |_| {
                 format_publish_success_text(
                     &resp,
-                    &attestation.provider_name,
-                    &attestation.model_id,
-                    &attestation.token_usage,
+                    parsed_visibility,
+                    &review_provider,
+                    &review_model,
+                    &review_usage,
                 )
             })
         }
         Err(err) => {
             let _ = service.mark_submission_outcome(
-                &reviewed.draft_id,
+                &draft.draft_id,
                 SubmissionStatus::ServerRejected,
                 None,
                 Some(err.to_string()),
@@ -1621,6 +1682,7 @@ fn build_submit_store_request(
     fapp_bytes: Option<&[u8]>,
     source_rev_id: Option<String>,
     channel: Option<String>,
+    visibility: ContentVisibility,
 ) -> Result<SubmitStoreAppRequest, CliError> {
     let manifest: ProtoFabushiAppManifestV1 = serde_json::from_value(
         serde_json::to_value(&approved.manifest)
@@ -1661,6 +1723,77 @@ fn build_submit_store_request(
         source_rev_id,
         channel,
         upgrade_diff_summary: None,
+        visibility,
+    })
+}
+
+fn build_private_submit_store_request(
+    draft: &SubmissionDraft,
+    fapp_bytes: Option<&[u8]>,
+    source_rev_id: Option<String>,
+    channel: Option<String>,
+) -> Result<SubmitStoreAppRequest, CliError> {
+    let manifest: ProtoFabushiAppManifestV1 = serde_json::from_value(
+        serde_json::to_value(&draft.manifest)
+            .map_err(|e| CliError::Execution(format!("encode manifest DTO: {e}")))?,
+    )
+    .map_err(|e| CliError::Execution(format!("decode manifest DTO: {e}")))?;
+    let preflight_report: PreflightReportDto = serde_json::from_value(
+        serde_json::to_value(&draft.preflight_report)
+            .map_err(|e| CliError::Execution(format!("encode preflight DTO: {e}")))?,
+    )
+    .map_err(|e| CliError::Execution(format!("decode preflight DTO: {e}")))?;
+    let distribution_kind: ProtoAppDistributionKind = serde_json::from_value(
+        serde_json::to_value(draft.distribution_kind)
+            .map_err(|e| CliError::Execution(format!("encode distributionKind: {e}")))?,
+    )
+    .map_err(|e| CliError::Execution(format!("decode distributionKind: {e}")))?;
+    let source_track: ProtoAppSourceTrack = serde_json::from_value(
+        serde_json::to_value(draft.source_track)
+            .map_err(|e| CliError::Execution(format!("encode sourceTrack: {e}")))?,
+    )
+    .map_err(|e| CliError::Execution(format!("decode sourceTrack: {e}")))?;
+
+    let fapp_package_base64 =
+        fapp_bytes.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+
+    let review_attestation = LocalAiReviewAttestationDto {
+        rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+        rubric_prompt_sha256: String::new(),
+        content_sha256: draft.content_sha256.clone(),
+        provider_name: "private_bypass".to_string(),
+        model_id: "private_bypass".to_string(),
+        token_usage: ReviewTokenUsageDto::default(),
+        stage1_report_hash: draft.preflight_report.report_hash.clone(),
+        verdict: ReviewVerdictDto {
+            decision: ReviewDecisionDto::Approve,
+            rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+            content_sha256: draft.content_sha256.clone(),
+            dimensions: ReviewDimensionScoresDto::default(),
+            overall_score: 0,
+            blocking_issues: Vec::new(),
+            warnings: Vec::new(),
+            summary: "Private owner-only submission (AI review bypassed; 0 AI tokens spent)."
+                .to_string(),
+            fix_hints: Vec::new(),
+        },
+        reviewed_at: now_timestamp(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        publisher_public_key_hex: String::new(),
+        attestation_signature_hex: String::new(),
+    };
+
+    Ok(SubmitStoreAppRequest {
+        distribution_kind,
+        manifest,
+        fapp_package_base64,
+        preflight_report,
+        review_attestation,
+        source_track,
+        source_rev_id,
+        channel,
+        upgrade_diff_summary: None,
+        visibility: ContentVisibility::Private,
     })
 }
 
@@ -2015,34 +2148,56 @@ fn format_review_rejection_text(
 
 fn format_publish_success_text(
     resp: &SubmitStoreAppResponse,
+    visibility: ContentVisibility,
     provider_name: &str,
     model_id: &str,
     usage: &ReviewTokenUsage,
 ) -> String {
     let mut out = String::new();
-    let heading = if resp.status.eq_ignore_ascii_case("pending_admin_review")
-        || resp.status.eq_ignore_ascii_case("pendingAdminReview")
-    {
-        "Fabushi App Store Submission Queued for Human Review (pending_admin_review)"
-    } else if resp.status.eq_ignore_ascii_case("published") {
-        "Fabushi App Store Submission Published"
+    let heading = if resp.status.eq_ignore_ascii_case("published") {
+        if visibility.is_private() {
+            "Fabushi App Store Private Submission Saved (仅自己可见 · 免审核)"
+        } else {
+            "Fabushi App Store Submission Approved & Auto-Published (官方 AI 审核通过 · 自动上架)"
+        }
     } else {
-        "Fabushi App Store Submission Complete"
+        "Fabushi App Store Submission Recorded"
     };
     let _ = writeln!(out, "{heading}");
     let _ = writeln!(out, "  App ID          : {}", resp.app_id);
     let _ = writeln!(out, "  Slug            : {}", resp.slug);
     let _ = writeln!(out, "  Version         : {}", resp.version);
     let _ = writeln!(out, "  Distribution    : {}", resp.distribution_kind.as_str());
+    let _ = writeln!(out, "  Visibility      : {}", visibility.as_str());
     let _ = writeln!(out, "  Status          : {}", resp.status);
-    let _ = writeln!(out, "  Review Score    : {}/100 ({})", resp.review_score, resp.rubric_version);
-    let _ = writeln!(out, "  Deep Link       : {}", resp.deep_link);
-    let _ = writeln!(out, "  Audit ID        : {}", resp.audit_id);
     let _ = writeln!(
         out,
-        "  Local AI Review : {provider_name} / {model_id} ({} total tokens)",
-        usage.total_tokens
+        "  AI Review Score : {}/100 ({})",
+        resp.review_score, resp.rubric_version
     );
+    let _ = writeln!(
+        out,
+        "  Moderation Mode : {}",
+        if visibility.is_private() {
+            "Private bypass (owner-only, zero moderation quota)"
+        } else {
+            "Server-side Official AI Reviewer (official subscription designated model)"
+        }
+    );
+    let _ = writeln!(out, "  Deep Link       : {}", resp.deep_link);
+    let _ = writeln!(out, "  Audit ID        : {}", resp.audit_id);
+    if visibility.is_private() {
+        let _ = writeln!(
+            out,
+            "  Local Pre-Check : Skipped (private visibility — 0 AI tokens)"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  Local Pre-Check : {provider_name} / {model_id} ({} tokens, non-authoritative)",
+            usage.total_tokens
+        );
+    }
     if !resp.message.trim().is_empty() {
         let _ = writeln!(out, "  Message         : {}", resp.message.trim());
     }
@@ -2056,10 +2211,10 @@ fn format_submissions_table(resp: &MyAppSubmissionsResponse) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<32} {:<8} {:<11} {:<20} {:<6} {:<8} NAME",
-        "APP_ID", "VERSION", "KIND", "STATUS", "SCORE", "INSTALLS"
+        "{:<32} {:<8} {:<11} {:<9} {:<16} {:<6} {:<8} NAME",
+        "APP_ID", "VERSION", "KIND", "VIS", "STATUS", "SCORE", "INSTALLS"
     );
-    let _ = writeln!(out, "{}", "-".repeat(102));
+    let _ = writeln!(out, "{}", "-".repeat(110));
     for item in &resp.items {
         let score = item
             .review_score
@@ -2067,10 +2222,11 @@ fn format_submissions_table(resp: &MyAppSubmissionsResponse) -> String {
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             out,
-            "{:<32} {:<8} {:<11} {:<20} {:<6} {:<8} {}",
+            "{:<32} {:<8} {:<11} {:<9} {:<16} {:<6} {:<8} {}",
             item.app_id,
             item.version,
             item.distribution_kind.as_str(),
+            item.visibility.as_str(),
             item.status,
             score,
             item.install_count,
@@ -2574,7 +2730,14 @@ mod tests {
         let approved = service
             .get_approved_submission_payload(&reviewed.draft_id)
             .expect("approved payload");
-        let req = build_submit_store_request(&approved, None, None, None).expect("build submit dto");
+        let req = build_submit_store_request(
+            &approved,
+            None,
+            None,
+            None,
+            ContentVisibility::Public,
+        )
+        .expect("build submit dto");
         assert_eq!(req.distribution_kind, ProtoAppDistributionKind::HostedUrl);
         assert!(req.fapp_package_base64.is_none());
         assert_eq!(req.manifest.id, "web.thirdparty.com.sarvakosa");
@@ -2745,5 +2908,69 @@ mod tests {
                 })
             }) if shortcut_id == "sc-sarvakosa"
         ));
+
+        let p_priv = parse_args(
+            &to_args(&[
+                "app",
+                "publish",
+                "sarvakosa.com",
+                "--visibility",
+                "private",
+                "--confirm-review-quota",
+            ]),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            p_priv.command,
+            crate::cli_parser::CliCommand::Unified(UnifiedCommand::App {
+                op: AppOp::Fapp(FappCliOp::Publish {
+                    ref target,
+                    visibility: Some(ref vis),
+                    confirm_review_quota: true,
+                    ..
+                })
+            }) if target == "sarvakosa.com" && vis == "private"
+        ));
+    }
+
+    #[test]
+    fn publish_success_text_reflects_official_ai_auto_publish_and_private_bypass() {
+        let resp = SubmitStoreAppResponse {
+            app_id: "community.demo.lotus".to_string(),
+            slug: "lotus".to_string(),
+            version: "1.0.0".to_string(),
+            distribution_kind: ProtoAppDistributionKind::FappBundle,
+            status: "published".to_string(),
+            trust_tier: gpui_telegram_proto::miniapp_package_contracts::AppTrustTier::Community,
+            content_sha256: "a".repeat(64),
+            review_score: 94,
+            rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+            deep_link: "fabushi://apps/lotus".to_string(),
+            audit_id: "aud_1".to_string(),
+            published_at: "2026-12-10T00:00:00Z".to_string(),
+            message: "Approved and auto-published.".to_string(),
+        };
+        let usage = ReviewTokenUsage {
+            input_tokens: 500,
+            output_tokens: 120,
+            total_tokens: 620,
+        };
+        let public_text =
+            format_publish_success_text(&resp, ContentVisibility::Public, "openai", "gpt-4o-mini", &usage);
+        assert!(public_text.contains("Auto-Published"));
+        assert!(public_text.contains("official subscription designated model"));
+        assert!(public_text.contains("non-authoritative"));
+        assert!(!public_text.contains("Human Review"));
+        assert!(!public_text.contains("pending_admin_review"));
+
+        let private_text =
+            format_publish_success_text(&resp, ContentVisibility::Private, "openai", "gpt-4o-mini", &usage);
+        assert!(private_text.contains("Private Submission Saved"));
+        assert!(private_text.contains("仅自己可见"));
+        assert!(private_text.contains("Visibility      : private"));
+        assert!(!private_text.contains("Human Review"));
     }
 }

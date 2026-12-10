@@ -584,7 +584,7 @@ pub fn review_status_badge(
                 w,
                 gpui::Rgba { a: 0.14, ..w },
                 gpui::Rgba { a: 0.28, ..w },
-                tr_str(lang_id, "审核中", "Pending Review"),
+                tr_str(lang_id, "AI 审核处理中", "AI Reviewing"),
             )
         }
         CreationReviewStatus::Published => {
@@ -602,7 +602,7 @@ pub fn review_status_badge(
                 d,
                 gpui::Rgba { a: 0.14, ..d },
                 gpui::Rgba { a: 0.28, ..d },
-                tr_str(lang_id, "已退回", "Rejected"),
+                tr_str(lang_id, "AI 审核未通过", "AI Review Failed"),
             )
         }
         CreationReviewStatus::Unpublished => (

@@ -369,6 +369,86 @@ fn render_shop_editor_form(
             div()
                 .w_full()
                 .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .child(tr_str(lang, "发布范围", "Visibility")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(super::moments_header::render_moments_filter_pill(
+                                    "moments-shop-vis-public",
+                                    tr_str(
+                                        lang,
+                                        "公开（官方 AI 审核通过即上架）",
+                                        "Public (Official AI Auto-Publish)",
+                                    ),
+                                    ed.visibility.is_public(),
+                                    &pal,
+                                    Box::new(|this, cx| {
+                                        this.state.moments.shop_editor.visibility =
+                                            gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                ))
+                                .child(super::moments_header::render_moments_filter_pill(
+                                    "moments-shop-vis-private",
+                                    tr_str(
+                                        lang,
+                                        "仅自己可见（免审核）",
+                                        "Private · Only Me (No Review)",
+                                    ),
+                                    ed.visibility.is_private(),
+                                    &pal,
+                                    Box::new(|this, cx| {
+                                        this.state.moments.shop_editor.visibility =
+                                            gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                                        cx.notify();
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(ob.text_muted())
+                        .child(if ed.visibility.is_private() {
+                            tr_str(
+                                lang,
+                                "仅自己可见：免审核且不会展示在公开商品广场。",
+                                "Private: bypasses AI review and stays hidden from public storefronts.",
+                            )
+                        } else {
+                            tr_str(
+                                lang,
+                                "公开商品由 Fabushi 官方订阅模型 AI 审核，通过即自动上架（不支持本地/免费模型）。",
+                                "Public products are audited by Fabushi official subscription models and go live automatically.",
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -410,6 +490,8 @@ fn render_shop_editor_form(
                         tr_str(lang, "提交中…", "Saving…")
                     } else if is_editing {
                         tr_str(lang, "保存修改", "Save Changes")
+                    } else if ed.visibility.is_private() {
+                        tr_str(lang, "私密保存（免审核）", "Save Privately")
                     } else {
                         tr_str(lang, "确认上架", "Publish")
                     },
@@ -639,6 +721,28 @@ fn render_shop_goods_card(
                                         .child(stock_sales),
                                 ),
                         )
+                        .when(!can_manage, |row| {
+                            let gid_rep = goods.id.clone();
+                            let title_rep = goods.title.clone();
+                            row.child(render_shop_owner_btn(
+                                SharedString::from(format!("moments-shop-report-{idx}")),
+                                tr_str(lang, "举报", "Report"),
+                                ob.bg_control(),
+                                ob.bg_control_hover(),
+                                ob.text_muted(),
+                                Box::new(move |this, cx| {
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::OpenContentReportModal {
+                                            domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::Product,
+                                            target_id: gid_rep.clone(),
+                                            target_title: title_rep.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                                cx,
+                            ))
+                        })
                         .when(can_manage, |row| {
                             let toggle_label = if status_cur == FabushiShopGoodsStatus::OnSale {
                                 tr_str(lang, "下架", "Delist")

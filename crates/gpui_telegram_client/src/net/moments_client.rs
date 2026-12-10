@@ -199,6 +199,20 @@ impl MomentsClient {
             )
             .await
     }
+
+    pub async fn update_visibility(
+        &self,
+        token: &str,
+        moment_id: &str,
+        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
+    ) -> Result<
+        gpui_telegram_proto::moderation_contracts::UpdateContentVisibilityResponse,
+        HttpClientError,
+    > {
+        self.http
+            .update_moment_visibility(token, moment_id, visibility)
+            .await
+    }
 }
 
 pub(crate) fn build_moment_publish_path(moment_id: Option<&str>) -> String {

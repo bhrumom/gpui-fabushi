@@ -7,6 +7,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::moderation_contracts::ContentVisibility;
+
 /// Default currency code for Fabushi Shop goods listings.
 pub const DEFAULT_SHOP_CURRENCY: &str = "CNY";
 
@@ -138,6 +140,12 @@ pub struct FabushiShopGoodsDto {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 impl Default for FabushiShopGoodsDto {
@@ -162,6 +170,9 @@ impl Default for FabushiShopGoodsDto {
             sales_count: 0,
             created_at_ms: 0,
             updated_at_ms: 0,
+            visibility: ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         }
     }
 }
@@ -193,6 +204,8 @@ pub struct CreateShopGoodsRequest {
     pub cover_image_url: Option<String>,
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 impl Default for CreateShopGoodsRequest {
@@ -211,6 +224,7 @@ impl Default for CreateShopGoodsRequest {
             category: None,
             cover_image_url: None,
             images: Vec::new(),
+            visibility: ContentVisibility::Public,
         }
     }
 }
@@ -236,6 +250,8 @@ pub struct UpdateShopGoodsRequest {
     pub cover_image_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<ContentVisibility>,
 }
 
 /// Query parameters for `GET /api/v1/fabushi/shop/goods`.
@@ -442,6 +458,9 @@ mod tests {
             sales_count: 12,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_005_000,
+            visibility: ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         };
 
         let list = ShopGoodsListResponse {

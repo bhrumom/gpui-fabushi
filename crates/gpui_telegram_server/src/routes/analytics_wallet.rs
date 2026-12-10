@@ -538,7 +538,8 @@ pub async fn search_unified(
                     let is_botfather =
                         bot.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64;
                     let is_creator_studio =
-                        bot.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID;
+                        bot.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID
+                            || bot.bot_user_id == gpui_telegram_proto::FABUSHI_MODERATION_BOT_USER_ID;
                     let q_ok = q_lower.is_empty()
                         || bot.username.to_lowercase().contains(q_clean)
                         || bot.display_name.to_lowercase().contains(&q_lower)

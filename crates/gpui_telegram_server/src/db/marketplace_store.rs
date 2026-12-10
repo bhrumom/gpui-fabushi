@@ -204,6 +204,7 @@ fn row_to_app_listing(r: &rusqlite::Row<'_>) -> rusqlite::Result<MarketplaceAppL
     let verified_int: i64 = r.get(30)?;
     let install_count: i64 = r.get(31)?;
     let pub_uid: Option<i64> = r.get(32)?;
+    let vis_raw: String = r.get(34)?;
     Ok(MarketplaceAppListingDto {
         app_id: r.get(0)?,
         slug: r.get(1)?,
@@ -239,6 +240,10 @@ fn row_to_app_listing(r: &rusqlite::Row<'_>) -> rusqlite::Result<MarketplaceAppL
         install_count: install_count.max(0) as u64,
         publisher_user_id: pub_uid.filter(|&v| v > 0).map(|v| v as u64),
         published_at_ms: r.get(33)?,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status: r.get(35)?,
+        moderation_summary: r.get(36)?,
     })
 }
 
@@ -262,7 +267,7 @@ fn row_to_connection_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<MarketplaceC
     })
 }
 
-const APP_SELECT_COLS: &str = "app_id, slug, kind, name, tagline, zh_tagline, description, zh_description, category, creator_name, version, brand_hex, website_url, privacy_policy_url, terms_url, server_name, transport, url, command, args_json, env_json, auth_kind, auth_label, auth_fields_json, auth_steps_json, auth_note, auth_docs_url, auth_docs_label, prompts_json, setup_kind, verified, install_count, publisher_user_id, published_at_ms";
+const APP_SELECT_COLS: &str = "app_id, slug, kind, name, tagline, zh_tagline, description, zh_description, category, creator_name, version, brand_hex, website_url, privacy_policy_url, terms_url, server_name, transport, url, command, args_json, env_json, auth_kind, auth_label, auth_fields_json, auth_steps_json, auth_note, auth_docs_url, auth_docs_label, prompts_json, setup_kind, verified, install_count, publisher_user_id, published_at_ms, visibility, moderation_status, moderation_summary";
 
 impl ServerDatabase {
     /// Idempotently publishes the full authentic OpenBot Marketplace catalog (9 native connectors,
@@ -559,7 +564,9 @@ impl ServerDatabase {
             .map(str::to_lowercase);
         self.pool.with_reader(|conn| {
             let sql = format!(
-                "SELECT {APP_SELECT_COLS} FROM marketplace_apps ORDER BY CASE kind WHEN 'connector' THEN 0 WHEN 'custom_published' THEN 1 ELSE 2 END, rowid ASC"
+                "SELECT {APP_SELECT_COLS} FROM marketplace_apps \
+                 WHERE visibility != 'private' AND moderation_status != 'taken_down' \
+                 ORDER BY CASE kind WHEN 'connector' THEN 0 WHEN 'custom_published' THEN 1 ELSE 2 END, rowid ASC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
             let rows = stmt.query_map([], row_to_app_listing).map_db()?;
@@ -587,22 +594,59 @@ impl ServerDatabase {
         &self,
         app_id_or_slug: &str,
     ) -> Result<Option<MarketplaceAppListingDto>> {
+        self.get_marketplace_app_for_viewer(app_id_or_slug, None)
+    }
+
+    /// Fetches a marketplace app listing respecting private-owner isolation and taken-down suppression.
+    pub fn get_marketplace_app_for_viewer(
+        &self,
+        app_id_or_slug: &str,
+        viewer_user_id: Option<i64>,
+    ) -> Result<Option<MarketplaceAppListingDto>> {
         let needle = app_id_or_slug.trim();
         self.pool.with_reader(|conn| {
             let sql = format!(
-                "SELECT {APP_SELECT_COLS} FROM marketplace_apps WHERE app_id = ?1 OR slug = ?1 COLLATE NOCASE LIMIT 1"
+                "SELECT {APP_SELECT_COLS} FROM marketplace_apps \
+                 WHERE (app_id = ?1 OR slug = ?1 COLLATE NOCASE) \
+                   AND moderation_status != 'taken_down' \
+                 LIMIT 1"
             );
-            conn.query_row(&sql, params![needle], row_to_app_listing).optional().map_db()
+            let opt = conn
+                .query_row(&sql, params![needle], row_to_app_listing)
+                .optional()
+                .map_db()?;
+            let Some(item) = opt else {
+                return Ok(None);
+            };
+            if item.visibility.is_private() {
+                let is_owner = viewer_user_id.is_some_and(|v| {
+                    v > 0 && item.publisher_user_id == Some(v as u64)
+                });
+                if !is_owner {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(item))
         })
     }
 
-    /// Publishes a brand-new real connector / MCP app into `marketplace_apps` so all users can
-    /// discover and connect it immediately.
+    /// Publishes a brand-new real connector / MCP app into `marketplace_apps`.
     pub fn publish_custom_marketplace_app(
         &self,
         publisher_user_id: UserId,
         creator_name: &str,
         req: &PublishMarketplaceAppRequest,
+    ) -> Result<MarketplaceAppListingDto> {
+        self.publish_custom_marketplace_app_with_moderation(publisher_user_id, creator_name, req, None)
+    }
+
+    /// Publishes a connector / MCP app with explicit visibility and AI moderation metadata.
+    pub fn publish_custom_marketplace_app_with_moderation(
+        &self,
+        publisher_user_id: UserId,
+        creator_name: &str,
+        req: &PublishMarketplaceAppRequest,
+        verdict: Option<&gpui_telegram_proto::ModerationVerdictDto>,
     ) -> Result<MarketplaceAppListingDto> {
         let name = req.name.trim();
         if name.is_empty() || name.len() > 80 {
@@ -696,6 +740,23 @@ impl ServerDatabase {
         let auth_fields_json =
             serde_json::to_string(&req.auth_fields).unwrap_or_else(|_| "[]".into());
         let now_ms = Utc::now().timestamp_millis();
+        let vis_str = req.visibility.as_str();
+        let mod_status = verdict
+            .map(|v| v.outcome.as_str())
+            .unwrap_or(if req.visibility.is_private() {
+                "private_exempt"
+            } else {
+                "approved"
+            });
+        let mod_summary = verdict.map(|v| {
+            if v.summary_zh.trim().is_empty() {
+                v.summary_en.as_str()
+            } else {
+                v.summary_zh.as_str()
+            }
+        });
+        let mod_model = verdict.map(|v| v.model_id.as_str());
+        let mod_sha = verdict.map(|v| v.content_sha256.as_str());
 
         self.pool.with_writer(|conn| {
             conn.execute(
@@ -705,14 +766,16 @@ impl ServerDatabase {
                     terms_url, server_name, transport, url, command, args_json, env_json,
                     auth_kind, auth_label, auth_fields_json, auth_steps_json, auth_note,
                     auth_docs_url, auth_docs_label, prompts_json, setup_kind, verified,
-                    install_count, publisher_user_id, published_at_ms, updated_at_ms
+                    install_count, publisher_user_id, published_at_ms, updated_at_ms,
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
                 ) VALUES (
                     ?1, ?2, 'custom_published', ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, '1.0.0', ?10, ?11, NULL,
                     NULL, ?2, ?12, ?13, ?14, ?15, ?16,
                     ?17, NULL, ?18, '[]', NULL,
                     NULL, NULL, '[]', NULL, 0,
-                    0, ?19, ?20, ?20
+                    0, ?19, ?20, ?20,
+                    ?21, ?22, ?23, ?24, ?25
                 )
                 ON CONFLICT(app_id) DO UPDATE SET
                     name = excluded.name,
@@ -730,6 +793,11 @@ impl ServerDatabase {
                     env_json = excluded.env_json,
                     auth_kind = excluded.auth_kind,
                     auth_fields_json = excluded.auth_fields_json,
+                    visibility = excluded.visibility,
+                    moderation_status = excluded.moderation_status,
+                    moderation_summary = excluded.moderation_summary,
+                    moderation_model = excluded.moderation_model,
+                    moderation_sha256 = excluded.moderation_sha256,
                     updated_at_ms = excluded.updated_at_ms"#,
                 params![
                     app_id,
@@ -752,15 +820,21 @@ impl ServerDatabase {
                     auth_fields_json,
                     publisher_user_id.0 as i64,
                     now_ms,
+                    vis_str,
+                    mod_status,
+                    mod_summary,
+                    mod_model,
+                    mod_sha,
                 ],
             )
             .map_db()?;
             Ok(())
         })?;
 
-        self.get_marketplace_app(&app_id)?.ok_or_else(|| {
-            TelegramError::Internal("Published marketplace app missing after insert".into())
-        })
+        self.get_marketplace_app_for_viewer(&app_id, Some(publisher_user_id.0 as i64))?
+            .ok_or_else(|| {
+                TelegramError::Internal("Published marketplace app missing after insert".into())
+            })
     }
 
     pub fn increment_marketplace_app_installs(&self, app_id: &str) -> Result<u64> {

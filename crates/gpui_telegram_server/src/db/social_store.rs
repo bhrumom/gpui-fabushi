@@ -834,6 +834,11 @@ mod tests {
                 tags: Vec::new(),
                 source_origin: FabushiMomentOriginDto::Manual,
                 created_at_ms: None,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: "approved".to_string(),
+                moderation_summary: None,
+                moderation_model: None,
+                moderation_sha256: None,
             })
             .expect("publish moment");
 

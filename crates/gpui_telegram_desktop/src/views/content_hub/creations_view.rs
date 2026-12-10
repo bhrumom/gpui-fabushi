@@ -336,8 +336,8 @@ pub fn render_my_creations_view(
         (
             Some(CreationReviewStatus::PendingReview),
             "my-creations-status-pending",
-            "审核中",
-            "Pending",
+            "AI 审核处理中",
+            "AI Reviewing",
         ),
         (
             Some(CreationReviewStatus::Published),
@@ -348,8 +348,8 @@ pub fn render_my_creations_view(
         (
             Some(CreationReviewStatus::Rejected),
             "my-creations-status-rejected",
-            "已退回",
-            "Rejected",
+            "AI 审核未通过",
+            "AI Rejected",
         ),
         (
             Some(CreationReviewStatus::Unpublished),

@@ -265,6 +265,7 @@ fn build_valid_fapp_submission_request(
         source_rev_id: None,
         channel: None,
         upgrade_diff_summary: None,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
     };
     (req, bytes, sk)
 }
@@ -358,6 +359,7 @@ fn build_hosted_submission_request(
         source_rev_id: None,
         channel: None,
         upgrade_diff_summary: None,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
     }
 }
 
@@ -423,7 +425,7 @@ async fn admin_approve_app(app: &axum::Router, admin_tok: &str, app_id: &str) {
 async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists() {
     let state = new_test_state();
     let (alice_id, alice_tok) = seed_user(&state, 310_001, "alice_builder", false);
-    let (_, admin_tok) = seed_user(&state, 310_009, "admin_builder", true);
+    let (_, _admin_tok) = seed_user(&state, 310_009, "admin_builder", true);
     let app = build_router_with_state(state);
 
     let (req, fapp_bytes, _) = build_valid_fapp_submission_request(
@@ -453,30 +455,13 @@ async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists()
     assert_eq!(resp.slug, "zen-timer");
     assert_eq!(resp.version, "1.0.0");
     assert_eq!(resp.distribution_kind, AppDistributionKind::FappBundle);
-    // AI review is strictly advisory; community submissions ALWAYS enter `pending_admin_review`.
-    assert_eq!(resp.status, "pending_admin_review");
+    // Official AI moderation approved -> auto-published immediately (zero human review queue).
+    assert_eq!(resp.status, "published");
     assert_eq!(resp.trust_tier, AppTrustTier::Community);
     assert_eq!(resp.deep_link, "fabushi://apps/zen-timer");
     assert_eq!(resp.rubric_version, OFFICIAL_REVIEW_RUBRIC_VERSION);
     assert!(resp.review_score >= 90);
     assert!(!resp.audit_id.is_empty());
-
-    // Hidden from public catalog BEFORE human moderator approval.
-    let (st_pre, _, pre_body) = send_raw(
-        &app,
-        "GET",
-        "/api/v1/fabushi/apps/catalog?distributionKind=fappBundle",
-        None,
-        None,
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(st_pre, StatusCode::OK);
-    let pre_cat: AppCatalogResponse = serde_json::from_slice(&pre_body).unwrap();
-    assert!(!pre_cat.items.iter().any(|i| i.id == "com.example.zen-timer"));
-
-    // Admin approves -> now appears in public catalog & fappBundle filter, not hostedUrl filter.
-    admin_approve_app(&app, &admin_tok, "com.example.zen-timer").await;
 
     let (st_cat, _, cat_body) = send_raw(
         &app,
@@ -504,7 +489,7 @@ async fn fapp_track_b_signed_bundle_with_valid_attestation_publishes_and_lists()
         .expect("reviewBadge must be stamped");
     assert_eq!(badge.rubric_version, OFFICIAL_REVIEW_RUBRIC_VERSION);
     assert_eq!(badge.overall_score, resp.review_score);
-    assert_eq!(badge.reviewer_model, "claude-sonnet-4");
+    assert_eq!(badge.reviewer_model, "qwen3-coder-plus");
 
     let (st_hosted, _, hosted_body) = send_raw(
         &app,
@@ -562,7 +547,7 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
     let state = new_test_state();
     let (alice_id, alice_tok) = seed_user(&state, 310_011, "alice_web", false);
     let (_, bob_tok) = seed_user(&state, 310_012, "bob_dup", false);
-    let (_, admin_tok) = seed_user(&state, 310_013, "admin_web", true);
+    let (_, _admin_tok) = seed_user(&state, 310_013, "admin_web", true);
     // Alice verifies ownership of sarvakosa.com before submitting to the public App Store.
     seed_verified_domain(&state, alice_id, "sarvakosa.com");
     let app = build_router_with_state(state);
@@ -592,12 +577,10 @@ async fn fapp_track_a_hosted_url_sarvakosa_publishes_lists_and_deduplicates_orig
             assert_eq!(resp.app_id, "web.thirdparty.com.sarvakosa");
             assert_eq!(resp.slug, "sarvakosa-com");
             assert_eq!(resp.distribution_kind, AppDistributionKind::HostedUrl);
-            assert_eq!(resp.status, "pending_admin_review");
+            assert_eq!(resp.status, "published");
             assert_eq!(resp.deep_link, "fabushi://apps/sarvakosa-com");
 
-            // Admin approves -> visible under hostedUrl filter and search query `sarvakosa`.
-            admin_approve_app(&app, &admin_tok, "web.thirdparty.com.sarvakosa").await;
-
+            // Auto-published immediately -> visible under hostedUrl filter and search query `sarvakosa`.
             let (st_cat, _, cat_body) = send_raw(
                 &app,
                 "GET",
@@ -981,6 +964,7 @@ async fn fapp_submission_rejects_forged_tampered_expired_low_score_wrong_rubric_
         source_rev_id: None,
         channel: None,
         upgrade_diff_summary: None,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
     };
     let (st_evil, _, evil_body) = send_json(
         &app,
@@ -1040,6 +1024,7 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
         source_rev_id: None,
         channel: None,
         upgrade_diff_summary: None,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
     };
     let (st, _, body) = send_json(
         &app,
@@ -1094,7 +1079,7 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
     .await;
     assert_eq!(st_dev, StatusCode::BAD_REQUEST);
 
-    // 3. Community `.fapp` with high-risk capability (`payments`) -> `pending_admin_review`.
+    // 3. Community `.fapp` with high-risk capability (`payments`) passes official AI review -> auto-published (`published`).
     let (risky_req, _, _) = build_valid_fapp_submission_request(
         "com.example.pay-wallet",
         "pay-wallet",
@@ -1112,9 +1097,30 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
     .await;
     assert_eq!(st_risky, StatusCode::CREATED);
     let risky_resp: SubmitStoreAppResponse = serde_json::from_slice(&risky_body).unwrap();
-    assert_eq!(risky_resp.status, "pending_admin_review");
+    assert_eq!(risky_resp.status, "published");
 
-    // Hidden from public catalog and non-owner detail.
+    // 4. Private `.fapp` submission bypasses public AI review and stays strictly hidden from public catalog and Bob!
+    let (mut priv_req, _, _) = build_valid_fapp_submission_request(
+        "com.example.private-wallet",
+        "private-wallet",
+        "Private Wallet",
+        "1.0.0",
+        vec!["storage.local"],
+    );
+    priv_req.visibility = gpui_telegram_proto::ContentVisibility::Private;
+    let (st_priv, _, priv_body) = send_json(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/submissions",
+        Some(&alice_tok),
+        Some(&priv_req),
+    )
+    .await;
+    assert_eq!(st_priv, StatusCode::CREATED);
+    let priv_resp: SubmitStoreAppResponse = serde_json::from_slice(&priv_body).unwrap();
+    assert_eq!(priv_resp.status, "published");
+
+    // Private submission is hidden from public catalog and non-owner detail.
     let (st_cat, _, cat_body) = send_raw(
         &app,
         "GET",
@@ -1126,12 +1132,13 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
     .await;
     assert_eq!(st_cat, StatusCode::OK);
     let cat: AppCatalogResponse = serde_json::from_slice(&cat_body).unwrap();
-    assert!(!cat.items.iter().any(|i| i.id == "com.example.pay-wallet"));
+    assert!(cat.items.iter().any(|i| i.id == "com.example.pay-wallet"));
+    assert!(!cat.items.iter().any(|i| i.id == "com.example.private-wallet"));
 
     let (st_bob_det, _, _) = send_raw(
         &app,
         "GET",
-        "/api/v1/fabushi/apps/catalog/com.example.pay-wallet",
+        "/api/v1/fabushi/apps/catalog/com.example.private-wallet",
         Some(&bob_tok),
         None,
         Vec::new(),
@@ -1139,11 +1146,11 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
     .await;
     assert_eq!(st_bob_det, StatusCode::NOT_FOUND);
 
-    // Owner CAN view their pending_admin_review detail (with private cache-control).
+    // Owner CAN view their private submission detail (with private cache-control).
     let (st_own_det, own_hdrs, own_det_body) = send_raw(
         &app,
         "GET",
-        "/api/v1/fabushi/apps/catalog/com.example.pay-wallet",
+        "/api/v1/fabushi/apps/catalog/com.example.private-wallet",
         Some(&alice_tok),
         None,
         Vec::new(),
@@ -1157,20 +1164,9 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
         Some("private, no-store")
     );
     let own_det: AppCatalogItemDto = serde_json::from_slice(&own_det_body).unwrap();
-    assert_eq!(own_det.status, "pending_admin_review");
+    assert_eq!(own_det.visibility, gpui_telegram_proto::ContentVisibility::Private);
 
-    // Owner CANNOT self-publish pending_admin_review app -> 403.
-    let (st_self_repub, _, _) = send_json(
-        &app,
-        "POST",
-        "/api/v1/fabushi/apps/com.example.pay-wallet/republish",
-        Some(&alice_tok),
-        Some(&ManageSubmissionStatusRequest::default()),
-    )
-    .await;
-    assert_eq!(st_self_repub, StatusCode::FORBIDDEN);
-
-    // Admin CAN approve/republish it -> 200 OK & visible in public catalog.
+    // Admin emergency suspend/republish lifecycle still functions for governance.
     let (st_adm_repub, _, adm_body) = send_json(
         &app,
         "POST",
@@ -1541,7 +1537,7 @@ async fn fapp_submission_client_sdk_live_http_roundtrip() {
     let state = new_test_state();
     let (_, alice_tok) = seed_user(&state, 310_081, "alice_sdk", false);
     let (_, bob_tok) = seed_user(&state, 310_082, "bob_sdk", false);
-    let (_, admin_tok) = seed_user(&state, 310_083, "admin_sdk", true);
+    let (_, _admin_tok) = seed_user(&state, 310_083, "admin_sdk", true);
     let router = build_router_with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1569,25 +1565,8 @@ async fn fapp_submission_client_sdk_live_http_roundtrip() {
         .submit_fapp_store_submission(&alice_tok, &req)
         .await
         .expect("submit via HttpClient");
-    assert_eq!(sub.status, "pending_admin_review");
+    assert_eq!(sub.status, "published");
     assert_eq!(sub.deep_link, "fabushi://apps/sdk-e2e");
-
-    // Approve via live HTTP admin moderation route before catalog/unpublish/republish roundtrip.
-    let approve_resp = reqwest::Client::new()
-        .post(format!(
-            "http://{addr}/api/v1/fabushi/apps/admin/com.example.sdk-e2e/decision"
-        ))
-        .bearer_auth(&admin_tok)
-        .json(&AdminReviewDecisionRequest {
-            decision: "approve".to_string(),
-            reason_codes: Vec::new(),
-            notes: Some("SDK E2E approval".to_string()),
-            version: None,
-        })
-        .send()
-        .await
-        .expect("admin approve request");
-    assert_eq!(approve_resp.status(), reqwest::StatusCode::OK);
 
     let cat = client
         .list_fapp_catalog_filtered(None, &FappCatalogQuery::default(), Some("fappBundle"))
@@ -1745,7 +1724,7 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     let squat_json: Value = serde_json::from_slice(&squat_body).unwrap();
                     assert_eq!(squat_json["error"], "domain_owned_by_another_publisher");
 
-                    // 4. Alice submits -> enters `pending_admin_review` (NOT visible in public catalog yet).
+                    // 4. Alice submits -> official AI moderation approves and auto-publishes immediately (`published`).
                     let (st_sub, _, sub_body) = send_json(
                         &app,
                         "POST",
@@ -1756,7 +1735,7 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     .await;
                     assert_eq!(st_sub, StatusCode::CREATED);
                     let sub: SubmitStoreAppResponse = serde_json::from_slice(&sub_body).unwrap();
-                    assert_eq!(sub.status, "pending_admin_review");
+                    assert_eq!(sub.status, "published");
 
                     let (_, _, pre_cat_body) = send_raw(
                         &app,
@@ -1768,7 +1747,7 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     )
                     .await;
                     let pre_cat: AppCatalogResponse = serde_json::from_slice(&pre_cat_body).unwrap();
-                    assert!(pre_cat.items.is_empty());
+                    assert!(pre_cat.items.iter().any(|i| i.id == "web.thirdparty.com.sarvakosa"));
 
                     // 5. Non-admin CANNOT access review queue or decide -> 403.
                     let (st_q_forbid, _, _) = send_raw(
@@ -1794,7 +1773,7 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     .await;
                     assert_eq!(st_dec_forbid, StatusCode::FORBIDDEN);
 
-                    // 6. Admin inspects queue -> sees verified domain proof, advisory AI score & clean username.
+                    // 6. Admin review-queue is empty because AI auto-published (zero human review queue).
                     let (st_q, _, q_body) = send_raw(
                         &app,
                         "GET",
@@ -1806,72 +1785,44 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     .await;
                     assert_eq!(st_q, StatusCode::OK);
                     let queue: AdminReviewQueueResponse = serde_json::from_slice(&q_body).unwrap();
-                    assert_eq!(queue.total, 1);
-                    let q_item = &queue.items[0];
-                    assert_eq!(q_item.app_id, "web.thirdparty.com.sarvakosa");
-                    assert!(q_item.domain_verified);
-                    assert_eq!(q_item.verified_domain.as_deref(), Some("sarvakosa.com"));
-                    assert_eq!(q_item.publisher_username.as_deref(), Some("alice_owner"));
-                    assert!(q_item.proof_snapshot_json.is_some());
+                    assert_eq!(queue.total, 0);
 
-                    // 7. Admin request_changes -> changes_requested (visible in Alice's submissions/mine).
-                    let (st_rc, _, rc_body) = send_json(
+                    // 7. Emergency admin suspend -> suspended -> admin restores -> published (zero human pre-review queue).
+                    let (st_sus, _, sus_body) = send_json(
                         &app,
                         "POST",
                         "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
                         Some(&admin_tok),
                         Some(&AdminReviewDecisionRequest {
-                            decision: "request_changes".to_string(),
-                            reason_codes: vec!["metadata_incomplete".to_string()],
-                            notes: Some("Please add privacy URL".to_string()),
-                            version: None,
-                        }),
-                    )
-                    .await;
-                    assert_eq!(st_rc, StatusCode::OK);
-                    let rc: AdminReviewDecisionResponse = serde_json::from_slice(&rc_body).unwrap();
-                    assert_eq!(rc.status, "changes_requested");
-                    assert_eq!(rc.reviewed_by_user_id, admin_id.0 as i64);
-
-                    // Alice resubmits -> back to pending_admin_review -> Admin rejects -> resubmits -> Admin approves -> published!
-                    let (st_resub1, _, _) = send_json(
-                        &app,
-                        "POST",
-                        "/api/v1/fabushi/apps/submissions",
-                        Some(&alice_tok),
-                        Some(&req),
-                    )
-                    .await;
-                    assert_eq!(st_resub1, StatusCode::CREATED);
-
-                    let (st_rej, _, rej_body) = send_json(
-                        &app,
-                        "POST",
-                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
-                        Some(&admin_tok),
-                        Some(&AdminReviewDecisionRequest {
-                            decision: "reject".to_string(),
+                            decision: "suspend".to_string(),
                             reason_codes: vec!["policy_violation".to_string()],
-                            notes: Some("Test rejection".to_string()),
+                            notes: Some("Emergency admin suspension test".to_string()),
                             version: None,
                         }),
                     )
                     .await;
-                    assert_eq!(st_rej, StatusCode::OK);
-                    let rej: AdminReviewDecisionResponse = serde_json::from_slice(&rej_body).unwrap();
-                    assert_eq!(rej.status, "rejected");
+                    assert_eq!(st_sus, StatusCode::OK, "suspend failed: {}", String::from_utf8_lossy(&sus_body));
+                    let sus: AdminReviewDecisionResponse = serde_json::from_slice(&sus_body).unwrap();
+                    assert_eq!(sus.status, "suspended");
+                    assert_eq!(sus.reviewed_by_user_id, admin_id.0 as i64);
 
-                    let (st_resub2, _, _) = send_json(
+                    // Admin restores suspended listing back to published via `approve`!
+                    let (st_res, _, res_body) = send_json(
                         &app,
                         "POST",
-                        "/api/v1/fabushi/apps/submissions",
-                        Some(&alice_tok),
-                        Some(&req),
+                        "/api/v1/fabushi/apps/admin/web.thirdparty.com.sarvakosa/decision",
+                        Some(&admin_tok),
+                        Some(&AdminReviewDecisionRequest {
+                            decision: "approve".to_string(),
+                            reason_codes: Vec::new(),
+                            notes: Some("Restored after verification".to_string()),
+                            version: None,
+                        }),
                     )
                     .await;
-                    assert_eq!(st_resub2, StatusCode::CREATED);
-
-                    admin_approve_app(&app, &admin_tok, "web.thirdparty.com.sarvakosa").await;
+                    assert_eq!(st_res, StatusCode::OK, "restore failed: {}", String::from_utf8_lossy(&res_body));
+                    let restored: AdminReviewDecisionResponse = serde_json::from_slice(&res_body).unwrap();
+                    assert_eq!(restored.status, "published");
 
                     // Public catalog now shows verified domain badge & clean publisher username!
                     let (_, _, pub_cat_body) = send_raw(
@@ -1956,7 +1907,7 @@ async fn domain_challenge_verify_submit_and_admin_review_queue_full_lifecycle() 
                     .await;
                     assert_eq!(st_aud, StatusCode::OK);
                     let audit_log: AppAuditLogResponse = serde_json::from_slice(&aud_body).unwrap();
-                    assert!(audit_log.entries.len() >= 6);
+                    assert!(audit_log.entries.len() >= 4);
                     assert_eq!(audit_log.entries[0].action, "revoke");
                 })
                 .await;
@@ -2210,7 +2161,7 @@ async fn direct_packages_and_legacy_miniapps_bypasses_are_closed() {
         .expect("create bot");
     let app = build_router_with_state(Arc::clone(&state));
 
-    // 1. Direct POST /api/v1/fabushi/apps/packages by non-admin enters pending_admin_review (NOT public catalog).
+    // 1. Direct POST /api/v1/fabushi/apps/packages by non-admin passes official AI review and auto-publishes.
     let (_, pkg_bytes, _) = build_signed_fapp_with_html(
         "com.example.direct-pkg",
         "direct-pkg",
@@ -2239,7 +2190,7 @@ async fn direct_packages_and_legacy_miniapps_bypasses_are_closed() {
         Vec::new(),
     )
     .await;
-    assert_eq!(st_pub_det, StatusCode::NOT_FOUND);
+    assert_eq!(st_pub_det, StatusCode::OK);
 
     // 2. Legacy POST /api/v1/miniapps rejects SSRF/HTTP external URLs -> 400 and rejects malformed `.` bot_username.
     let (st_bad_bot, _, _) = send_json(

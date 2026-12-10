@@ -493,7 +493,31 @@ pub(super) fn render_moments_composer(
                                     "Ask Bot to Post Insight",
                                 )),
                         )
-                    }),
+                    })
+                    .child(super::moments_header::render_moments_filter_pill(
+                        "moments-composer-vis-public",
+                        tr_str(lang, "公开 · AI 审核", "Public · AI"),
+                        moments.composer_visibility.is_public(),
+                        &pal,
+                        Box::new(|this, cx| {
+                            this.state.moments.composer_visibility =
+                                gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(super::moments_header::render_moments_filter_pill(
+                        "moments-composer-vis-private",
+                        tr_str(lang, "仅自己可见 · 免审核", "Private · No Review"),
+                        moments.composer_visibility.is_private(),
+                        &pal,
+                        Box::new(|this, cx| {
+                            this.state.moments.composer_visibility =
+                                gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                            cx.notify();
+                        }),
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -548,7 +572,11 @@ pub(super) fn render_moments_composer(
                             } else {
                                 ob.text_dim()
                             })
-                            .child(tr_str(lang, "发布", "Post")),
+                            .child(if moments.composer_visibility.is_private() {
+                                tr_str(lang, "私密发布", "Post Private")
+                            } else {
+                                tr_str(lang, "发布", "Post")
+                            }),
                     ),
             ),
     );

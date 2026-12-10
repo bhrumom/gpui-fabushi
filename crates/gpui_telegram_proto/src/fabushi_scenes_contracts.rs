@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::moderation_contracts::ContentVisibility;
+
 /// Canonical built-in slug for the featured flagship scene *The Pilot*.
 pub const SCENE_SLUG_THE_PILOT: &str = "the-pilot";
 
@@ -170,6 +172,12 @@ pub struct CodeSceneDto {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 fn default_aspect_ratio() -> String {
@@ -237,6 +245,8 @@ pub struct CreateCodeSceneRequest {
     /// Optional public HTTPS source repository URL (e.g. GitHub link).
     #[serde(default)]
     pub source_repo_url: Option<String>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 /// Response payload for like/bookmark/view toggles.
@@ -356,6 +366,9 @@ mod tests {
             bookmarked_by_me: false,
             created_at_ms: 1_765_000_000_000,
             updated_at_ms: 1_765_000_000_000,
+            visibility: ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         };
         let encoded = serde_json::to_string(&dto).expect("encode dto");
         let decoded: CodeSceneDto = serde_json::from_str(&encoded).expect("decode dto");

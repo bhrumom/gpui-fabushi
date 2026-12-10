@@ -575,6 +575,7 @@ impl CommunityWorkspace {
         st.body = post.body.clone();
         st.is_nsfw = post.is_nsfw;
         st.is_spoiler = post.is_spoiler;
+        st.visibility = post.visibility;
         st.co_author_bot_id = post.co_author_actor_id.clone();
         if !post.media.is_empty() {
             st.media_items = post
@@ -802,6 +803,9 @@ impl CommunityWorkspace {
             scheduled_at_ms: None,
             created_at_ms: now_unix_ms(),
             updated_at_ms: now_unix_ms(),
+            visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
         };
         let draft_text = DeterministicBotResponder::generate_reply(
             &bot,
@@ -1192,6 +1196,7 @@ impl CommunityWorkspace {
             is_spoiler: c.is_spoiler,
             status: requested_status,
             scheduled_at_ms,
+            visibility: c.visibility,
         };
         validate_create_post_request(&req, now_ms).map_err(|e| e.to_string())?;
         Ok(req)
@@ -1345,6 +1350,7 @@ impl CommunityWorkspace {
                 is_spoiler: Some(self.state.composer.is_spoiler),
                 status: Some(requested_status),
                 scheduled_at_ms,
+                visibility: Some(self.state.composer.visibility),
             };
             self.state.composer.submitting = true;
             self.state.composer.validation_error = None;
@@ -3482,6 +3488,74 @@ fn render_flags_and_schedule_bar(
                         } else {
                             tr_str(lang, "☐ 剧透遮罩", "☐ Spoiler")
                         }),
+                )
+                .child(
+                    div()
+                        .id("composer-vis-public")
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(if c.visibility.is_public() {
+                            TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18)
+                        } else {
+                            pal.service_pill_rgba()
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if c.visibility.is_public() {
+                            pal.accent
+                        } else {
+                            pal.text_primary
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.composer.visibility =
+                                    gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                                cx.notify();
+                            }),
+                        )
+                        .child(tr_str(
+                            lang,
+                            "公开（官方 AI 审核通过即上架）",
+                            "Public (Official AI)",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("composer-vis-private")
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded_full()
+                        .bg(if c.visibility.is_private() {
+                            TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18)
+                        } else {
+                            pal.service_pill_rgba()
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if c.visibility.is_private() {
+                            pal.accent
+                        } else {
+                            pal.text_primary
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.composer.visibility =
+                                    gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                                cx.notify();
+                            }),
+                        )
+                        .child(tr_str(
+                            lang,
+                            "仅自己可见（免审核）",
+                            "Private (No Review)",
+                        )),
                 )
                 .child(
                     div()

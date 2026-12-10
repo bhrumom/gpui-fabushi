@@ -77,6 +77,68 @@ pub async fn record_signal(
     Json(mut req): Json<RecordSignalRequest>,
 ) -> Response {
     req.post_id = req.post_id.trim().to_string();
+    let caller_uid = auth.caller_user_id.or_else(|| {
+        auth.owner_user_id
+            .and_then(|u| u64::try_from(u).ok())
+            .filter(|&u| u > 0)
+            .map(gpui_telegram_core::types::UserId)
+    });
+
+    if req.kind == EngagementSignalKind::Report {
+        if let Some(uid) = caller_uid {
+            if state.config.enforces_live_moderation()
+                || fabushi_subscription::routing::HostedRoutingPool::from_env().is_ready()
+                || crate::routes::moderation::has_test_moderation_override()
+            {
+                let reason_text = req.reason.clone().unwrap_or_default();
+                let category = gpui_telegram_proto::ReportReasonCategory::parse(&reason_text)
+                    .unwrap_or(gpui_telegram_proto::ReportReasonCategory::Other);
+                let report_req = gpui_telegram_proto::SubmitContentReportRequest {
+                    domain: gpui_telegram_proto::ModerationContentDomain::CommunityPost,
+                    target_id: req.post_id.clone(),
+                    reason_category: category,
+                    reason_detail: reason_text,
+                    evidence_urls: Vec::new(),
+                };
+                return match crate::routes::moderation::execute_content_report(
+                    &state,
+                    uid,
+                    &report_req,
+                )
+                .await
+                {
+                    Ok(report_resp) => {
+                        sync_report_to_ozone(
+                            &state,
+                            &auth.actor,
+                            &req.post_id,
+                            req.reason.as_deref(),
+                        )
+                        .await;
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "recorded": true,
+                                "post_id": req.post_id,
+                                "kind": "report",
+                                "report_id": report_resp.report_id,
+                                "status": report_resp.status,
+                                "takedown_applied": report_resp.takedown_applied,
+                                "billed_to_reporter": report_resp.billed_to_reporter,
+                                "notification_sent": report_resp.notification_sent,
+                                "verdict": report_resp.verdict,
+                                "message_zh": report_resp.message_zh,
+                                "message_en": report_resp.message_en,
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Err(resp) => resp,
+                };
+            }
+        }
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
         if req.kind == EngagementSignalKind::Report {
@@ -89,12 +151,7 @@ pub async fn record_signal(
                 sync_report_to_ozone(&state, &auth.actor, &req.post_id, req.reason.as_deref())
                     .await;
             }
-            if let Some(uid) = auth.caller_user_id.or_else(|| {
-                auth.owner_user_id
-                    .and_then(|u| u64::try_from(u).ok())
-                    .filter(|&u| u > 0)
-                    .map(gpui_telegram_core::types::UserId)
-            }) {
+            if let Some(uid) = caller_uid {
                 crate::routes::moments_reco_bridge::forward_community_signal_to_feedgen_and_harness(
                     &state,
                     uid,

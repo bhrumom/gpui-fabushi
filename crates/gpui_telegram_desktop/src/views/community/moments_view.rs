@@ -1092,6 +1092,48 @@ pub(super) fn render_moment_feed_card(
                             )),
                     )
                 })
+                .when(!can_delete, |row| {
+                    let post_id_rep = post.id.clone();
+                    let title_rep: String = if !post.title.trim().is_empty() {
+                        post.title.trim().chars().take(60).collect()
+                    } else {
+                        post.body.trim().chars().take(60).collect()
+                    };
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "moment-menu-report-{id_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.danger())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.moments.action_popover_post_id = None;
+                                    this.emit_action(
+                                        super::state::CommunityWorkspaceAction::OpenContentReportModal {
+                                            domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::Moment,
+                                            target_id: post_id_rep.clone(),
+                                            target_title: title_rep.clone(),
+                                        },
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "举报", "Report")),
+                    )
+                })
                 .when(can_delete, |row| {
                     row.child(
                         div()

@@ -593,7 +593,8 @@ impl LocalCommunityRuntime {
                 "post '{post_id}' not found"
             )));
         }
-        if matches!(post.status, PostStatus::Draft | PostStatus::Scheduled)
+        if (matches!(post.status, PostStatus::Draft | PostStatus::Scheduled)
+            || post.visibility.is_private())
             && !self.can_view_unpublished_post(&post, &viewer_id)?
         {
             return Err(TelegramError::NotFound(format!(

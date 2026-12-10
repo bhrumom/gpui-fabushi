@@ -18,6 +18,7 @@ pub mod mcp_oauth_store;
 pub mod migrations;
 pub mod miniapp_auth_payments_store;
 pub mod miniapp_store;
+pub mod moderation_store;
 pub mod moments_store;
 pub mod poll_store;
 pub mod pool;

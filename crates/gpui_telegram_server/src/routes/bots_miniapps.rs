@@ -2042,6 +2042,45 @@ pub async fn handle_botfather_message(
                     Ok(v) => v,
                     Err(msg) => return (format!("❌ Mini App URL 无效：{msg}"), Vec::new()),
                 };
+                if is_published_allowed {
+                    let mut urls = Vec::new();
+                    if let Some(wu) = web_url_opt {
+                        if !wu.trim().is_empty() {
+                            urls.push(wu.trim().to_string());
+                        }
+                    }
+                    let schema_snippet: String = schema_str.chars().take(16_000).collect();
+                    let submission = fabushi_harness::moderation::ModerationSubmission {
+                        domain: gpui_telegram_proto::ModerationContentDomain::MiniApp,
+                        target_id: format!("miniapp:{bot_un}:{text}"),
+                        visibility: gpui_telegram_proto::ContentVisibility::Public,
+                        author_user_id: Some(uid),
+                        title: title.clone(),
+                        summary_or_body: desc.clone(),
+                        urls,
+                        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                            name: "ui_schema.json".to_string(),
+                            content: schema_snippet,
+                        }],
+                        metadata_json: Some(serde_json::json!({
+                            "bot_username": bot_un,
+                            "short_name": text,
+                            "source": "botfather_newapp",
+                        })),
+                    };
+                    if let Err(_) = crate::routes::moderation::moderate_public_content(
+                        state,
+                        gpui_telegram_core::types::UserId(uid.max(0) as u64),
+                        &submission,
+                    )
+                    .await
+                    {
+                        return (
+                            "❌ 官方订阅模型 AI 审核未通过或额度不足，Mini App 未公开上架（详细审核报告已由 @FabushiReviewBot 发送给您）。".to_string(),
+                            Vec::new(),
+                        );
+                    }
+                }
                 return match state.db.create_or_upsert_mini_app_with_options(
                     bot_id,
                     &bot_un,
@@ -2074,7 +2113,7 @@ pub async fn handle_botfather_message(
                         let publish_note = if is_published_allowed {
                             "✅ **Mini App 创建并发布成功！**"
                         } else {
-                            "🔒 **Mini App 已创建（私有测试状态，未公开上架商店）**\n提示：外部网站需先完成域名所有权验证并通过人工审核后方可公开上架 Fabushi 商店。"
+                            "🔒 **Mini App 已创建（私密仅自己可见，免审核）**\n提示：外部网站需先完成域名所有权验证并通过官方订阅模型 AI 审核后方可公开上架 Fabushi 商店。"
                         };
                         let link = format_miniapp_public_link(
                             state.config.normalized_public_base_url(),
@@ -6875,6 +6914,40 @@ pub async fn miniapps_create(
         }
     };
     let schema_str = serde_json::to_string(&schema).unwrap_or_else(|_| "{}".into());
+
+    if is_published_allowed {
+        let mut urls = Vec::new();
+        if let Some(ref wu) = req.web_url {
+            if !wu.trim().is_empty() {
+                urls.push(wu.trim().to_string());
+            }
+        }
+        let schema_snippet: String = schema_str.chars().take(16_000).collect();
+        let submission = fabushi_harness::moderation::ModerationSubmission {
+            domain: gpui_telegram_proto::ModerationContentDomain::MiniApp,
+            target_id: format!("miniapp:{}:{}", bot.username, req.short_name),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(auth.user_id.0 as i64),
+            title: req.title.clone(),
+            summary_or_body: req.description.clone(),
+            urls,
+            artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                name: "ui_schema.json".to_string(),
+                content: schema_snippet,
+            }],
+            metadata_json: Some(serde_json::json!({
+                "bot_username": bot.username,
+                "short_name": req.short_name,
+                "category": req.category,
+            })),
+        };
+        if let Err(resp) =
+            crate::routes::moderation::moderate_public_content(&state, auth.user_id, &submission)
+                .await
+        {
+            return resp;
+        }
+    }
 
     match state.db.create_or_upsert_mini_app(
         bot.bot_user_id,

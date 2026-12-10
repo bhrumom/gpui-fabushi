@@ -2184,7 +2184,7 @@ impl ServerPlatformImBridge {
         }))
     }
 
-    fn exec_submit_creation_for_review(
+    async fn exec_submit_creation_for_review(
         &self,
         args: &Value,
         caller: &PlatformImCaller,
@@ -2218,22 +2218,121 @@ impl ServerPlatformImBridge {
             .map(ToString::to_string);
         let req = SubmitReviewRequest { visibility, notes };
 
-        match self
+        let (candidate, target_vis) = match self
             .db
-            .submit_creation_for_review(creation_id, owner_uid, &req, now_ms)
+            .validate_creation_submission_candidate(creation_id, owner_uid, &req)
         {
-            Ok(dto) => {
-                self.emit_creation_changed(&dto);
-                let deep_link = Self::creation_deep_link(&dto.creation_id);
+            Ok(pair) => pair,
+            Err(CreationOpError::ValidationFailed(errors)) => {
+                return Ok(json!({
+                    "success": false,
+                    "submitted": false,
+                    "creation_id": creation_id,
+                    "error": "validation_failed",
+                    "message": "Creation failed review validation",
+                    "validation_errors": errors,
+                }));
+            }
+            Err(other) => return Err(Self::map_creation_op_err(other)),
+        };
+
+        let content_vis = if target_vis == CreationVisibility::Private {
+            gpui_telegram_proto::ContentVisibility::Private
+        } else {
+            gpui_telegram_proto::ContentVisibility::Public
+        };
+        let submission = crate::routes::creations::build_creation_moderation_submission(
+            &candidate,
+            content_vis,
+        );
+
+        let verdict = if content_vis.is_private() {
+            gpui_telegram_proto::ModerationVerdictDto {
+                rubric_version: fabushi_harness::moderation::MODERATION_RUBRIC_VERSION.to_string(),
+                domain: submission.domain,
+                reviewer_name: "private_exempt".to_string(),
+                model_id: "private_exempt".to_string(),
+                content_sha256: fabushi_harness::moderation::compute_submission_content_sha256(
+                    &submission,
+                ),
+                outcome: gpui_telegram_proto::ModerationOutcomeStatus::PrivateExempt,
+                overall_score: 100,
+                confidence: 1.0,
+                violations: Vec::new(),
+                dimension_scores: Vec::new(),
+                summary_zh: "仅自己可见作品免审核，已私密保存。".to_string(),
+                summary_en: "Private creation saved without public AI moderation.".to_string(),
+                remediation_hints: Vec::new(),
+                reviewed_at_ms: now_ms,
+            }
+        } else {
+            let Some(state) = self.state_weak.get().and_then(Weak::upgrade) else {
+                return Err(
+                    "Moderation service unavailable: server AppState not initialized".to_string(),
+                );
+            };
+            match crate::routes::moderation::moderate_public_content(&state, owner_uid, &submission)
+                .await
+            {
+                Ok(o) => o.verdict().clone(),
+                Err(resp) => {
+                    let status = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let msg = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .or_else(|| v.get("summary_zh"))
+                                .and_then(|m| m.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Official AI moderation rejected submission (HTTP {})",
+                                status.as_u16()
+                            )
+                        });
+                    return Err(msg);
+                }
+            }
+        };
+
+        match self.db.publish_creation_with_ai_verdict(
+            creation_id,
+            owner_uid,
+            target_vis,
+            req.notes.as_deref(),
+            &verdict,
+            now_ms,
+        ) {
+            Ok(res) => {
+                if res.creation.review_status
+                    == gpui_telegram_proto::creations::CreationReviewStatus::Published
+                    && res.creation.visibility != CreationVisibility::Private
+                {
+                    if let Some(state) = self.state_weak.get().and_then(Weak::upgrade) {
+                        let _ = crate::atproto_bridge::creations_bridge::on_creation_approved(
+                            &state,
+                            &res.creation,
+                        )
+                        .await;
+                    }
+                }
+                self.emit_creation_changed(&res.creation);
+                let deep_link = Self::creation_deep_link(&res.creation.creation_id);
                 Ok(json!({
                     "success": true,
                     "submitted": true,
-                    "creation_id": dto.creation_id,
-                    "review_status": dto.review_status.as_str(),
-                    "cloud_revision": dto.cloud_revision,
+                    "creation_id": res.creation.creation_id,
+                    "review_status": res.creation.review_status.as_str(),
+                    "visibility": res.creation.visibility.as_str(),
+                    "cloud_revision": res.creation.cloud_revision,
                     "validation_errors": [],
                     "deep_link": deep_link,
-                    "creation": dto,
+                    "moderation_verdict": verdict,
+                    "creation": res.creation,
                 }))
             }
             Err(CreationOpError::ValidationFailed(errors)) => Ok(json!({
@@ -2393,7 +2492,7 @@ impl ServerPlatformImBridge {
         )
     }
 
-    fn exec_create_shop_goods(
+    async fn exec_create_shop_goods(
         &self,
         args: &Value,
         caller: &PlatformImCaller,
@@ -2410,6 +2509,89 @@ impl ServerPlatformImBridge {
             self.resolve_verified_shop_seller(caller, owner_uid);
         let status = FabushiShopGoodsStatus::from_str_lenient(&parsed.status)
             .unwrap_or(FabushiShopGoodsStatus::OnSale);
+        let visibility = args
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .and_then(gpui_telegram_proto::ContentVisibility::parse)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+        let is_public_live = visibility.is_public()
+            && !matches!(
+                status,
+                FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+            );
+
+        let (mod_status, mod_summary, mod_model, mod_sha) = if !is_public_live {
+            ("private_exempt".to_string(), None, None, None)
+        } else {
+            let Some(state) = self.state_weak.get().and_then(Weak::upgrade) else {
+                return Err(
+                    "Moderation service unavailable: server AppState not initialized".to_string(),
+                );
+            };
+            let mut urls = Vec::new();
+            if let Some(ref c) = parsed.cover_image_url {
+                urls.push(c.clone());
+            }
+            for u in &parsed.image_urls {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+            let submission = fabushi_harness::moderation::ModerationSubmission {
+                domain: gpui_telegram_proto::ModerationContentDomain::Product,
+                target_id: format!("fgoods_tool_{}", owner_uid.0),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                author_user_id: Some(owner_uid.0 as i64),
+                title: parsed.title.clone(),
+                summary_or_body: parsed.description.clone(),
+                urls,
+                artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                    name: "shop_goods_listing.json".to_string(),
+                    content: json!({
+                        "seller_name": seller_name,
+                        "price_cents": parsed.price_cents,
+                        "currency": parsed.currency,
+                        "stock": parsed.stock,
+                        "category": parsed.category,
+                        "status": status.as_str(),
+                    })
+                    .to_string(),
+                }],
+                metadata_json: None,
+            };
+            match crate::routes::moderation::moderate_public_content(&state, owner_uid, &submission)
+                .await
+            {
+                Ok(o) => {
+                    let v = o.verdict();
+                    (
+                        v.outcome.as_str().to_string(),
+                        Some(o.summary_text()),
+                        Some(v.model_id.clone()),
+                        Some(v.content_sha256.clone()),
+                    )
+                }
+                Err(resp) => {
+                    let st = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let msg = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .or_else(|| v.get("summary_zh"))
+                                .and_then(|m| m.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| {
+                            format!("Official AI moderation rejected shop listing (HTTP {})", st.as_u16())
+                        });
+                    return Err(msg);
+                }
+            }
+        };
+
         let input = NewShopGoodsInput {
             owner_user_id: owner_uid.0 as i64,
             seller_actor_id,
@@ -2426,6 +2608,11 @@ impl ServerPlatformImBridge {
             category: parsed.category,
             cover_image_url: parsed.cover_image_url,
             images: parsed.image_urls,
+            visibility,
+            moderation_status: mod_status,
+            moderation_summary: mod_summary,
+            moderation_model: mod_model,
+            moderation_sha256: mod_sha,
         };
         let goods = self
             .db
@@ -2440,13 +2627,14 @@ impl ServerPlatformImBridge {
             "currency": goods.currency,
             "stock": goods.stock,
             "status": goods.status.as_str(),
+            "visibility": goods.visibility.as_str(),
             "category": goods.category,
             "seller_actor_id": goods.seller_actor_id,
             "goods": goods,
         }))
     }
 
-    fn exec_update_shop_goods(
+    async fn exec_update_shop_goods(
         &self,
         args: &Value,
         caller: &PlatformImCaller,
@@ -2465,6 +2653,93 @@ impl ServerPlatformImBridge {
             .status
             .as_deref()
             .and_then(FabushiShopGoodsStatus::from_str_lenient);
+        let visibility_req = args
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .and_then(gpui_telegram_proto::ContentVisibility::parse);
+
+        let existing = self
+            .db
+            .get_shop_goods(&parsed.goods_id)
+            .map_err(Self::map_shop_db_err)?
+            .ok_or_else(|| format!("Shop goods '{}' not found", parsed.goods_id))?;
+        if existing.owner_user_id != owner_uid.0 as i64 {
+            return Err("Only the goods owner can update this listing".to_string());
+        }
+        let next_vis = visibility_req.unwrap_or(existing.visibility);
+        let next_status = status.unwrap_or(existing.status);
+        let is_public_live = next_vis.is_public()
+            && !matches!(
+                next_status,
+                FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+            );
+        let (mod_status, mod_summary, mod_model, mod_sha) = if !is_public_live {
+            (Some("private_exempt".to_string()), None, None, None)
+        } else {
+            let Some(state) = self.state_weak.get().and_then(Weak::upgrade) else {
+                return Err(
+                    "Moderation service unavailable: server AppState not initialized".to_string(),
+                );
+            };
+            let next_title = parsed.title.clone().unwrap_or_else(|| existing.title.clone());
+            let next_desc = parsed
+                .description
+                .clone()
+                .unwrap_or_else(|| existing.description.clone());
+            let mut urls = Vec::new();
+            if let Some(ref c) = parsed.cover_image_url.as_ref().or(existing.cover_image_url.as_ref())
+            {
+                urls.push((*c).clone());
+            }
+            for u in parsed.image_urls.as_ref().unwrap_or(&existing.images) {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+            let submission = fabushi_harness::moderation::ModerationSubmission {
+                domain: gpui_telegram_proto::ModerationContentDomain::Product,
+                target_id: parsed.goods_id.clone(),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                author_user_id: Some(owner_uid.0 as i64),
+                title: next_title,
+                summary_or_body: next_desc,
+                urls,
+                artifacts: Vec::new(),
+                metadata_json: None,
+            };
+            match crate::routes::moderation::moderate_public_content(&state, owner_uid, &submission)
+                .await
+            {
+                Ok(o) => {
+                    let v = o.verdict();
+                    (
+                        Some(v.outcome.as_str().to_string()),
+                        Some(Some(o.summary_text())),
+                        Some(Some(v.model_id.clone())),
+                        Some(Some(v.content_sha256.clone())),
+                    )
+                }
+                Err(resp) => {
+                    let st = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let msg = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .or_else(|| v.get("summary_zh"))
+                                .and_then(|m| m.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| {
+                            format!("Official AI moderation rejected shop update (HTTP {})", st.as_u16())
+                        });
+                    return Err(msg);
+                }
+            }
+        };
+
         let patch = ShopGoodsPatchInput {
             title: parsed.title,
             description: parsed.description,
@@ -2475,6 +2750,11 @@ impl ServerPlatformImBridge {
             category: parsed.category,
             cover_image_url: parsed.cover_image_url.map(Some),
             images: parsed.image_urls,
+            visibility: visibility_req,
+            moderation_status: mod_status,
+            moderation_summary: mod_summary,
+            moderation_model: mod_model,
+            moderation_sha256: mod_sha,
         };
         let goods = self
             .db
@@ -2489,6 +2769,7 @@ impl ServerPlatformImBridge {
             "currency": goods.currency,
             "stock": goods.stock,
             "status": goods.status.as_str(),
+            "visibility": goods.visibility.as_str(),
             "category": goods.category,
             "seller_actor_id": goods.seller_actor_id,
             "goods": goods,
@@ -2511,24 +2792,10 @@ impl ServerPlatformImBridge {
             limit: Some(parsed.limit),
             offset: Some(parsed.offset),
         };
-        let (items, raw_total) = self
+        let (visible, total) = self
             .db
-            .list_shop_goods(&query)
+            .list_shop_goods_for_viewer(&query, owner_uid.0 as i64)
             .map_err(Self::map_shop_db_err)?;
-        let owner_i64 = owner_uid.0 as i64;
-        let fetched_len = items.len();
-        let visible: Vec<_> = items
-            .into_iter()
-            .filter(|g| {
-                g.owner_user_id == owner_i64
-                    || matches!(
-                        g.status,
-                        FabushiShopGoodsStatus::OnSale | FabushiShopGoodsStatus::SoldOut
-                    )
-            })
-            .collect();
-        let hidden = fetched_len.saturating_sub(visible.len());
-        let total = raw_total.saturating_sub(hidden);
         Ok(json!({
             "success": true,
             "total": total,
@@ -4576,11 +4843,12 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "list_my_creations" => self.exec_list_my_creations(args, &caller),
                 "submit_creation_for_review" => {
                     self.exec_submit_creation_for_review(args, &caller, now_ms)
+                        .await
                 }
                 "search_public_catalog" => self.exec_search_public_catalog(args),
                 "recommend_public_creations" => self.exec_recommend_public_creations(args),
-                "fabushi_goods_create" => self.exec_create_shop_goods(args, &caller),
-                "fabushi_goods_update" => self.exec_update_shop_goods(args, &caller),
+                "fabushi_goods_create" => self.exec_create_shop_goods(args, &caller).await,
+                "fabushi_goods_update" => self.exec_update_shop_goods(args, &caller).await,
                 "fabushi_goods_list" => self.exec_list_shop_goods(args, &caller),
                 "fabushi_goods_delete" => self.exec_delete_shop_goods(args, &caller),
                 other => Err(format!("Unsupported PlatformIm tool '{other}'")),
@@ -4593,7 +4861,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
         args: &'a Value,
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { self.exec_create_shop_goods(args, &caller) })
+        Box::pin(async move { self.exec_create_shop_goods(args, &caller).await })
     }
 
     fn update_shop_goods<'a>(
@@ -4601,7 +4869,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
         args: &'a Value,
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { self.exec_update_shop_goods(args, &caller) })
+        Box::pin(async move { self.exec_update_shop_goods(args, &caller).await })
     }
 
     fn list_shop_goods<'a>(

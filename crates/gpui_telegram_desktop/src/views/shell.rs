@@ -6400,6 +6400,13 @@ impl Render for AppShell {
         if !mount_side_panel_now || !unified_maximized {
             self.hide_native_full_view_bot_dock_overlay();
         }
+        let floating_dock_host =
+            crate::views::app_shell::shell_floating_dock::resolve_floating_dock_host_surface(
+                show_chat_sidebar,
+                show_side_panel_pane,
+                mount_side_panel_now,
+                show_chat_pane,
+            );
         let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
             && !full_view_showing_bot)
             .then(|| {
@@ -6410,9 +6417,33 @@ impl Render for AppShell {
                     unified_maximized,
                     panel_height_px,
                     native_bot_dock_occluded || !mount_side_panel_now,
+                    floating_dock_host
+                        == crate::views::app_shell::shell_floating_dock::FloatingDockHostSurface::UnifiedSidePanel,
                     cx,
                 )
             });
+        let floating_dock_in_chat_col = (floating_dock_host
+            == crate::views::app_shell::shell_floating_dock::FloatingDockHostSurface::ChatColumn)
+            .then(|| {
+                let metrics =
+                    crate::views::app_shell::shell_floating_dock::compute_floating_dock_layout_metrics(
+                        chat_col_w,
+                        false,
+                    );
+                self.render_global_floating_dock_overlay_in_host(metrics, cx)
+            })
+            .flatten();
+        let floating_dock_in_workspace_card = (floating_dock_host
+            == crate::views::app_shell::shell_floating_dock::FloatingDockHostSurface::WorkspaceCard)
+            .then(|| {
+                let metrics =
+                    crate::views::app_shell::shell_floating_dock::compute_floating_dock_layout_metrics(
+                        canvas_card_w,
+                        false,
+                    );
+                self.render_global_floating_dock_overlay_in_host(metrics, cx)
+            })
+            .flatten();
         let bot_companion_panel = shell_frame
             .right_drawer
             .mount_legacy_companion_panel
@@ -6421,6 +6452,7 @@ impl Render for AppShell {
 
         let workspace_card = div()
             .id("app-shell-workspace-card")
+            .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
@@ -6758,6 +6790,7 @@ impl Render for AppShell {
                                     )
                                 })
                                 .when_some(flying_avatar_el, |el, av| el.child(av))
+                                .when_some(floating_dock_in_chat_col, |el, dock_ov| el.child(dock_ov))
                                 .into_any_element(),
                         )
                     })
@@ -6831,6 +6864,9 @@ impl Render for AppShell {
                                 el.child(self.inspector.clone())
                             })
                     })
+            })
+            .when_some(floating_dock_in_workspace_card, |el, dock_ov| {
+                el.child(dock_ov)
             });
 
         div()
@@ -7761,7 +7797,6 @@ impl Render for AppShell {
             .when(self.active_panel == ActiveWorkspacePanel::Settings, |el| el.child(self.settings_router.clone().into_any_element()))
             .when(self.active_panel == ActiveWorkspacePanel::TaskCenter, |el| el.child(self.render_task_center_modal_overlay(cx)))
             .when(self.active_panel == ActiveWorkspacePanel::McpTools, |el| el.child(self.render_mcp_tools_modal_overlay(cx)))
-            .when_some(self.render_global_floating_dock_overlay(cx), |el, ov| el.child(ov))
             .when(rail_more_open, |el| el.child(self.render_rail_more_menu_overlay(vp_h, cx)))
             .when(rail_help_open, |el| el.child(self.render_rail_help_menu_overlay(cx)))
             .when(account_popover_open, |el| el.child(self.render_account_popover_overlay(cx)))

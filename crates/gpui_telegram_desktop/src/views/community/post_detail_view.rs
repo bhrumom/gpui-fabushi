@@ -1073,7 +1073,7 @@ impl CommunityWorkspace {
                 match res {
                     Ok(Ok(_)) => this.emit_action(
                         CommunityWorkspaceAction::ShowToast {
-                            text: tr_str(&lang, "已提交举报，交由社区版务审核", "Report submitted to moderation queue")
+                            text: tr_str(&lang, "已提交举报，交由官方 AI 审核员处理", "Report submitted for Official AI review")
                                 .to_string(),
                             is_error: false,
                         },
@@ -2062,15 +2062,25 @@ fn render_post_management_bar(
                 .text_color(rgb(pal.text_secondary))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.report_post_or_comment(
-                            rep_pid.clone(),
-                            rep_author.clone(),
-                            rep_slug.clone(),
-                            "User reported post".to_string(),
-                            cx,
-                        );
+                    cx.listener({
+                        let rep_title: String = post
+                            .title
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| post.body.trim().chars().take(60).collect());
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = (&rep_author, &rep_slug);
+                            this.emit_action(
+                                CommunityWorkspaceAction::OpenContentReportModal {
+                                    domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain::CommunityPost,
+                                    target_id: rep_pid.clone(),
+                                    target_title: rep_title.clone(),
+                                },
+                                cx,
+                            );
+                        }
                     }),
                 )
                 .child(tr_str(lang, "举报", "Report")),

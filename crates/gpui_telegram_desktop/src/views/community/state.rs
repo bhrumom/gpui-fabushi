@@ -112,6 +112,7 @@ pub enum CommunityWorkspaceAction {
         album_title: String,
         genre: String,
         lyrics_or_style: String,
+        visibility: gpui_telegram_proto::creations::CreationVisibility,
     },
     RefreshMomentsMusic,
     OpenMomentsBook {
@@ -124,6 +125,7 @@ pub enum CommunityWorkspaceAction {
         summary: String,
         chapter_title: String,
         chapter_content: String,
+        visibility: gpui_telegram_proto::creations::CreationVisibility,
     },
     RefreshMomentsBooks,
     LaunchMomentsGame {
@@ -150,6 +152,11 @@ pub enum CommunityWorkspaceAction {
         goods_id: String,
     },
     RefreshShopGoods,
+    OpenContentReportModal {
+        domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain,
+        target_id: String,
+        target_title: String,
+    },
     RequestLogin {
         zh_title: String,
         en_title: String,
@@ -1294,6 +1301,7 @@ pub struct ComposerModalState {
     pub origin_preview: Option<CommunityPostDto>,
     pub is_nsfw: bool,
     pub is_spoiler: bool,
+    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub schedule_enabled: bool,
     pub schedule_offset_mins: i64,
     pub schedule_minutes_input: String,
@@ -1335,6 +1343,7 @@ impl Default for ComposerModalState {
             origin_preview: None,
             is_nsfw: false,
             is_spoiler: false,
+            visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
             schedule_enabled: false,
             schedule_offset_mins: 60,
             schedule_minutes_input: "60".to_string(),

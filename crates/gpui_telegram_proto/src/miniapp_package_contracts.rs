@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::miniapp_contracts::{
     AgentManifest, MiniAppActionSpec, MiniAppManifestDto, MiniAppPermission, MiniAppUiSchema,
 };
+use crate::moderation_contracts::{ContentVisibility, ModerationVerdictDto};
 
 /// Canonical manifest schema identifier.
 pub const FABUSHI_APP_SCHEMA_V1: &str = "fabushi.app/v1";
@@ -1392,6 +1393,14 @@ pub struct AppCatalogItemDto {
     pub forked_from: Option<AppForkSourceSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_verdict: Option<ModerationVerdictDto>,
 }
 
 impl Default for AppCatalogItemDto {
@@ -1430,6 +1439,10 @@ impl Default for AppCatalogItemDto {
             allow_remix: false,
             forked_from: None,
             release_notes: None,
+            visibility: ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
+            moderation_verdict: None,
         }
     }
 }

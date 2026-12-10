@@ -2,11 +2,18 @@
 //! (`fabushi_harness::apps::review_policy`).
 //!
 //! Single Layer-1 policy authority ensuring:
-//! - Third-party `hostedUrl` public store submissions require active cryptographic domain ownership.
-//! - AI review verdicts are strictly advisory and NEVER auto-publish non-admin submissions.
-//! - Explicit human moderator review is mandatory before transitioning community submissions to `published`.
+//! - Private submissions (`ContentVisibility::Private`) bypass public AI review and public domain
+//!   verification for owner-only access with zero quota cost.
+//! - Public third-party `hostedUrl` submissions MUST hold active, unexpired cryptographic domain
+//!   ownership verification (fail-closed).
+//! - Public submissions are governed by server-authoritative official AI moderation (zero human
+//!   review queue): passing official AI moderation automatically publishes to `published`, while
+//!   unapproved public submissions fail closed (`AiModerationRequired`).
+//! - `APP_STATUS_PENDING_ADMIN_REVIEW` is retained strictly for backward-compatible deserialization
+//!   of legacy database rows and is NEVER emitted for new submissions.
 //! - Publisher display labels are sanitized server-side and never emit malformed `@.` or `@`.
 
+use gpui_telegram_proto::ContentVisibility;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,6 +23,7 @@ use super::manifest::AppDistributionKind;
 /// Canonical store package / submission lifecycle statuses.
 pub const APP_STATUS_DRAFT: &str = "draft";
 pub const APP_STATUS_PENDING_DOMAIN_VERIFICATION: &str = "pending_domain_verification";
+/// Legacy status retained solely for backward-compatible deserialization of historical rows.
 pub const APP_STATUS_PENDING_ADMIN_REVIEW: &str = "pending_admin_review";
 pub const APP_STATUS_CHANGES_REQUESTED: &str = "changes_requested";
 pub const APP_STATUS_PUBLISHED: &str = "published";
@@ -57,12 +65,14 @@ pub fn can_transition_app_status(from: &str, to: &str) -> bool {
             APP_STATUS_PENDING_DOMAIN_VERIFICATION
                 | APP_STATUS_PENDING_ADMIN_REVIEW
                 | APP_STATUS_PUBLISHED
+                | APP_STATUS_REJECTED
                 | APP_STATUS_UNPUBLISHED
         ),
         APP_STATUS_PENDING_DOMAIN_VERIFICATION => matches!(
             to,
             APP_STATUS_DRAFT
                 | APP_STATUS_PENDING_ADMIN_REVIEW
+                | APP_STATUS_PUBLISHED
                 | APP_STATUS_UNPUBLISHED
                 | APP_STATUS_REJECTED
         ),
@@ -79,6 +89,8 @@ pub fn can_transition_app_status(from: &str, to: &str) -> bool {
             to,
             APP_STATUS_PENDING_DOMAIN_VERIFICATION
                 | APP_STATUS_PENDING_ADMIN_REVIEW
+                | APP_STATUS_PUBLISHED
+                | APP_STATUS_REJECTED
                 | APP_STATUS_UNPUBLISHED
                 | APP_STATUS_REVOKED
         ),
@@ -86,6 +98,7 @@ pub fn can_transition_app_status(from: &str, to: &str) -> bool {
             to,
             APP_STATUS_PENDING_DOMAIN_VERIFICATION
                 | APP_STATUS_PENDING_ADMIN_REVIEW
+                | APP_STATUS_PUBLISHED
                 | APP_STATUS_UNPUBLISHED
                 | APP_STATUS_REVOKED
         ),
@@ -124,7 +137,7 @@ pub fn can_transition_app_status(from: &str, to: &str) -> bool {
     }
 }
 
-/// Moderator decision actions applied in the human review queue or post-publish governance.
+/// Governance decision actions applied for automated AI moderation or post-publish enforcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeratorDecisionAction {
@@ -275,6 +288,7 @@ impl ReviewReasonCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionGateInput {
     pub distribution_kind: AppDistributionKind,
+    pub visibility: ContentVisibility,
     pub is_admin: bool,
     pub canonical_host: Option<String>,
     pub verified_domain_host: Option<String>,
@@ -285,6 +299,23 @@ pub struct SubmissionGateInput {
     pub has_high_risk_capabilities: bool,
 }
 
+impl Default for SubmissionGateInput {
+    fn default() -> Self {
+        Self {
+            distribution_kind: AppDistributionKind::FappBundle,
+            visibility: ContentVisibility::Public,
+            is_admin: false,
+            canonical_host: None,
+            verified_domain_host: None,
+            domain_verified_at_ms: None,
+            reverify_due_at_ms: None,
+            now_ms: 0,
+            ai_review_passed: false,
+            has_high_risk_capabilities: false,
+        }
+    }
+}
+
 /// Deterministic authorization and status-routing decision from [`evaluate_submission_gate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionGateOutcome {
@@ -292,10 +323,11 @@ pub struct SubmissionGateOutcome {
     pub domain_verified: bool,
     pub ai_advisory_only: bool,
     pub requires_human_review: bool,
+    pub private_exempt: bool,
     pub reason: String,
 }
 
-/// Fail-closed gate rejections blocking unverified or invalid store submissions.
+/// Fail-closed gate rejections blocking unverified or unapproved public store submissions.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SubmissionGateError {
     #[error("hostedUrl submission is missing a canonical HTTPS domain host")]
@@ -306,17 +338,34 @@ pub enum SubmissionGateError {
     DomainOwnershipUnverified { host: String },
     #[error("domain ownership verification for `{host}` has expired and must be re-verified before submitting")]
     DomainVerificationExpired { host: String },
+    #[error("public Fabushi App Store listing requires passing official server-side AI moderation")]
+    AiModerationRequired,
 }
 
-/// Evaluates fail-closed store submission gates:
-/// 1. Non-admin `hostedUrl` submissions MUST hold an active, unexpired domain-ownership verification
-///    matching `canonical_host`.
-/// 2. Non-admin submissions NEVER auto-publish via AI review; AI review is strictly advisory and
-///    all non-admin submissions enter `pending_admin_review` for human moderator approval.
-/// 3. Only platform administrators (`is_admin == true`) may publish directly to `published`.
+/// Evaluates fail-closed store submission gates (zero human-review queue):
+/// 1. `ContentVisibility::Private` submissions bypass public domain verification and public AI
+///    moderation and are published immediately for owner-only private access.
+/// 2. Public non-admin `hostedUrl` submissions MUST hold an active, unexpired cryptographic
+///    domain-ownership verification matching `canonical_host`.
+/// 3. Public non-admin submissions MUST pass server-authoritative official AI moderation
+///    (`ai_review_passed == true`); passing automatically publishes directly to `published`,
+///    while unapproved submissions fail closed with [`SubmissionGateError::AiModerationRequired`].
+/// 4. Platform administrators (`is_admin == true`) may publish directly to `published`.
 pub fn evaluate_submission_gate(
     input: &SubmissionGateInput,
 ) -> Result<SubmissionGateOutcome, SubmissionGateError> {
+    if input.visibility == ContentVisibility::Private {
+        return Ok(SubmissionGateOutcome {
+            status: APP_STATUS_PUBLISHED,
+            domain_verified: false,
+            ai_advisory_only: false,
+            requires_human_review: false,
+            private_exempt: true,
+            reason: "Private visibility submission published for owner-only access without public AI moderation"
+                .to_string(),
+        });
+    }
+
     let mut domain_verified = false;
 
     if input.distribution_kind == AppDistributionKind::HostedUrl {
@@ -361,37 +410,39 @@ pub fn evaluate_submission_gate(
         return Ok(SubmissionGateOutcome {
             status: APP_STATUS_PUBLISHED,
             domain_verified,
-            ai_advisory_only: true,
+            ai_advisory_only: false,
             requires_human_review: false,
+            private_exempt: false,
             reason: "Administrator submission published directly to the Fabushi App Store"
                 .to_string(),
         });
     }
 
-    let reason = match (
-        input.distribution_kind,
-        input.ai_review_passed,
-        input.has_high_risk_capabilities,
-    ) {
-        (AppDistributionKind::HostedUrl, _, _) => {
-            "Domain ownership verified and advisory screening recorded; queued for mandatory human moderator review before public listing"
+    if !input.ai_review_passed {
+        return Err(SubmissionGateError::AiModerationRequired);
+    }
+
+    let reason = match (input.distribution_kind, input.has_high_risk_capabilities) {
+        (AppDistributionKind::HostedUrl, _) => {
+            "Domain ownership verified and official Fabushi AI moderation passed; automatically published to the Fabushi App Store"
                 .to_string()
         }
-        (AppDistributionKind::FappBundle, _, true) => {
-            "Package contains high-risk capabilities and advisory screening is recorded; queued for mandatory human moderator review"
+        (AppDistributionKind::FappBundle, true) => {
+            "High-risk capabilities audited and approved by official Fabushi AI moderation; automatically published to the Fabushi App Store"
                 .to_string()
         }
-        (AppDistributionKind::FappBundle, _, false) => {
-            "Advisory screening recorded; queued for mandatory human moderator review before public listing"
+        (AppDistributionKind::FappBundle, false) => {
+            "Official Fabushi AI moderation passed; automatically published to the Fabushi App Store"
                 .to_string()
         }
     };
 
     Ok(SubmissionGateOutcome {
-        status: APP_STATUS_PENDING_ADMIN_REVIEW,
+        status: APP_STATUS_PUBLISHED,
         domain_verified,
-        ai_advisory_only: true,
-        requires_human_review: true,
+        ai_advisory_only: false,
+        requires_human_review: false,
+        private_exempt: false,
         reason,
     })
 }
@@ -460,15 +511,15 @@ mod tests {
         ));
         assert!(can_transition_app_status(
             APP_STATUS_PENDING_DOMAIN_VERIFICATION,
-            APP_STATUS_PENDING_ADMIN_REVIEW
+            APP_STATUS_PUBLISHED
         ));
         assert!(can_transition_app_status(
-            APP_STATUS_PENDING_ADMIN_REVIEW,
+            APP_STATUS_REJECTED,
             APP_STATUS_PUBLISHED
         ));
         assert!(can_transition_app_status(
             APP_STATUS_PENDING_ADMIN_REVIEW,
-            APP_STATUS_CHANGES_REQUESTED
+            APP_STATUS_PUBLISHED
         ));
         assert!(can_transition_app_status(
             APP_STATUS_PUBLISHED,
@@ -498,12 +549,32 @@ mod tests {
     }
 
     #[test]
-    fn submission_gate_blocks_unverified_hosted_url_and_never_auto_publishes_community() {
+    fn submission_gate_enforces_domain_verify_ai_approval_and_private_bypass() {
         let now = 1_700_000_000_000i64;
 
-        // 1. Non-admin hostedUrl without verification MUST fail closed.
+        // 1. Private visibility bypasses domain verification and AI review completely.
+        let private_hosted = evaluate_submission_gate(&SubmissionGateInput {
+            distribution_kind: AppDistributionKind::HostedUrl,
+            visibility: ContentVisibility::Private,
+            is_admin: false,
+            canonical_host: Some("sarvakosa.com".to_string()),
+            verified_domain_host: None,
+            domain_verified_at_ms: None,
+            reverify_due_at_ms: None,
+            now_ms: now,
+            ai_review_passed: false,
+            has_high_risk_capabilities: false,
+        })
+        .expect("private visibility bypasses public gates");
+        assert_eq!(private_hosted.status, APP_STATUS_PUBLISHED);
+        assert!(private_hosted.private_exempt);
+        assert!(!private_hosted.requires_human_review);
+        assert!(!private_hosted.ai_advisory_only);
+
+        // 2. Public non-admin hostedUrl without verification MUST fail closed.
         let unverified = evaluate_submission_gate(&SubmissionGateInput {
             distribution_kind: AppDistributionKind::HostedUrl,
+            visibility: ContentVisibility::Public,
             is_admin: false,
             canonical_host: Some("sarvakosa.com".to_string()),
             verified_domain_host: None,
@@ -518,9 +589,10 @@ mod tests {
             Err(SubmissionGateError::DomainOwnershipUnverified { ref host }) if host == "sarvakosa.com"
         ));
 
-        // 2. Expired verification fails closed for non-admin.
+        // 3. Expired verification fails closed for public non-admin.
         let expired = evaluate_submission_gate(&SubmissionGateInput {
             distribution_kind: AppDistributionKind::HostedUrl,
+            visibility: ContentVisibility::Public,
             is_admin: false,
             canonical_host: Some("sarvakosa.com".to_string()),
             verified_domain_host: Some("sarvakosa.com".to_string()),
@@ -535,9 +607,10 @@ mod tests {
             Err(SubmissionGateError::DomainVerificationExpired { ref host }) if host == "sarvakosa.com"
         ));
 
-        // 3. Verified hostedUrl from non-admin STILL routes to pending_admin_review (AI is advisory only).
+        // 4. Verified public hostedUrl with AI approval auto-publishes (zero human review!).
         let verified_community = evaluate_submission_gate(&SubmissionGateInput {
             distribution_kind: AppDistributionKind::HostedUrl,
+            visibility: ContentVisibility::Public,
             is_admin: false,
             canonical_host: Some("sarvakosa.com".to_string()),
             verified_domain_host: Some("sarvakosa.com".to_string()),
@@ -547,15 +620,32 @@ mod tests {
             ai_review_passed: true,
             has_high_risk_capabilities: false,
         })
-        .expect("verified non-admin submission accepted into review queue");
-        assert_eq!(verified_community.status, APP_STATUS_PENDING_ADMIN_REVIEW);
+        .expect("verified + AI-approved non-admin submission auto-publishes");
+        assert_eq!(verified_community.status, APP_STATUS_PUBLISHED);
         assert!(verified_community.domain_verified);
-        assert!(verified_community.ai_advisory_only);
-        assert!(verified_community.requires_human_review);
+        assert!(!verified_community.ai_advisory_only);
+        assert!(!verified_community.requires_human_review);
+        assert!(!verified_community.private_exempt);
 
-        // 4. Community .fapp bundle (even low-risk & AI-passed) NEVER auto-publishes.
+        // 5. Public community .fapp bundle without AI approval fails closed (never queues for human review).
+        let unreviewed_fapp = evaluate_submission_gate(&SubmissionGateInput {
+            distribution_kind: AppDistributionKind::FappBundle,
+            visibility: ContentVisibility::Public,
+            is_admin: false,
+            canonical_host: None,
+            verified_domain_host: None,
+            domain_verified_at_ms: None,
+            reverify_due_at_ms: None,
+            now_ms: now,
+            ai_review_passed: false,
+            has_high_risk_capabilities: false,
+        });
+        assert_eq!(unreviewed_fapp, Err(SubmissionGateError::AiModerationRequired));
+
+        // 6. Public community .fapp bundle with AI approval auto-publishes directly.
         let community_fapp = evaluate_submission_gate(&SubmissionGateInput {
             distribution_kind: AppDistributionKind::FappBundle,
+            visibility: ContentVisibility::Public,
             is_admin: false,
             canonical_host: None,
             verified_domain_host: None,
@@ -563,15 +653,17 @@ mod tests {
             reverify_due_at_ms: None,
             now_ms: now,
             ai_review_passed: true,
-            has_high_risk_capabilities: false,
+            has_high_risk_capabilities: true,
         })
-        .expect("community fapp queued");
-        assert_eq!(community_fapp.status, APP_STATUS_PENDING_ADMIN_REVIEW);
-        assert!(community_fapp.requires_human_review);
+        .expect("AI-approved community fapp auto-publishes");
+        assert_eq!(community_fapp.status, APP_STATUS_PUBLISHED);
+        assert!(!community_fapp.requires_human_review);
+        assert!(!community_fapp.ai_advisory_only);
 
-        // 5. Platform admin may publish directly.
+        // 7. Platform admin may publish directly.
         let admin_pub = evaluate_submission_gate(&SubmissionGateInput {
             distribution_kind: AppDistributionKind::HostedUrl,
+            visibility: ContentVisibility::Public,
             is_admin: true,
             canonical_host: Some("sarvakosa.com".to_string()),
             verified_domain_host: Some("sarvakosa.com".to_string()),
@@ -637,3 +729,4 @@ mod tests {
         assert!(ModeratorDecisionAction::Reject.requires_reason());
     }
 }
+

@@ -110,6 +110,10 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
         out,
         "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|domain-challenge|domain-verify|domains|review-queue|review-decision|shortcuts|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync"
     );
+    let _ = writeln!(
+        out,
+        "  moderation models|report|reports|audits|visibility"
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "AUTH & ACCOUNT:");
     let _ = writeln!(out, "  auth login|logout|whoami|sessions|revoke");
@@ -385,23 +389,25 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
             "Usage: {p} app <SUBCOMMAND> [OPTIONS]\n\
 Launch Fabushi Desktop, inspect OS permissions, manage local `.fapp` Mini-Apps, or publish\n\
 BOTH third-party HTTPS websites (`hostedUrl`) and local `.fapp` MiniApp bundles to the\n\
-Official Fabushi App Store (with Stage-1 preflight & local user-quota Official AI Review).\n\
+Official Fabushi App Store (server-side Official AI Review auto-publish or private bypass).\n\
 \n\
 DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
   inspect-url <URL> [--json]\n\
       Normalize & safely inspect a public HTTPS website (metadata, icon, embeddability, attribution).\n\
   preflight <URL|DIR|PKG.fapp> [--allow-local-dev] [--allow-community] [--json]\n\
       Run deterministic Stage-1 preflight & SAST (0 AI tokens); exits non-zero if blockers exist.\n\
-  publish <URL|DIR|PKG.fapp> [--name NAME] [--description DESC] [--category CAT]\n\
+  publish <URL|DIR|PKG.fapp> [--visibility public|private] [--name NAME] [--description DESC] [--category CAT]\n\
           [--tags a,b] [--tagline TEXT] [--privacy-disclosure TEXT] [--release-notes TEXT]\n\
           [--confirm-review-quota] [--provider ID] [--model MODEL] [--api-base-url URL]\n\
           [--api-key KEY] [--data-dir DIR] [--server-url URL] [--token TOKEN] [--json]\n\
-      Run Stage-1 preflight -> explicit user AI quota consent -> isolated local Official AI Review\n\
-      (using your own configured LLM provider) -> publish to Official Fabushi App Store.\n\
-      Supports third-party HTTPS websites (e.g. sarvakosa.com) and local `.fapp` projects/bundles\n\
-      (signed as Community via OS Keyring developer key).\n\
+      Run Stage-1 preflight & signed packaging -> submit to Official Fabushi App Store.\n\
+      Public submissions (`--visibility public`, default) are reviewed server-side by Fabushi's\n\
+      Official AI Reviewer using official subscription models (local/BYOK/free models are never\n\
+      authoritative) and auto-publish upon approval; private submissions (`--visibility private`)\n\
+      bypass AI review completely and stay visible only to the owner.\n\
+      Supports verified HTTPS websites (e.g. sarvakosa.com) and local `.fapp` projects/bundles.\n\
   submissions [--server-url URL] [--token TOKEN] [--json]\n\
-      List your App Store submissions with status, distribution kind, review score, and installs.\n\
+      List your App Store submissions with status, visibility, distribution kind, review score, and installs.\n\
   unpublish <APP_ID> [--reason TEXT] [--server-url URL] [--token TOKEN] [--json]\n\
       Unpublish one of your App Store MiniApps.\n\
   republish <APP_ID> [--server-url URL] [--token TOKEN] [--json]\n\
@@ -415,9 +421,9 @@ DOMAIN OWNERSHIP VERIFICATION, MODERATION & PERSONAL WEB SHORTCUTS:\n\
   domains [--server-url URL] [--token TOKEN] [--json]\n\
       List your verified domains and re-verification deadlines.\n\
   review-queue [--status STATUS] [--server-url URL] [--token TOKEN] [--json]\n\
-      (Moderator/Admin) List MiniApp submissions awaiting human moderation.\n\
+      (Admin/Audit) Inspect historical App Store moderation queue records.\n\
   review-decision <APP_ID> --decision approve|request_changes|reject|suspend|revoke [--notes TEXT] [--reason CODE,...] [--json]\n\
-      (Moderator/Admin) Record an audited human review decision for a submission.\n\
+      (Admin/Audit) Record an audited administrative status decision for an app.\n\
   shortcuts [list | add <URL> [--title TITLE] [--id ID] [--pinned] | remove <SHORTCUT_ID>] [--json]\n\
       Manage your private Personal Web Shortcuts (never published to the public store).\n\
 \n\
@@ -546,6 +552,28 @@ DATA DIRECTORY DISCOVERY:\n\
         )),
         "webhook" | "webhooks" => Some(format!(
             "Usage: {p} webhook <list|create|...>\nManage signed Fabushi webhook triggers (zero-leak output).\n"
+        )),
+        "moderation" => Some(format!(
+            "Usage: {p} moderation <SUBCOMMAND> [OPTIONS]\n\
+Inspect Fabushi Official AI Moderation models/policies, submit reporter-quota content reports,\n\
+inspect your reports & audits, or toggle item visibility (public Official AI Review vs private bypass).\n\
+\n\
+SUBCOMMANDS:\n\
+  {p} moderation models [--server-url URL] [--json]\n\
+      List server-authoritative official subscription designated moderation models and per-domain rubrics.\n\
+  {p} moderation report --domain <DOMAIN> --target-id <ID> --reason <CATEGORY>\n\
+                        [--detail <TEXT>] [--evidence-url <URL>...] [--server-url URL] [--token TOKEN] [--json]\n\
+      Submit a reporter-quota community report for server-side Official AI investigation (auto-takedown on confirmed violation).\n\
+      Domains: music, mini_app, game, book, product, moment, community_post, code_scene, marketplace_app, automation_app.\n\
+      Reasons: illegal_or_harmful, nsfw_or_violence, scam_or_fraud, copyright_or_impersonation,\n\
+               malware_or_privacy, harassment_or_hate, spam_or_low_quality, other.\n\
+  {p} moderation reports [--limit N] [--server-url URL] [--token TOKEN] [--json]\n\
+      List content reports filed by your account.\n\
+  {p} moderation audits [--limit N] [--server-url URL] [--token TOKEN] [--json]\n\
+      List official AI moderation audit records for your account.\n\
+  {p} moderation visibility --domain <moment|product|code_scene> --target-id <ID> --visibility <public|private>\n\
+                            [--server-url URL] [--token TOKEN] [--json]\n\
+      Toggle visibility between private (only me, bypasses AI review) and public (triggers Official AI Review).\n"
         )),
         "automation" | "automations" => Some(format!(
             "Usage: {p} automation <list|create|...>\nManage Fabushi scheduled and event-driven automations.\n"

@@ -263,6 +263,16 @@ pub fn feed_post_from_moment_dto(dto: FabushiMomentPostDto) -> FeedPost {
 }
 
 pub fn publish_request_from_feed_post(post: &FeedPost) -> FabushiMomentPublishRequest {
+    publish_request_from_feed_post_with_visibility(
+        post,
+        gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
+    )
+}
+
+pub fn publish_request_from_feed_post_with_visibility(
+    post: &FeedPost,
+    visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
+) -> FabushiMomentPublishRequest {
     let title = post.title.trim();
     FabushiMomentPublishRequest {
         author_kind: author_kind_to_dto(post.author_kind),
@@ -281,6 +291,7 @@ pub fn publish_request_from_feed_post(post: &FeedPost) -> FabushiMomentPublishRe
             .collect(),
         tags: post.tags.clone(),
         source_origin: origin_to_dto(post.moment_origin),
+        visibility,
     }
 }
 
@@ -1530,11 +1541,14 @@ impl super::workspace::CommunityWorkspace {
             ..Default::default()
         };
 
+        let composer_visibility = self.state.moments.composer_visibility;
         match svc.publish_moment(input) {
             Ok(created) => {
                 self.state.moments.composer_body_draft.clear();
                 self.state.moments.composer_tags_draft.clear();
                 self.state.moments.composer_media.clear();
+                self.state.moments.composer_visibility =
+                    gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
                 self.state.moments.composer_error = None;
                 self.state.moments.composer_open = false;
                 self.state.blur_input();
@@ -1555,7 +1569,10 @@ impl super::workspace::CommunityWorkspace {
                             }
                         }
                         let uploaded_local_media = post_for_remote.media.clone();
-                        let req = publish_request_from_feed_post(&post_for_remote);
+                        let req = publish_request_from_feed_post_with_visibility(
+                            &post_for_remote,
+                            composer_visibility,
+                        );
                         if let Ok(resp) = client
                             .fabushi_moments_publish_with_id_with_active_token(Some(&local_id), &req)
                             .await
@@ -2428,6 +2445,11 @@ impl super::workspace::CommunityWorkspace {
             .trim()
             .to_string();
 
+        let visibility = if self.state.moments.music_publish_draft.visibility.is_private() {
+            gpui_telegram_proto::creations::CreationVisibility::Private
+        } else {
+            gpui_telegram_proto::creations::CreationVisibility::Public
+        };
         self.state.moments.music_publish_draft.error = None;
         self.state.moments.music_publish_draft.submitting = true;
         self.emit_action(
@@ -2437,6 +2459,7 @@ impl super::workspace::CommunityWorkspace {
                 album_title,
                 genre,
                 lyrics_or_style,
+                visibility,
             },
             cx,
         );
@@ -2544,6 +2567,11 @@ impl super::workspace::CommunityWorkspace {
             chapter_title_raw.to_string()
         };
 
+        let visibility = if self.state.moments.book_publish_draft.visibility.is_private() {
+            gpui_telegram_proto::creations::CreationVisibility::Private
+        } else {
+            gpui_telegram_proto::creations::CreationVisibility::Public
+        };
         self.state.moments.book_publish_draft.error = None;
         self.state.moments.book_publish_draft.submitting = true;
         self.emit_action(
@@ -2553,6 +2581,7 @@ impl super::workspace::CommunityWorkspace {
                 summary,
                 chapter_title,
                 chapter_content,
+                visibility,
             },
             cx,
         );
@@ -2703,6 +2732,7 @@ impl super::workspace::CommunityWorkspace {
             category_raw.to_string()
         };
         let status = ed.status;
+        let visibility = ed.visibility;
         let editing_id = ed.editing_goods_id.clone();
 
         self.state.moments.shop_editor.error = None;
@@ -2719,6 +2749,7 @@ impl super::workspace::CommunityWorkspace {
                 category: Some(category),
                 cover_image_url,
                 images: None,
+                visibility: Some(visibility),
             };
             self.emit_action(
                 super::state::CommunityWorkspaceAction::UpdateShopGoods { goods_id, request },
@@ -2757,6 +2788,7 @@ impl super::workspace::CommunityWorkspace {
                 category: Some(category),
                 cover_image_url,
                 images,
+                visibility,
             };
             self.emit_action(
                 super::state::CommunityWorkspaceAction::CreateShopGoods { request },

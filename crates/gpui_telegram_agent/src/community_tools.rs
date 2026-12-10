@@ -159,6 +159,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "is_nsfw": { "type": "boolean" },
                     "is_spoiler": { "type": "boolean" },
+                    "visibility": { "type": "string", "enum": ["public", "private"], "description": "Audience visibility: 'public' (default — reviewed server-side by Fabushi's Official Community Post AI Reviewer using official subscription models and auto-published upon approval) or 'private' (仅自己可见 — bypasses AI review completely and stays visible only to the owner)." },
                     "status": { "type": "string", "description": "published (default), draft, or scheduled." },
                     "scheduled_at_ms": { "type": "integer" }
                 },
@@ -694,6 +695,15 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             if let Some(status) = non_empty_str(obj, &["status"]) {
                 if PostStatus::parse(status).is_none() {
                     return Err(format!("Invalid post status '{status}'"));
+                }
+            }
+            if let Some(visibility) = non_empty_str(obj, &["visibility"]) {
+                if gpui_telegram_proto::moderation_contracts::ContentVisibility::parse(visibility)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "Invalid post visibility '{visibility}' (expected 'public' or 'private')"
+                    ));
                 }
             }
         }

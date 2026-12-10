@@ -510,7 +510,7 @@ pub fn get_trending_conn(conn: &Connection, now_ms: i64, limit: usize) -> Result
     let mut stmt = conn
         .prepare(
             "SELECT post_id FROM community_posts
-             WHERE status = 'published' AND is_removed = 0 AND created_at_ms >= ?1
+             WHERE status = 'published' AND is_removed = 0 AND visibility != 'private' AND created_at_ms >= ?1
              ORDER BY created_at_ms DESC LIMIT 500",
         )
         .map_err(|e| db_err("prepare trending posts", e))?;
@@ -806,6 +806,12 @@ pub fn get_feed_conn(
         bind_params.push(rusqlite::types::Value::Text(s));
         bind_params.len()
     };
+    {
+        let v_idx = push_text(viewer_actor_id.to_string());
+        sql.push_str(&format!(
+            " AND (p.visibility != 'private' OR p.author_actor_id = ?{v_idx})"
+        ));
+    }
 
     match &req.tab {
         FeedTab::Community(slug) => {
@@ -1349,7 +1355,7 @@ impl CommunityStore {
                  FROM community_posts p
                  JOIN community_actors a ON a.actor_id = p.author_actor_id
                  LEFT JOIN communities c ON c.community_id = p.community_id
-                 WHERE p.status = 'published' AND p.is_removed = 0",
+                 WHERE p.status = 'published' AND p.is_removed = 0 AND p.visibility != 'private'",
             );
             let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
             let mut push_text = |s: String| -> usize {

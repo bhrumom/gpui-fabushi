@@ -155,9 +155,14 @@ async fn scenes_get(
 /// `GET /api/v1/fabushi/scenes/{id}/bundle`
 async fn scenes_bundle(
     State(state): State<Arc<AppState>>,
+    OptionalAuthBearer(opt_auth): OptionalAuthBearer,
     Path(scene_id): Path<String>,
 ) -> Response {
-    match state.db.get_code_scene_html_bundle(&scene_id) {
+    let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
+    match state
+        .db
+        .get_code_scene_html_bundle_for_viewer(&scene_id, viewer_uid)
+    {
         Ok(Some((_slug, html))) => {
             let mut resp = (StatusCode::OK, html).into_response();
             let headers = resp.headers_mut();
@@ -291,6 +296,47 @@ async fn scenes_create(
     let (author_name, author_handle, author_actor_id) =
         resolve_verified_human_author(&state, auth.user_id);
 
+    let mut urls = Vec::new();
+    for opt in [&source_repo_url, &video_url, &cover_image_url] {
+        if let Some(u) = opt {
+            urls.push(u.clone());
+        }
+    }
+    let html_snippet: String = html_bundle.chars().take(24_000).collect();
+    let submission = fabushi_harness::moderation::ModerationSubmission {
+        domain: gpui_telegram_proto::ModerationContentDomain::CodeScene,
+        target_id: slug.clone(),
+        visibility: req.visibility,
+        author_user_id: Some(uid_i64(auth.user_id)),
+        title: title.to_string(),
+        summary_or_body: if subtitle.trim().is_empty() {
+            description.clone()
+        } else {
+            format!("{subtitle}\n\n{description}")
+        },
+        urls,
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "scene.html".to_string(),
+            content: html_snippet,
+        }],
+        metadata_json: Some(serde_json::json!({
+            "slug": slug,
+            "runtime_kind": req.runtime_kind.as_str(),
+            "tags": tags,
+        })),
+    };
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        &state,
+        auth.user_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let verdict = mod_outcome.verdict();
+
     let input = NewCodeSceneInput {
         owner_user_id: uid_i64(auth.user_id),
         author_name,
@@ -311,6 +357,11 @@ async fn scenes_create(
         video_url,
         cover_image_url,
         html_bundle,
+        visibility: req.visibility,
+        moderation_status: verdict.outcome.as_str().to_string(),
+        moderation_summary: Some(mod_outcome.summary_text()),
+        moderation_model: Some(verdict.model_id.clone()),
+        moderation_sha256: Some(verdict.content_sha256.clone()),
     };
 
     match state.db.create_code_scene(&input) {
@@ -362,9 +413,14 @@ async fn scenes_record_view(
 /// `GET /api/v1/fabushi/scenes/{id}/comments`
 async fn scenes_comments_list(
     State(state): State<Arc<AppState>>,
+    OptionalAuthBearer(opt_auth): OptionalAuthBearer,
     Path(scene_id): Path<String>,
 ) -> Response {
-    match state.db.list_code_scene_comments(&scene_id) {
+    let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
+    match state
+        .db
+        .list_code_scene_comments_for_viewer(&scene_id, viewer_uid)
+    {
         Ok(Some((comments, total))) => {
             Json(SceneCommentsResponse { comments, total }).into_response()
         }

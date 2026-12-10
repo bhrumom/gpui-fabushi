@@ -245,7 +245,8 @@ const CREATION_COLS: &str = r#"
     has_live_published_version, published_version, published_visibility, published_snapshot_json,
     rejection_reason, review_notes, submitted_at_ms, reviewed_at_ms, published_at_ms,
     created_at_ms, updated_at_ms, deleted_at_ms,
-    rating_avg, rating_count, engagement_count, save_or_install_count
+    rating_avg, rating_count, engagement_count, save_or_install_count,
+    moderation_model, moderation_verdict_json
 "#;
 
 #[derive(Debug, Clone)]
@@ -286,6 +287,8 @@ struct CreationDbRow {
     rating_count: u32,
     engagement_count: u64,
     save_or_install_count: u64,
+    moderation_model: Option<String>,
+    moderation_verdict_json: Option<String>,
 }
 
 impl CreationDbRow {
@@ -333,6 +336,8 @@ impl CreationDbRow {
             rating_count: row.get::<_, i64>(33)?.max(0) as u32,
             engagement_count: row.get::<_, i64>(34)?.max(0) as u64,
             save_or_install_count: row.get::<_, i64>(35)?.max(0) as u64,
+            moderation_model: row.get(36)?,
+            moderation_verdict_json: row.get(37)?,
         })
     }
 
@@ -342,6 +347,10 @@ impl CreationDbRow {
         let cover: CoverArtwork = serde_json::from_str(&self.cover_json).unwrap_or_default();
         let payload: CreationPayload = serde_json::from_str(&self.payload_json)
             .map_err(|e| TelegramError::Database(format!("corrupt creation payload_json: {e}")))?;
+        let moderation_verdict = self
+            .moderation_verdict_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<gpui_telegram_proto::ModerationVerdictDto>(raw).ok());
         Ok(UserCreationDto {
             creation_id: self.creation_id.clone(),
             owner_user_id: self.owner_user_id,
@@ -376,6 +385,8 @@ impl CreationDbRow {
             rating_count: self.rating_count,
             engagement_count: self.engagement_count,
             save_or_install_count: self.save_or_install_count,
+            moderation_model: self.moderation_model.clone(),
+            moderation_verdict,
         })
     }
 
@@ -1338,6 +1349,277 @@ impl ServerDatabase {
 
             let updated = fetch_creation_row_tx(tx, creation_id)?
                 .ok_or_else(|| TelegramError::Database("submitted creation missing".to_string()))?;
+            Ok(Ok(updated.to_dto()?))
+        })?;
+        outcome
+    }
+
+    /// Validates ownership, state, visibility, and deterministic `validate_creation_for_review`
+    /// BEFORE invoking the official AI reviewer so malformed drafts spend zero AI quota.
+    pub fn validate_creation_submission_candidate(
+        &self,
+        creation_id: &str,
+        owner_user_id: UserId,
+        req: &SubmitReviewRequest,
+    ) -> std::result::Result<(UserCreationDto, CreationVisibility), CreationOpError> {
+        let owner_id = owner_user_id.0 as i64;
+        self.pool.with_reader(|conn| {
+            let Some(row) = conn
+                .query_row(
+                    &format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"),
+                    params![creation_id],
+                    CreationDbRow::from_row,
+                )
+                .optional()
+                .map_db()?
+            else {
+                return Ok(Err(CreationOpError::NotFound));
+            };
+            if row.deleted_at_ms.is_some() {
+                return Ok(Err(CreationOpError::NotFound));
+            }
+            if row.owner_user_id != owner_id {
+                return Ok(Err(CreationOpError::Forbidden(
+                    "Only the creation owner can submit for review",
+                )));
+            }
+            if req.visibility == Some(CreationVisibility::Private) {
+                return Ok(Err(CreationOpError::BadRequest {
+                    code: "invalid_visibility",
+                    message: "Submitted creation visibility cannot be private".to_string(),
+                }));
+            }
+            let mut candidate = row.to_dto()?;
+            candidate.rejection_reason = None;
+            candidate.review_notes = req.notes.clone();
+            if let Err(errors) = validate_creation_for_review(&candidate) {
+                return Ok(Err(CreationOpError::ValidationFailed(errors)));
+            }
+            let target_vis = req
+                .visibility
+                .or(row.requested_visibility)
+                .or(row.published_visibility)
+                .filter(|v| *v != CreationVisibility::Private)
+                .unwrap_or(CreationVisibility::Public);
+            Ok(Ok((candidate, target_vis)))
+        })?
+    }
+
+    /// Atomically publishes a creation directly to `published` (+ `public_catalog_entries` when
+    /// `Public`) upon passing server-authoritative official AI moderation (zero human review queue).
+    pub fn publish_creation_with_ai_verdict(
+        &self,
+        creation_id: &str,
+        owner_user_id: UserId,
+        target_vis: CreationVisibility,
+        notes: Option<&str>,
+        verdict: &gpui_telegram_proto::ModerationVerdictDto,
+        now_ms: i64,
+    ) -> std::result::Result<CreationMutationResult, CreationOpError> {
+        let owner_id = owner_user_id.0 as i64;
+        let ai_actor_id = gpui_telegram_proto::FABUSHI_MODERATION_BOT_USER_ID;
+        let verdict_json = serde_json::to_string(verdict).unwrap_or_else(|_| "{}".to_string());
+        let outcome = self.pool.with_transaction(|tx| {
+            let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
+                return Ok(Err(CreationOpError::NotFound));
+            };
+            if row.deleted_at_ms.is_some() {
+                return Ok(Err(CreationOpError::NotFound));
+            }
+            if row.owner_user_id != owner_id {
+                return Ok(Err(CreationOpError::Forbidden(
+                    "Only the creation owner can publish this creation",
+                )));
+            }
+            if target_vis == CreationVisibility::Private {
+                return Ok(Err(CreationOpError::BadRequest {
+                    code: "invalid_visibility",
+                    message: "Published creation visibility cannot be private".to_string(),
+                }));
+            }
+
+            let mut candidate = row.to_dto()?;
+            candidate.rejection_reason = None;
+            let next_notes = notes
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    (!verdict.summary_zh.trim().is_empty()).then(|| verdict.summary_zh.clone())
+                });
+            candidate.review_notes = next_notes.clone();
+            if let Err(errors) = validate_creation_for_review(&candidate) {
+                return Ok(Err(CreationOpError::ValidationFailed(errors)));
+            }
+
+            let next_rev = allocate_next_owner_revision_tx(tx, row.owner_user_id)?;
+            let mut snapshot = candidate.clone();
+            snapshot.review_status = CreationReviewStatus::Published;
+            snapshot.visibility = target_vis;
+            snapshot.has_live_published_version = true;
+            snapshot.published_version = Some(row.version);
+            snapshot.rejection_reason = None;
+            snapshot.review_notes = None;
+            snapshot.submitted_at_ms = Some(now_ms);
+            snapshot.reviewed_at_ms = Some(now_ms);
+            snapshot.published_at_ms = Some(now_ms);
+            snapshot.updated_at_ms = now_ms;
+            snapshot.cloud_revision = next_rev;
+            snapshot.moderation_model = Some(verdict.model_id.clone());
+            snapshot.moderation_verdict = Some(verdict.clone());
+            let snapshot_json = serde_json::to_string(&snapshot).map_err(|e| {
+                TelegramError::Database(format!("snapshot encode failed: {e}"))
+            })?;
+
+            let was_in_public: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM public_catalog_entries WHERE creation_id = ?1)",
+                    params![creation_id],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+
+            tx.execute(
+                r#"
+                UPDATE user_creations
+                SET review_status = 'published',
+                    visibility = ?1,
+                    requested_visibility = NULL,
+                    has_live_published_version = 1,
+                    published_version = ?2,
+                    published_visibility = ?1,
+                    published_snapshot_json = ?3,
+                    rejection_reason = NULL,
+                    review_notes = ?4,
+                    submitted_at_ms = ?5,
+                    reviewed_at_ms = ?5,
+                    published_at_ms = ?5,
+                    updated_at_ms = ?5,
+                    cloud_revision = ?6,
+                    moderation_model = ?7,
+                    moderation_verdict_json = ?8
+                WHERE creation_id = ?9
+                "#,
+                params![
+                    target_vis.as_str(),
+                    row.version as i64,
+                    snapshot_json,
+                    next_notes,
+                    now_ms,
+                    next_rev,
+                    verdict.model_id,
+                    verdict_json,
+                    creation_id,
+                ],
+            )
+            .map_db()?;
+
+            let catalog_ws_action = if target_vis == CreationVisibility::Public {
+                upsert_public_catalog_tx(tx, &snapshot, &snapshot_json, now_ms)?;
+                sync_public_assets_tx(tx, creation_id, row.owner_user_id, &snapshot, now_ms)?;
+                Some(if was_in_public { "updated" } else { "published" })
+            } else {
+                let removed = purge_public_catalog_and_assets_tx(tx, creation_id)?;
+                if removed { Some("removed") } else { None }
+            };
+
+            record_audit_tx(
+                tx,
+                creation_id,
+                row.owner_user_id,
+                ai_actor_id,
+                row.review_status,
+                CreationReviewStatus::Published,
+                "ai_approve_publish",
+                row.version,
+                None,
+                next_notes.as_deref(),
+                &[],
+                now_ms,
+            )?;
+
+            let updated = fetch_creation_row_tx(tx, creation_id)?
+                .ok_or_else(|| TelegramError::Database("ai-approved creation missing".to_string()))?;
+            Ok(Ok(CreationMutationResult {
+                creation: updated.to_dto()?,
+                catalog_ws_action,
+            }))
+        })?;
+        outcome
+    }
+
+    /// Persists an official AI moderation rejection on `user_creations` with structured verdict & audit.
+    pub fn record_creation_ai_rejection(
+        &self,
+        creation_id: &str,
+        owner_user_id: UserId,
+        verdict: &gpui_telegram_proto::ModerationVerdictDto,
+        now_ms: i64,
+    ) -> std::result::Result<UserCreationDto, CreationOpError> {
+        let owner_id = owner_user_id.0 as i64;
+        let ai_actor_id = gpui_telegram_proto::FABUSHI_MODERATION_BOT_USER_ID;
+        let reason = if verdict.summary_zh.trim().is_empty() {
+            verdict.summary_en.clone()
+        } else {
+            verdict.summary_zh.clone()
+        };
+        let verdict_json = serde_json::to_string(verdict).unwrap_or_else(|_| "{}".to_string());
+        let outcome = self.pool.with_transaction(|tx| {
+            let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
+                return Ok(Err(CreationOpError::NotFound));
+            };
+            if row.deleted_at_ms.is_some() {
+                return Ok(Err(CreationOpError::NotFound));
+            }
+            if row.owner_user_id != owner_id {
+                return Ok(Err(CreationOpError::Forbidden(
+                    "Only the creation owner can submit for review",
+                )));
+            }
+            let next_rev = allocate_next_owner_revision_tx(tx, owner_id)?;
+            tx.execute(
+                r#"
+                UPDATE user_creations
+                SET review_status = 'rejected',
+                    rejection_reason = ?1,
+                    review_notes = ?2,
+                    submitted_at_ms = ?3,
+                    reviewed_at_ms = ?3,
+                    updated_at_ms = ?3,
+                    cloud_revision = ?4,
+                    moderation_model = ?5,
+                    moderation_verdict_json = ?6
+                WHERE creation_id = ?7
+                "#,
+                params![
+                    reason,
+                    format!("Official AI Reviewer ({}): {reason}", verdict.model_id),
+                    now_ms,
+                    next_rev,
+                    verdict.model_id,
+                    verdict_json,
+                    creation_id,
+                ],
+            )
+            .map_db()?;
+
+            record_audit_tx(
+                tx,
+                creation_id,
+                owner_id,
+                ai_actor_id,
+                row.review_status,
+                CreationReviewStatus::Rejected,
+                "ai_reject",
+                row.version,
+                Some(&reason),
+                None,
+                &[],
+                now_ms,
+            )?;
+
+            let updated = fetch_creation_row_tx(tx, creation_id)?
+                .ok_or_else(|| TelegramError::Database("ai-rejected creation missing".to_string()))?;
             Ok(Ok(updated.to_dto()?))
         })?;
         outcome

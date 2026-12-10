@@ -4958,3 +4958,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
     - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 layout constants intact).
     - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all files under `crates/fabushi_harness/src` `<= 800` lines).
     - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.45.0 Tab-Page 3-Stage Music Floating Player & Full Official-Model AI Moderation, Private Bypass and Reporter-Quota Governance (Append-Only Verification Record)
+
+- **Release Tag / Version**: `v2.45.0` (lockstep across `Cargo.toml`, `Cargo.lock` [28 workspace crates], `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` [153 entries, `2.45.0` at index `0`, zero legacy brand names]).
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2 --offline -- --test-threads=2`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - **Track A — Official Model Policy, Proto Contracts & Single-Kernel AI Moderation Engine (`145 / 145 PASS`)**:
+    - `gpui_telegram_proto`: **96 / 96 PASS** (new `moderation_contracts.rs` covering all 10 domains, `ContentVisibility`, `ModerationVerdictDto`, `SubmitContentReportRequest/Response`, `@FabushiReviewBot` `777_030`, and backward-compatible `#[serde(default)]` visibility/moderation fields).
+    - `fabushi_subscription`: **37 / 37 PASS** (`#![forbid(unsafe_code)]`, `moderation_models.rs`: 8 curated paid Go models allowlist, per-domain primary/fallback selection, strict fail-closed rejection of free/local/Ollama/BYOK/embedding/unknown models).
+    - `fabushi_harness`: `--lib moderation` (**8 / 8 PASS**) + `--lib apps::review_policy` (**4 / 4 PASS**) — 10 domain-specialized rubrics (`rubrics_media.rs`, `rubrics_apps_commerce.rs`), Stage-1 deterministic preflight (`stage1_scan.rs`), dual 128-bit random-nonce prompt-injection fencing, fail-closed post-guardrails (`guardrails.rs`, `verdict_parse.rs`), zero-human-review official AI auto-publish (preserving cryptographic domain verification for public `hostedUrl`), and report anti-abuse policy (`report_policy.rs`).
+  - **Track B — Server Enforcement, Migration V67, Private Isolation & Reporter-Quota Reporting (`94 / 94 PASS`)**:
+    - `gpui_telegram_community`: **38 / 38 PASS**.
+    - `gpui_telegram_server` `--lib` (`moments_store`, `scenes_store`, `shop_store`, `fapp_apps::submissions_tests`, `fabushi_moments`, `fabushi_shop`, `creations`): **34 / 34 PASS**.
+    - `gpui_telegram_server` `--test moderation_pipeline_tests`: **6 / 6 PASS** (end-to-end official-model publish auto-approval, `private` zero-quota bypass & non-owner isolation, `private -> public` upgrade gate, community self-signed `.fapp` HTML/JS archive snippet auditing, reporter-quota billing & atomic takedown, and `@FabushiReviewBot` DM delivery to reporter/author).
+    - `gpui_telegram_server` `--test fapp_apps_routes_tests`: **6 / 6 PASS**; `--test fapp_repo_server_tests`: **4 / 4 PASS**; `--test community_rest_auth_media_tests`: **5 / 5 PASS**; `--test fabushi_scenes_routes_tests`: **1 / 1 PASS**.
+  - **Track C — Client, Agent & CLI Surfaces (`156 / 156 PASS`)**:
+    - `gpui_telegram_client`: **86 / 86 PASS** (78 `--lib` incl. `net::api_moderation` 7-route roundtrip tests + 8 `community_client_tests`).
+    - `gpui_telegram_agent`: **29 / 29 PASS** (15 `hermes::miniapp_studio_tools` incl. zero-LLM private bypass + 14 `context`, `skills`, `community_tools`, `toolsets`, `feed_tools`).
+    - `gpui_telegram_cli`: **41 / 41 PASS** (30 `--lib` incl. `moderation_cmd` & `app_store_commands` + 11 `fapp_cli_tests` incl. moderation roundtrip & non-interactive `--visibility private` zero-LLM E2E).
+  - **Track D — Tab-Page 3-Stage Music Floating Player & Desktop Governance UI (`67` targeted tests PASS, incl. post-bump `v2.45.0` verification)**:
+    - `gpui_telegram_desktop` `--lib`: **34 / 34 PASS** (`shell_floating_dock` **7 / 7 PASS** verifying tab-page mount never in left sidebar, `EdgeButton -> ExpandedBar -> FullView` 3-stage flow & layout metrics; `content_report_modal` **2 / 2 PASS**; `miniapp_review_card` **2 / 2 PASS**; `moments_` **13 / 13 PASS**; `scenes::` **3 / 3 PASS**; `webview_occlusion` **7 / 7 PASS**).
+    - `gpui_telegram_desktop` `--test browser_task_spaces_and_overlay_tests` (**post-bump at `2.45.0`**): **12 / 12 PASS** (validating `whats_new_releases.json[0]["version"] == "2.45.0"`, zero legacy brands, and preserved `v2.20.0`/`v2.41.0` contracts).
+    - `gpui_telegram_desktop` `--test workspace_tab_persistence_tests`: **8 / 8 PASS** (full headless `AppShell` persistence & occlusion regressions).
+    - `gpui_telegram_desktop` `--test hermes_desktop_bugfix_tests`: fixed pre-existing `BotRuntimePolicy.allow_autonomous_moments` compile failure (**13 / 14 PASS**, incl. `test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_actions` PASS; 1 pre-existing unrelated source-string check at line 938 untouched).
+  - **Mandatory Delivery Guardrails (Post-Bump `v2.45.0`)**:
+    - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+    - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` `<= 800` lines).
+    - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

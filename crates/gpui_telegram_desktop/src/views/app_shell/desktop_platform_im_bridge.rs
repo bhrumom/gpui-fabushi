@@ -1545,6 +1545,11 @@ impl DesktopPlatformImBridge {
         let (seller_kind, seller_bot_id, seller_name) = self.resolve_shop_seller_fields(caller);
         let status = FabushiShopGoodsStatus::from_str_lenient(&parsed.status)
             .unwrap_or(FabushiShopGoodsStatus::OnSale);
+        let visibility = args
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .and_then(gpui_telegram_proto::moderation_contracts::ContentVisibility::parse)
+            .unwrap_or_default();
         let req = CreateShopGoodsRequest {
             seller_kind,
             seller_bot_id,
@@ -1559,6 +1564,7 @@ impl DesktopPlatformImBridge {
             category: Some(parsed.category),
             cover_image_url: parsed.cover_image_url,
             images: parsed.image_urls,
+            visibility,
         };
         let resp = self
             .client
@@ -1575,6 +1581,7 @@ impl DesktopPlatformImBridge {
             "stock": resp.goods.stock,
             "status": resp.goods.status.as_str(),
             "category": resp.goods.category,
+            "visibility": resp.goods.visibility.as_str(),
             "goods": resp.goods,
         }))
     }
@@ -1600,6 +1607,10 @@ impl DesktopPlatformImBridge {
             .status
             .as_deref()
             .and_then(FabushiShopGoodsStatus::from_str_lenient);
+        let visibility = args
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .and_then(gpui_telegram_proto::moderation_contracts::ContentVisibility::parse);
         let req = UpdateShopGoodsRequest {
             title: parsed.title,
             description: parsed.description,
@@ -1610,6 +1621,7 @@ impl DesktopPlatformImBridge {
             category: parsed.category,
             cover_image_url: parsed.cover_image_url,
             images: parsed.image_urls,
+            visibility,
         };
         let resp = self
             .client
@@ -3559,6 +3571,8 @@ mod tests {
             rating_count: 0,
             engagement_count: 0,
             save_or_install_count: 0,
+            moderation_model: None,
+            moderation_verdict: None,
         }
     }
 

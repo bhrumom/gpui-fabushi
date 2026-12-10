@@ -262,6 +262,9 @@ fn sample_post(id: &str) -> CommunityPostDto {
         scheduled_at_ms: None,
         created_at_ms: 1_730_000_000_000,
         updated_at_ms: 1_730_000_000_000,
+        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
+        moderation_status: None,
+        moderation_summary: None,
     }
 }
 

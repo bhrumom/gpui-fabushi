@@ -91,3 +91,6 @@ pub use fabushi_shop_contracts::*;
 
 pub mod fabushi_scenes_contracts;
 pub use fabushi_scenes_contracts::*;
+
+pub mod moderation_contracts;
+pub use moderation_contracts::*;

@@ -69,6 +69,11 @@ pub struct NewShopGoodsInput {
     pub category: String,
     pub cover_image_url: Option<String>,
     pub images: Vec<String>,
+    pub visibility: gpui_telegram_proto::ContentVisibility,
+    pub moderation_status: String,
+    pub moderation_summary: Option<String>,
+    pub moderation_model: Option<String>,
+    pub moderation_sha256: Option<String>,
 }
 
 /// Sanitized partial update payload for modifying an existing Fabushi Shop goods listing.
@@ -84,12 +89,17 @@ pub struct ShopGoodsPatchInput {
     /// `None` keeps existing; `Some(None)` clears cover image; `Some(Some(url))` replaces it.
     pub cover_image_url: Option<Option<String>>,
     pub images: Option<Vec<String>>,
+    pub visibility: Option<gpui_telegram_proto::ContentVisibility>,
+    pub moderation_status: Option<String>,
+    pub moderation_summary: Option<Option<String>>,
+    pub moderation_model: Option<Option<String>>,
+    pub moderation_sha256: Option<Option<String>>,
 }
 
 const SHOP_GOODS_SELECT_COLS: &str = "id, owner_user_id, seller_actor_id, seller_kind, \
     seller_bot_id, seller_name, seller_avatar_url, title, description, price_cents, currency, \
     stock, status, category, cover_image_url, images_json, sales_count, created_at_ms, \
-    updated_at_ms";
+    updated_at_ms, visibility, moderation_status, moderation_summary";
 
 fn row_to_shop_goods_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiShopGoodsDto> {
     let seller_kind_raw: String = row.get(3)?;
@@ -97,6 +107,7 @@ fn row_to_shop_goods_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiSho
     let status_raw: String = row.get(12)?;
     let category_raw: String = row.get(13)?;
     let images_json: String = row.get(15)?;
+    let vis_raw: String = row.get(19)?;
 
     let seller_kind = if seller_kind_raw.trim().is_empty() {
         DEFAULT_SHOP_SELLER_KIND.to_string()
@@ -137,6 +148,10 @@ fn row_to_shop_goods_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiSho
         sales_count: row.get(16)?,
         created_at_ms: row.get(17)?,
         updated_at_ms: row.get(18)?,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status: row.get(20)?,
+        moderation_summary: row.get(21)?,
     })
 }
 
@@ -197,12 +212,14 @@ impl ServerDatabase {
                     id, owner_user_id, seller_actor_id, seller_kind, seller_bot_id,
                     seller_name, seller_avatar_url, title, description, price_cents,
                     currency, stock, status, category, cover_image_url, images_json,
-                    sales_count, created_at_ms, updated_at_ms, deleted_at_ms
+                    sales_count, created_at_ms, updated_at_ms, deleted_at_ms,
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16,
-                    0, ?17, ?17, NULL
+                    0, ?17, ?17, NULL,
+                    ?18, ?19, ?20, ?21, ?22
                  )",
                 params![
                     goods_id,
@@ -222,6 +239,11 @@ impl ServerDatabase {
                     cover_image_url,
                     images_json,
                     now_ms,
+                    input.visibility.as_str(),
+                    input.moderation_status,
+                    input.moderation_summary,
+                    input.moderation_model,
+                    input.moderation_sha256,
                 ],
             )
             .map_db()?;
@@ -242,10 +264,43 @@ impl ServerDatabase {
             .with_reader(|conn| fetch_active_goods_conn(conn, gid))
     }
 
+    /// Fetches a single shop goods item respecting private/draft/taken-down owner isolation.
+    pub fn get_shop_goods_for_viewer(
+        &self,
+        goods_id: &str,
+        viewer_user_id: i64,
+    ) -> Result<Option<FabushiShopGoodsDto>> {
+        let Some(dto) = self.get_shop_goods(goods_id)? else {
+            return Ok(None);
+        };
+        let is_owner = viewer_user_id > 0 && dto.owner_user_id == viewer_user_id;
+        let is_public_live = dto.visibility == gpui_telegram_proto::ContentVisibility::Public
+            && !matches!(
+                dto.status,
+                FabushiShopGoodsStatus::Draft | FabushiShopGoodsStatus::OffShelf
+            )
+            && dto.moderation_status.as_deref() != Some("taken_down");
+        if is_owner || is_public_live {
+            Ok(Some(dto))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Lists active Fabushi Shop goods matching `query`, returning `(page_items, total_matches)`.
     pub fn list_shop_goods(
         &self,
         query: &ShopGoodsListQuery,
+    ) -> Result<(Vec<FabushiShopGoodsDto>, usize)> {
+        self.list_shop_goods_for_viewer(query, 0)
+    }
+
+    /// Lists active Fabushi Shop goods visible to `viewer_user_id`, strictly hiding `private`,
+    /// `draft`, `off_shelf`, and `taken_down` items from non-owners.
+    pub fn list_shop_goods_for_viewer(
+        &self,
+        query: &ShopGoodsListQuery,
+        viewer_user_id: i64,
     ) -> Result<(Vec<FabushiShopGoodsDto>, usize)> {
         if query.q.as_deref().is_some_and(|s| s.contains('\0')) {
             return Ok((Vec::new(), 0));
@@ -259,8 +314,22 @@ impl ServerDatabase {
         let sql_limit = i64::try_from(limit).unwrap_or(DEFAULT_SHOP_GOODS_LIMIT as i64);
         let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
 
-        let mut clauses = vec!["deleted_at_ms IS NULL".to_string()];
+        let mut clauses = vec![
+            "deleted_at_ms IS NULL".to_string(),
+            "moderation_status != 'taken_down'".to_string(),
+        ];
         let mut filter_bound: Vec<SqlValue> = Vec::new();
+
+        if viewer_user_id > 0 {
+            filter_bound.push(SqlValue::Integer(viewer_user_id));
+            let vidx = filter_bound.len();
+            clauses.push(format!(
+                "((visibility != 'private' AND status NOT IN ('draft', 'off_shelf')) OR owner_user_id = ?{vidx})"
+            ));
+        } else {
+            clauses.push("visibility != 'private'".to_string());
+            clauses.push("status NOT IN ('draft', 'off_shelf')".to_string());
+        }
 
         if let Some(raw_status) = query
             .status
@@ -349,7 +418,6 @@ impl ServerDatabase {
                 })
                 .map_db()?;
             let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
-
             let mut stmt = conn.prepare(&list_sql).map_db()?;
             let rows = stmt
                 .query_map(params_from_iter(list_bound.iter()), row_to_shop_goods_dto)
@@ -407,6 +475,16 @@ impl ServerDatabase {
                 Some(explicit) => explicit.clone(),
                 None => existing.cover_image_url,
             };
+            let next_visibility = patch.visibility.unwrap_or(existing.visibility);
+            let next_mod_status = patch
+                .moderation_status
+                .clone()
+                .or(existing.moderation_status)
+                .unwrap_or_else(|| "approved".to_string());
+            let next_mod_summary = match &patch.moderation_summary {
+                Some(explicit) => explicit.clone(),
+                None => existing.moderation_summary,
+            };
             let images_json = serde_json::to_string(&next_images).map_err(|e| {
                 TelegramError::Database(format!("Failed to serialize shop goods images: {e}"))
             })?;
@@ -423,8 +501,13 @@ impl ServerDatabase {
                      category = ?8,
                      cover_image_url = ?9,
                      images_json = ?10,
-                     updated_at_ms = ?11
-                 WHERE id = ?1 AND owner_user_id = ?12 AND deleted_at_ms IS NULL",
+                     visibility = ?11,
+                     moderation_status = ?12,
+                     moderation_summary = ?13,
+                     moderation_model = COALESCE(?14, moderation_model),
+                     moderation_sha256 = COALESCE(?15, moderation_sha256),
+                     updated_at_ms = ?16
+                 WHERE id = ?1 AND owner_user_id = ?17 AND deleted_at_ms IS NULL",
                 params![
                     gid,
                     next_title,
@@ -436,6 +519,11 @@ impl ServerDatabase {
                     next_category,
                     next_cover,
                     images_json,
+                    next_visibility.as_str(),
+                    next_mod_status,
+                    next_mod_summary,
+                    patch.moderation_model.as_ref().and_then(|o| o.as_deref()),
+                    patch.moderation_sha256.as_ref().and_then(|o| o.as_deref()),
                     next_updated_ms,
                     caller_uid,
                 ],
@@ -538,6 +626,11 @@ mod tests {
                 "https://cdn.example.com/cover.png".to_string(),
                 "https://cdn.example.com/detail.png".to_string(),
             ],
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            moderation_status: "approved".to_string(),
+            moderation_summary: None,
+            moderation_model: None,
+            moderation_sha256: None,
         }
     }
 
@@ -604,10 +697,17 @@ mod tests {
             .expect("g1 exists");
         assert_eq!(fetched, g1);
 
-        // list all
-        let (all_items, all_total) = db
+        // Public list hides user 202's Draft from anonymous/other viewers; owner 202 sees both g1 and g2.
+        let (pub_items, pub_total) = db
             .list_shop_goods(&ShopGoodsListQuery::default())
-            .expect("list all");
+            .expect("list public");
+        assert_eq!(pub_total, 1);
+        assert_eq!(pub_items.len(), 1);
+        assert_eq!(pub_items[0].id, g1.id);
+
+        let (all_items, all_total) = db
+            .list_shop_goods_for_viewer(&ShopGoodsListQuery::default(), 202)
+            .expect("list all for owner 202");
         assert_eq!(all_total, 2);
         assert_eq!(all_items.len(), 2);
 
@@ -621,13 +721,16 @@ mod tests {
         assert_eq!(on_sale_total, 1);
         assert_eq!(on_sale[0].id, g1.id);
 
-        // filter by seller_bot_id & category
+        // filter by seller_bot_id & category as Draft owner 202
         let (bot_items, bot_total) = db
-            .list_shop_goods(&ShopGoodsListQuery {
-                seller_bot_id: Some("600042".to_string()),
-                category: Some("MERCH".to_string()),
-                ..Default::default()
-            })
+            .list_shop_goods_for_viewer(
+                &ShopGoodsListQuery {
+                    seller_bot_id: Some("600042".to_string()),
+                    category: Some("MERCH".to_string()),
+                    ..Default::default()
+                },
+                202,
+            )
             .expect("list by bot");
         assert_eq!(bot_total, 1);
         assert_eq!(bot_items[0].id, g2.id);
@@ -673,8 +776,8 @@ mod tests {
         assert!(db.get_shop_goods(&g1.id).expect("get deleted").is_none());
 
         let (remaining, rem_total) = db
-            .list_shop_goods(&ShopGoodsListQuery::default())
-            .expect("list remaining");
+            .list_shop_goods_for_viewer(&ShopGoodsListQuery::default(), 202)
+            .expect("list remaining for owner 202");
         assert_eq!(rem_total, 1);
         assert_eq!(remaining[0].id, g2.id);
     }

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::moderation_contracts::ContentVisibility;
+
 fn default_true() -> bool {
     true
 }
@@ -712,6 +714,12 @@ pub struct CommunityPostDto {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -831,6 +839,8 @@ pub struct CreatePostRequest {
     pub status: PostStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_at_ms: Option<i64>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -873,6 +883,8 @@ pub struct UpdatePostRequest {
     pub status: Option<PostStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<ContentVisibility>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

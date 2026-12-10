@@ -60,7 +60,7 @@ use subtle::ConstantTimeEq;
 use crate::db::fapp_domain_verify_store::NewModerationAuditEntry;
 use crate::db::fapp_repo_store::AppRepoCatalogMetadata;
 use crate::db::fapp_store::{
-    APP_STATUS_PENDING_ADMIN_REVIEW, APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
+    APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
     APP_STATUS_REVOKED, APP_STATUS_SUSPENDED, APP_STATUS_UNPUBLISHED, FappPackageMeta,
     FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS, MAX_DAILY_UPDATE_SUBMISSIONS, NewFappPackage,
     NewReviewAudit, NewStoreSubmission, ms_to_rfc3339, parse_trust_tier,
@@ -437,6 +437,10 @@ fn build_catalog_item(
         allow_remix,
         forked_from,
         release_notes,
+        visibility: latest.visibility,
+        moderation_status: latest.moderation_status.clone(),
+        moderation_summary: latest.moderation_summary.clone(),
+        moderation_verdict: None,
     })
 }
 
@@ -823,7 +827,11 @@ pub async fn apps_catalog_get(
     } else {
         all_versions
             .into_iter()
-            .filter(|v| v.status == APP_STATUS_PUBLISHED)
+            .filter(|v| {
+                v.status == APP_STATUS_PUBLISHED
+                    && v.visibility != gpui_telegram_proto::ContentVisibility::Private
+                    && v.moderation_status.as_deref() != Some("taken_down")
+            })
             .collect()
     };
 
@@ -848,7 +856,9 @@ pub async fn apps_catalog_get(
         );
     };
 
-    let cache_control = if item.status == APP_STATUS_PUBLISHED {
+    let cache_control = if item.status == APP_STATUS_PUBLISHED
+        && item.visibility != gpui_telegram_proto::ContentVisibility::Private
+    {
         CATALOG_CACHE_CONTROL
     } else {
         PRIVATE_NO_STORE_CACHE_CONTROL
@@ -967,7 +977,9 @@ pub async fn apps_packages_download(
             ),
         );
     }
-    if blob.meta.status != APP_STATUS_PUBLISHED {
+    if blob.meta.status != APP_STATUS_PUBLISHED
+        || blob.meta.visibility == gpui_telegram_proto::ContentVisibility::Private
+    {
         let allowed = auth.as_ref().is_some_and(|caller| {
             (blob.meta.publisher_user_id > 0
                 && caller.user_id.0 as i64 == blob.meta.publisher_user_id)
@@ -997,6 +1009,14 @@ pub async fn apps_packages_download(
         );
     }
 
+    let download_cache_control = if blob.meta.status == APP_STATUS_PUBLISHED
+        && !blob.meta.visibility.is_private()
+    {
+        IMMUTABLE_CACHE_CONTROL
+    } else {
+        PRIVATE_NO_STORE_CACHE_CONTROL
+    };
+
     let etag = format!("\"{}\"", blob.meta.sha256);
     if if_none_match_matches(&headers, &etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
@@ -1009,7 +1029,7 @@ pub async fn apps_packages_download(
         }
         h.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+            HeaderValue::from_static(download_cache_control),
         );
         return resp;
     }
@@ -1032,7 +1052,7 @@ pub async fn apps_packages_download(
     }
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+        HeaderValue::from_static(download_cache_control),
     );
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -1130,6 +1150,42 @@ pub async fn apps_packages_publish(
 
     let now_ms = Utc::now().timestamp_millis();
     let now_rfc3339 = ms_to_rfc3339(now_ms);
+    if !is_admin {
+        let domain = if normalized_manifest.category.eq_ignore_ascii_case("game") {
+            gpui_telegram_proto::ModerationContentDomain::Game
+        } else {
+            gpui_telegram_proto::ModerationContentDomain::MiniApp
+        };
+        let manifest_snippet: String = manifest_json.chars().take(16_000).collect();
+        let mut artifacts = vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "manifest.json".to_string(),
+            content: manifest_snippet,
+        }];
+        artifacts.extend(crate::routes::moderation::extract_fapp_archive_code_artifacts(&body));
+        let submission = fabushi_harness::moderation::ModerationSubmission {
+            domain,
+            target_id: normalized_manifest.id.clone(),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(auth.user_id.0 as i64),
+            title: normalized_manifest.name.clone(),
+            summary_or_body: normalized_manifest.description.clone(),
+            urls: Vec::new(),
+            artifacts,
+            metadata_json: Some(serde_json::json!({
+                "app_id": normalized_manifest.id,
+                "version": normalized_manifest.version,
+                "category": normalized_manifest.category,
+                "distribution_kind": "fappBundle",
+            })),
+        };
+        if let Err(resp) =
+            crate::routes::moderation::moderate_public_content(&state, auth.user_id, &submission)
+                .await
+        {
+            return resp;
+        }
+    }
+
     let new_pkg = NewFappPackage {
         app_id: &normalized_manifest.id,
         version: &normalized_manifest.version,
@@ -1149,11 +1205,8 @@ pub async fn apps_packages_publish(
         let _ = state.db.seed_flagship_fapp_if_absent();
     }
 
-    let initial_status = if is_admin {
-        APP_STATUS_PUBLISHED
-    } else {
-        APP_STATUS_PENDING_ADMIN_REVIEW
-    };
+    // Official AI moderation approved (or administrator upload) -> publish immediately (zero human review queue).
+    let initial_status = APP_STATUS_PUBLISHED;
     let meta = match state
         .db
         .insert_fapp_package_with_status(&new_pkg, is_admin, initial_status)
@@ -1170,7 +1223,7 @@ pub async fn apps_packages_publish(
         action: if is_admin {
             "admin_package_publish"
         } else {
-            "package_upload_queued"
+            "ai_approved_package_publish"
         },
         from_status: None,
         to_status: Some(initial_status),
@@ -1388,7 +1441,59 @@ pub async fn apps_submissions_create(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let req: SubmitStoreAppRequest = match serde_json::from_slice(&body) {
+    let mut raw_val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                &format!("Invalid SubmitStoreAppRequest JSON: {err}"),
+            );
+        }
+    };
+    if let Some(obj) = raw_val.as_object_mut() {
+        let is_private = obj
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("private"));
+        let missing_att = obj.get("reviewAttestation").is_none_or(|v| v.is_null());
+        if is_private && missing_att {
+            obj.insert(
+                "reviewAttestation".to_string(),
+                serde_json::json!({
+                    "rubricVersion": fabushi_harness::apps::OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "rubricPromptSha256": "",
+                    "contentSha256": "",
+                    "providerName": "private_exempt",
+                    "modelId": "private_exempt",
+                    "stage1ReportHash": "",
+                    "verdict": {
+                        "decision": "approve",
+                        "rubricVersion": fabushi_harness::apps::OFFICIAL_REVIEW_RUBRIC_VERSION,
+                        "contentSha256": "",
+                        "dimensions": {
+                            "securityMalware": 100,
+                            "privacyPermissions": 100,
+                            "contentLegalSafety": 100,
+                            "functionalityRenderability": 100,
+                            "metadataStoreQuality": 100,
+                            "urlWebSafety": 100
+                        },
+                        "overallScore": 100,
+                        "blockingIssues": [],
+                        "warnings": [],
+                        "summary": "Private submission exempt from public AI review",
+                        "fixHints": []
+                    },
+                    "reviewedAt": chrono::Utc::now().to_rfc3339(),
+                    "clientVersion": "private",
+                    "publisherPublicKeyHex": "",
+                    "attestationSignatureHex": ""
+                }),
+            );
+        }
+    }
+    let req: SubmitStoreAppRequest = match serde_json::from_value(raw_val) {
         Ok(v) => v,
         Err(err) => {
             return err_resp(
@@ -1400,7 +1505,7 @@ pub async fn apps_submissions_create(
     };
 
     let is_admin = caller_is_admin(&state, auth.user_id);
-    match execute_store_submission(&state.db, auth.user_id, is_admin, req).await {
+    match execute_store_submission(Some(&state), &state.db, auth.user_id, is_admin, req).await {
         Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
         Err(resp) => resp,
     }
@@ -1409,6 +1514,7 @@ pub async fn apps_submissions_create(
 /// Core server-verified dual-track submission executor shared by HTTP `POST /submissions`
 /// and in-process [`crate::cloud_miniapp_studio_bridge::CloudMiniAppStudioBridge`].
 pub(crate) async fn execute_store_submission(
+    state: Option<&Arc<AppState>>,
     db: &crate::db::ServerDatabase,
     actor_user_id: gpui_telegram_core::types::UserId,
     is_admin: bool,
@@ -1502,40 +1608,74 @@ pub(crate) async fn execute_store_submission(
         ));
     }
 
-    let harness_attestation: LocalAiReviewAttestation =
-        match serde_json::to_value(&req.review_attestation).and_then(serde_json::from_value) {
-            Ok(a) => a,
-            Err(err) => {
-                return Err(err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_review_attestation",
-                    &format!("Failed to decode reviewAttestation: {err}"),
-                ));
-            }
-        };
-
-    if harness_attestation.verdict.decision != ReviewDecision::Approve {
-        return Err(err_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "review_not_approved",
-            &format!(
-                "Submission requires an approved official AI review verdict (got `{}`)",
-                harness_attestation.verdict.decision.as_str()
-            ),
-        ));
-    }
-    if !req.preflight_report.report_hash.trim().is_empty()
-        && !ct_eq_hex_str(
-            &req.preflight_report.report_hash,
-            &harness_attestation.stage1_report_hash,
-        )
-    {
-        return Err(err_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "preflight_hash_mismatch",
-            "preflightReport.reportHash does not match signed attestation stage1ReportHash",
-        ));
-    }
+    let harness_attestation: LocalAiReviewAttestation = if req.visibility.is_private() {
+        serde_json::to_value(&req.review_attestation)
+            .and_then(serde_json::from_value)
+            .unwrap_or_else(|_| LocalAiReviewAttestation {
+                rubric_version: fabushi_harness::apps::OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+                rubric_prompt_sha256: String::new(),
+                content_sha256: String::new(),
+                provider_name: "private_exempt".to_string(),
+                model_id: "private_exempt".to_string(),
+                token_usage: Default::default(),
+                stage1_report_hash: String::new(),
+                verdict: fabushi_harness::apps::ReviewVerdict {
+                    decision: ReviewDecision::Approve,
+                    rubric_version: fabushi_harness::apps::OFFICIAL_REVIEW_RUBRIC_VERSION
+                        .to_string(),
+                    content_sha256: String::new(),
+                    dimensions: fabushi_harness::apps::ReviewDimensionScores {
+                        security_malware: 100,
+                        privacy_permissions: 100,
+                        content_legal_safety: 100,
+                        functionality_renderability: 100,
+                        metadata_store_quality: 100,
+                        url_web_safety: 100,
+                    },
+                    overall_score: 100,
+                    blocking_issues: Vec::new(),
+                    warnings: Vec::new(),
+                    summary: "Private submission exempt from public AI review".to_string(),
+                    fix_hints: Vec::new(),
+                },
+                reviewed_at: Utc::now().to_rfc3339(),
+                client_version: "private".to_string(),
+                publisher_public_key_hex: String::new(),
+                attestation_signature_hex: String::new(),
+            })
+    } else {
+        let att: LocalAiReviewAttestation =
+            match serde_json::to_value(&req.review_attestation).and_then(serde_json::from_value) {
+                Ok(a) => a,
+                Err(err) => {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_review_attestation",
+                        &format!("Failed to decode reviewAttestation: {err}"),
+                    ));
+                }
+            };
+        if att.verdict.decision != ReviewDecision::Approve {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "review_not_approved",
+                &format!(
+                    "Submission requires an approved official AI review verdict (got `{}`)",
+                    att.verdict.decision.as_str()
+                ),
+            ));
+        }
+        if !req.preflight_report.report_hash.trim().is_empty()
+            && !ct_eq_hex_str(&req.preflight_report.report_hash, &att.stage1_report_hash)
+        {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "preflight_hash_mismatch",
+                "preflightReport.reportHash does not match signed attestation stage1ReportHash",
+            ));
+        }
+        att
+    };
 
     // 4. Daily per-user rate limit (5 new apps/day, 20 updates/day; admins exempt).
     if !is_admin {
@@ -1628,16 +1768,18 @@ pub(crate) async fn execute_store_submission(
             }
 
             let expected_sha = sha256_hex(&fapp_bytes);
-            if let Err(err) = verify_review_attestation(
-                &harness_attestation,
-                &expected_sha,
-                Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
-            ) {
-                return Err(err_resp(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_review_attestation",
-                    &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
-                ));
+            if req.visibility.is_public() {
+                if let Err(err) = verify_review_attestation(
+                    &harness_attestation,
+                    &expected_sha,
+                    Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
+                ) {
+                    return Err(err_resp(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_review_attestation",
+                        &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
+                    ));
+                }
             }
 
             let policy = build_publish_verification_policy(is_admin);
@@ -1741,23 +1883,25 @@ pub(crate) async fn execute_store_submission(
             )?;
 
             // Enforce cryptographic domain ownership verification & anti-squatting BEFORE
-            // issuing any outbound network inspection calls.
+            // issuing any outbound network inspection calls (bypassed for Private self-only submissions).
             let actor_uid = actor_user_id.0 as i64;
-            if let Some(existing_claim) = db
-                .get_verified_domain_by_host(&canonical_host)
-                .map_err(map_store_err)?
-            {
-                if existing_claim.is_active_at(gate_now_ms)
-                    && existing_claim.owner_user_id != actor_uid
-                    && !is_admin
+            if req.visibility.is_public() {
+                if let Some(existing_claim) = db
+                    .get_verified_domain_by_host(&canonical_host)
+                    .map_err(map_store_err)?
                 {
-                    return Err(err_resp(
-                        StatusCode::CONFLICT,
-                        "domain_owned_by_another_publisher",
-                        &format!(
-                            "Domain `{canonical_host}` is already cryptographically verified by another publisher. If you control `{canonical_host}`, complete a fresh domain challenge and submit an ownership dispute."
-                        ),
-                    ));
+                    if existing_claim.is_active_at(gate_now_ms)
+                        && existing_claim.owner_user_id != actor_uid
+                        && !is_admin
+                    {
+                        return Err(err_resp(
+                            StatusCode::CONFLICT,
+                            "domain_owned_by_another_publisher",
+                            &format!(
+                                "Domain `{canonical_host}` is already cryptographically verified by another publisher. If you control `{canonical_host}`, complete a fresh domain challenge and submit an ownership dispute."
+                            ),
+                        ));
+                    }
                 }
             }
             let user_verified = db
@@ -1765,13 +1909,14 @@ pub(crate) async fn execute_store_submission(
                 .map_err(map_store_err)?;
             let pre_gate = evaluate_submission_gate(&SubmissionGateInput {
                 distribution_kind: HarnessDistributionKind::HostedUrl,
+                visibility: req.visibility,
                 is_admin,
                 canonical_host: Some(canonical_host.clone()),
                 verified_domain_host: user_verified.as_ref().map(|v| v.normalized_host.clone()),
                 domain_verified_at_ms: user_verified.as_ref().and_then(|v| v.verified_at_ms()),
                 reverify_due_at_ms: user_verified.as_ref().and_then(|v| v.reverify_due_at_ms()),
                 now_ms: gate_now_ms,
-                ai_review_passed: harness_attestation.verdict.decision == ReviewDecision::Approve,
+                ai_review_passed: true,
                 has_high_risk_capabilities: false,
             });
             match pre_gate {
@@ -1781,7 +1926,7 @@ pub(crate) async fn execute_store_submission(
                         StatusCode::FORBIDDEN,
                         "domain_ownership_unverified",
                         &format!(
-                            "Public Fabushi App Store listing requires cryptographic domain ownership verification for `{host}`. Verify ownership via `/.well-known/fabushi-site-verification.txt`, DNS TXT `_fabushi-verify.{host}`, or HTML `<meta>`, or save the site as a private Personal Web Shortcut instead."
+                            "Public Fabushi App Store listing requires cryptographic domain ownership verification for `{host}`. Verify ownership via `/.well-known/fabushi-site-verification.txt`, DNS TXT `_fabushi-verify.{host}`, or HTML `<meta>`, or save as Private (Only Me) instead."
                         ),
                     ));
                 }
@@ -1804,34 +1949,38 @@ pub(crate) async fn execute_store_submission(
             }
 
             let expected_sha = compute_hosted_url_content_sha256(&harness_manifest);
-            if let Err(err) = verify_review_attestation(
-                &harness_attestation,
-                &expected_sha,
-                Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
-            ) {
-                return Err(err_resp(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_review_attestation",
-                    &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
-                ));
+            if req.visibility.is_public() {
+                if let Err(err) = verify_review_attestation(
+                    &harness_attestation,
+                    &expected_sha,
+                    Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
+                ) {
+                    return Err(err_resp(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_review_attestation",
+                        &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
+                    ));
+                }
             }
 
-            // Pre-check canonical-origin deduplication before issuing an outbound HTTP probe.
-            let existing_by_origin = db
-                .find_published_hosted_app_by_origin(&hosted_web.canonical_origin)
-                .map_err(map_store_err)?;
-            if let Some(existing) = existing_by_origin {
-                if existing.app_id != harness_manifest.id
-                    || (existing.publisher_user_id != actor_uid && !is_admin)
-                {
-                    return Err(err_resp(
-                        StatusCode::CONFLICT,
-                        "duplicate_hosted_origin",
-                        &format!(
-                            "Website origin `{}` is already listed in the Fabushi App Store as `{}`",
-                            hosted_web.canonical_origin, existing.app_id
-                        ),
-                    ));
+            // Pre-check canonical-origin deduplication before issuing an outbound HTTP probe (public only).
+            if req.visibility.is_public() {
+                let existing_by_origin = db
+                    .find_published_hosted_app_by_origin(&hosted_web.canonical_origin)
+                    .map_err(map_store_err)?;
+                if let Some(existing) = existing_by_origin {
+                    if existing.app_id != harness_manifest.id
+                        || (existing.publisher_user_id != actor_uid && !is_admin)
+                    {
+                        return Err(err_resp(
+                            StatusCode::CONFLICT,
+                            "duplicate_hosted_origin",
+                            &format!(
+                                "Website origin `{}` is already listed in the Fabushi App Store as `{}`",
+                                hosted_web.canonical_origin, existing.app_id
+                            ),
+                        ));
+                    }
                 }
             }
 
@@ -1862,10 +2011,11 @@ pub(crate) async fn execute_store_submission(
                 ));
             }
 
-            // Also verify resolved final_origin does not collide with an existing listing.
-            if !live_inspection
-                .final_origin
-                .eq_ignore_ascii_case(&hosted_web.canonical_origin)
+            // Also verify resolved final_origin does not collide with an existing public listing.
+            if req.visibility.is_public()
+                && !live_inspection
+                    .final_origin
+                    .eq_ignore_ascii_case(&hosted_web.canonical_origin)
             {
                 let existing_final = db
                     .find_published_hosted_app_by_origin(&live_inspection.final_origin)
@@ -1922,8 +2072,84 @@ pub(crate) async fn execute_store_submission(
         }
     };
 
-    // 6. Fail-closed submission gate: AI review is strictly advisory; ALL non-admin submissions
-    // enter `pending_admin_review` for human moderator approval. Only admins may publish directly.
+    // 6. Server-authoritative official AI moderation (zero human review queue):
+    // - Private visibility bypasses public AI review with zero quota cost.
+    // - Public non-admin submissions MUST pass the server-side specialized MiniApp/Game AI reviewer
+    //   billed to the publisher's official subscription/Credits quota, and auto-publish immediately.
+    let mut server_ai_passed = is_admin || req.visibility.is_private();
+    let mut mod_status_str = if req.visibility.is_private() {
+        "private_exempt".to_string()
+    } else {
+        "approved".to_string()
+    };
+    let mut mod_summary_opt: Option<String> = req
+        .visibility
+        .is_private()
+        .then(|| "仅自己可见内容免审核，不进入公开商店。".to_string());
+    let mut mod_model_opt: Option<String> = None;
+    let mut mod_sha_opt: Option<String> = Some(expected_content_sha256.clone());
+
+    if req.visibility.is_public() && !is_admin {
+        let domain = if stored_manifest.category.eq_ignore_ascii_case("game") {
+            gpui_telegram_proto::ModerationContentDomain::Game
+        } else {
+            gpui_telegram_proto::ModerationContentDomain::MiniApp
+        };
+        let manifest_for_review = serde_json::to_string(&stored_manifest).unwrap_or_default();
+        let manifest_snippet: String = manifest_for_review.chars().take(16_000).collect();
+        let mut artifacts = vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "manifest.json".to_string(),
+            content: manifest_snippet,
+        }];
+        artifacts.extend(crate::routes::moderation::extract_fapp_archive_code_artifacts(
+            &package_bytes,
+        ));
+        let mut urls = Vec::new();
+        if let Some(ref lu) = launch_url_opt {
+            urls.push(lu.clone());
+        }
+        if let Some(ref co) = canonical_origin_opt {
+            if !urls.contains(co) {
+                urls.push(co.clone());
+            }
+        }
+        let submission = fabushi_harness::moderation::ModerationSubmission {
+            domain,
+            target_id: stored_manifest.id.clone(),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            author_user_id: Some(actor_user_id.0 as i64),
+            title: stored_manifest.name.clone(),
+            summary_or_body: stored_manifest.description.clone(),
+            urls,
+            artifacts,
+            metadata_json: Some(serde_json::json!({
+                "app_id": stored_manifest.id,
+                "version": stored_manifest.version,
+                "category": stored_manifest.category,
+                "distribution_kind": req.distribution_kind.as_str(),
+            })),
+        };
+        let Some(app_state) = state else {
+            return Err(err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "moderation_service_unavailable",
+                "Server-side official AI moderation service is unavailable; public publishing is fail-closed",
+            ));
+        };
+        let mod_outcome = crate::routes::moderation::moderate_public_content(
+            app_state,
+            actor_user_id,
+            &submission,
+        )
+        .await?;
+        let v = mod_outcome.verdict();
+        server_ai_passed = v.outcome.allows_publish();
+        mod_status_str = v.outcome.as_str().to_string();
+        mod_summary_opt = Some(mod_outcome.summary_text());
+        mod_model_opt = Some(v.model_id.clone());
+        mod_sha_opt = Some(v.content_sha256.clone());
+    }
+
     let has_high_risk_cap = stored_manifest
         .capabilities
         .required
@@ -1936,6 +2162,7 @@ pub(crate) async fn execute_store_submission(
     };
     let gate_outcome = evaluate_submission_gate(&SubmissionGateInput {
         distribution_kind: harness_dist_kind,
+        visibility: req.visibility,
         is_admin,
         canonical_host: canonical_host_opt.clone(),
         verified_domain_host: verified_domain_opt
@@ -1948,7 +2175,7 @@ pub(crate) async fn execute_store_submission(
             .as_ref()
             .and_then(|v| v.reverify_due_at_ms()),
         now_ms: gate_now_ms,
-        ai_review_passed: harness_attestation.verdict.decision == ReviewDecision::Approve,
+        ai_review_passed: server_ai_passed,
         has_high_risk_capabilities: has_high_risk_cap,
     })
     .map_err(|err| match err {
@@ -1960,6 +2187,11 @@ pub(crate) async fn execute_store_submission(
         SubmissionGateError::DomainVerificationExpired { .. } => err_resp(
             StatusCode::FORBIDDEN,
             "domain_verification_expired",
+            &err.to_string(),
+        ),
+        SubmissionGateError::AiModerationRequired => err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "moderation_rejected",
             &err.to_string(),
         ),
         other => err_resp(StatusCode::BAD_REQUEST, "invalid_domain", &other.to_string()),
@@ -1977,7 +2209,9 @@ pub(crate) async fn execute_store_submission(
         rubric_version: harness_attestation.rubric_version.clone(),
         overall_score: harness_attestation.verdict.overall_score,
         reviewed_at: harness_attestation.reviewed_at.clone(),
-        reviewer_model: harness_attestation.model_id.clone(),
+        reviewer_model: mod_model_opt
+            .clone()
+            .unwrap_or_else(|| harness_attestation.model_id.clone()),
     });
 
     let manifest_json = serde_json::to_string(&stored_manifest).map_err(|err| {
@@ -2062,6 +2296,11 @@ pub(crate) async fn execute_store_submission(
         domain_verified_at,
         domain_verification_method,
         reverify_due_at,
+        visibility: req.visibility,
+        moderation_status: &mod_status_str,
+        moderation_summary: mod_summary_opt.as_deref(),
+        moderation_model: mod_model_opt.as_deref(),
+        moderation_sha256: mod_sha_opt.as_deref(),
     };
 
     let meta = db
@@ -2077,7 +2316,9 @@ pub(crate) async fn execute_store_submission(
         rubric_version: &harness_attestation.rubric_version,
         rubric_prompt_sha256: &harness_attestation.rubric_prompt_sha256,
         provider_name: &harness_attestation.provider_name,
-        model_id: &harness_attestation.model_id,
+        model_id: mod_model_opt
+            .as_deref()
+            .unwrap_or(&harness_attestation.model_id),
         overall_score: harness_attestation.verdict.overall_score,
         decision: harness_attestation.verdict.decision.as_str(),
         verdict_json: &verdict_json,
@@ -2094,6 +2335,7 @@ pub(crate) async fn execute_store_submission(
         "domainVerified": gate_outcome.domain_verified,
         "distributionKind": meta.distribution_kind.as_str(),
         "targetChannel": target_channel.as_str(),
+        "visibility": req.visibility.as_str(),
     })
     .to_string();
     let _ = db.insert_moderation_audit(&NewModerationAuditEntry {
@@ -2102,10 +2344,12 @@ pub(crate) async fn execute_store_submission(
         normalized_host: verified_domain_host.or(canonical_host_opt.as_deref()),
         actor_user_id: actor_user_id.0 as i64,
         actor_role: if is_admin { "admin" } else { "publisher" },
-        action: if outcome_status == APP_STATUS_PUBLISHED {
+        action: if req.visibility.is_private() {
+            "private_submit_publish"
+        } else if is_admin {
             "admin_submit_publish"
         } else {
-            "submit"
+            "ai_approved_submit_publish"
         },
         from_status: None,
         to_status: Some(outcome_status),
@@ -2128,12 +2372,14 @@ pub(crate) async fn execute_store_submission(
     )
     .map_err(map_store_err)?;
 
-    let message = if outcome_status == APP_STATUS_PENDING_ADMIN_REVIEW {
-        gate_outcome.reason
+    let message = if req.visibility.is_private() {
+        "Private submission saved for owner-only access without public AI moderation".to_string()
     } else if target_channel == MiniAppReleaseChannel::Beta {
-        "Submission verified and published to the Fabushi App Store (beta channel)".to_string()
+        "Official AI moderation approved; published to the Fabushi App Store (beta channel)"
+            .to_string()
     } else {
-        "Submission verified and published to the Fabushi App Store".to_string()
+        "Official AI moderation approved; automatically published to the Fabushi App Store"
+            .to_string()
     };
 
     Ok(SubmitStoreAppResponse {
@@ -2250,6 +2496,69 @@ pub async fn apps_submission_republish(
     }
 
     let is_admin = caller_is_admin(&state, auth.user_id);
+    if !is_admin {
+        let versions = match state.db.list_fapp_package_versions_meta(&app_id) {
+            Ok(v) => v,
+            Err(err) => return map_store_err(err),
+        };
+        let Some(latest) = versions.first() else {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                &format!("App `{app_id}` not found"),
+            );
+        };
+        if latest.publisher_user_id != auth.user_id.0 as i64 {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only the app publisher or an administrator may republish this app",
+            );
+        }
+        if matches!(
+            latest.status.as_str(),
+            APP_STATUS_SUSPENDED | APP_STATUS_REVOKED | APP_STATUS_QUARANTINED
+        ) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &format!(
+                    "App `{app_id}` is `{}` and cannot be republished without addressing the violation",
+                    latest.status
+                ),
+            );
+        }
+        let target = match state.db.load_domain_moderation_target(
+            gpui_telegram_proto::ModerationContentDomain::MiniApp,
+            &app_id,
+        ) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return err_resp(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    &format!("Moderation target for app `{app_id}` not found"),
+                );
+            }
+            Err(err) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &err.to_string(),
+                );
+            }
+        };
+        if target.visibility.is_public() {
+            let mut sub = target.submission;
+            sub.visibility = gpui_telegram_proto::ContentVisibility::Public;
+            if let Err(resp) =
+                crate::routes::moderation::moderate_public_content(&state, auth.user_id, &sub)
+                    .await
+            {
+                return resp;
+            }
+        }
+    }
     let updated = match state.db.set_app_status(
         &app_id,
         auth.user_id.0 as i64,
@@ -2261,7 +2570,10 @@ pub async fn apps_submission_republish(
     };
 
     let resp = ManageSubmissionStatusResponse {
-        message: format!("App `{}` republished to the Fabushi App Store", updated.app_id),
+        message: format!(
+            "Official AI moderation approved; app `{}` republished to the Fabushi App Store",
+            updated.app_id
+        ),
         app_id: updated.app_id,
         status: updated.status,
     };
@@ -2295,6 +2607,47 @@ pub async fn apps_submission_report(
             );
         }
     };
+
+    // Route through unified reporter-quota AI moderation & automatic takedown when live
+    // moderation, hosted upstream pool, or test moderation override is active.
+    if state.config.enforces_live_moderation()
+        || fabushi_subscription::routing::HostedRoutingPool::from_env().is_ready()
+        || crate::routes::moderation::has_test_moderation_override()
+    {
+        let category = gpui_telegram_proto::ReportReasonCategory::parse(&req.reason)
+            .unwrap_or(gpui_telegram_proto::ReportReasonCategory::Other);
+        let detail = req
+            .detail
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| req.reason.clone());
+        let unified_req = gpui_telegram_proto::SubmitContentReportRequest {
+            domain: gpui_telegram_proto::ModerationContentDomain::MiniApp,
+            target_id: app_id.clone(),
+            reason_category: category,
+            reason_detail: detail,
+            evidence_urls: Vec::new(),
+        };
+        return match crate::routes::moderation::execute_content_report(
+            &state,
+            auth.user_id,
+            &unified_req,
+        )
+        .await
+        {
+            Ok(report_resp) => {
+                let resp = ReportAppResponse {
+                    app_id,
+                    reported: true,
+                    quarantined: report_resp.takedown_applied,
+                    report_count: 1,
+                    message: report_resp.message_zh,
+                };
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+            Err(resp) => resp,
+        };
+    }
 
     let outcome = match state.db.insert_abuse_report(
         &app_id,

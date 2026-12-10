@@ -167,6 +167,14 @@ impl AppShell {
             } => {
                 let _ = self.require_auth_or_prompt_login(zh_reason, en_reason, cx);
             }
+            ScenesWorkspaceEvent::ReportScene { scene_id, title } => {
+                self.open_content_report_modal(
+                    gpui_telegram_proto::moderation_contracts::ModerationContentDomain::CodeScene,
+                    scene_id,
+                    title,
+                    cx,
+                );
+            }
         }
     }
 

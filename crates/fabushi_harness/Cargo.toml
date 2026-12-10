@@ -12,6 +12,7 @@ browser-policy = { workspace = true }
 opencode_core = { workspace = true }
 bot-browser = { workspace = true }
 gpui_telegram_proto = { workspace = true }
+fabushi_subscription = { workspace = true }
 
 tokio = { workspace = true }
 tokio-util = "0.7"

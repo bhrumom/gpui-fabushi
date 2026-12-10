@@ -130,6 +130,7 @@ pub enum CliCommand {
     Unified(UnifiedCommand),
     UiEval(UiEvalCommand),
     Workflow(crate::workflow_cmd::WorkflowCliCommand),
+    Moderation(crate::moderation_cmd::ModerationCliCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +456,9 @@ fn parse_args_inner(
         }
         "workflow" | "workflows" => {
             crate::workflow_cmd::parse_workflow_args(args, idx, opts, help_requested)
+        }
+        "moderation" => {
+            crate::moderation_cmd::parse_moderation_args(args, idx, opts, help_requested)
         }
         "agent" => parse_top_level_agent_args(args, idx, opts, help_requested),
         other => {

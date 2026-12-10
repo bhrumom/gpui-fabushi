@@ -124,6 +124,7 @@ pub enum FappCliOp {
         release_notes: Option<String>,
         channel: Option<String>,
         source_rev_id: Option<String>,
+        visibility: Option<String>,
         confirm_review_quota: bool,
         provider: Option<String>,
         model: Option<String>,
@@ -1045,6 +1046,7 @@ fn parse_publish(
     let mut release_notes = None;
     let mut channel = None;
     let mut source_rev_id = None;
+    let mut visibility = None;
     let mut confirm_review_quota = false;
     let mut provider = None;
     let mut model = None;
@@ -1085,6 +1087,7 @@ fn parse_publish(
                 "--source-rev-id" | "--rev" => {
                     source_rev_id = Some(take_flag_val(args, &mut idx, flag, eq)?)
                 }
+                "--visibility" => visibility = Some(take_flag_val(args, &mut idx, flag, eq)?),
                 "--confirm-review-quota" if eq.is_none() => confirm_review_quota = true,
                 "--provider" => provider = Some(take_flag_val(args, &mut idx, flag, eq)?),
                 "--model" => model = Some(take_flag_val(args, &mut idx, flag, eq)?),
@@ -1130,6 +1133,7 @@ fn parse_publish(
             release_notes,
             channel,
             source_rev_id,
+            visibility,
             confirm_review_quota,
             provider,
             model,

@@ -598,7 +598,7 @@ async fn publish_verifies_fapp_rejects_unauth_tampered_and_spoofed_official_tier
     .await;
     assert_eq!(st_hijack_flagship, StatusCode::FORBIDDEN);
 
-    // 9. Alice uploads v1.1.0; both versions enter `pending_admin_review` (hidden from public catalog until admin approves).
+    // 9. Alice uploads v1.1.0; official AI moderation approves and auto-publishes immediately (zero human review queue).
     let (st_v2, _, _) = send_raw(
         &app,
         "POST",
@@ -610,36 +610,6 @@ async fn publish_verifies_fapp_rejects_unauth_tampered_and_spoofed_official_tier
     )
     .await;
     assert_eq!(st_v2, StatusCode::CREATED);
-
-    let (st_hidden, _, _) = send_raw(
-        &app,
-        "GET",
-        "/api/v1/fabushi/apps/catalog/com.example.zen-notes",
-        None,
-        None,
-        &[],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(st_hidden, StatusCode::NOT_FOUND);
-
-    // Admin approves `com.example.zen-notes` -> catalog detail surfaces 1.1.0 as latest with both versions listed.
-    let (st_approve, _, approve_body) = send_raw(
-        &app,
-        "POST",
-        "/api/v1/fabushi/apps/admin/com.example.zen-notes/decision",
-        Some(&admin_tok),
-        Some("application/json"),
-        &[],
-        serde_json::to_vec(&serde_json::json!({ "decision": "approve" })).unwrap(),
-    )
-    .await;
-    assert_eq!(
-        st_approve,
-        StatusCode::OK,
-        "approve failed: {}",
-        String::from_utf8_lossy(&approve_body)
-    );
 
     let (st_det, _, det_body) = send_raw(
         &app,

@@ -1759,6 +1759,7 @@ pub async fn archive_local_bot_reply(
 
     if req.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64
         || req.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID
+        || req.bot_user_id == gpui_telegram_proto::FABUSHI_MODERATION_BOT_USER_ID
     {
         return err_resp(
             StatusCode::FORBIDDEN,

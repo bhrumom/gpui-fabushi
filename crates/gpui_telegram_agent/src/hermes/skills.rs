@@ -1215,7 +1215,7 @@ origin: bundled
 1. Plan a coherent structure: compelling `title`, `author`, concise `summary` (10..=2000 chars), `language`, `genres`, `tags`, and a clear multi-chapter outline.
 2. Call `create_book` with complete `chapters` containing substantive `title` and `paragraphs` (or `content`) with genuine prose (>= 50 readable chars, never placeholders or stubs).
 3. Refine chapters or metadata via `update_my_creation` and verify saved books via `list_my_creations`.
-4. When requested to publish publicly, call `submit_creation_for_review(creation_id, visibility="public")` and report the verified `creation_id` and status.
+4. When requested to publish publicly, call `submit_creation_for_review(creation_id, visibility="public")` (reviewed server-side by Fabushi's Official Book AI Reviewer using official subscription models and auto-published upon approval) or keep `visibility="private"` (仅自己可见，免审核), and report the verified `creation_id` and status.
 "#,
     r#"---
 name: fabushi-music-composer
@@ -1232,7 +1232,7 @@ origin: bundled
 1. Define musical direction: `title`, `artist`, `album_title`, `primary_genre`, `mood_tags`, `bpm` (30..=300), and `musical_key`.
 2. Call `create_music` with structured `tracks` containing `title`, `lyrics`, `melody_notes`, and `chord_progression` (leaving `synthesize_audio: true` so playable PCM/WAV audio and 5-bit waveform are generated automatically).
 3. Inspect or polish existing drafts with `list_my_creations` and `update_my_creation`.
-4. When requested to publish, call `submit_creation_for_review` and report the verified track/album details.
+4. When requested to publish publicly, call `submit_creation_for_review(creation_id, visibility="public")` (reviewed server-side by Fabushi's Official Music AI Reviewer and auto-published upon approval) or keep `visibility="private"` (仅自己可见，免审核), and report the verified track/album details.
 "#,
     r#"---
 name: fabushi-game-miniapp-studio
@@ -1249,7 +1249,7 @@ origin: bundled
 1. Games in Fabushi ARE MiniApps: call `miniapp_scaffold_project` with `slug`, `name`, `description`, and `category: "game"` (auto-scaffolds an interactive HTML5 Canvas starter template under `~/.fabushi/miniapp-studio/<slug>/`).
 2. Edit `ui/web/index.html` using `read_file`, `write_file`, or `patch` to implement a complete, responsive, zero-external-dependency playable game with keyboard + touch/pointer controls, clear HUD/score/restart flow, and high-score persistence via `fabushi.host.v1` `storage.local` (with `localStorage` fallback).
 3. Call `miniapp_preview_install(project_dir)` to pack, install, and open the playable game live (automatically visible in Apps and `动态 -> 游戏`).
-4. When the user wants to publish to the Official Fabushi App Store, run `miniapp_prepare_submission(target=project_dir)` followed by `miniapp_request_official_review(draft_id, auto_publish=true)` (never fabricate review approval; wait for the user's inline chat authorization click).
+4. When the user wants to publish to the Official Fabushi App Store, run `miniapp_prepare_submission(target=project_dir, visibility="public"|"private")` followed by `miniapp_request_official_review(draft_id, auto_publish=true, visibility="public"|"private")` (public submissions are reviewed server-side by Fabushi's Official AI Reviewer using official subscription models and auto-published upon approval; private submissions bypass AI review and stay visible only to the owner).
 "#,
     r#"---
 name: fabushi-shop-goods-manager
@@ -1263,10 +1263,10 @@ origin: bundled
 
 # Fabushi Shop Goods Manager
 
-1. Gather clean product details: `title` (1..=120 chars), clear `description`, exact price via `price_yuan` (e.g. `"29.90"`) or integer `price_cents` (e.g. `2990`), `stock`, `category`, and `status` (`on_sale`, `off_shelf`, `draft`, or `sold_out`).
+1. Gather clean product details: `title` (1..=120 chars), clear `description`, exact price via `price_yuan` (e.g. `"29.90"`) or integer `price_cents` (e.g. `2990`), `stock`, `category`, `status` (`on_sale`, `off_shelf`, `draft`, or `sold_out`), and optional `visibility` (`public` for server-side Official AI Review auto-listing, or `private` for owner-only listing bypassing AI review).
 2. Call `fabushi_goods_create` (optional `cover_image_url` / `image_urls` must be public HTTP(S) URLs or `/api/v1/media/*` paths; seller identity is automatically derived from your host-verified identity).
-3. Use `fabushi_goods_update` for price, stock, description, or shelf-status updates, `fabushi_goods_list` to verify live inventory, and `fabushi_goods_delete` when removing an item by exact `goods_id`.
-4. Always confirm the verified `goods_id`, formatted price, stock, and status in your final answer.
+3. Use `fabushi_goods_update` for price, stock, description, visibility, or shelf-status updates, `fabushi_goods_list` to verify live inventory, and `fabushi_goods_delete` when removing an item by exact `goods_id`.
+4. Always confirm the verified `goods_id`, formatted price, stock, visibility, and status in your final answer.
 "#,
 ];
 

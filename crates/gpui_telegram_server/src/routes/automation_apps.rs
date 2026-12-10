@@ -347,6 +347,42 @@ pub async fn automation_apps_publish(
     };
     let target_domains_json =
         serde_json::to_string(&app.target_domains).unwrap_or_else(|_| "[]".to_string());
+
+    let mod_visibility = if req.is_published {
+        gpui_telegram_proto::ContentVisibility::Public
+    } else {
+        gpui_telegram_proto::ContentVisibility::Private
+    };
+    let manifest_snippet: String = manifest_json.chars().take(24_000).collect();
+    let submission = fabushi_harness::moderation::ModerationSubmission {
+        domain: gpui_telegram_proto::ModerationContentDomain::AutomationApp,
+        target_id: app.app_id.clone(),
+        visibility: mod_visibility,
+        author_user_id: Some(auth.user_id.0 as i64),
+        title: trimmed_name.clone(),
+        summary_or_body: app.description.trim().to_string(),
+        urls: Vec::new(),
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "automation_manifest.json".to_string(),
+            content: manifest_snippet,
+        }],
+        metadata_json: Some(serde_json::json!({
+            "slug": trimmed_slug,
+            "category": category,
+            "target_domains": app.target_domains,
+        })),
+    };
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        &state,
+        auth.user_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+
     let now_ms = Utc::now().timestamp_millis();
 
     let outcome = match state.db.publish_automation_app(
@@ -382,6 +418,9 @@ pub async fn automation_apps_publish(
             version: ver,
             created_new_app,
         } => {
+            let _ = state
+                .db
+                .stamp_automation_app_moderation(&rec.app_id, mod_outcome.verdict());
             let versions = state
                 .db
                 .list_automation_app_versions(&rec.app_id)

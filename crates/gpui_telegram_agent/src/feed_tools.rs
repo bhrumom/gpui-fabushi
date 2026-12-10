@@ -121,7 +121,22 @@ pub fn personal_feed_tool_specs() -> Vec<HermesToolSpec> {
 pub fn moment_tool_specs() -> Vec<HermesToolSpec> {
     harness_moment_tool_specs()
         .into_iter()
-        .map(|spec| {
+        .map(|mut spec| {
+            if spec.name == "fabushi_moment_publish" {
+                if let Some(props) = spec
+                    .parameters_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.entry("visibility".to_string()).or_insert_with(|| {
+                        json!({
+                            "type": "string",
+                            "enum": ["public", "private"],
+                            "description": "Audience visibility: 'public' (default — reviewed server-side by Fabushi's Official Moment AI Reviewer using official subscription models and auto-published upon approval) or 'private' (仅自己可见 — bypasses AI review completely and stays visible only to the owner)."
+                        })
+                    });
+                }
+            }
             let risk_level = if spec.read_only {
                 ToolRiskLevel::ReadOnly
             } else {

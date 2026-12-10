@@ -1069,17 +1069,27 @@ impl AppShell {
                     .map(|fid| self.client.http_client.media_stream_url(fid))
                     .or_else(|| c.cover.thumbnail_data_url.clone());
                 let status_label = if is_mine {
-                    match c.review_status {
-                        CreationReviewStatus::Draft => Some(tr_str(&lang, "草稿", "Draft").to_string()),
-                        CreationReviewStatus::PendingReview => {
-                            Some(tr_str(&lang, "审核中", "Pending").to_string())
-                        }
-                        CreationReviewStatus::Published => None,
-                        CreationReviewStatus::Rejected => {
-                            Some(tr_str(&lang, "未通过", "Rejected").to_string())
-                        }
-                        CreationReviewStatus::Unpublished => {
-                            Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                    if c.visibility == CreationVisibility::Private
+                        && c.review_status != CreationReviewStatus::Published
+                    {
+                        Some(tr_str(&lang, "私密", "Private").to_string())
+                    } else {
+                        match c.review_status {
+                            CreationReviewStatus::Draft => {
+                                Some(tr_str(&lang, "草稿", "Draft").to_string())
+                            }
+                            CreationReviewStatus::PendingReview => {
+                                Some(tr_str(&lang, "AI审核中", "AI Reviewing").to_string())
+                            }
+                            CreationReviewStatus::Published => {
+                                Some(tr_str(&lang, "已上架", "Published").to_string())
+                            }
+                            CreationReviewStatus::Rejected => {
+                                Some(tr_str(&lang, "AI审核未通过", "AI Rejected").to_string())
+                            }
+                            CreationReviewStatus::Unpublished => {
+                                Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                            }
                         }
                     }
                 } else {
@@ -1287,17 +1297,27 @@ impl AppShell {
                     .map(|fid| self.client.http_client.media_stream_url(fid))
                     .or_else(|| c.cover.thumbnail_data_url.clone());
                 let status_label = if is_mine {
-                    match c.review_status {
-                        CreationReviewStatus::Draft => Some(tr_str(&lang, "草稿", "Draft").to_string()),
-                        CreationReviewStatus::PendingReview => {
-                            Some(tr_str(&lang, "审核中", "Pending").to_string())
-                        }
-                        CreationReviewStatus::Published => None,
-                        CreationReviewStatus::Rejected => {
-                            Some(tr_str(&lang, "未通过", "Rejected").to_string())
-                        }
-                        CreationReviewStatus::Unpublished => {
-                            Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                    if c.visibility == CreationVisibility::Private
+                        && c.review_status != CreationReviewStatus::Published
+                    {
+                        Some(tr_str(&lang, "私密", "Private").to_string())
+                    } else {
+                        match c.review_status {
+                            CreationReviewStatus::Draft => {
+                                Some(tr_str(&lang, "草稿", "Draft").to_string())
+                            }
+                            CreationReviewStatus::PendingReview => {
+                                Some(tr_str(&lang, "AI审核中", "AI Reviewing").to_string())
+                            }
+                            CreationReviewStatus::Published => {
+                                Some(tr_str(&lang, "已上架", "Published").to_string())
+                            }
+                            CreationReviewStatus::Rejected => {
+                                Some(tr_str(&lang, "AI审核未通过", "AI Rejected").to_string())
+                            }
+                            CreationReviewStatus::Unpublished => {
+                                Some(tr_str(&lang, "已下架", "Unpublished").to_string())
+                            }
                         }
                     }
                 } else {
@@ -2763,6 +2783,7 @@ impl AppShell {
                 album_title,
                 genre,
                 lyrics_or_style,
+                visibility,
             } => {
                 if !self.require_auth_or_prompt_login(
                     "登录后即可发布音乐作品",
@@ -2772,6 +2793,8 @@ impl AppShell {
                     return;
                 }
                 let lang_owned = lang.to_string();
+                let is_zh = lang_owned.starts_with("zh");
+                let is_private = visibility == CreationVisibility::Private;
                 let author_name = if !artist.trim().is_empty() {
                     artist.trim().to_string()
                 } else {
@@ -2787,6 +2810,7 @@ impl AppShell {
                     &album_title,
                     &genre,
                     &lyrics_or_style,
+                    visibility,
                     &lang_owned,
                 );
                 let Some(fence) = self.capture_client_fence() else {
@@ -2808,25 +2832,74 @@ impl AppShell {
                         return;
                     }
                     let created_res = fence.client.create_creation(&req).await;
-                    let final_res = match created_res {
+                    let final_res: Result<(UserCreationDto, Option<String>), String> = match created_res {
+                        Ok(created) if is_private => Ok((created, None)),
                         Ok(created) => {
-                            let submitted = fence
+                            match fence
                                 .client
                                 .submit_creation_for_review(&created.creation_id, None)
                                 .await
-                                .ok()
-                                .map(|r| r.creation)
-                                .unwrap_or(created);
-                            Ok(submitted)
+                            {
+                                Ok(resp) => {
+                                    if resp.creation.review_status == CreationReviewStatus::Rejected
+                                    {
+                                        let reason = resp
+                                            .moderation_verdict
+                                            .as_ref()
+                                            .map(|v| {
+                                                let sum = if is_zh {
+                                                    v.summary_zh.trim()
+                                                } else {
+                                                    v.summary_en.trim()
+                                                };
+                                                if v.remediation_hints.is_empty() {
+                                                    sum.to_string()
+                                                } else {
+                                                    format!(
+                                                        "{sum} ({})",
+                                                        v.remediation_hints.join("；")
+                                                    )
+                                                }
+                                            })
+                                            .or_else(|| resp.creation.rejection_reason.clone())
+                                            .unwrap_or_else(|| {
+                                                tr_str(
+                                                    &lang_owned,
+                                                    "AI 审核未通过，请修改内容后重试",
+                                                    "AI moderation rejected this submission; please revise and retry",
+                                                )
+                                                .to_string()
+                                            });
+                                        Err(reason)
+                                    } else {
+                                        let model_note = resp
+                                            .moderation_verdict
+                                            .as_ref()
+                                            .map(|v| v.model_id.clone());
+                                        Ok((resp.creation, model_note))
+                                    }
+                                }
+                                Err(e) => Err(
+                                    crate::views::content_hub::content_report_modal::format_moderation_error_for_ui(
+                                        &e.to_string(),
+                                        is_zh,
+                                    ),
+                                ),
+                            }
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(
+                            crate::views::content_hub::content_report_modal::format_moderation_error_for_ui(
+                                &e.to_string(),
+                                is_zh,
+                            ),
+                        ),
                     };
                     let _ = weak.update(app, |shell, cx| {
                         if !fence.is_valid(shell) {
                             return;
                         }
                         match final_res {
-                            Ok(dto) => {
+                            Ok((dto, _model_note)) => {
                                 shell.content_hub.update(cx, |h, hcx| {
                                     h.upsert_my_creation(dto);
                                     hcx.notify();
@@ -2840,8 +2913,20 @@ impl AppShell {
                                 shell.refresh_my_creations(cx);
                                 shell.refresh_content_hub_catalog(ContentHubSection::Music, cx);
                                 shell.show_non_chat_toast(
-                                    tr_str(&lang_owned, "音乐作品已发表", "Music published"),
-                                    2400,
+                                    if is_private {
+                                        tr_str(
+                                            &lang_owned,
+                                            "已私密发布（仅自己可见，免审核）",
+                                            "Published privately (only visible to you, no review)",
+                                        )
+                                    } else {
+                                        tr_str(
+                                            &lang_owned,
+                                            "官方订阅模型 AI 审核通过 · 音乐已自动上架",
+                                            "Approved by Official AI Reviewer · Music auto-published",
+                                        )
+                                    },
+                                    2800,
                                     cx,
                                 );
                             }
@@ -2851,7 +2936,9 @@ impl AppShell {
                                         w.finish_moments_music_publish(Some(err.clone()), wcx);
                                     });
                                 }
-                                shell.show_non_chat_toast(err, 3200, cx);
+                                shell.refresh_my_creations(cx);
+                                shell.sync_moments_vertical_snapshots(cx);
+                                shell.show_non_chat_toast(err, 4000, cx);
                             }
                         }
                         cx.notify();
@@ -2910,6 +2997,7 @@ impl AppShell {
                 summary,
                 chapter_title,
                 chapter_content,
+                visibility,
             } => {
                 if !self.require_auth_or_prompt_login(
                     "登录后即可发布图书作品",
@@ -2919,6 +3007,8 @@ impl AppShell {
                     return;
                 }
                 let lang_owned = lang.to_string();
+                let is_zh = lang_owned.starts_with("zh");
+                let is_private = visibility == CreationVisibility::Private;
                 let author_name = if !author.trim().is_empty() {
                     author.trim().to_string()
                 } else {
@@ -2934,6 +3024,7 @@ impl AppShell {
                     &summary,
                     &chapter_title,
                     &chapter_content,
+                    visibility,
                     &lang_owned,
                 );
                 let Some(fence) = self.capture_client_fence() else {
@@ -2955,18 +3046,63 @@ impl AppShell {
                         return;
                     }
                     let created_res = fence.client.create_creation(&req).await;
-                    let final_res = match created_res {
+                    let final_res: Result<UserCreationDto, String> = match created_res {
+                        Ok(created) if is_private => Ok(created),
                         Ok(created) => {
-                            let submitted = fence
+                            match fence
                                 .client
                                 .submit_creation_for_review(&created.creation_id, None)
                                 .await
-                                .ok()
-                                .map(|r| r.creation)
-                                .unwrap_or(created);
-                            Ok(submitted)
+                            {
+                                Ok(resp) => {
+                                    if resp.creation.review_status == CreationReviewStatus::Rejected
+                                    {
+                                        let reason = resp
+                                            .moderation_verdict
+                                            .as_ref()
+                                            .map(|v| {
+                                                let sum = if is_zh {
+                                                    v.summary_zh.trim()
+                                                } else {
+                                                    v.summary_en.trim()
+                                                };
+                                                if v.remediation_hints.is_empty() {
+                                                    sum.to_string()
+                                                } else {
+                                                    format!(
+                                                        "{sum} ({})",
+                                                        v.remediation_hints.join("；")
+                                                    )
+                                                }
+                                            })
+                                            .or_else(|| resp.creation.rejection_reason.clone())
+                                            .unwrap_or_else(|| {
+                                                tr_str(
+                                                    &lang_owned,
+                                                    "AI 审核未通过，请按建议修改后重新提交",
+                                                    "AI moderation rejected this book; please revise and retry",
+                                                )
+                                                .to_string()
+                                            });
+                                        Err(reason)
+                                    } else {
+                                        Ok(resp.creation)
+                                    }
+                                }
+                                Err(e) => Err(
+                                    crate::views::content_hub::content_report_modal::format_moderation_error_for_ui(
+                                        &e.to_string(),
+                                        is_zh,
+                                    ),
+                                ),
+                            }
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(
+                            crate::views::content_hub::content_report_modal::format_moderation_error_for_ui(
+                                &e.to_string(),
+                                is_zh,
+                            ),
+                        ),
                     };
                     let _ = weak.update(app, |shell, cx| {
                         if !fence.is_valid(shell) {
@@ -2987,8 +3123,20 @@ impl AppShell {
                                 shell.refresh_my_creations(cx);
                                 shell.refresh_content_hub_catalog(ContentHubSection::Books, cx);
                                 shell.show_non_chat_toast(
-                                    tr_str(&lang_owned, "图书作品已发表", "Book published"),
-                                    2400,
+                                    if is_private {
+                                        tr_str(
+                                            &lang_owned,
+                                            "已私密发布（仅自己可见，免审核）",
+                                            "Published privately (only visible to you, no review)",
+                                        )
+                                    } else {
+                                        tr_str(
+                                            &lang_owned,
+                                            "官方订阅模型 AI 审核通过 · 图书已自动上架",
+                                            "Approved by Official AI Reviewer · Book auto-published",
+                                        )
+                                    },
+                                    2800,
                                     cx,
                                 );
                             }
@@ -2998,7 +3146,9 @@ impl AppShell {
                                         w.finish_moments_book_publish(Some(err.clone()), wcx);
                                     });
                                 }
-                                shell.show_non_chat_toast(err, 3200, cx);
+                                shell.refresh_my_creations(cx);
+                                shell.sync_moments_vertical_snapshots(cx);
+                                shell.show_non_chat_toast(err, 4000, cx);
                             }
                         }
                         cx.notify();
@@ -3415,6 +3565,13 @@ impl AppShell {
             CommunityWorkspaceAction::RefreshShopGoods => {
                 self.refresh_moments_shop_goods(cx);
             }
+            CommunityWorkspaceAction::OpenContentReportModal {
+                domain,
+                target_id,
+                target_title,
+            } => {
+                self.open_content_report_modal(domain, target_id, target_title, cx);
+            }
             CommunityWorkspaceAction::RequestLogin { zh_title, en_title } => {
                 let _ = self.require_auth_or_prompt_login(&zh_title, &en_title, cx);
             }
@@ -3799,6 +3956,7 @@ fn build_moments_music_creation_request(
     raw_album: &str,
     raw_genre: &str,
     raw_lyrics_or_style: &str,
+    visibility: CreationVisibility,
     lang: &str,
 ) -> CreateCreationRequest {
     let title = {
@@ -3946,7 +4104,7 @@ fn build_moments_music_creation_request(
             thumbnail_data_url: None,
         },
         age_rating: "4+".to_string(),
-        visibility: CreationVisibility::Public,
+        visibility,
         creator_bot_user_id: None,
         creator_chat_id: None,
         payload: CreationPayload::Music(MusicPayload {
@@ -3970,6 +4128,7 @@ fn build_moments_book_creation_request(
     raw_summary: &str,
     raw_chapter_title: &str,
     raw_chapter_content: &str,
+    visibility: CreationVisibility,
     lang: &str,
 ) -> CreateCreationRequest {
     let title = {
@@ -4053,7 +4212,7 @@ fn build_moments_book_creation_request(
             thumbnail_data_url: None,
         },
         age_rating: "4+".to_string(),
-        visibility: CreationVisibility::Public,
+        visibility,
         creator_bot_user_id: None,
         creator_chat_id: None,
         payload: CreationPayload::Book(BookPayload {
@@ -4146,6 +4305,9 @@ fn build_local_fallback_shop_goods(
         sales_count: 0,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        visibility: req.visibility,
+        moderation_status: None,
+        moderation_summary: None,
     }
 }
 
@@ -4153,6 +4315,9 @@ fn apply_shop_goods_patch_local(
     target: &mut FabushiShopGoodsDto,
     req: &UpdateShopGoodsRequest,
 ) {
+    if let Some(vis) = req.visibility {
+        target.visibility = vis;
+    }
     if let Some(ref t) = req.title {
         let trimmed = t.trim();
         if !trimmed.is_empty() {

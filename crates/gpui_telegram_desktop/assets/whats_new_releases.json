@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.45.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.45.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线「零人工审核 · 全内置专用 AI 审核员」公开内容自动审核与即时上架体系：覆盖音乐、小程序、游戏、图书、商品、动态、社区推文、代码场景、应用市场插件与自动化脚本全部 10 大公开内容域，每个领域配备独立多维度专业评审规范、双随机 Nonce 防提示词注入围栏、阶段一确定性安全预检与确定性后置护栏，AI 审核通过后即刻自动公开上架，彻底告别人工排队等待。",
+            "严格实施官方订阅指定模型强制策略：服务端权威绑定官方付费订阅优选高智商模型白名单（如 `qwen3-coder-plus`、`gemini-2.5-flash`、`deepseek-v3.2` 等按领域主备故障转移），彻底封堵本地模型、免费模型与自定义 BYOK 密钥绕过审核，确保审核质量与安全防线闭环。",
+            "全端新增「仅自己可见（私有）/ 公开」可见性控制与零审核私密直发通道：音乐、图书、游戏、小程序、商品、动态、社区推文、代码场景与插件等发布为私有（仅自己可见）时直接保存生效，无需消耗 AI 审核额度且严格禁止非作者查看或下载；由私有切换为公开时自动触发对应领域的官方 AI 审核并即时上架。",
+            "推出完整可持续的「用户配额驱动 AI 举报治理系统」：公开内容页面新增统一举报入口与弹窗，举报时按举报人官方订阅额度调用对应领域专用 AI 审核员独立核查（内置防自举报、防恶意重复举报与冷却限流）；确认违规即刻全库原子下架并通过官方审核员账号 `@FabushiReviewBot` 私信通知举报人与作者，核查无违规时向举报人发送详细裁决说明私信。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "重构音乐悬浮按钮并全面迁入当前标签页内容区，打造流畅三段式听歌体验：悬浮圆形绿音符按钮稳居标签页内（彻底脱离左侧导航栏），点击平滑展开为底部居中长横条迷你播放器（支持封面、进度条、切歌、播放/暂停与收起），再次点击长横条即可展开完整标准音乐播放界面（支持高清封面、40 段可交互进度条、同步歌词、播放队列与窄屏自适应布局）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched zero-human-review, domain-specialized built-in AI Reviewers with instant auto-publishing across all 10 public content domains (Music, Mini-Apps, Games, Books, Products, Moments, Community Posts, Code Scenes, Marketplace Apps, and Automation Apps): every submission runs deterministic Stage-1 security preflight, dual-nonce prompt-injection fencing, specialized multi-dimension rubrics, and fail-closed Rust post-guardrails before auto-publishing immediately upon AI approval.",
+            "Enforced strict official subscription model governance on the server: moderation exclusively uses Fabushi's curated paid official subscription model allowlist per content domain (e.g., `qwen3-coder-plus`, `gemini-2.5-flash`, `deepseek-v3.2` with ordered official failover), strictly blocking free, local, and custom BYOK models from ever running moderation verdicts.",
+            "Added explicit Public vs. Private (self-only) visibility controls and a zero-review private bypass across publishable domains: private content saves immediately with zero moderation quota and strict owner-only access isolation, while upgrading any private item to public automatically runs the domain's official AI Reviewer before listing.",
+            "Built an end-to-end reporter-quota AI community reporting and governance system: users can report public content across domains via unified desktop, CLI, and API flows, triggering the domain's official AI Reviewer billed to the reporter's subscription quota (with anti-abuse self-report, dedup, and cooldown guards); confirmed violations trigger atomic takedown with `@FabushiReviewBot` DM notifications to both reporter and author, while dismissed reports send a clear explanation DM to the reporter."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Moved the floating green Music button out of the left sidebar into the active content tab page and upgraded the 3-stage playback flow: tap the in-tab circular floating button to expand a responsive horizontal mini-player bar (with artwork, inline progress, Play/Pause, Next, and Collapse), then tap the horizontal bar to open the full standard music playback interface (cover art, 40-segment interactive scrubber, synced lyrics, Up Next queue, and compact responsive layout)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.44.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.44.0",

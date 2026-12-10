@@ -1897,6 +1897,7 @@ impl AppShell {
             }),
             auth_fields: Vec::new(),
             verify_before_publish: transport != McpTransport::Stdio && !is_loopback_url_str(&url),
+            visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
         };
         let client = Arc::clone(&self.client);
         let runtime = Arc::clone(self.client.runtime());

@@ -210,10 +210,10 @@ pub fn scan_studio_projects_in_dir(root: &std::path::Path) -> Vec<LocalStudioPro
 /// `+ 发布小程序` from App Store or Marketplace.
 pub fn default_bot_publish_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我提交一个网站或小程序到 Fabushi（请先区分：如果只是第三方网站个人收藏请保存为个人网页快捷方式；如果要公开发布到 Fabushi 商店，请先引导我完成域名所有权验证，再执行预检与 AI 辅助评估并提交人工审核）："
+        "帮我提交一个网站或小程序到 Fabushi（可选择私密发布仅自己可见免审核，或公开发布到 Fabushi 商店：完成域名所有权验证与安全预检后，由 Fabushi 官方订阅模型 AI 审核通过即自动上架）："
             .to_string()
     } else {
-        "Help me submit a website or MiniApp to Fabushi (if it's a third-party site I don't own, save it as a private personal web shortcut; for public Fabushi Store listing, guide me through domain ownership verification, preflight, advisory AI screening, and human review submission): "
+        "Help me submit a website or MiniApp to Fabushi (either publish privately for my eyes only with no review, or publish publicly to the Fabushi Store via domain verification, preflight, and instant Official Subscription AI Reviewer auto-publishing): "
             .to_string()
     }
 }
@@ -222,19 +222,20 @@ pub fn default_bot_publish_prompt(is_zh: bool) -> String {
 /// published MiniApps conversationally with Fabushi Bot.
 pub fn default_bot_my_submissions_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我查看我已验证的域名、已提交的小程序列表和最新人工审核状态".to_string()
+        "帮我查看我已验证的域名、已提交的小程序列表和最新官方 AI 审核状态".to_string()
     } else {
-        "Show my verified domains, submitted MiniApps, and latest human review statuses".to_string()
+        "Show my verified domains, submitted MiniApps, and latest Official AI review statuses"
+            .to_string()
     }
 }
 
 /// Builds the default conversational prompt for co-creating a standalone `.fapp` MiniApp with Bot.
 pub fn default_bot_cocreate_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接本地预览，完成安全预检与 AI 辅助评估后提交 Fabushi 人工审核上架。我想做的主题是："
+        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接本地预览，支持私密发布（免审核）或经 Fabushi 官方订阅模型 AI 审核通过后自动上架。我想做的主题是："
             .to_string()
     } else {
-        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it locally, run preflight & advisory AI screening, and submit it to Fabushi human review. My app idea is: "
+        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it locally, and either publish privately (no review) or submit for Official Subscription AI Reviewer auto-publishing. My app idea is: "
             .to_string()
     }
 }
@@ -246,12 +247,12 @@ pub fn build_bot_fix_prompt_for_draft(draft: &SubmissionDraft, is_zh: bool) -> S
     let mut lines = Vec::new();
     if is_zh {
         lines.push(format!(
-            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复完成后重新预检、执行 AI 辅助评估并提交 Fabushi 人工审核队列：",
+            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复完成后重新预检并提交 Fabushi 官方订阅模型 AI 审核自动上架：",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     } else {
         lines.push(format!(
-            "Please auto-fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-prepare, run advisory AI screening, and submit to Fabushi human review:",
+            "Please auto-fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-prepare and submit for Fabushi Official Subscription AI Review auto-publishing:",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     }
@@ -354,10 +355,11 @@ pub struct MiniAppPublishModalState {
     pub managing_app_id: Option<String>,
     pub repo_panel: MiniAppRepoPanelState,
 
-    // Shared Official Local AI Review & Consent Panel
+    // Shared Official AI Review & Consent Panel
     pub active_draft: Option<SubmissionDraft>,
     pub is_preparing_draft: bool,
     pub pending_publish_channel: MiniAppReleaseChannel,
+    pub pending_publish_visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
     pub pending_source_rev_id: Option<String>,
     pub provider_info: Option<ReviewQuotaProviderInfo>,
     /// Set when the modal was opened by a Bot's `ConsentRequested` event and is awaiting user click.
@@ -760,32 +762,35 @@ fn draft_status_label(status: SubmissionStatus, lang: &str) -> (&'static str, bo
         SubmissionStatus::ReadyForReview => {
             (tr_str(lang, "待官方 AI 审核", "Ready for AI Review"), false, false)
         }
-        SubmissionStatus::AiReviewing => (tr_str(lang, "AI 审核中…", "AI Reviewing…"), false, false),
+        SubmissionStatus::AiReviewing => {
+            (tr_str(lang, "官方 AI 审核中…", "Official AI Reviewing…"), false, false)
+        }
         SubmissionStatus::ReviewChangesRequested => {
-            (tr_str(lang, "需修改", "Changes Requested"), false, true)
+            (tr_str(lang, "AI 审核未通过", "AI Needs Fixes"), false, true)
         }
         SubmissionStatus::ReviewApproved => {
-            (tr_str(lang, "审核已通过", "Review Approved"), true, false)
+            (tr_str(lang, "AI 审核已通过", "AI Review Approved"), true, false)
         }
         SubmissionStatus::Published => (tr_str(lang, "已上架", "Published"), true, false),
         SubmissionStatus::PendingAdminReview => {
-            (tr_str(lang, "待人工复核", "Pending Admin Review"), false, false)
+            (tr_str(lang, "AI 自动审核", "AI Auto-Review"), false, false)
         }
-        SubmissionStatus::ServerRejected => (tr_str(lang, "已拒绝", "Rejected"), false, true),
+        SubmissionStatus::ServerRejected => (tr_str(lang, "AI 审核未通过", "Rejected"), false, true),
         SubmissionStatus::Unpublished => (tr_str(lang, "已下架", "Unpublished"), false, false),
     }
 }
 
 fn remote_status_label(status: &str, lang: &str) -> (&'static str, bool, bool) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "published" => (tr_str(lang, "已上架", "Published"), true, false),
+        "published" | "approved" => (tr_str(lang, "已上架", "Published"), true, false),
+        "private" | "private_exempt" => (tr_str(lang, "私密 · 免审核", "Private"), true, false),
         "pending_domain_verification" => {
             (tr_str(lang, "待验证域名", "Verify Domain"), false, false)
         }
-        "pending_admin_review" => (tr_str(lang, "待人工审核", "Pending Review"), false, false),
-        "changes_requested" => (tr_str(lang, "需修改", "Changes Requested"), false, true),
-        "rejected" => (tr_str(lang, "已拒绝", "Rejected"), false, true),
-        "suspended" => (tr_str(lang, "已暂停", "Suspended"), false, true),
+        "pending_admin_review" => (tr_str(lang, "AI 自动审核", "AI Review"), false, false),
+        "changes_requested" => (tr_str(lang, "AI 审核未通过", "AI Needs Fixes"), false, true),
+        "rejected" => (tr_str(lang, "AI 审核未通过", "AI Rejected"), false, true),
+        "suspended" | "taken_down" => (tr_str(lang, "已下架", "Taken Down"), false, true),
         "revoked" => (tr_str(lang, "已吊销", "Revoked"), false, true),
         "unpublished" => (tr_str(lang, "已下架", "Unpublished"), false, false),
         "quarantined" => (tr_str(lang, "已隔离", "Quarantined"), false, true),
@@ -824,8 +829,8 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "● {} (~{} in / ~{} out tokens)",
             tr_str(
                 lang,
-                "等待您确认使用本地 AI 额度",
-                "Awaiting your local AI quota confirmation"
+                "等待您确认提交官方 AI 审核",
+                "Awaiting your confirmation for Official AI Review"
             ),
             estimated_input_tokens,
             estimated_output_tokens
@@ -834,8 +839,8 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "● {} ({rubric_version})",
             tr_str(
                 lang,
-                "AI 辅助安全评估已启动独立隔离审查",
-                "Advisory AI Reviewer started isolated review"
+                "官方订阅模型 AI 审核员已启动独立隔离审查",
+                "Official Subscription AI Reviewer started isolated audit"
             )
         ),
         ReviewProgressEvent::RepairRetryStarted { attempt, .. } => format!(
@@ -855,7 +860,7 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             blocking_issues,
         } => format!(
             "● {} — {:?} ({overall_score}/100, {} {})",
-            tr_str(lang, "已生成 6 维辅助评估评分", "6-dimension advisory scorecard ready"),
+            tr_str(lang, "已生成 6 维安全评分", "6-dimension review scorecard ready"),
             decision,
             blocking_issues,
             tr_str(lang, "个阻断项", "blockers")
@@ -872,22 +877,39 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
             "● {}",
             tr_str(
                 lang,
-                "正在提交至 Fabushi 商店审核队列",
-                "Submitting to Fabushi Store Review Queue"
+                "正在由 Fabushi 官方订阅模型 AI 审核并自动上架",
+                "Running Fabushi Official Subscription AI Review & auto-publishing"
             )
         ),
         ReviewProgressEvent::Published {
             app_id, status, ..
         } => {
-            if status.eq_ignore_ascii_case("published") {
+            if status.eq_ignore_ascii_case("private")
+                || status.eq_ignore_ascii_case("private_exempt")
+            {
+                format!(
+                    "✓ {} ({app_id})",
+                    tr_str(lang, "私密发布 · 仅自己可见（免审核）", "Private · Only Me (No Review)")
+                )
+            } else if status.eq_ignore_ascii_case("published")
+                || status.eq_ignore_ascii_case("approved")
+            {
                 format!(
                     "✓ {} ({app_id}, {status})",
-                    tr_str(lang, "已正式上架", "Published to App Store")
+                    tr_str(
+                        lang,
+                        "官方订阅模型 AI 审核通过 · 已自动上架",
+                        "Official AI Approved · Auto-Published"
+                    )
                 )
             } else {
                 format!(
                     "● {} ({app_id}, {status})",
-                    tr_str(lang, "已提交人工审核队列", "Submitted to Human Review Queue")
+                    tr_str(
+                        lang,
+                        "AI 审核未通过 · 请按建议修改",
+                        "AI Review Failed · Please Revise"
+                    )
                 )
             }
         }
@@ -965,8 +987,8 @@ pub fn render_miniapp_publish_modal_body(hub: Entity<ContentHubWorkspace>, cx: &
                                         .text_color(ob.text_primary())
                                         .child(tr_str(
                                             &lang,
-                                            "Fabushi 发布工作室 · 标准商店审核",
-                                            "Fabushi Publishing Studio · Standard Store Review",
+                                            "Fabushi 发布工作室 · 官方 AI 审核与自动上架",
+                                            "Fabushi Publishing Studio · Official AI Auto-Publish",
                                         )),
                                 )
                                 .child(
@@ -975,8 +997,8 @@ pub fn render_miniapp_publish_modal_body(hub: Entity<ContentHubWorkspace>, cx: &
                                         .text_color(ob.text_muted())
                                         .child(tr_str(
                                             &lang,
-                                            "网站应用须先通过域名所有权验证，随后经安全预检、AI 辅助评估与人工审核批准后正式上架",
-                                            "Web Apps require domain ownership verification, preflight, advisory AI screening, and human moderator approval before listing",
+                                            "支持私密发布（仅自己可见，免审核）或公开发布经安全预检与 Fabushi 官方订阅模型 AI 审核通过后自动上架",
+                                            "Supports Private publishing (no review) or Public publishing with preflight and instant Official Subscription AI Reviewer auto-publishing",
                                         )),
                                 ),
                         ),
@@ -2552,12 +2574,13 @@ fn render_official_review_and_consent_panel(
         lang,
     ));
 
-    // 3. Official Local AI Reviewer & Explicit Quota Consent Card
+    // 3. Official AI Reviewer & Visibility Consent Card
     let provider_ready = modal.provider_info.as_ref().is_some_and(|p| p.ready);
+    let is_private_publish = modal.pending_publish_visibility.is_private();
     let is_bot_consent = modal.pending_bot_consent_draft_id.as_deref()
         == Some(draft.draft_id.as_str());
     let can_confirm_review = draft.preflight_report.passed
-        && provider_ready
+        && (provider_ready || is_private_publish)
         && !modal.is_reviewing
         && !modal.is_submitting_store;
 
@@ -2622,12 +2645,85 @@ fn render_official_review_and_consent_panel(
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(ob.text_secondary())
-                .child(tr_str(
-                    lang,
-                    "AI 辅助安全评估在您的本机独立隔离执行（零工具权限、零历史上下文），消耗您本人配置的 AI 模型额度并签发评估证明。评估结果仅作为辅助参考，提交后将进入 Fabushi 人工审核队列，审核批准后正式上架公开商店。",
-                    "Advisory AI safety screening runs locally in an isolated zero-tool context using your own configured AI quota and signs an attestation. Submissions enter the Fabushi human review queue for moderator approval before public listing.",
-                )),
+                .child(if modal.pending_publish_visibility.is_private() {
+                    tr_str(
+                        lang,
+                        "私密发布 · 仅自己可见（免审核）：将直接保存为仅自己可见，不消耗官方订阅 AI 审核额度，且不会出现在公开应用商店。",
+                        "Private Publish (No Review): saved for your eyes only with zero official AI moderation quota spent and hidden from the public store.",
+                    )
+                } else {
+                    tr_str(
+                        lang,
+                        "公开发布审核仅由 Fabushi 官方订阅指定模型在服务端权威执行（不支持本地/免费模型），官方 AI 审核通过后即自动上架公开商店，无需等待人工审核。",
+                        "Public Store moderation runs exclusively server-side on Fabushi official subscription models (local/free models are disallowed); approved apps go live automatically.",
+                    )
+                }),
         )
+        // Publish Visibility Selector (Public AI Auto-Publish vs Private No-Review)
+        .child({
+            let hub_vis_pub = hub.clone();
+            let hub_vis_priv = hub.clone();
+            let vis = modal.pending_publish_visibility;
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(lang, "发布范围", "Visibility")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            filter_pill(
+                                "miniapp-studio-vis-public",
+                                tr_str(
+                                    lang,
+                                    "公开（官方 AI 审核通过即上架）",
+                                    "Public (Official AI Auto-Publish)",
+                                ),
+                                vis.is_public(),
+                                pal,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                hub_vis_pub.update(cx, |h, hcx| {
+                                    h.miniapp_publish_modal.pending_publish_visibility =
+                                        gpui_telegram_proto::moderation_contracts::ContentVisibility::Public;
+                                    hcx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            filter_pill(
+                                "miniapp-studio-vis-private",
+                                tr_str(
+                                    lang,
+                                    "仅自己可见（免审核）",
+                                    "Private · Only Me (No Review)",
+                                ),
+                                vis.is_private(),
+                                pal,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                hub_vis_priv.update(cx, |h, hcx| {
+                                    h.miniapp_publish_modal.pending_publish_visibility =
+                                        gpui_telegram_proto::moderation_contracts::ContentVisibility::Private;
+                                    hcx.notify();
+                                });
+                            }),
+                        ),
+                )
+        })
         // Active Provider + Estimated Token Usage Strip
         .child(
             div()
@@ -2692,7 +2788,7 @@ fn render_official_review_and_consent_panel(
                     None => div()
                         .text_size(px(11.5))
                         .text_color(ob.text_muted())
-                        .child(tr_str(lang, "正在检测本地 AI 模型配置…", "Checking local AI provider…")),
+                        .child(tr_str(lang, "正在检测 AI 模型配置…", "Checking AI provider…")),
                 })
                 .child(
                     div()
@@ -2715,7 +2811,7 @@ fn render_official_review_and_consent_panel(
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .when(!provider_ready, |row| {
+                .when(!provider_ready && !is_private_publish, |row| {
                     row.child(
                         openbot_secondary_btn(
                             "miniapp-studio-open-provider-settings-btn",
@@ -2747,14 +2843,24 @@ fn render_official_review_and_consent_panel(
                     openbot_primary_cta_btn(
                         "miniapp-studio-confirm-review-btn",
                         if modal.is_submitting_store {
-                            tr_str(lang, "评估完成，正在提交人工审核队列…", "Submitting to Human Review Queue…")
+                            if modal.pending_publish_visibility.is_private() {
+                                tr_str(lang, "正在私密保存…", "Saving Privately…")
+                            } else {
+                                tr_str(
+                                    lang,
+                                    "官方订阅模型 AI 审核并自动上架中…",
+                                    "Official AI Reviewing & Auto-Publishing…",
+                                )
+                            }
                         } else if modal.is_reviewing {
-                            tr_str(lang, "AI 辅助评估进行中…", "Advisory AI Screening Running…")
+                            tr_str(lang, "官方 AI 审核进行中…", "Official AI Review Running…")
+                        } else if modal.pending_publish_visibility.is_private() {
+                            tr_str(lang, "私密发布（仅自己可见 · 免审核）", "Publish Privately (No Review)")
                         } else {
                             tr_str(
                                 lang,
-                                "确认使用本人 AI 额度完成评估并提交人工审核",
-                                "Confirm My AI Quota & Submit for Human Review",
+                                "确认提交官方 AI 审核并自动上架",
+                                "Confirm Official AI Review & Auto-Publish",
                             )
                         },
                         pal,
@@ -3332,8 +3438,17 @@ fn render_published_success_card(
     let ob = pal.openbot_palette();
     let succ = ob.success();
     let warn = ob.warning();
-    let is_live = resp.status.eq_ignore_ascii_case("published");
-    let accent = if is_live { succ } else { warn };
+    let is_private = resp.status.eq_ignore_ascii_case("private")
+        || resp.status.eq_ignore_ascii_case("private_exempt");
+    let is_live =
+        resp.status.eq_ignore_ascii_case("published") || resp.status.eq_ignore_ascii_case("approved");
+    let accent = if is_live {
+        succ
+    } else if is_private {
+        ob.accent()
+    } else {
+        warn
+    };
     let deep_link = if resp.deep_link.trim().is_empty() {
         format!("fabushi://apps/{}", resp.slug)
     } else {
@@ -3368,14 +3483,20 @@ fn render_published_success_card(
                         .child(if is_live {
                             tr_str(
                                 lang,
-                                "🎉 已正式上架 Fabushi 应用商店！",
-                                "🎉 Published to the Official Fabushi App Store!",
+                                "🎉 官方订阅模型 AI 审核通过 · 已自动上架！",
+                                "🎉 Approved by Official AI Reviewer · Auto-Published!",
+                            )
+                        } else if is_private {
+                            tr_str(
+                                lang,
+                                "✓ 私密发布 · 仅自己可见（免审核）",
+                                "✓ Published Privately · Only Visible to You (No Review)",
                             )
                         } else {
                             tr_str(
                                 lang,
-                                "● 已提交 Fabushi 人工审核队列（等待审核员批准）",
-                                "● Submitted to Fabushi Human Review Queue (Awaiting Moderator Approval)",
+                                "● AI 审核未通过 · 请按建议修改",
+                                "● AI Review Failed · Please Revise",
                             )
                         }),
                 )

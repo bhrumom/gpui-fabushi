@@ -7,6 +7,7 @@ pub mod app_store_view;
 pub mod apple_primitives;
 pub mod book_reader;
 pub mod books_view;
+pub mod content_report_modal;
 pub mod creations_view;
 pub mod game_runtime_sheet;
 pub mod games_view;
@@ -262,6 +263,11 @@ pub enum ContentHubEvent {
     ReportStoreMiniApp {
         app_id: String,
         name: String,
+    },
+    OpenContentReportModal {
+        domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain,
+        target_id: String,
+        target_title: String,
     },
     ForkStoreMiniAppWithBot {
         app_id: String,
@@ -1733,6 +1739,8 @@ impl ContentHubWorkspace {
             rating_count: cat.rating_count,
             engagement_count: cat.engagement_count,
             save_or_install_count: cat.save_or_install_count,
+            moderation_model: None,
+            moderation_verdict: None,
         })
     }
 }

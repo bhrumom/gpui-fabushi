@@ -179,6 +179,11 @@ CREATE TABLE IF NOT EXISTS community_posts (
     hot_score REAL NOT NULL DEFAULT 0.0,
     wilson_score REAL NOT NULL DEFAULT 0.0,
     bot_hop_count INTEGER NOT NULL DEFAULT 0,
+    visibility TEXT NOT NULL DEFAULT 'public',
+    moderation_status TEXT NOT NULL DEFAULT 'approved',
+    moderation_summary TEXT,
+    moderation_model TEXT,
+    moderation_sha256 TEXT,
     created_at_ms INTEGER NOT NULL,
     edited_at_ms INTEGER,
     updated_at_ms INTEGER NOT NULL

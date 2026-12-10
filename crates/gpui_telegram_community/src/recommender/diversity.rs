@@ -770,6 +770,9 @@ mod tests {
                 scheduled_at_ms: None,
                 created_at_ms: ts,
                 updated_at_ms: ts,
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                moderation_status: None,
+                moderation_summary: None,
             };
 
             let decay = 100.0 / (1.0 + (i as f64) * 0.08);

@@ -3508,8 +3508,8 @@ fn render_app_store_inner(
                             },
                             tr_str(
                                 &lang,
-                                "点击「+ 发布小程序」通过 Fabushi 助手提交：支持添加仅自己可见的个人网页快捷方式，或完成域名所有权验证与人工审核后上架公开商店。",
-                                "Click '+ Submit MiniApp' via Fabushi Assistant to save a private personal web shortcut or submit a verified public Mini App through domain ownership verification and human review.",
+                                "点击「+ 发布小程序」通过 Fabushi 助手提交：支持私密发布（仅自己可见，免审核），或公开发布经域名验证与官方订阅模型 AI 审核通过后自动上架。",
+                                "Click '+ Submit MiniApp' via Fabushi Assistant to publish privately (only visible to you, no review) or submit publicly for domain verification and instant Official Subscription AI Reviewer auto-publishing.",
                             ),
                             cta,
                             pal,

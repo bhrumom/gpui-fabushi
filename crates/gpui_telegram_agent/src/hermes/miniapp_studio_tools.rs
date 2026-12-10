@@ -61,9 +61,11 @@ use gpui_telegram_proto::miniapp_repo_contracts::{
 };
 use gpui_telegram_proto::miniapp_submission_contracts::{
     DomainChallengeDto, LocalAiReviewAttestationDto, ManageSubmissionStatusResponse,
-    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, SubmitStoreAppRequest,
+    MyAppSubmissionsResponse, MyVerifiedDomainsResponse, PreflightReportDto, ReviewDecisionDto,
+    ReviewDimensionScoresDto, ReviewTokenUsageDto, ReviewVerdictDto, SubmitStoreAppRequest,
     SubmitStoreAppResponse, UpgradeDiffSummaryDto, VerifyDomainChallengeResponse,
 };
+use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -646,7 +648,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_prepare_submission",
             ToolsetId::Core,
-            "Prepare a dual-track Official Fabushi App Store submission draft (auto-detecting Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive from target), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), check domain ownership verification status for hostedUrl targets, optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
+            "Prepare a dual-track Official Fabushi App Store submission draft (auto-detecting Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive from target), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), check domain ownership verification status for hostedUrl targets, optionally bind visibility ('public' for server-side Official AI Review auto-publish vs 'private' for owner-only bypass), source_rev_id, channel, and upgrade diff context, and return draft_id, content_sha256, preflight_report, and estimated review tokens.",
             json!({
                 "type": "object",
                 "properties": {
@@ -684,6 +686,11 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                         "type": "string",
                         "enum": ["stable", "beta"],
                         "description": "Optional target release channel pointer ('stable' or 'beta', defaults to 'stable')."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["public", "private"],
+                        "description": "Audience visibility (default 'public'): 'public' is reviewed server-side by Fabushi's built-in domain-specialized Official AI Reviewer using official subscription models (local/BYOK/free models are never accepted) and auto-published upon approval; 'private' (仅自己可见) bypasses AI review completely and stays visible only to the owner."
                     }
                 },
                 "required": ["target"],
@@ -695,7 +702,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_request_official_review",
             ToolsetId::Core,
-            "Display an inline chat authorization card (zero modal popups) asking the user to confirm spending their own local AI quota, then execute the isolated zero-tool advisory Official Fabushi AI Reviewer Bot against a prepared draft_id (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and—when advisory AI review passes and auto_publish is enabled (default in chat)—submit to the Official Fabushi App Store (community submissions enter Human Moderator Review `pending_admin_review`; honestly reports `published: false` when queued for human approval).",
+            "Display an inline chat authorization card (zero modal popups) asking the user to confirm submission, run isolated pre-submission verification and sign the Ed25519 attestation for a prepared draft_id (automatically using diff-aware upgrade analysis when upgrading an existing app_id), and—when auto_publish is enabled (default in chat)—submit to the Official Fabushi App Store. Public submissions (visibility='public') are reviewed authoritatively server-side by Fabushi's built-in domain-specialized Official AI Reviewer using official subscription designated models (local/BYOK/free models are never accepted) and automatically go live (自动上架, status='published') upon approval; private submissions (visibility='private') bypass AI review completely and stay visible only to the owner.",
             json!({
                 "type": "object",
                 "properties": {
@@ -705,7 +712,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "auto_publish": {
                         "type": "boolean",
-                        "description": "When true, automatically submits to the Official Fabushi App Store immediately upon a passing signed advisory Official AI Review verdict (still requires explicit user click on the inline chat authorization card; community apps enter Human Moderator Review `pending_admin_review`). Defaults to true inside an active chat conversation and false in headless contexts."
+                        "description": "When true, automatically submits to the Official Fabushi App Store immediately after explicit user click on the inline chat authorization card so Fabushi's server-side Official AI Reviewer can auto-publish public apps (or save private apps immediately without AI review). Defaults to true inside an active chat conversation and false in headless contexts."
                     },
                     "source_rev_id": {
                         "type": "string",
@@ -715,6 +722,11 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                         "type": "string",
                         "enum": ["stable", "beta"],
                         "description": "Optional target release channel pointer ('stable' or 'beta')."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["public", "private"],
+                        "description": "Optional visibility override ('public' for server-side Official AI Review auto-publish; 'private' for owner-only publishing bypassing AI review)."
                     }
                 },
                 "required": ["draft_id"],
@@ -726,13 +738,13 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_publish_submission",
             ToolsetId::Core,
-            "Submit an advisory-AI-review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite (idempotent if already submitted/published via auto_publish), optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and honestly return app_id, status (`pending_admin_review` for community human moderation vs `published`), published flag, deep_link, review_score, and next-step message.",
+            "Submit an attested draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed payload from SQLite (idempotent if already submitted/published via auto_publish), optionally targeting a specific source_rev_id, release channel ('stable' or 'beta'), and visibility ('public' for server-side Official AI Review auto-publish using official subscription models, or 'private' for owner-only publishing bypassing AI review), and truthfully return app_id, status, visibility, published flag, deep_link, review_score, and next-step message.",
             json!({
                 "type": "object",
                 "properties": {
                     "draft_id": {
                         "type": "string",
-                        "description": "Submission draft ID that passed Official Local AI Review with decision 'approve'."
+                        "description": "Submission draft ID that passed pre-submission verification with decision 'approve'."
                     },
                     "source_rev_id": {
                         "type": "string",
@@ -742,6 +754,11 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                         "type": "string",
                         "enum": ["stable", "beta"],
                         "description": "Optional target release channel pointer ('stable' or 'beta', defaults to 'stable')."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["public", "private"],
+                        "description": "Optional visibility override ('public' for server-side Official AI Review auto-publish; 'private' for owner-only publishing bypassing AI review)."
                     }
                 },
                 "required": ["draft_id"],
@@ -753,13 +770,13 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_list_my_submissions",
             ToolsetId::Core,
-            "List the user's local MiniApp submission drafts and published/pending Official Fabushi App Store submissions, optionally filtered by status.",
+            "List the user's local MiniApp submission drafts and published/private Official Fabushi App Store submissions, optionally filtered by status.",
             json!({
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "description": "Optional status filter (e.g. draft, preflightFailed, readyForReview, reviewChangesRequested, reviewApproved, published, pendingAdminReview, serverRejected, unpublished)."
+                        "description": "Optional status filter (e.g. draft, preflightFailed, readyForReview, reviewChangesRequested, reviewApproved, published, serverRejected, unpublished)."
                     }
                 },
                 "additionalProperties": false
@@ -870,6 +887,108 @@ pub fn approved_payload_to_submit_request(
         source_rev_id: None,
         channel: None,
         upgrade_diff_summary: None,
+        visibility: ContentVisibility::Public,
+    })
+}
+
+/// Converts a Stage-1-preflighted [`SubmissionDraft`] into a private (`visibility=private`)
+/// [`SubmitStoreAppRequest`] without running any client AI review or spending AI quota.
+///
+/// Server-side `execute_store_submission` exempts `ContentVisibility::Private` submissions from
+/// `review_attestation` verification while retaining manifest, SSRF, and `.fapp` archive safety checks.
+pub fn private_draft_to_submit_request(
+    draft: &SubmissionDraft,
+    client_version: &str,
+) -> Result<SubmitStoreAppRequest, String> {
+    if !draft.preflight_report.passed {
+        return Err(format!(
+            "Draft '{}' failed Stage-1 preflight with {} blocker(s); fix preflight blockers before publishing privately.",
+            draft.draft_id,
+            draft.preflight_report.blockers.len().max(1)
+        ));
+    }
+
+    let distribution_kind: ProtoAppDistributionKind = serde_json::from_value(
+        serde_json::to_value(draft.distribution_kind)
+            .map_err(|e| format!("failed serializing distribution_kind: {e}"))?,
+    )
+    .map_err(|e| format!("failed converting distribution_kind: {e}"))?;
+
+    let source_track: ProtoAppSourceTrack = serde_json::from_value(
+        serde_json::to_value(draft.source_track)
+            .map_err(|e| format!("failed serializing source_track: {e}"))?,
+    )
+    .map_err(|e| format!("failed converting source_track: {e}"))?;
+
+    let manifest: ProtoFabushiAppManifestV1 = serde_json::from_value(
+        serde_json::to_value(&draft.manifest)
+            .map_err(|e| format!("failed serializing manifest: {e}"))?,
+    )
+    .map_err(|e| format!("failed converting manifest to wire DTO: {e}"))?;
+
+    let preflight_report: PreflightReportDto = serde_json::from_value(
+        serde_json::to_value(&draft.preflight_report)
+            .map_err(|e| format!("failed serializing preflight_report: {e}"))?,
+    )
+    .map_err(|e| format!("failed converting preflight_report to wire DTO: {e}"))?;
+
+    let fapp_package_base64 = match draft.distribution_kind {
+        AppDistributionKind::HostedUrl => None,
+        AppDistributionKind::FappBundle => {
+            let fapp_path = draft.fapp_path.as_ref().ok_or_else(|| {
+                "fappBundle draft is missing its staged .fapp artifact path".to_string()
+            })?;
+            let bytes = read_bounded_fapp_bytes(fapp_path)?;
+            let actual_sha = sha256_hex(&bytes);
+            if !actual_sha.eq_ignore_ascii_case(&draft.content_sha256) {
+                return Err(format!(
+                    "staged .fapp artifact at '{}' changed after Stage-1 preflight (expected sha256={}, got {}); re-prepare before publishing privately",
+                    fapp_path.display(),
+                    draft.content_sha256,
+                    actual_sha
+                ));
+            }
+            Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+        }
+    };
+
+    let review_attestation = LocalAiReviewAttestationDto {
+        rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+        rubric_prompt_sha256: String::new(),
+        content_sha256: draft.content_sha256.clone(),
+        provider_name: "private_bypass".to_string(),
+        model_id: "private_bypass".to_string(),
+        token_usage: ReviewTokenUsageDto::default(),
+        stage1_report_hash: draft.preflight_report.report_hash.clone(),
+        verdict: ReviewVerdictDto {
+            decision: ReviewDecisionDto::Approve,
+            rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
+            content_sha256: draft.content_sha256.clone(),
+            dimensions: ReviewDimensionScoresDto::default(),
+            overall_score: 0,
+            blocking_issues: Vec::new(),
+            warnings: Vec::new(),
+            summary: "Private owner-only submission (AI review bypassed; 0 AI tokens spent)."
+                .to_string(),
+            fix_hints: Vec::new(),
+        },
+        reviewed_at: Utc::now().to_rfc3339(),
+        client_version: client_version.to_string(),
+        publisher_public_key_hex: String::new(),
+        attestation_signature_hex: String::new(),
+    };
+
+    Ok(SubmitStoreAppRequest {
+        distribution_kind,
+        manifest,
+        fapp_package_base64,
+        preflight_report,
+        review_attestation,
+        source_track,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
+        visibility: ContentVisibility::Private,
     })
 }
 
@@ -885,6 +1004,7 @@ struct DraftReleaseContext {
     channel: Option<MiniAppReleaseChannel>,
     previous_version: Option<String>,
     upgrade_diff: Option<MiniAppUpgradeDiffReport>,
+    visibility: ContentVisibility,
 }
 
 fn inspection_cache() -> &'static Mutex<HashMap<String, WebsiteInspectionReport>> {
@@ -1383,21 +1503,21 @@ async fn tool_inspect_website(args: Value) -> HermesToolResult {
             let workflow_paths = json!({
                 "personalWebShortcut": {
                     "whenToUse": "Use when you do NOT own this third-party website and simply want quick personal access.",
-                    "visibility": "private_only",
+                    "visibility": "private",
                     "requiresDomainVerification": false,
-                    "requiresHumanReview": false,
-                    "guidance": "Save as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时保存、不进入 Fabushi 公共商店)."
+                    "requiresOfficialAiReview": false,
+                    "guidance": "Save as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时保存、免审核、不进入 Fabushi 公共商店)."
                 },
                 "publicStoreSubmission": {
                     "whenToUse": "Use ONLY when you own the domain and want to publish to the Fabushi Public App Store.",
-                    "visibility": "public_store_after_human_review",
+                    "visibility": "public",
                     "requiresDomainVerification": true,
-                    "requiresHumanReview": true,
+                    "requiresOfficialAiReview": true,
+                    "autoPublishesOnApproval": true,
                     "steps": [
                         "1. Verify domain ownership: miniapp_create_domain_challenge(host_or_url) -> place .well-known/fabushi-site-verification.txt, DNS TXT _fabushi-verify.<host>, or HTML <head> <meta name=\"fabushi-site-verification\"> -> miniapp_verify_domain_challenge(challenge_id).",
-                        "2. Prepare draft & run Stage-1 preflight: miniapp_prepare_submission(kind=\"hostedUrl\", target=url).",
-                        "3. Run advisory Official AI Review & submit: miniapp_request_official_review(draft_id, auto_publish=true).",
-                        "4. Wait for Fabushi Human Moderator Review (pending_admin_review -> published)."
+                        "2. Prepare draft & run Stage-1 preflight: miniapp_prepare_submission(kind=\"hostedUrl\", target=url, visibility=\"public\").",
+                        "3. Submit via miniapp_request_official_review(draft_id, auto_publish=true, visibility=\"public\"): Fabushi's server-side specialized Official AI Reviewer (official subscription designated models only; local/BYOK/free models are never accepted) reviews and automatically publishes upon approval (自动上架)."
                     ]
                 }
             });
@@ -1424,7 +1544,7 @@ async fn tool_inspect_website(args: Value) -> HermesToolResult {
                 "publishWorkflowPaths": workflow_paths,
             });
             let summary = format!(
-                "Inspected website '{}' ({}): origin={}, suggested app_id='{}', slug='{}', title='{}'. Standard 2-path workflow: (1) If the user does NOT own this website, advise saving it as a Personal Web Shortcut (个人网页快捷方式，仅自己可见、即时生效、不进入公共商店); (2) If the user OWNS this domain and wants to publish to the Fabushi Public Store, first verify domain ownership via miniapp_create_domain_challenge -> .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge, then call miniapp_prepare_submission(kind=\"hostedUrl\") -> advisory Official AI Review -> Human Moderator Review (pending_admin_review).",
+                "Inspected website '{}' ({}): origin={}, suggested app_id='{}', slug='{}', title='{}'. Standard 2-path workflow: (1) If the user does NOT own this website, advise saving it as a Personal Web Shortcut (个人网页快捷方式，仅自己可见、免审核、即时生效、不进入公共商店); (2) If the user OWNS this domain and wants to publish to the Fabushi Public Store, first verify domain ownership via miniapp_create_domain_challenge -> .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge, then call miniapp_prepare_submission(kind=\"hostedUrl\", visibility=\"public\") -> server-side Fabushi Official AI Review (official subscription models only) -> automatic live publishing (自动上架).",
                 report.final_url,
                 report.http_status,
                 report.final_origin,
@@ -1527,7 +1647,7 @@ async fn tool_verify_domain_challenge(args: Value, ctx: &HermesToolContext) -> H
         Ok(resp) => {
             let next_step = if resp.verified {
                 format!(
-                    "Domain ownership for '{}' is verified via '{}' (reverify_due_at={}). Next: call miniapp_prepare_submission(kind=\"hostedUrl\", target=\"https://{}/\") -> advisory Official AI Review -> Fabushi Human Moderator Review (pending_admin_review).",
+                    "Domain ownership for '{}' is verified via '{}' (reverify_due_at={}). Next: call miniapp_prepare_submission(kind=\"hostedUrl\", target=\"https://{}/\", visibility=\"public\") -> server-side Fabushi Official AI Review (official subscription models only) -> automatic live publishing (自动上架).",
                     resp.normalized_host, resp.method, resp.reverify_due_at, resp.normalized_host
                 )
             } else {
@@ -1798,6 +1918,20 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         },
         None => None,
     };
+    let visibility_ov = match get_non_empty_str(&args, "visibility") {
+        Some(raw) => match ContentVisibility::parse(raw) {
+            Some(vis) => vis,
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_prepare_submission",
+                    format!(
+                        "Unsupported visibility '{raw}'. Expected 'public' or 'private'."
+                    ),
+                );
+            }
+        },
+        None => ContentVisibility::Public,
+    };
 
     let bridge = match require_bridge("miniapp_prepare_submission", ctx) {
         Ok(b) => b,
@@ -2001,7 +2135,11 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         .as_ref()
         .map(|d| upgrade_report_to_summary_dto(d, previous_version.as_deref()));
 
-    if source_rev_id_ov.is_some() || channel_ov.is_some() || upgrade_diff.is_some() {
+    if source_rev_id_ov.is_some()
+        || channel_ov.is_some()
+        || upgrade_diff.is_some()
+        || visibility_ov.is_private()
+    {
         cache_draft_release_context(
             &draft.draft_id,
             DraftReleaseContext {
@@ -2009,6 +2147,7 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 channel: channel_ov,
                 previous_version,
                 upgrade_diff,
+                visibility: visibility_ov,
             },
         );
     }
@@ -2053,22 +2192,27 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             draft.preflight_report.blockers.len(),
             blocker_hints
         )
+    } else if visibility_ov.is_private() {
+        format!(
+            "Stage-1 preflight passed for private publishing (visibility=\"private\", 仅自己可见，免审核，0 AI tokens). Call miniapp_publish_submission(draft_id=\"{}\", visibility=\"private\") directly (or miniapp_request_official_review with auto_publish=true, visibility=\"private\") to save privately without AI review or quota usage.",
+            draft.draft_id
+        )
     } else if draft.distribution_kind == AppDistributionKind::HostedUrl
         && domain_ownership_verified == Some(false)
     {
         let host_label = hosted_domain_host.as_deref().unwrap_or("this domain");
         format!(
-            "Stage-1 preflight passed, but domain ownership for '{host_label}' is NOT yet verified on your account. Standard 2-path workflow: (1) If you do NOT own '{host_label}', save it as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、即时生效、不进入公共商店); (2) If you OWN '{host_label}' and want to publish to the Fabushi Public Store, call miniapp_create_domain_challenge(host_or_url=\"{host_label}\") -> place .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge(challenge_id), and then call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to run advisory Official AI Review and submit to Fabushi Human Moderator Review (pending_admin_review).",
+            "Stage-1 preflight passed, but domain ownership for '{host_label}' is NOT yet verified on your account. Standard 2-path workflow: (1) If you do NOT own '{host_label}', save it as a Personal Web Shortcut (个人网页快捷方式：仅自己可见、免审核、即时生效、不进入公共商店); (2) If you OWN '{host_label}' and want to publish to the Fabushi Public Store, call miniapp_create_domain_challenge(host_or_url=\"{host_label}\") -> place .well-known / DNS TXT / HTML <meta> -> miniapp_verify_domain_challenge(challenge_id), and then call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true, visibility=\"public\") for server-side Official AI Review (official subscription models only) and automatic live publishing (自动上架).",
             draft.draft_id
         )
     } else if draft.distribution_kind == AppDistributionKind::HostedUrl {
         format!(
-            "Stage-1 preflight passed. Ensure domain ownership is verified before public store listing (or advise Personal Web Shortcut if the user does not own the third-party website). Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run advisory Official AI Review, and submit to the Fabushi Official App Store (community submissions enter Human Moderator Review `pending_admin_review`).",
+            "Stage-1 preflight passed. Ensure domain ownership is verified before public store listing (or advise Personal Web Shortcut if the user does not own the third-party website). Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true, visibility=\"public\") to submit to the Fabushi Official App Store where Fabushi's server-side Official AI Reviewer (official subscription designated models only) reviews and auto-publishes upon approval (自动上架).",
             draft.draft_id
         )
     } else {
         format!(
-            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run advisory Official AI Review, and submit to the Fabushi Official App Store (community submissions enter Human Moderator Review `pending_admin_review`).",
+            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true, visibility=\"public\") to submit to the Fabushi Official App Store where Fabushi's server-side Official AI Reviewer (official subscription designated models only) reviews and auto-publishes upon approval (自动上架), or pass visibility=\"private\" for owner-only publishing bypassing AI review.",
             draft.draft_id
         )
     };
@@ -2081,6 +2225,7 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         "sourceTrack": draft.source_track,
         "sourceRevId": source_rev_id_ov,
         "channel": channel_ov.map(MiniAppReleaseChannel::as_str),
+        "visibility": visibility_ov.as_str(),
         "upgradeDiffAvailable": upgrade_diff_summary.is_some(),
         "upgradeDiffSummary": upgrade_diff_summary,
         "status": draft.status,
@@ -2126,6 +2271,20 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         },
         None => None,
     };
+    let visibility_arg = match get_non_empty_str(&args, "visibility") {
+        Some(raw) => match ContentVisibility::parse(raw) {
+            Some(vis) => Some(vis),
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_request_official_review",
+                    format!(
+                        "Unsupported visibility '{raw}'. Expected 'public' or 'private'."
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
     let auto_publish = args
         .get("auto_publish")
         .and_then(Value::as_bool)
@@ -2154,7 +2313,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
 
     if !draft.preflight_report.passed {
         let reason = format!(
-            "Draft '{}' failed Stage-1 preflight with {} blocker(s); fix preflight blockers before requesting Official AI Review.",
+            "Draft '{}' failed Stage-1 preflight with {} blocker(s); fix preflight blockers before publishing.",
             draft.draft_id,
             draft.preflight_report.blockers.len().max(1)
         );
@@ -2166,6 +2325,116 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             },
         );
         return HermesToolResult::err("miniapp_request_official_review", reason);
+    }
+
+    let mut early_release_ctx =
+        get_cached_draft_release_context(&draft.draft_id).unwrap_or_default();
+    if let Some(ref rev_id) = source_rev_id_arg {
+        early_release_ctx.source_rev_id = Some(rev_id.clone());
+    }
+    if let Some(ch) = channel_arg {
+        early_release_ctx.channel = Some(ch);
+    }
+    if let Some(vis) = visibility_arg {
+        early_release_ctx.visibility = vis;
+    }
+
+    // Private submissions (`visibility="private"`) bypass client & server AI moderation completely:
+    // zero LLM provider requirement, zero user AI quota consent, zero AI tokens spent.
+    if early_release_ctx.visibility.is_private() {
+        cache_draft_release_context(&draft.draft_id, early_release_ctx.clone());
+        let zero_usage = ReviewTokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+        };
+        if !auto_publish {
+            let payload = json!({
+                "draftId": draft.draft_id,
+                "appId": draft.app_id,
+                "slug": draft.slug,
+                "status": draft.status,
+                "visibility": "private",
+                "privateExempt": true,
+                "reviewMode": "privateBypass",
+                "sourceRevId": early_release_ctx.source_rev_id,
+                "channel": early_release_ctx.channel.map(MiniAppReleaseChannel::as_str),
+                "contentSha256": draft.content_sha256,
+                "canPublish": true,
+                "submitted": false,
+                "autoPublished": false,
+                "published": false,
+                "tokenUsage": zero_usage,
+            });
+            let summary = format!(
+                "Private draft '{}' (visibility=private, 仅自己可见，免审核，0 AI tokens) passed Stage-1 preflight. Call miniapp_publish_submission(draft_id=\"{}\", visibility=\"private\") to save privately without AI moderation.",
+                draft.draft_id, draft.draft_id
+            );
+            return HermesToolResult::ok(
+                "miniapp_request_official_review",
+                summary,
+                Some(payload),
+            );
+        }
+
+        match publish_private_draft_internal(
+            &draft.draft_id,
+            ctx.chat_id,
+            early_release_ctx.source_rev_id.as_deref(),
+            early_release_ctx.channel,
+            &bridge,
+        )
+        .await
+        {
+            Ok((resp, effective_source_rev_id, effective_channel)) => {
+                let final_status = map_server_status_to_local(&resp.status);
+                let is_live_published = is_live_published_status(&resp.status);
+                let pub_val = build_publish_response_json(
+                    &draft.draft_id,
+                    &resp,
+                    effective_source_rev_id.as_deref(),
+                    effective_channel.as_deref(),
+                    ContentVisibility::Private,
+                );
+                let payload = json!({
+                    "draftId": draft.draft_id,
+                    "appId": resp.app_id,
+                    "slug": resp.slug,
+                    "status": final_status,
+                    "visibility": "private",
+                    "privateExempt": is_live_published,
+                    "reviewMode": "privateBypass",
+                    "sourceRevId": effective_source_rev_id,
+                    "channel": effective_channel,
+                    "contentSha256": draft.content_sha256,
+                    "canPublish": false,
+                    "submitted": true,
+                    "autoPublished": is_live_published,
+                    "published": is_live_published,
+                    "tokenUsage": zero_usage,
+                    "publishResult": pub_val,
+                });
+                let summary = if is_live_published {
+                    format!(
+                        "私密发布成功（visibility=private，仅自己可见，已跳过 AI 审核，0 token 消耗）：draft='{}', '{}' (app_id={}, status={}, deep_link={})。无需重复调用 miniapp_publish_submission。",
+                        draft.draft_id, resp.slug, resp.app_id, resp.status, resp.deep_link
+                    )
+                } else {
+                    format!(
+                        "已提交私密草稿 '{}'（visibility=private，0 token 消耗），服务端返回状态 status='{}'（published=false）。",
+                        draft.draft_id, resp.status
+                    )
+                };
+                return HermesToolResult::ok(
+                    "miniapp_request_official_review",
+                    summary,
+                    Some(payload),
+                );
+            }
+            Err(pub_err) => {
+                return HermesToolResult::err("miniapp_request_official_review", pub_err.message);
+            }
+        }
     }
 
     let provider = bridge.review_provider_info();
@@ -2344,6 +2613,9 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     if channel_arg.is_some() {
         release_ctx.channel = channel_arg;
     }
+    if let Some(vis) = visibility_arg {
+        release_ctx.visibility = vis;
+    }
     if release_ctx.upgrade_diff.is_none() {
         if let Some((diff, prev_ver)) = resolve_upgrade_diff_for_draft(
             bridge.as_ref(),
@@ -2362,6 +2634,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     if release_ctx.source_rev_id.is_some()
         || release_ctx.channel.is_some()
         || release_ctx.upgrade_diff.is_some()
+        || release_ctx.visibility.is_private()
     {
         cache_draft_release_context(&draft.draft_id, release_ctx.clone());
     }
@@ -2491,7 +2764,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     let mut submitted = false;
     let mut published = false;
     let mut auto_published = false;
-    let mut pending_admin_review = false;
+    let mut effective_visibility = release_ctx.visibility;
     let mut publish_result_json: Option<Value> = None;
     let mut publish_error: Option<String> = None;
     let mut publish_retryable = can_publish;
@@ -2502,23 +2775,24 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             ctx.chat_id,
             release_ctx.source_rev_id.as_deref(),
             release_ctx.channel,
+            Some(release_ctx.visibility),
             &bridge,
         )
         .await
         {
-            Ok((resp, effective_source_rev_id, effective_channel)) => {
+            Ok((resp, effective_source_rev_id, effective_channel, submitted_visibility)) => {
                 final_status = map_server_status_to_local(&resp.status);
                 let is_live_published = is_live_published_status(&resp.status);
-                let is_pending_review = is_pending_admin_review_status(&resp.status);
                 submitted = true;
                 published = is_live_published;
                 auto_published = is_live_published;
-                pending_admin_review = is_pending_review;
+                effective_visibility = submitted_visibility;
                 publish_result_json = Some(build_publish_response_json(
                     &updated.draft_id,
                     &resp,
                     effective_source_rev_id.as_deref(),
                     effective_channel.as_deref(),
+                    submitted_visibility,
                 ));
             }
             Err(pub_err) => {
@@ -2536,6 +2810,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "appId": updated.app_id,
         "slug": updated.slug,
         "status": final_status,
+        "visibility": effective_visibility.as_str(),
         "reviewMode": review_mode,
         "sourceRevId": release_ctx.source_rev_id,
         "channel": release_ctx.channel.map(MiniAppReleaseChannel::as_str),
@@ -2548,7 +2823,6 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "submitted": submitted,
         "autoPublished": auto_published,
         "published": published,
-        "pendingAdminReview": pending_admin_review,
         "decision": attestation.verdict.decision,
         "overallScore": attestation.verdict.overall_score,
         "dimensions": attestation.verdict.dimensions,
@@ -2570,22 +2844,19 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         }
     }
 
-    let summary = if pending_admin_review {
+    let summary = if auto_published && effective_visibility.is_private() {
         let pub_val = publish_result_json.as_ref();
-        let audit_id = pub_val
-            .and_then(|v| v.get("auditId"))
+        let store_status = pub_val
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("published");
+        let deep_link = pub_val
+            .and_then(|v| v.get("deepLink"))
             .and_then(Value::as_str)
             .unwrap_or("");
         format!(
-            "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：draft='{}', app_id='{}', slug='{}', ai_score={}/100 (mode={review_mode}, model={}/{}, tokens={}, audit_id={})。当前尚未公开发布（published=false），需等待 Fabushi 审核员人工审核批准后才会出现在公共商店。请向用户如实说明已进入人工审核队列（切勿宣称已上架），且不要重复调用 miniapp_publish_submission；可通过 miniapp_list_my_submissions 查询审核进度。",
-            updated.draft_id,
-            updated.app_id,
-            updated.slug,
-            attestation.verdict.overall_score,
-            attestation.provider_name,
-            attestation.model_id,
-            attestation.token_usage.total_tokens,
-            audit_id
+            "私密发布成功（visibility=private，仅自己可见，已免除服务端 AI 审核）：draft='{}', '{}' (app_id={}, status={}, deep_link={})。无需重复调用 miniapp_publish_submission。",
+            updated.draft_id, updated.slug, updated.app_id, store_status, deep_link
         )
     } else if auto_published {
         let pub_val = publish_result_json.as_ref();
@@ -2597,71 +2868,62 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             .and_then(|v| v.get("deepLink"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let review_score = pub_val
+            .and_then(|v| v.get("reviewScore"))
+            .and_then(Value::as_u64)
+            .unwrap_or(attestation.verdict.overall_score as u64);
         format!(
-            "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}) and AUTOMATICALLY PUBLISHED '{}' (app_id={}, status={}, deep_link={}) to the Official Fabushi App Store. Do NOT call miniapp_publish_submission again; summarize the published result for the user.",
+            "Server-side Fabushi Official AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, visibility=public) and AUTOMATICALLY PUBLISHED '{}' (app_id={}, status={}, deep_link={}) to the Official Fabushi App Store（官方订阅模型 AI 审核通过 · 已自动上架）. Do NOT call miniapp_publish_submission again; summarize the live published result for the user.",
             updated.draft_id,
-            attestation.verdict.overall_score,
-            attestation.provider_name,
-            attestation.model_id,
-            attestation.token_usage.total_tokens,
+            review_score,
             updated.slug,
             updated.app_id,
             store_status,
             deep_link
         )
     } else if submitted {
-        let store_status = publish_result_json
-            .as_ref()
+        let pub_val = publish_result_json.as_ref();
+        let store_status = pub_val
             .and_then(|v| v.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        let audit_id = pub_val
+            .and_then(|v| v.get("auditId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         format!(
-            "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}) and submitted '{}' (app_id={}) to Fabushi App Store with status='{}' (published=false). Report this exact status truthfully and check progress via miniapp_list_my_submissions.",
-            updated.draft_id,
-            attestation.verdict.overall_score,
-            attestation.provider_name,
-            attestation.model_id,
-            attestation.token_usage.total_tokens,
-            updated.slug,
-            updated.app_id,
-            store_status
+            "已提交至 Fabushi 应用商店，服务端返回状态 status='{}'（published=false，audit_id={}）：draft='{}', app_id='{}', slug='{}'。请如实向用户反馈服务端状态（切勿宣称已上架），可通过 miniapp_list_my_submissions 查看最新审核结果。",
+            store_status, audit_id, updated.draft_id, updated.app_id, updated.slug
         )
     } else if let Some(ref pub_err) = publish_error {
         if publish_retryable {
             format!(
-                "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}), but store upload failed transiently: {}. The signed attestation is preserved — retry with miniapp_publish_submission(draft_id=\"{}\") without spending extra AI review tokens.",
+                "Pre-submission verification ({review_mode}) passed for draft '{}' (score={}/100), but store upload failed transiently: {}. The signed payload is preserved — retry with miniapp_publish_submission(draft_id=\"{}\") without re-running verification.",
                 updated.draft_id,
                 attestation.verdict.overall_score,
-                attestation.provider_name,
-                attestation.model_id,
-                attestation.token_usage.total_tokens,
                 pub_err,
                 updated.draft_id
             )
         } else {
             format!(
-                "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}), but the Official Fabushi App Store rejected the upload: {}. Fix the reported store issue (for third-party websites, verify domain ownership first or advise saving as a Personal Web Shortcut) before submitting again.",
+                "Pre-submission verification ({review_mode}) passed for draft '{}' (score={}/100), but Fabushi Server Official AI Review or store validation rejected the upload: {}. Fix the reported issue (for public websites, verify domain ownership first or advise saving as a Personal Web Shortcut / private visibility) before submitting again.",
                 updated.draft_id,
                 attestation.verdict.overall_score,
-                attestation.provider_name,
-                attestation.model_id,
-                attestation.token_usage.total_tokens,
                 pub_err
             )
         }
     } else if can_publish {
         format!(
-            "Advisory Official Local AI Review ({review_mode}) passed for draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to submit to the Official Fabushi App Store (community submissions enter Fabushi Human Moderator Review `pending_admin_review` before going live).",
+            "Pre-submission verification ({review_mode}) passed for draft '{}' (score={}/100, visibility={}). Call miniapp_publish_submission(draft_id=\"{}\", visibility=\"{}\") to submit to the Official Fabushi App Store (public submissions are reviewed server-side by Fabushi's Official AI Reviewer using official subscription models and auto-published upon approval; private submissions bypass AI review).",
             updated.draft_id,
             attestation.verdict.overall_score,
-            attestation.provider_name,
-            attestation.model_id,
-            attestation.token_usage.total_tokens,
-            updated.draft_id
+            effective_visibility.as_str(),
+            updated.draft_id,
+            effective_visibility.as_str()
         )
     } else {
         format!(
-            "Official Local AI Review ({review_mode}) returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Explain the issues in plain language, automatically fix what can be repaired in code/metadata, re-prepare, and re-submit for review.",
+            "Pre-submission verification ({review_mode}) returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Explain the issues in plain language, automatically fix what can be repaired in code/metadata, re-prepare, and re-submit.",
             attestation.verdict.decision.as_str(),
             updated.draft_id,
             attestation.verdict.overall_score,
@@ -2687,6 +2949,20 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         },
         None => None,
     };
+    let visibility_arg = match get_non_empty_str(&args, "visibility") {
+        Some(raw) => match ContentVisibility::parse(raw) {
+            Some(vis) => Some(vis),
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_publish_submission",
+                    format!(
+                        "Unsupported visibility '{raw}'. Expected 'public' or 'private'."
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
 
     let bridge = match require_bridge("miniapp_publish_submission", ctx) {
         Ok(b) => b,
@@ -2694,28 +2970,35 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
     };
     let svc = bridge.submission_service();
 
-    // Idempotency guard: if this approved draft was already submitted/published (e.g. via auto_publish),
+    let cached_ctx = get_cached_draft_release_context(draft_id);
+    let requested_visibility = visibility_arg
+        .or_else(|| cached_ctx.as_ref().map(|c| c.visibility))
+        .unwrap_or(ContentVisibility::Public);
+
+    // Idempotency guard: if this draft was already submitted/published (e.g. via auto_publish or private bypass),
     // return its truthful persisted status cleanly without issuing a duplicate server upload.
     if let Ok(Some(existing)) = svc.store().get(draft_id) {
+        let has_valid_basis = requested_visibility.is_private()
+            || existing
+                .attestation
+                .as_ref()
+                .is_some_and(|a| a.verdict.decision == ReviewDecision::Approve);
         if matches!(
             existing.status,
             SubmissionStatus::Published | SubmissionStatus::PendingAdminReview
-        ) && existing
-            .attestation
-            .as_ref()
-            .is_some_and(|a| a.verdict.decision == ReviewDecision::Approve)
+        ) && has_valid_basis
         {
-            let cached_ctx = get_cached_draft_release_context(draft_id);
             let effective_source_rev_id = source_rev_id_arg
                 .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
             let effective_channel = channel_arg
                 .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
                 .map(|ch| ch.as_str().to_string());
-            let is_pending = existing.status == SubmissionStatus::PendingAdminReview;
-            let status_str = if is_pending {
-                "pending_admin_review"
-            } else {
+            let effective_visibility = requested_visibility;
+            let is_live = existing.status == SubmissionStatus::Published;
+            let status_str = if is_live {
                 "published"
+            } else {
+                existing.status.as_str()
             };
             let deep_link = format!("fabushi://apps/{}", existing.slug);
             let review_score = existing
@@ -2728,13 +3011,19 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 .as_ref()
                 .map(|a| a.rubric_version.clone())
                 .unwrap_or_else(|| OFFICIAL_REVIEW_RUBRIC_VERSION.to_string());
-            let message = if is_pending {
-                "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review），等待人工审核员批准后正式上架。"
+            let message = if !is_live {
+                format!(
+                    "已提交至 Fabushi 应用商店，当前服务端记录状态为 {status_str}（published=false），可通过 miniapp_list_my_submissions 查询最新结果。"
+                )
+            } else if effective_visibility.is_private() {
+                "已私密发布（仅自己可见，免审核）。".to_string()
             } else {
-                "Already published to Official Fabushi App Store"
+                "已通过 Fabushi 官方订阅模型 AI 审核并自动上架商店。".to_string()
             };
-            let next_step = if is_pending {
-                "等待 Fabushi 审核员人工审核批准；可通过 miniapp_list_my_submissions 查看审核进度。"
+            let next_step = if !is_live {
+                "请通过 miniapp_list_my_submissions 查看服务端最新审核状态。"
+            } else if effective_visibility.is_private() {
+                "应用已私密保存，仅当前账号可见。"
             } else {
                 "App is live in the Official Fabushi App Store."
             };
@@ -2746,6 +3035,7 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 "distributionKind": existing.distribution_kind,
                 "sourceRevId": effective_source_rev_id,
                 "channel": effective_channel,
+                "visibility": effective_visibility.as_str(),
                 "status": status_str,
                 "trustTier": existing.manifest.trust_tier,
                 "contentSha256": existing.content_sha256,
@@ -2754,22 +3044,30 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 "deepLink": deep_link,
                 "auditId": existing.server_submission_id,
                 "submitted": true,
-                "published": !is_pending,
-                "pendingAdminReview": is_pending,
+                "published": is_live,
                 "alreadySubmitted": true,
-                "alreadyPublished": !is_pending,
+                "alreadyPublished": is_live,
                 "message": message,
                 "nextStep": next_step,
             });
-            let summary = if is_pending {
+            let summary = if !is_live {
                 format!(
-                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：draft='{}' ('{}', app_id={}, version={}, channel={}, ai_score={}/100)。该应用尚未公开发布（published=false），正在等待审核员批准；可通过 miniapp_list_my_submissions 查询审核状态。",
+                    "已提交至 Fabushi 应用商店：draft='{}' ('{}', app_id={}, version={}, channel={}, status='{}', published=false)。可通过 miniapp_list_my_submissions 查询最新状态。",
                     existing.draft_id,
                     existing.slug,
                     existing.app_id,
                     existing.manifest.version,
                     effective_channel.as_deref().unwrap_or("stable"),
-                    review_score
+                    status_str
+                )
+            } else if effective_visibility.is_private() {
+                format!(
+                    "Draft '{}' ('{}', app_id={}, version={}, visibility=private) is already saved privately (仅自己可见，免审核, status={}).",
+                    existing.draft_id,
+                    existing.slug,
+                    existing.app_id,
+                    existing.manifest.version,
+                    status_str
                 )
             } else {
                 format!(
@@ -2788,52 +3086,69 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         }
     }
 
-    match publish_approved_draft_internal(
-        draft_id,
-        ctx.chat_id,
-        source_rev_id_arg.as_deref(),
-        channel_arg,
-        &bridge,
-    )
-    .await
-    {
-        Ok((resp, effective_source_rev_id, effective_channel)) => {
+    let publish_res = if requested_visibility.is_private() {
+        publish_private_draft_internal(
+            draft_id,
+            ctx.chat_id,
+            source_rev_id_arg.as_deref(),
+            channel_arg,
+            &bridge,
+        )
+        .await
+        .map(|(resp, rev, ch)| (resp, rev, ch, ContentVisibility::Private))
+    } else {
+        publish_approved_draft_internal(
+            draft_id,
+            ctx.chat_id,
+            source_rev_id_arg.as_deref(),
+            channel_arg,
+            visibility_arg,
+            &bridge,
+        )
+        .await
+    };
+
+    match publish_res {
+        Ok((resp, effective_source_rev_id, effective_channel, effective_visibility)) => {
             let payload = build_publish_response_json(
                 draft_id,
                 &resp,
                 effective_source_rev_id.as_deref(),
                 effective_channel.as_deref(),
+                effective_visibility,
             );
-            let summary = if is_pending_admin_review_status(&resp.status) {
-                format!(
-                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）：'{}' (app_id={}, version={}, channel={}, ai_score={}/100, audit_id={})。当前尚未公开发布（published=false），需等待 Fabushi 审核员批准后才会出现在公共商店；可通过 miniapp_list_my_submissions 查看审核进度。 {}",
-                    resp.slug,
-                    resp.app_id,
-                    resp.version,
-                    effective_channel.as_deref().unwrap_or("stable"),
-                    resp.review_score,
-                    resp.audit_id,
-                    resp.message
-                )
-            } else if is_live_published_status(&resp.status) {
-                format!(
-                    "Published '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
-                    resp.slug,
-                    resp.app_id,
-                    resp.version,
-                    effective_channel.as_deref().unwrap_or("stable"),
-                    resp.status,
-                    resp.review_score,
-                    resp.deep_link,
-                    resp.message
-                )
+            let summary = if is_live_published_status(&resp.status) {
+                if effective_visibility.is_private() {
+                    format!(
+                        "私密发布成功（visibility=private，仅自己可见，已免除 AI 审核）：'{}' (app_id={}, version={}, status={}, deep_link={}). {}",
+                        resp.slug,
+                        resp.app_id,
+                        resp.version,
+                        resp.status,
+                        resp.deep_link,
+                        resp.message
+                    )
+                } else {
+                    format!(
+                        "Published '{}' (app_id={}, version={}, channel={}, visibility=public) to Official Fabushi App Store via server-side Official AI Review auto-publish（官方订阅模型 AI 审核通过 · 已自动上架）: status={}, review_score={}/100, deep_link={}. {}",
+                        resp.slug,
+                        resp.app_id,
+                        resp.version,
+                        effective_channel.as_deref().unwrap_or("stable"),
+                        resp.status,
+                        resp.review_score,
+                        resp.deep_link,
+                        resp.message
+                    )
+                }
             } else {
                 format!(
-                    "Submitted '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store with status={} (published=false, ai_score={}/100, audit_id={}). {}",
+                    "Submitted '{}' (app_id={}, version={}, channel={}, visibility={}) to Official Fabushi App Store with status={} (published=false, review_score={}/100, audit_id={}). {}",
                     resp.slug,
                     resp.app_id,
                     resp.version,
                     effective_channel.as_deref().unwrap_or("stable"),
+                    effective_visibility.as_str(),
                     resp.status,
                     resp.review_score,
                     resp.audit_id,
@@ -2856,15 +3171,15 @@ fn build_publish_response_json(
     resp: &SubmitStoreAppResponse,
     source_rev_id: Option<&str>,
     channel: Option<&str>,
+    visibility: ContentVisibility,
 ) -> Value {
     let is_live_published = is_live_published_status(&resp.status);
-    let is_pending_review = is_pending_admin_review_status(&resp.status);
-    let next_step = if is_pending_review {
-        "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）。等待审核员批准后正式上架，可通过 miniapp_list_my_submissions 查看进度。"
+    let next_step = if is_live_published && visibility.is_private() {
+        "已私密发布（仅自己可见，免审核），仅当前账号可见与使用。"
     } else if is_live_published {
-        "已正式上架 Fabushi 商店，可通过 deepLink 打开。"
+        "已通过 Fabushi 官方订阅模型 AI 审核并自动上架商店，可通过 deepLink 打开。"
     } else {
-        "请根据返回状态检查提交记录（miniapp_list_my_submissions）。"
+        "服务端当前返回非上架状态，请通过 miniapp_list_my_submissions 查看详情与修改建议。"
     };
     json!({
         "draftId": draft_id,
@@ -2874,6 +3189,7 @@ fn build_publish_response_json(
         "distributionKind": resp.distribution_kind,
         "sourceRevId": source_rev_id,
         "channel": channel,
+        "visibility": visibility.as_str(),
         "status": resp.status,
         "trustTier": resp.trust_tier,
         "contentSha256": resp.content_sha256,
@@ -2884,7 +3200,6 @@ fn build_publish_response_json(
         "publishedAt": resp.published_at,
         "submitted": true,
         "published": is_live_published,
-        "pendingAdminReview": is_pending_review,
         "alreadySubmitted": false,
         "alreadyPublished": false,
         "message": resp.message,
@@ -2945,22 +3260,134 @@ fn is_retryable_store_publish_error(raw: &str) -> bool {
     retryable.iter().any(|needle| lower.contains(needle))
 }
 
-/// Fail-closed upload helper shared by `miniapp_publish_submission` and
-/// `miniapp_request_official_review(auto_publish=true)`.
+/// Zero-AI-token upload helper for Private (`ContentVisibility::Private`) MiniApp submissions.
 ///
-/// Anti-spoofing invariant: reads ONLY the kernel-persisted & Ed25519-reverified approved payload
-/// from `SubmissionService::get_approved_submission_payload`, emits `PublishingStarted` and
-/// `Published` (carrying the truthful server `status`, e.g. `pending_admin_review` vs `published`)
-/// or `ReviewFailed` progress events routed to `chat_id`, preserves release context
-/// (`source_rev_id`, `channel`, `upgrade_diff_summary`), and preserves `ReviewApproved`
-/// state on transient transport errors so upload retry spends zero extra AI tokens.
-async fn publish_approved_draft_internal(
+/// Validates Stage-1 preflight passed, reads any staged `.fapp` archive with SHA-256 verification,
+/// and submits directly to the store server with `visibility=private` and `private_bypass`
+/// metadata (no client AI review, no local LLM provider required, zero AI tokens spent).
+async fn publish_private_draft_internal(
     draft_id: &str,
     chat_id: Option<i64>,
     source_rev_id_override: Option<&str>,
     channel_override: Option<MiniAppReleaseChannel>,
     bridge: &Arc<dyn MiniAppStudioHostBridge>,
 ) -> Result<(SubmitStoreAppResponse, Option<String>, Option<String>), PublishDraftError> {
+    let svc = bridge.submission_service();
+    let draft = svc
+        .store()
+        .get(draft_id)
+        .map_err(|err| PublishDraftError {
+            message: format_submission_error_friendly(&err),
+            retryable: false,
+        })?
+        .ok_or_else(|| PublishDraftError {
+            message: format!("Submission draft '{draft_id}' not found"),
+            retryable: false,
+        })?;
+
+    let mut submit_req =
+        private_draft_to_submit_request(&draft, &bridge.client_version()).map_err(|err| {
+            PublishDraftError {
+                message: format_review_error_message_friendly(&err),
+                retryable: false,
+            }
+        })?;
+
+    let cached_ctx = get_cached_draft_release_context(draft_id);
+    let effective_source_rev_id = source_rev_id_override
+        .map(ToOwned::to_owned)
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
+    let effective_channel = channel_override
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
+        .map(|ch| ch.as_str().to_string());
+    let upgrade_diff_summary = cached_ctx.as_ref().and_then(|c| {
+        c.upgrade_diff
+            .as_ref()
+            .map(|d| upgrade_report_to_summary_dto(d, c.previous_version.as_deref()))
+    });
+
+    submit_req.source_rev_id = effective_source_rev_id.clone();
+    submit_req.channel = effective_channel.clone();
+    submit_req.upgrade_diff_summary = upgrade_diff_summary;
+    submit_req.visibility = ContentVisibility::Private;
+
+    bridge.notify_review_progress_in_chat(
+        chat_id,
+        draft_id,
+        &ReviewProgressEvent::PublishingStarted {
+            draft_id: draft_id.to_string(),
+        },
+    );
+
+    match bridge.submit_to_official_store(&submit_req).await {
+        Ok(resp) => {
+            let outcome_status = map_server_status_to_local(&resp.status);
+            let _ = svc.mark_submission_outcome(
+                draft_id,
+                outcome_status,
+                Some(resp.audit_id.clone()),
+                None,
+            );
+            let deep_link = (!resp.deep_link.trim().is_empty()).then(|| resp.deep_link.clone());
+            bridge.notify_review_progress_in_chat(
+                chat_id,
+                draft_id,
+                &ReviewProgressEvent::Published {
+                    app_id: resp.app_id.clone(),
+                    slug: resp.slug.clone(),
+                    status: resp.status.clone(),
+                    deep_link,
+                    review_score: None,
+                },
+            );
+            Ok((resp, effective_source_rev_id, effective_channel))
+        }
+        Err(err) => {
+            let retryable = is_retryable_store_publish_error(&err);
+            let friendly = format_review_error_message_friendly(&format!(
+                "Fabushi App Store rejected private submission: {err}"
+            ));
+            if !retryable {
+                let _ = svc.mark_submission_outcome(
+                    draft_id,
+                    SubmissionStatus::ServerRejected,
+                    None,
+                    Some(friendly.clone()),
+                );
+            }
+            bridge.notify_review_progress_in_chat(
+                chat_id,
+                draft_id,
+                &ReviewProgressEvent::ReviewFailed {
+                    reason: friendly.clone(),
+                },
+            );
+            Err(PublishDraftError {
+                message: friendly,
+                retryable,
+            })
+        }
+    }
+}
+
+/// Fail-closed upload helper shared by `miniapp_publish_submission` and
+/// `miniapp_request_official_review(auto_publish=true)`.
+///
+/// Anti-spoofing invariant: reads ONLY the kernel-persisted & Ed25519-reverified approved payload
+/// from `SubmissionService::get_approved_submission_payload`, emits `PublishingStarted` and
+/// `Published` (carrying the truthful server `status`) or `ReviewFailed` progress events routed
+/// to `chat_id`, preserves release context (`source_rev_id`, `channel`, `visibility`,
+/// `upgrade_diff_summary`), and preserves `ReviewApproved` state on transient transport errors so
+/// upload retry spends zero extra AI tokens.
+async fn publish_approved_draft_internal(
+    draft_id: &str,
+    chat_id: Option<i64>,
+    source_rev_id_override: Option<&str>,
+    channel_override: Option<MiniAppReleaseChannel>,
+    visibility_override: Option<ContentVisibility>,
+    bridge: &Arc<dyn MiniAppStudioHostBridge>,
+) -> Result<(SubmitStoreAppResponse, Option<String>, Option<String>, ContentVisibility), PublishDraftError>
+{
     let svc = bridge.submission_service();
 
     let approved = svc
@@ -2983,6 +3410,9 @@ async fn publish_approved_draft_internal(
     let effective_channel = channel_override
         .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
         .map(|ch| ch.as_str().to_string());
+    let effective_visibility = visibility_override
+        .or_else(|| cached_ctx.as_ref().map(|c| c.visibility))
+        .unwrap_or(ContentVisibility::Public);
     let upgrade_diff_summary = cached_ctx.as_ref().and_then(|c| {
         c.upgrade_diff
             .as_ref()
@@ -2992,6 +3422,7 @@ async fn publish_approved_draft_internal(
     submit_req.source_rev_id = effective_source_rev_id.clone();
     submit_req.channel = effective_channel.clone();
     submit_req.upgrade_diff_summary = upgrade_diff_summary;
+    submit_req.visibility = effective_visibility;
 
     bridge.notify_review_progress_in_chat(
         chat_id,
@@ -3022,7 +3453,12 @@ async fn publish_approved_draft_internal(
                     review_score: Some(resp.review_score),
                 },
             );
-            Ok((resp, effective_source_rev_id, effective_channel))
+            Ok((
+                resp,
+                effective_source_rev_id,
+                effective_channel,
+                effective_visibility,
+            ))
         }
         Err(err) => {
             let retryable = is_retryable_store_publish_error(&err);
@@ -3328,13 +3764,6 @@ fn parse_submission_status_flexible(raw: &str) -> Option<SubmissionStatus> {
         "unpublished" => Some(SubmissionStatus::Unpublished),
         _ => None,
     }
-}
-
-fn is_pending_admin_review_status(status: &str) -> bool {
-    matches!(
-        normalize_status_key(status).as_str(),
-        "pendingadminreview" | "pendinghumanreview" | "inreview"
-    )
 }
 
 fn is_live_published_status(status: &str) -> bool {
@@ -3749,10 +4178,13 @@ mod tests {
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "published".to_string());
-            let message = if is_pending_admin_review_status(&status) {
-                "Submitted to Fabushi Human Moderator Review Queue".to_string()
+            let message = if !is_live_published_status(&status) {
+                format!("Submitted with server status '{status}'")
+            } else if req.visibility.is_private() {
+                "Saved privately (owner-only, bypassed AI moderation)".to_string()
             } else {
-                "Published to Fabushi Official App Store".to_string()
+                "Approved by Fabushi Official AI Reviewer and auto-published to App Store"
+                    .to_string()
             };
             Ok(SubmitStoreAppResponse {
                 app_id: req.manifest.id.clone(),
@@ -3822,6 +4254,7 @@ mod tests {
                         repository_url,
                         allow_remix,
                         versions: vec![version],
+                        visibility: req.visibility,
                         ..MyAppSubmissionItemDto::default()
                     }
                 })
@@ -5350,12 +5783,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn miniapp_pending_admin_review_is_reported_honestly_never_falsely_published() {
+    async fn miniapp_official_ai_auto_publish_private_visibility_and_honest_status_reporting() {
         let tmp = TempDir::new().expect("tempdir");
         let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
         let approvals = Arc::new(ApprovalLedger::new());
         let svc = Arc::new(SubmissionService::new(db, approvals));
 
+        let driver_calls = Arc::new(AtomicUsize::new(0));
         let driver = Arc::new(MockReviewAiDriver {
             verdict_fn: Arc::new(|_sys, user| {
                 let sha = extract_content_sha_from_prompt(user);
@@ -5374,18 +5808,17 @@ mod tests {
                     "overallScore": 95,
                     "blockingIssues": [],
                     "warnings": [],
-                    "summary": "Safe verified website ready for human moderator review.",
+                    "summary": "Safe verified website ready for Official AI auto-publish.",
                     "fixHints": []
                 })
                 .to_string()
             }),
-            calls: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::clone(&driver_calls),
         });
 
         let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
-        *bridge.submit_status_override.lock().unwrap() = Some("pending_admin_review".to_string());
         let ctx = HermesToolContext::new(tmp.path())
-            .with_session("sess-pending-human", 1)
+            .with_session("sess-official-ai-mod", 1)
             .with_chat_and_bot(Some(910), Some(777_000))
             .with_miniapp_studio_bridge(bridge.clone());
 
@@ -5399,18 +5832,19 @@ mod tests {
                     .scope(keys_dir, async {
                         TEST_WEBSITE_INSPECTOR_OVERRIDE
                             .scope(inspector, async {
-                                // A. Chat auto_publish=true when server returns pending_admin_review -> MUST report published=false!
+                                // A. Public submission auto-publishes via server-side Official AI Review (zero human-review wording).
                                 let prep = HermesToolExecutor::execute(
                                     "miniapp_prepare_submission",
-                                    json!({ "target": "sarvakosa.com" }),
+                                    json!({ "target": "sarvakosa.com", "visibility": "public" }),
                                     &ctx,
                                 )
                                 .await;
                                 assert!(prep.success, "prep failed: {}", prep.output);
-                                let draft_id = prep.structured.unwrap()["draftId"]
-                                    .as_str()
-                                    .unwrap()
-                                    .to_string();
+                                assert!(!prep.output.contains("人工审核"));
+                                let prep_data = prep.structured.unwrap();
+                                assert_eq!(prep_data["visibility"], "public");
+                                let draft_id =
+                                    prep_data["draftId"].as_str().unwrap().to_string();
 
                                 let rev = HermesToolExecutor::execute(
                                     "miniapp_request_official_review",
@@ -5419,49 +5853,121 @@ mod tests {
                                 )
                                 .await;
                                 assert!(rev.success, "review failed: {}", rev.output);
-                                assert!(
-                                    rev.output.contains(
-                                        "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）"
-                                    ),
-                                    "summary must honestly report pending_admin_review: {}",
-                                    rev.output
-                                );
-                                assert!(
-                                    !rev.output.contains("AUTOMATICALLY PUBLISHED"),
-                                    "must NEVER falsely claim AUTOMATICALLY PUBLISHED for pending_admin_review"
-                                );
+                                assert!(rev.output.contains("AUTOMATICALLY PUBLISHED"));
+                                assert!(rev.output.contains("已自动上架"));
+                                assert!(!rev.output.contains("人工审核"));
                                 let rev_data = rev.structured.expect("rev data");
                                 assert_eq!(rev_data["submitted"], true);
-                                assert_eq!(rev_data["published"], false);
-                                assert_eq!(rev_data["autoPublished"], false);
-                                assert_eq!(rev_data["pendingAdminReview"], true);
-                                assert_eq!(rev_data["canPublish"], false);
+                                assert_eq!(rev_data["published"], true);
+                                assert_eq!(rev_data["autoPublished"], true);
+                                assert_eq!(rev_data["visibility"], "public");
+                                assert_eq!(rev_data["publishResult"]["status"], "published");
+                                assert_eq!(rev_data["publishResult"]["visibility"], "public");
+                                assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
                                 assert_eq!(
-                                    rev_data["publishResult"]["status"],
-                                    "pending_admin_review"
+                                    bridge.submitted_requests.lock().unwrap()[0].visibility,
+                                    ContentVisibility::Public
                                 );
-                                assert_eq!(rev_data["publishResult"]["published"], false);
-                                assert_eq!(rev_data["publishResult"]["pendingAdminReview"], true);
 
-                                // B. Idempotent call to miniapp_publish_submission also reports pending_admin_review honestly.
-                                let dup = HermesToolExecutor::execute(
-                                    "miniapp_publish_submission",
-                                    json!({ "draft_id": &draft_id }),
+                                // B1. Private submission via miniapp_request_official_review(auto_publish=true)
+                                //     bypasses client AI review completely (0 LLM calls, private_bypass attestation).
+                                let prep_priv = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com", "visibility": "private" }),
                                     &ctx,
                                 )
                                 .await;
-                                assert!(dup.success);
-                                assert!(dup.output.contains("pending_admin_review"));
-                                assert!(!dup.output.contains("is already published"));
-                                let dup_data = dup.structured.expect("dup data");
-                                assert_eq!(dup_data["published"], false);
-                                assert_eq!(dup_data["alreadyPublished"], false);
-                                assert_eq!(dup_data["alreadySubmitted"], true);
-                                assert_eq!(dup_data["pendingAdminReview"], true);
-                                assert_eq!(dup_data["status"], "pending_admin_review");
-                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 1);
+                                assert!(prep_priv.success, "private prep failed: {}", prep_priv.output);
+                                let prep_priv_data = prep_priv.structured.unwrap();
+                                assert_eq!(prep_priv_data["visibility"], "private");
+                                let draft_id_priv =
+                                    prep_priv_data["draftId"].as_str().unwrap().to_string();
 
-                                // C. Explicit two-step (auto_publish=false -> miniapp_publish_submission) also reports honestly.
+                                let rev_priv = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id_priv, "auto_publish": true }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev_priv.success, "private publish failed: {}", rev_priv.output);
+                                assert!(rev_priv.output.contains("私密发布成功"));
+                                assert!(rev_priv.output.contains("仅自己可见"));
+                                assert!(!rev_priv.output.contains("人工审核"));
+                                let rev_priv_data = rev_priv.structured.expect("rev priv data");
+                                assert_eq!(rev_priv_data["published"], true);
+                                assert_eq!(rev_priv_data["privateExempt"], true);
+                                assert_eq!(rev_priv_data["visibility"], "private");
+                                assert_eq!(rev_priv_data["reviewMode"], "privateBypass");
+                                assert_eq!(rev_priv_data["tokenUsage"]["totalTokens"], 0);
+                                assert_eq!(
+                                    driver_calls.load(Ordering::SeqCst),
+                                    1,
+                                    "Private publish via review tool must spend 0 LLM calls"
+                                );
+                                {
+                                    let reqs = bridge.submitted_requests.lock().unwrap();
+                                    assert_eq!(reqs[1].visibility, ContentVisibility::Private);
+                                    assert_eq!(
+                                        reqs[1].review_attestation.provider_name,
+                                        "private_bypass"
+                                    );
+                                    assert_eq!(reqs[1].review_attestation.token_usage.total_tokens, 0);
+                                }
+
+                                // Idempotent call preserves private visibility without duplicate upload.
+                                let dup_priv = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({ "draft_id": &draft_id_priv }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(dup_priv.success);
+                                assert_eq!(dup_priv.structured.unwrap()["visibility"], "private");
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 2);
+
+                                // B2. Direct private publish (`prepare` -> `miniapp_publish_submission` without review)
+                                //     also succeeds cleanly with 0 LLM calls.
+                                let prep_priv_direct = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com", "visibility": "private" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep_priv_direct.success);
+                                let draft_id_priv_direct = prep_priv_direct.structured.unwrap()
+                                    ["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+                                let pub_priv_direct = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({
+                                        "draft_id": &draft_id_priv_direct,
+                                        "visibility": "private"
+                                    }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(
+                                    pub_priv_direct.success,
+                                    "direct private publish failed: {}",
+                                    pub_priv_direct.output
+                                );
+                                assert!(pub_priv_direct.output.contains("私密发布成功"));
+                                assert_eq!(
+                                    driver_calls.load(Ordering::SeqCst),
+                                    1,
+                                    "Direct private publish must spend 0 LLM calls"
+                                );
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 3);
+                                assert_eq!(
+                                    bridge.submitted_requests.lock().unwrap()[2].visibility,
+                                    ContentVisibility::Private
+                                );
+
+                                // C. Non-published server status is still reported honestly (published=false, zero human-review copy).
+                                *bridge.submit_status_override.lock().unwrap() =
+                                    Some("changes_requested".to_string());
                                 let prep2 = HermesToolExecutor::execute(
                                     "miniapp_prepare_submission",
                                     json!({ "target": "sarvakosa.com" }),
@@ -5488,16 +5994,14 @@ mod tests {
                                 )
                                 .await;
                                 assert!(pub2.success);
-                                assert!(pub2.output.contains(
-                                    "已通过自动安全预检与 AI 辅助评估，已提交至 Fabushi 人工审核队列（pending_admin_review）"
-                                ));
                                 assert!(!pub2.output.starts_with("Published "));
+                                assert!(!pub2.output.contains("人工审核"));
                                 let pub2_data = pub2.structured.expect("pub2 data");
-                                assert_eq!(pub2_data["status"], "pending_admin_review");
+                                assert_eq!(pub2_data["status"], "changes_requested");
                                 assert_eq!(pub2_data["published"], false);
-                                assert_eq!(pub2_data["pendingAdminReview"], true);
 
                                 // D. Server 403 domain_ownership_unverified is non-retryable and guides 2-path workflow.
+                                *bridge.submit_status_override.lock().unwrap() = None;
                                 *bridge.fail_submit_once.lock().unwrap() = Some(
                                     "HTTP 403 domain_ownership_unverified: verify domain ownership first"
                                         .to_string(),

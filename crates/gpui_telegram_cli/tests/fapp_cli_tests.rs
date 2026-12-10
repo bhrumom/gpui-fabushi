@@ -616,14 +616,19 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
                     let computed_sha = sha256_hex(&bytes);
                     assert_eq!(computed_sha, req.review_attestation.content_sha256);
 
-                    // Cryptographically verify Ed25519 attestation via Layer-1 fabushi_harness!
-                    let harness_att: fabushi_harness::apps::LocalAiReviewAttestation =
-                        serde_json::from_value(
-                            serde_json::to_value(&req.review_attestation).unwrap(),
-                        )
-                        .unwrap();
-                    verify_review_attestation(&harness_att, &computed_sha, Some(1800))
-                        .expect("CLI Ed25519 review attestation must verify cleanly");
+                    if req.visibility.is_private() {
+                        assert_eq!(req.review_attestation.provider_name, "private_bypass");
+                        assert_eq!(req.review_attestation.token_usage.total_tokens, 0);
+                    } else {
+                        // Cryptographically verify Ed25519 attestation via Layer-1 fabushi_harness!
+                        let harness_att: fabushi_harness::apps::LocalAiReviewAttestation =
+                            serde_json::from_value(
+                                serde_json::to_value(&req.review_attestation).unwrap(),
+                            )
+                            .unwrap();
+                        verify_review_attestation(&harness_att, &computed_sha, Some(1800))
+                            .expect("CLI Ed25519 review attestation must verify cleanly");
+                    }
 
                     (
                         StatusCode::OK,
@@ -830,6 +835,10 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
         .expect("spawn publish approve");
     let pub_data = parse_ok_data(&published_out);
     assert_eq!(pub_data["published"], true);
+    assert_eq!(pub_data["autoPublished"], true);
+    assert_eq!(pub_data["privateExempt"], false);
+    assert_eq!(pub_data["visibility"], "public");
+    assert_eq!(pub_data["moderationAuthority"], "server_official_ai_reviewer");
     assert_eq!(pub_data["appId"], "community.demo.lotus-notes");
     assert_eq!(pub_data["status"], "published");
     assert_eq!(pub_data["reviewScore"], 93);
@@ -914,6 +923,45 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
         2,
         "Stage-1 blocker must abort with 0 LLM calls"
     );
+
+    // D2. Explicit `--visibility private` bypasses client AI review, needs NO --confirm-review-quota
+    //     and NO local LLM provider, and spends ZERO LLM calls while propagating private visibility.
+    let private_out = Command::new(CLI_BIN)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env("FABUSHI_DISABLE_LOCAL_PROVIDER_DISCOVERY", "1")
+        .args([
+            "app",
+            "publish",
+            app_dir.to_str().unwrap(),
+            "--visibility",
+            "private",
+            "--non-interactive",
+            "--server-url",
+            &store_base,
+            "--token",
+            "cli-test-token",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("spawn private publish");
+    let priv_data = parse_ok_data(&private_out);
+    assert_eq!(priv_data["published"], true);
+    assert_eq!(priv_data["visibility"], "private");
+    assert_eq!(priv_data["privateExempt"], true);
+    assert_eq!(priv_data["autoPublished"], false);
+    assert_eq!(priv_data["moderationAuthority"], "private_bypass");
+    assert_eq!(priv_data["reviewProvider"], "private_bypass");
+    assert_eq!(priv_data["reviewTokenUsage"]["totalTokens"], 0);
+    assert_eq!(
+        state.llm_calls.load(Ordering::SeqCst),
+        2,
+        "Private publish must spend 0 LLM calls"
+    );
+    assert_eq!(state.store_submit_calls.load(Ordering::SeqCst), 2);
 
     // E. `submissions`, `unpublish`, and `republish` roundtrip (table + JSON)!
     let subs_table = run_cli(&[
@@ -2119,3 +2167,283 @@ async fn cli_domain_verification_moderation_and_personal_shortcuts_roundtrip() {
 
     server_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_moderation_models_report_reports_audits_and_visibility_roundtrip() {
+    use std::collections::HashMap;
+
+    use axum::extract::{Path as AxumPath, Query};
+    use axum::http::HeaderMap;
+    use axum::routing::{get, patch, post};
+    use axum::{Json, Router};
+    use gpui_telegram_proto::moderation_contracts::{
+        ContentReportDto, ContentReportsListResponse, ContentVisibility,
+        FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USER_ID,
+        FABUSHI_MODERATION_BOT_USERNAME, MODERATION_RUBRIC_VERSION_V1, ModerationAuditDto,
+        ModerationAuditsListResponse, ModerationContentDomain, ModerationOutcomeStatus,
+        ModerationVerdictDto, OfficialModerationDomainPolicyDto,
+        OfficialModerationModelDescriptorDto, OfficialModerationModelsResponse,
+        ReportReasonCategory, SubmitContentReportRequest, SubmitContentReportResponse,
+        UpdateContentVisibilityRequest, UpdateContentVisibilityResponse,
+    };
+    use tokio::net::TcpListener;
+
+    let sample_verdict = ModerationVerdictDto {
+        rubric_version: MODERATION_RUBRIC_VERSION_V1.to_string(),
+        domain: ModerationContentDomain::Music,
+        reviewer_name: ModerationContentDomain::Music
+            .reviewer_persona_zh()
+            .to_string(),
+        model_id: "gemini-2.5-flash".to_string(),
+        content_sha256: "a".repeat(64),
+        outcome: ModerationOutcomeStatus::TakenDown,
+        overall_score: 28,
+        confidence: 0.96,
+        violations: Vec::new(),
+        dimension_scores: Vec::new(),
+        summary_zh: "经音乐专用官方 AI 审核员核实存在违规内容，已自动下架。".to_string(),
+        summary_en: "Confirmed policy violation by Music AI Reviewer; content taken down."
+            .to_string(),
+        remediation_hints: Vec::new(),
+        reviewed_at_ms: 1_765_000_000_000,
+    };
+    let report_verdict = sample_verdict.clone();
+
+    let router = Router::new()
+        .route(
+            "/api/v1/fabushi/moderation/models",
+            get(|| async {
+                Json(OfficialModerationModelsResponse {
+                    rubric_version: MODERATION_RUBRIC_VERSION_V1.to_string(),
+                    reviewer_bot_user_id: FABUSHI_MODERATION_BOT_USER_ID,
+                    reviewer_bot_username: FABUSHI_MODERATION_BOT_USERNAME.to_string(),
+                    reviewer_bot_display_name: FABUSHI_MODERATION_BOT_DISPLAY_NAME.to_string(),
+                    official_models: vec![OfficialModerationModelDescriptorDto {
+                        model_id: "gemini-2.5-flash".to_string(),
+                        vendor: "google".to_string(),
+                        display_name: "Gemini 2.5 Flash".to_string(),
+                        cost_tier: "economical".to_string(),
+                        rationale: "Official Go-tier long-context media reviewer".to_string(),
+                        input_per_million_micros: 300_000,
+                        output_per_million_micros: 2_500_000,
+                        context_window: 1_000_000,
+                        supported_domains: vec![
+                            ModerationContentDomain::Music,
+                            ModerationContentDomain::Book,
+                        ],
+                    }],
+                    domain_policies: vec![OfficialModerationDomainPolicyDto {
+                        domain: ModerationContentDomain::Music,
+                        display_name_zh: "音乐".to_string(),
+                        display_name_en: "Music".to_string(),
+                        reviewer_persona_zh: "音乐专用 AI 审核员".to_string(),
+                        reviewer_persona_en: "Fabushi Dedicated Music AI Reviewer".to_string(),
+                        primary_model_id: "gemini-2.5-flash".to_string(),
+                        fallback_model_ids: vec!["deepseek-v3.2".to_string()],
+                        min_overall_score: 80,
+                        min_safety_score: 90,
+                    }],
+                    local_and_byok_allowed: false,
+                    free_models_allowed: false,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/moderation/report",
+            post(
+                move |headers: HeaderMap, Json(req): Json<SubmitContentReportRequest>| {
+                    let v = report_verdict.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|h| h.to_str().ok()),
+                            Some("Bearer cli-mod-token")
+                        );
+                        assert_eq!(req.domain, ModerationContentDomain::Music);
+                        assert_eq!(req.target_id, "cr_music_99");
+                        assert_eq!(req.reason_category, ReportReasonCategory::ScamOrFraud);
+                        assert_eq!(req.reason_detail, "Contains phishing links");
+                        Json(SubmitContentReportResponse {
+                            report_id: "rep_cli_99".to_string(),
+                            status: ModerationOutcomeStatus::TakenDown,
+                            takedown_applied: true,
+                            verdict: v,
+                            billed_to_reporter: true,
+                            billed_model_id: "gemini-2.5-flash".to_string(),
+                            notification_sent: true,
+                            message_zh: "举报核实违规，已自动下架并通知双方。".to_string(),
+                            message_en: "Violation confirmed; auto-taken down and notified."
+                                .to_string(),
+                        })
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/moderation/reports/mine",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("limit").map(String::as_str), Some("10"));
+                Json(ContentReportsListResponse {
+                    reports: vec![ContentReportDto {
+                        report_id: "rep_cli_99".to_string(),
+                        domain: ModerationContentDomain::Music,
+                        target_id: "cr_music_99".to_string(),
+                        target_title: Some("Spam Track".to_string()),
+                        reporter_user_id: 2002,
+                        author_user_id: Some(1001),
+                        reason_category: ReportReasonCategory::ScamOrFraud,
+                        reason_detail: "Contains phishing links".to_string(),
+                        content_sha256: "a".repeat(64),
+                        status: ModerationOutcomeStatus::TakenDown,
+                        takedown_applied: true,
+                        billed_model_id: "gemini-2.5-flash".to_string(),
+                        verdict: None,
+                        created_at_ms: 1_765_000_000_000,
+                        resolved_at_ms: Some(1_765_000_001_000),
+                    }],
+                    total: 1,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/moderation/audits/mine",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("limit").map(String::as_str), Some("5"));
+                Json(ModerationAuditsListResponse {
+                    audits: vec![ModerationAuditDto {
+                        audit_id: "aud_cli_55".to_string(),
+                        domain: ModerationContentDomain::Moment,
+                        target_id: "fpost_55".to_string(),
+                        mode: "publish_review".to_string(),
+                        actor_user_id: 2002,
+                        billed_user_id: 2002,
+                        visibility: ContentVisibility::Public,
+                        model_id: "deepseek-v3.2".to_string(),
+                        content_sha256: "b".repeat(64),
+                        outcome: ModerationOutcomeStatus::Approved,
+                        overall_score: 95,
+                        confidence: 0.95,
+                        summary_zh: "审核通过并自动发布。".to_string(),
+                        summary_en: "Approved and auto-published.".to_string(),
+                        verdict: None,
+                        created_at_ms: 1_765_000_000_000,
+                    }],
+                    total: 1,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/moments/{id}/visibility",
+            patch(
+                |AxumPath(id): AxumPath<String>,
+                 Json(req): Json<UpdateContentVisibilityRequest>| async move {
+                    assert_eq!(id, "fpost_55");
+                    assert_eq!(req.visibility, ContentVisibility::Private);
+                    Json(UpdateContentVisibilityResponse {
+                        domain: ModerationContentDomain::Moment,
+                        target_id: id,
+                        visibility: req.visibility,
+                        moderation_triggered: false,
+                        verdict: None,
+                        message_zh: "已设为仅自己可见（免审核）。".to_string(),
+                        message_en: "Set to private (only me).".to_string(),
+                    })
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let server_url = format!("http://{addr}");
+
+    // 1. moderation models
+    let models = parse_ok_data(&run_cli(&[
+        "moderation",
+        "models",
+        "--server-url",
+        &server_url,
+        "--json",
+    ]));
+    assert_eq!(models["local_and_byok_allowed"], false);
+    assert_eq!(models["free_models_allowed"], false);
+    assert_eq!(models["reviewer_bot_username"], "FabushiReviewBot");
+
+    // 2. moderation report
+    let report = parse_ok_data(&run_cli(&[
+        "moderation",
+        "report",
+        "--domain",
+        "music",
+        "--target-id",
+        "cr_music_99",
+        "--reason",
+        "scam",
+        "--detail",
+        "Contains phishing links",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-mod-token",
+        "--json",
+    ]));
+    assert_eq!(report["report_id"], "rep_cli_99");
+    assert_eq!(report["takedown_applied"], true);
+    assert_eq!(report["billed_to_reporter"], true);
+    assert_eq!(report["billed_model_id"], "gemini-2.5-flash");
+
+    // 3. moderation reports
+    let reports = parse_ok_data(&run_cli(&[
+        "moderation",
+        "reports",
+        "--limit",
+        "10",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-mod-token",
+        "--json",
+    ]));
+    assert_eq!(reports["total"], 1);
+    assert_eq!(reports["reports"][0]["report_id"], "rep_cli_99");
+
+    // 4. moderation audits
+    let audits = parse_ok_data(&run_cli(&[
+        "moderation",
+        "audits",
+        "--limit",
+        "5",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-mod-token",
+        "--json",
+    ]));
+    assert_eq!(audits["total"], 1);
+    assert_eq!(audits["audits"][0]["audit_id"], "aud_cli_55");
+
+    // 5. moderation visibility
+    let vis = parse_ok_data(&run_cli(&[
+        "moderation",
+        "visibility",
+        "--domain",
+        "moment",
+        "--target-id",
+        "fpost_55",
+        "--visibility",
+        "private",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-mod-token",
+        "--json",
+    ]));
+    assert_eq!(vis["visibility"], "private");
+    assert_eq!(vis["moderation_triggered"], false);
+
+    server_handle.abort();
+}
+

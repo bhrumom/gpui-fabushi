@@ -1068,6 +1068,59 @@ pub async fn marketplace_apps_publish(
         }
     }
 
+    let mut urls = Vec::new();
+    if let Some(ref w) = req.website_url {
+        if !w.trim().is_empty() {
+            urls.push(w.trim().to_string());
+        }
+    }
+    if let Some(ref u) = req.url {
+        if !u.trim().is_empty() {
+            urls.push(u.trim().to_string());
+        }
+    }
+    let submission = fabushi_harness::moderation::ModerationSubmission {
+        domain: gpui_telegram_proto::ModerationContentDomain::MarketplaceApp,
+        target_id: req
+            .slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| req.name.trim().to_string()),
+        visibility: req.visibility,
+        author_user_id: Some(auth.user_id.0 as i64),
+        title: req.name.trim().to_string(),
+        summary_or_body: format!(
+            "{}\n\n{}",
+            req.tagline.trim(),
+            req.description.as_deref().unwrap_or("")
+        ),
+        urls,
+        artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+            name: "mcp_config.json".to_string(),
+            content: json!({
+                "transport": req.transport,
+                "url": req.url,
+                "command": req.command,
+                "args": req.args,
+            })
+            .to_string(),
+        }],
+        metadata_json: Some(json!({
+            "category": req.category,
+            "auth_kind": req.auth_kind,
+        })),
+    };
+    let mod_outcome = match crate::routes::moderation::moderate_public_content(
+        &state,
+        auth.user_id,
+        &submission,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+
     let creator_name = state
         .db
         .get_user(auth.user_id)
@@ -1082,7 +1135,12 @@ pub async fn marketplace_apps_publish(
 
     match state
         .db
-        .publish_custom_marketplace_app(auth.user_id, &creator_name, &req)
+        .publish_custom_marketplace_app_with_moderation(
+            auth.user_id,
+            &creator_name,
+            &req,
+            Some(mod_outcome.verdict()),
+        )
     {
         Ok(listing) => (StatusCode::CREATED, Json(listing)).into_response(),
         Err(err) => map_telegram_err(err),
@@ -1132,15 +1190,16 @@ pub async fn marketplace_connections_connect(
         );
     }
 
+    let viewer_uid = Some(auth.user_id.0 as i64);
     let listing = state
         .db
-        .get_marketplace_app(app_id)
+        .get_marketplace_app_for_viewer(app_id, viewer_uid)
         .ok()
         .flatten()
         .or_else(|| {
             req.slug
                 .as_deref()
-                .and_then(|s| state.db.get_marketplace_app(s).ok().flatten())
+                .and_then(|s| state.db.get_marketplace_app_for_viewer(s, viewer_uid).ok().flatten())
         });
 
     let effective_kind = req
@@ -1727,7 +1786,7 @@ pub async fn marketplace_connection_probe(
                         connection: dto,
                         install_count: state
                             .db
-                            .get_marketplace_app(&app_id)
+                            .get_marketplace_app_for_viewer(&app_id, Some(auth.user_id.0 as i64))
                             .ok()
                             .flatten()
                             .map(|a| a.install_count)
@@ -1870,7 +1929,7 @@ pub async fn marketplace_connection_probe(
             connection: dto,
             install_count: state
                 .db
-                .get_marketplace_app(&app_id)
+                .get_marketplace_app_for_viewer(&app_id, Some(auth.user_id.0 as i64))
                 .ok()
                 .flatten()
                 .map(|a| a.install_count)

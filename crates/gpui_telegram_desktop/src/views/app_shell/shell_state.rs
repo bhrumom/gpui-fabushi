@@ -1063,6 +1063,8 @@ pub struct ShellOverlayState {
     pub login_modal_open: bool,
     pub login_modal_title: Option<String>,
     pub login_modal_subtitle: Option<String>,
+    pub content_report_modal:
+        Option<crate::views::content_hub::content_report_modal::ContentReportModalState>,
 }
 
 impl Default for ShellOverlayState {
@@ -1104,6 +1106,7 @@ impl ShellOverlayState {
             login_modal_open: false,
             login_modal_title: None,
             login_modal_subtitle: None,
+            content_report_modal: None,
         }
     }
 
@@ -1134,6 +1137,7 @@ impl ShellOverlayState {
         self.login_modal_open = false;
         self.login_modal_title = None;
         self.login_modal_subtitle = None;
+        self.content_report_modal = None;
     }
 }
 

@@ -23,6 +23,7 @@ pub mod marketplace;
 pub mod mcp;
 pub mod memory;
 pub mod miniapp;
+pub mod moderation;
 pub mod opencode_ops;
 pub mod runtime_downloads;
 pub mod scenes;
@@ -209,6 +210,20 @@ pub use mcp::{
 pub use memory::{
     FabushiMemoryService, FrozenWorkingMemory, L1MemoryLimits, MemoryAddOutcome, MemoryError,
     MemoryFactSummary, MemorySearchHit, TranscriptSearchHit,
+};
+pub use moderation::{
+    DEFAULT_REPORT_COOLDOWN_SECS, DEFAULT_REPORT_DAILY_LIMIT, DomainModerationThresholds,
+    DomainRubricSpec, FencedModerationPrompt, MAX_REPORT_EVIDENCE_URLS,
+    MAX_REPORT_REASON_DETAIL_CHARS, MODERATION_RUBRIC_VERSION, ModerationAiDriver,
+    ModerationArtifactField, ModerationDriverError, ModerationEngineError, ModerationMode,
+    ModerationNotificationMessage, ModerationRawCompletion, ModerationReportContext,
+    ModerationRunOutput, ModerationSubmission, ReportEligibilityInput, ReportGuardError,
+    Stage1Finding, Stage1PreflightReport, build_fenced_user_prompt, build_json_repair_prompt,
+    build_publish_rejected_notification, build_report_dismissed_reporter_notification,
+    build_report_takedown_author_notification, build_report_takedown_reporter_notification,
+    build_system_prompt, check_report_eligibility, compute_submission_content_sha256,
+    designated_models_for_domain, enforce_post_guardrails, is_safe_moderation_url,
+    rubric_for_domain, run_domain_moderation, run_stage1_preflight,
 };
 pub use runtime_core::HarnessTurnFence;
 pub use scheduler::{

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
+use crate::moderation_contracts::ModerationVerdictDto;
+
 pub const CREATOR_STUDIO_BOT_USER_ID: i64 = 777_020;
 pub const CREATOR_STUDIO_BOT_USERNAME: &str = "CreatorStudioBot";
 pub const MAX_CREATION_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -375,6 +377,10 @@ pub struct UserCreationDto {
     pub engagement_count: u64,
     #[serde(default)]
     pub save_or_install_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_verdict: Option<ModerationVerdictDto>,
 }
 
 // ============================================================================
@@ -1155,6 +1161,8 @@ pub struct SubmitReviewResponse {
     pub creation: UserCreationDto,
     #[serde(default)]
     pub validation_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_verdict: Option<ModerationVerdictDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

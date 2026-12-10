@@ -1446,72 +1446,131 @@ fn render_creator_submit_tab(
         .child(
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
+                .flex_col()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_secondary())
-                        .child(tr_str(lang, "上架可见性", "Catalog Visibility")),
-                )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
-                            filter_pill(
-                                "publish-modal-vis-public",
-                                tr_str(
-                                    lang,
-                                    "公开上架 (可被发现与 Bot 推荐)",
-                                    "Public (Discover & Bot)",
-                                ),
-                                modal.visibility == CreationVisibility::Public,
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _, cx| {
-                                    hub_vis_pub.update(cx, |h, hcx| {
-                                        h.publish_modal.set_visibility(CreationVisibility::Public);
-                                        hcx.notify();
-                                    });
-                                },
-                            ),
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .child(tr_str(lang, "发布可见性", "Publish Visibility")),
                         )
                         .child(
-                            filter_pill(
-                                "publish-modal-vis-unlisted",
-                                tr_str(lang, "仅链接可见", "Unlisted"),
-                                modal.visibility == CreationVisibility::Unlisted,
-                                pal,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _, cx| {
-                                    hub_vis_unlisted.update(cx, |h, hcx| {
-                                        h.publish_modal
-                                            .set_visibility(CreationVisibility::Unlisted);
-                                        hcx.notify();
-                                    });
-                                },
-                            ),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    filter_pill(
+                                        "publish-modal-vis-public",
+                                        tr_str(
+                                            lang,
+                                            "公开（官方 AI 审核通过即上架）",
+                                            "Public (Official AI Auto-Publish)",
+                                        ),
+                                        modal.visibility == CreationVisibility::Public,
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            hub_vis_pub.update(cx, |h, hcx| {
+                                                h.publish_modal
+                                                    .set_visibility(CreationVisibility::Public);
+                                                hcx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                                .child({
+                                    let hub_vis_priv = hub.clone();
+                                    filter_pill(
+                                        "publish-modal-vis-private",
+                                        tr_str(
+                                            lang,
+                                            "仅自己可见（免审核）",
+                                            "Private · Only Me (No Review)",
+                                        ),
+                                        modal.visibility == CreationVisibility::Private,
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            hub_vis_priv.update(cx, |h, hcx| {
+                                                h.publish_modal
+                                                    .set_visibility(CreationVisibility::Private);
+                                                hcx.notify();
+                                            });
+                                        },
+                                    )
+                                })
+                                .child(
+                                    filter_pill(
+                                        "publish-modal-vis-unlisted",
+                                        tr_str(
+                                            lang,
+                                            "仅链接可见（AI 审核）",
+                                            "Unlisted (AI Review)",
+                                        ),
+                                        modal.visibility == CreationVisibility::Unlisted,
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            hub_vis_unlisted.update(cx, |h, hcx| {
+                                                h.publish_modal
+                                                    .set_visibility(CreationVisibility::Unlisted);
+                                                hcx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
                         ),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .text_size(px(11.0))
+                        .line_height(px(16.5))
+                        .text_color(ob.text_muted())
+                        .child(if modal.visibility == CreationVisibility::Private {
+                            tr_str(
+                                lang,
+                                "私密发布 · 仅自己可见（免审核）：将直接保存为仅自己可见，不消耗官方订阅 AI 审核额度，不会出现在公开商店或广场。",
+                                "Private publish (No Review): saved for your eyes only with zero official AI moderation quota spent and hidden from public catalogs.",
+                            )
+                        } else {
+                            tr_str(
+                                lang,
+                                "公开发布仅由 Fabushi 官方订阅指定模型在服务端执行 AI 审核（不支持本地/免费模型），审核通过后立即自动上架，无需等待人工审核。",
+                                "Public publishing is audited server-side exclusively by Fabushi official subscription models (local/free models are disallowed); approved items go live automatically.",
+                            )
+                        }),
                 ),
         )
         .child(render_field_row(
             hub.clone(),
             "publish-modal-field-notes",
-            tr_str(lang, "审核备注", "Review Notes"),
+            tr_str(lang, "发布补充说明", "Author Notes"),
             tr_str(
                 lang,
-                "给审核员的补充说明 (可选)",
-                "Optional notes for reviewer",
+                "给官方 AI 审核员的补充说明 (可选)",
+                "Optional context for Official AI Reviewer",
             ),
             PublishModalField::ReviewNotes,
             modal,
@@ -1545,11 +1604,19 @@ fn render_creator_submit_tab(
                             ob.danger()
                         })
                         .child(if modal.validation_errors.is_empty() {
-                            tr_str(
-                                lang,
-                                "✓ 实时审核校验通过，可立即提交审核",
-                                "✓ Live review validation passed",
-                            )
+                            if modal.visibility == CreationVisibility::Private {
+                                tr_str(
+                                    lang,
+                                    "✓ 校验通过，可立即私密发布（免审核）",
+                                    "✓ Ready to publish privately (no review required)",
+                                )
+                            } else {
+                                tr_str(
+                                    lang,
+                                    "✓ 校验通过，提交后由官方订阅模型 AI 审核并自动上架",
+                                    "✓ Validation passed — Official AI Reviewer will audit & auto-publish",
+                                )
+                            }
                         } else {
                             tr_str(
                                 lang,
@@ -1625,19 +1692,71 @@ fn render_creator_submit_tab(
                     openbot_primary_cta_btn(
                         "publish-modal-submit-review-btn",
                         if modal.is_submitting {
-                            tr_str(lang, "提交中…", "Submitting…")
+                            if modal.visibility == CreationVisibility::Private {
+                                tr_str(lang, "私密保存中…", "Saving Privately…")
+                            } else {
+                                tr_str(lang, "官方 AI 审核中…", "Official AI Reviewing…")
+                            }
+                        } else if modal.visibility == CreationVisibility::Private {
+                            tr_str(lang, "私密发布（免审核）", "Publish Privately (No Review)")
                         } else {
-                            tr_str(lang, "推送审核上架", "Submit for Review")
+                            tr_str(lang, "官方 AI 审核并上架", "Official AI Review & Publish")
                         },
                         pal,
                     )
                     .when(!can_submit, |el| el.opacity(0.55))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         hub_submit.update(cx, |h, hcx| {
+                            if h.publish_modal.is_submitting {
+                                return;
+                            }
+                            if h.publish_modal.visibility == CreationVisibility::Private {
+                                let was_published = h.publish_modal.base_creation.as_ref().is_some_and(
+                                    |c| {
+                                        c.review_status == CreationReviewStatus::Published
+                                            || c.has_live_published_version
+                                    },
+                                );
+                                if let (Some(cid), Some(req)) = (
+                                    h.publish_modal.target_creation_id.clone(),
+                                    h.publish_modal.build_update_request(),
+                                ) {
+                                    h.publish_modal.is_submitting = true;
+                                    h.publish_modal.server_error = None;
+                                    h.publish_modal.status_notice = Some(if was_published {
+                                        tr_str(
+                                            &h.language_id,
+                                            "正在下架并转为私密（仅自己可见，免审核）…",
+                                            "Unpublishing & switching to Private (only visible to you)…",
+                                        )
+                                        .to_string()
+                                    } else {
+                                        tr_str(
+                                            &h.language_id,
+                                            "私密发布 · 仅自己可见（免审核）",
+                                            "Private publish · Only visible to you (no review)",
+                                        )
+                                        .to_string()
+                                    });
+                                    hcx.emit(ContentHubEvent::SaveCreationDraft {
+                                        creation_id: cid,
+                                        req,
+                                    });
+                                    hcx.notify();
+                                } else if was_published {
+                                    if let Some(cid) = h.publish_modal.target_creation_id.clone() {
+                                        h.publish_modal.is_submitting = true;
+                                        h.publish_modal.server_error = None;
+                                        hcx.emit(ContentHubEvent::UnpublishCreation {
+                                            creation_id: cid,
+                                        });
+                                        hcx.notify();
+                                    }
+                                }
+                                return;
+                            }
                             h.publish_modal.recompute_validation();
-                            if !h.publish_modal.validation_errors.is_empty()
-                                || h.publish_modal.is_submitting
-                            {
+                            if !h.publish_modal.validation_errors.is_empty() {
                                 hcx.notify();
                                 return;
                             }
@@ -1734,14 +1853,14 @@ fn render_reviewer_queue_tab(
                         .text_color(ob.text_primary())
                         .child(format!(
                             "{} ({})",
-                            tr_str(lang, "待审核作品", "Pending Review Submissions"),
+                            tr_str(lang, "AI 审核记录", "AI Moderation Records"),
                             modal.review_queue.len()
                         )),
                 )
                 .child(
                     openbot_secondary_btn(
                         "reviewer-queue-refresh-btn",
-                        tr_str(lang, "刷新队列", "Refresh Queue"),
+                        tr_str(lang, "刷新记录", "Refresh Records"),
                         pal,
                     )
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1759,8 +1878,8 @@ fn render_reviewer_queue_tab(
                         .text_color(ob.text_muted())
                         .child(tr_str(
                             lang,
-                            "当前没有待审核的作品。",
-                            "No pending submissions in the review queue.",
+                            "当前没有待处理的 AI 审核记录。",
+                            "No pending AI moderation records.",
                         )),
                 ),
             )

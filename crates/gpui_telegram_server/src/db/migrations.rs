@@ -140,6 +140,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             66,
             crate::db::moments_store::MIGRATION_V66_MOMENTS_VIEWER_FEEDBACK,
         ),
+        (
+            67,
+            crate::db::moderation_store::MIGRATION_V67_UNIFIED_AI_MODERATION,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

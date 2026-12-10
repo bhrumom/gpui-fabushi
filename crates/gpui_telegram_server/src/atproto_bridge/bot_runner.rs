@@ -427,6 +427,9 @@ fn build_synthetic_post_dto(
         scheduled_at_ms: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        visibility: gpui_telegram_proto::ContentVisibility::Public,
+        moderation_status: Some("approved".to_string()),
+        moderation_summary: None,
     }
 }
 

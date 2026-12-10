@@ -96,7 +96,7 @@ impl Default for MiniAppGovernanceState {
             is_loading_domains: false,
             admin_queue_open: false,
             admin_access: ReviewerAccessState::Unknown,
-            admin_status_filter: "pending_admin_review".to_string(),
+            admin_status_filter: "published".to_string(),
             admin_queue_items: Vec::new(),
             is_loading_admin_queue: false,
             admin_queue_error: None,
@@ -131,12 +131,13 @@ impl MiniAppGovernanceState {
 /// `1` = success (green), `2` = warning/pending (amber), `3` = danger (red), `0` = neutral.
 pub fn miniapp_status_badge_meta(status: &str, lang: &str) -> (&'static str, u8) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "published" => (tr_str(lang, "已上架", "Published"), 1),
+        "published" | "approved" => (tr_str(lang, "已上架", "Published"), 1),
+        "private" | "private_exempt" => (tr_str(lang, "私密 · 免审核", "Private"), 0),
         "pending_domain_verification" => (tr_str(lang, "待验证域名", "Verify Domain"), 2),
-        "pending_admin_review" => (tr_str(lang, "待人工审核", "Pending Review"), 2),
-        "changes_requested" => (tr_str(lang, "需修改", "Changes Requested"), 2),
-        "rejected" => (tr_str(lang, "已拒绝", "Rejected"), 3),
-        "suspended" => (tr_str(lang, "已暂停", "Suspended"), 3),
+        "pending_admin_review" => (tr_str(lang, "AI 自动审核", "AI Review"), 2),
+        "changes_requested" => (tr_str(lang, "AI 审核未通过", "AI Needs Fixes"), 2),
+        "rejected" => (tr_str(lang, "AI 审核未通过", "AI Rejected"), 3),
+        "suspended" | "taken_down" => (tr_str(lang, "已下架", "Taken Down"), 3),
         "revoked" => (tr_str(lang, "已吊销", "Revoked"), 3),
         "quarantined" => (tr_str(lang, "已隔离", "Quarantined"), 3),
         "unpublished" => (tr_str(lang, "已下架", "Unpublished"), 0),
@@ -251,8 +252,8 @@ pub fn render_personal_shortcut_bar(
                 .text_color(ob.text_muted())
                 .child(tr_str(
                     &lang,
-                    "无需域名验证或人工审核：可即时保存任意公开 HTTPS 网站供自己打开使用。若需面向所有用户公开发布到 Fabushi 商店，请使用「+ 发布小程序」完成域名所有权验证与人工审核。",
-                    "Instant private bookmark with no review required. To list publicly in the Fabushi Store, use '+ Submit MiniApp' with domain ownership verification and human review.",
+                    "无需域名验证或 AI 审核：可即时保存任意公开 HTTPS 网站供自己打开使用。若需面向所有用户公开发布到 Fabushi 商店，请使用「+ 发布小程序」完成域名所有权验证与官方订阅模型 AI 审核后自动上架。",
+                    "Instant private bookmark with no review required. To list publicly in the Fabushi Store, use '+ Submit MiniApp' for domain ownership verification and Official Subscription AI Reviewer auto-publishing.",
                 )),
         )
         .child(
@@ -423,8 +424,8 @@ pub fn render_my_submissions_and_domains_panel(
                                 .text_color(ob.text_muted())
                                 .child(tr_str(
                                     &lang,
-                                    "公开发布第三方网站须先证明域名所有权，随后经安全预检、AI 辅助评估与 Fabushi 人工审核批准后正式上架",
-                                    "Public Web Apps require cryptographic domain ownership verification, automated preflight, advisory AI review, and human moderator approval.",
+                                    "公开发布第三方网站须先证明域名所有权，随后经安全预检与 Fabushi 官方订阅模型 AI 审核通过后即自动上架（私密发布仅自己可见且免审核）",
+                                    "Public Web Apps require domain ownership verification, automated preflight, and Official Subscription AI Reviewer approval for instant auto-publishing (Private apps bypass review).",
                                 )),
                         ),
                 )
@@ -1109,10 +1110,9 @@ pub fn render_admin_review_queue_panel(
     let notes_focused = ws.active_input == ContentHubInputTarget::MiniAppAdminNotes;
 
     let filter_tabs: &[(&str, &str, &str)] = &[
-        ("pending_admin_review", "待人工审核", "Pending Review"),
-        ("changes_requested", "需修改", "Changes Requested"),
-        ("suspended", "已暂停", "Suspended"),
         ("published", "已上架", "Published"),
+        ("changes_requested", "AI 审核未通过", "AI Needs Fixes"),
+        ("suspended", "已下架", "Taken Down"),
         ("all", "全部", "All"),
     ];
 
@@ -1136,7 +1136,7 @@ pub fn render_admin_review_queue_panel(
                         .text_color(ob.text_primary())
                         .child(format!(
                             "{} ({})",
-                            tr_str(&lang, "Fabushi 小程序审核队列", "Fabushi Mini App Review Queue"),
+                            tr_str(&lang, "Fabushi 小程序 AI 审核记录", "Fabushi Mini App AI Moderation"),
                             items.len()
                         )),
                 )
@@ -1151,7 +1151,7 @@ pub fn render_admin_review_queue_panel(
                                 if is_loading {
                                     tr_str(&lang, "加载中…", "Loading…")
                                 } else {
-                                    tr_str(&lang, "刷新队列", "Refresh")
+                                    tr_str(&lang, "刷新记录", "Refresh")
                                 },
                                 pal,
                             )
@@ -1220,7 +1220,7 @@ pub fn render_admin_review_queue_panel(
                     )
                 })),
         )
-        // Moderator Reason Code + Notes Bar (for Request Changes / Reject / Suspend)
+        // Governance Reason Code + Notes Bar
         .child(
             div()
                 .w_full()
@@ -1260,8 +1260,8 @@ pub fn render_admin_review_queue_panel(
                         &notes_field,
                         tr_str(
                             &lang,
-                            "审核备注（要求修改/拒绝/暂停时附带给开发者的具体说明）",
-                            "Moderator notes (included with request_changes / reject / suspend)",
+                            "治理备注（要求修改/下架/暂停时附带给开发者的具体说明）",
+                            "Governance notes (included with request_changes / reject / suspend)",
                         ),
                         notes_focused,
                         false,
@@ -1299,8 +1299,8 @@ pub fn render_admin_review_queue_panel(
                     .text_color(ob.text_muted())
                     .child(tr_str(
                         &lang,
-                        "当前筛选条件下没有待审核的小程序。",
-                        "No Mini App submissions match the active filter.",
+                        "当前筛选条件下没有匹配的小程序记录。",
+                        "No Mini App records match the active filter.",
                     )),
             )
         })

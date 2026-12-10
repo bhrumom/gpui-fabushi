@@ -12,6 +12,7 @@ pub mod api_fapp_repo;
 pub mod api_features;
 pub mod api_marketplace;
 pub mod api_miniapps;
+pub mod api_moderation;
 pub mod api_user_vault;
 pub mod billing_client;
 pub mod fabushi_client;
@@ -281,6 +282,16 @@ pub use gpui_telegram_proto::fabushi_shop_contracts::{
     MAX_SHOP_GOODS_PRICE_CENTS, MAX_SHOP_GOODS_TITLE_CHARS, ShopGoodsListQuery,
     ShopGoodsListResponse, ShopGoodsMutationResponse, UpdateShopGoodsRequest, format_price_cny,
     parse_price_to_cents,
+};
+pub use gpui_telegram_proto::moderation_contracts::{
+    ContentReportDto, ContentReportsListResponse, ContentVisibility,
+    FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USER_ID,
+    FABUSHI_MODERATION_BOT_USERNAME, MODERATION_RUBRIC_VERSION_V1, ModerationAuditDto,
+    ModerationAuditsListResponse, ModerationContentDomain, ModerationDimensionScoreDto,
+    ModerationOutcomeStatus, ModerationVerdictDto, ModerationViolationDto,
+    OfficialModerationDomainPolicyDto, OfficialModerationModelDescriptorDto,
+    OfficialModerationModelsResponse, ReportReasonCategory, SubmitContentReportRequest,
+    SubmitContentReportResponse, UpdateContentVisibilityRequest, UpdateContentVisibilityResponse,
 };
 pub use orca_client::{OrcaClient, OrcaClientError};
 pub use ws_channel::WsChannel;

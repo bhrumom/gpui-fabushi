@@ -659,6 +659,7 @@ impl AppState {
         }
         let _ = ensure_default_ai_bot(&db);
         let _ = ensure_creator_studio_bot(&db);
+        let _ = ensure_moderation_reviewer_bot(&db);
 
         // Idempotently purge any legacy starter fake/seed Community rows while preserving all real user data
         let purged_community_seed_rows = match db
@@ -1675,6 +1676,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::fabushi_moments::router())
         .merge(routes::fabushi_scenes::router())
         .merge(routes::fabushi_shop::router())
+        .merge(routes::moderation::router())
         .merge(routes::fapp_apps::router())
         .merge(routes::fapp_moderation::router())
         .merge(routes::fapp_repo::router())
@@ -5525,6 +5527,81 @@ pub(crate) fn ensure_creator_studio_bot(db: &crate::db::ServerDatabase) -> UserI
                 about,
                 persona,
                 commands_json,
+                now_ms,
+            ],
+        )
+        .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+        Ok(())
+    });
+
+    bot_id
+}
+
+/// Ensures the official `@FabushiReviewBot` (UID `777_030`) exists in `users` and `bots_registry`
+/// with `is_official = 1`, `is_verified = 1`, `is_standard_bot = 1`, `owner_user_id = 0` so all
+/// AI moderation rejection notices, community report outcomes, and automatic takedown alerts are
+/// delivered as real authenticated system-bot DMs.
+pub(crate) fn ensure_moderation_reviewer_bot(db: &crate::db::ServerDatabase) -> UserId {
+    let bot_uid_i64 = gpui_telegram_proto::FABUSHI_MODERATION_BOT_USER_ID;
+    let bot_id = UserId(bot_uid_i64 as u64);
+    let now_ms = Utc::now().timestamp_millis();
+    let username = gpui_telegram_proto::FABUSHI_MODERATION_BOT_USERNAME;
+    let display_name = gpui_telegram_proto::FABUSHI_MODERATION_BOT_DISPLAY_NAME;
+    let bio = "Official Fabushi AI Content Reviewer — automated domain-specialized moderation verdicts and community report notifications.";
+    let description = "Fabushi 官方全品类 AI 审核员：基于官方订阅模型执行公开内容自动审核上架与社区举报独立复核，并实时推送审核与下架结果通知。";
+    let about = "Official Fabushi AI Moderation & Reporting Bot (@FabushiReviewBot).";
+    let persona = "You are Fabushi AI Reviewer (@FabushiReviewBot), delivering official automated moderation verdicts and community report results.";
+    let bot_token = "777030:AAOfficialFabushiReviewBotV1";
+
+    let _ = db.pool().with_transaction(|tx| {
+        tx.execute(
+            r#"INSERT INTO users
+               (user_id, username, phone, first_name, last_name, bio, password_hash,
+                is_bot, is_verified, is_support, is_scam, is_fake,
+                profile_photo_file_id, account_generation, created_at_ms, updated_at_ms)
+               VALUES (?1, ?2, NULL, ?3, NULL, ?4, NULL, 1, 1, 1, 0, 0, NULL, 1, ?5, ?5)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 username = excluded.username,
+                 first_name = excluded.first_name,
+                 bio = excluded.bio,
+                 is_bot = 1,
+                 is_verified = 1,
+                 is_support = 1,
+                 updated_at_ms = excluded.updated_at_ms"#,
+            rusqlite::params![bot_uid_i64, username, display_name, bio, now_ms],
+        )
+        .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+
+        tx.execute(
+            r#"INSERT INTO bots_registry
+               (bot_user_id, owner_user_id, username, display_name, bot_token,
+                description, about, ai_persona, menu_button_text, menu_button_url,
+                is_official, is_inline, allow_attach_menu, attach_peer_types_json,
+                commands_json, created_at, updated_at,
+                agent_id, avatar_shape, avatar_color, preferred_model, thinking_level,
+                approval_mode, toolset_preset, menu_button_type, is_standard_bot)
+               VALUES (?1, 0, ?2, ?3, ?4,
+                       ?5, ?6, ?7, '', '',
+                       1, 0, 0, '["users"]',
+                       '[]', ?8, ?8,
+                       'fabushi_review_bot', 'shield', 'indigo', '', 'medium',
+                       'prompt', 'minimal', 'default', 1)
+               ON CONFLICT(bot_user_id) DO UPDATE SET
+                 username = excluded.username,
+                 display_name = excluded.display_name,
+                 description = excluded.description,
+                 about = excluded.about,
+                 is_official = 1,
+                 is_standard_bot = 1,
+                 updated_at = excluded.updated_at"#,
+            rusqlite::params![
+                bot_uid_i64,
+                username,
+                display_name,
+                bot_token,
+                description,
+                about,
+                persona,
                 now_ms,
             ],
         )

@@ -1770,7 +1770,7 @@ pub enum BotAssistCardAction {
         app_id: String,
         slug: String,
     },
-    /// User clicked "View App Store" on a Published / PendingHumanReview in-chat MiniApp review card.
+    /// User clicked "View App Store" on a Published / PrivatePublished in-chat MiniApp review card.
     MiniAppReviewOpenStore,
     /// User clicked "Configure AI Provider" when no usable local LLM is configured.
     MiniAppReviewOpenSettings,

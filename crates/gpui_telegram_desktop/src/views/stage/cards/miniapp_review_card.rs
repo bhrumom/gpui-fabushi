@@ -29,17 +29,18 @@ use crate::views::stage::cards_interactive::InteractiveCardAction;
 pub enum MiniAppReviewCardPhase {
     /// Third-party Web App requires cryptographic domain ownership proof before store submission.
     PendingDomainVerification,
-    /// Stage-1 preflight passed; awaiting explicit 1-click user consent for local AI quota spend.
+    /// Stage-1 preflight passed; awaiting explicit 1-click user consent for official AI review.
     AwaitingConsent,
-    /// User authorized; isolated advisory AI screening and/or submission upload is running live.
+    /// User authorized; official subscription model AI review and auto-publish upload is running live.
+    #[serde(alias = "pending_human_review")]
     Reviewing,
-    /// Passed preflight + advisory AI screening; queued for Fabushi human moderator approval.
-    PendingHumanReview,
-    /// Approved by moderator (or official admin) and live in Fabushi App Store.
+    /// Saved as private (`仅自己可见 · 免审核`) with zero AI moderation quota spent.
+    PrivatePublished,
+    /// Approved by Fabushi official subscription AI reviewer and automatically live in App Store.
     Published,
-    /// Preflight blocked or advisory AI screening / moderator requested changes with actionable items.
+    /// Preflight blocked or official AI reviewer requested changes with actionable remediation hints.
     NeedsFixes,
-    /// Missing provider, network error, or upload failure (retryable; 0 extra tokens if approved).
+    /// Missing subscription quota, network error, or upload failure (retryable).
     Failed,
     /// User declined consent cleanly (0 AI tokens spent).
     Cancelled,
@@ -62,7 +63,7 @@ pub struct MiniAppReviewCardIssue {
 }
 
 /// Strictly-local chat timeline card driving the complete MiniApp / Website domain verification,
-/// advisory AI screening, and Fabushi Store human review workflow inline inside the chat stream.
+/// official subscription AI review, and instant Fabushi Store auto-publishing workflow inline inside chat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiniAppReviewAuthCard {
     pub card_id: String,
@@ -243,9 +244,10 @@ impl MiniAppReviewAuthCard {
         match self.phase {
             MiniAppReviewCardPhase::PendingDomainVerification
             | MiniAppReviewCardPhase::AwaitingConsent
-            | MiniAppReviewCardPhase::Reviewing
-            | MiniAppReviewCardPhase::PendingHumanReview => AssistCardStatus::AwaitingUser,
-            MiniAppReviewCardPhase::Published => AssistCardStatus::Completed,
+            | MiniAppReviewCardPhase::Reviewing => AssistCardStatus::AwaitingUser,
+            MiniAppReviewCardPhase::PrivatePublished | MiniAppReviewCardPhase::Published => {
+                AssistCardStatus::Completed
+            }
             MiniAppReviewCardPhase::Cancelled => AssistCardStatus::Cancelled,
             MiniAppReviewCardPhase::NeedsFixes | MiniAppReviewCardPhase::Failed => {
                 AssistCardStatus::Denied
@@ -388,9 +390,11 @@ impl MiniAppReviewAuthCard {
                 if self.phase == MiniAppReviewCardPhase::Reviewing {
                     self.approved_awaiting_upload = true;
                     self.live_step_label = if is_zh {
-                        "评估证明已签发，正在提交至 Fabushi 人工审核队列…".to_string()
+                        "评估证明已签发，正在提交至 Fabushi 官方订阅模型 AI 审核并自动上架…"
+                            .to_string()
                     } else {
-                        "Attestation signed — submitting to Fabushi Human Review Queue…".to_string()
+                        "Attestation signed — submitting for Official AI Review & auto-publish…"
+                            .to_string()
                     };
                 }
             }
@@ -400,9 +404,9 @@ impl MiniAppReviewAuthCard {
                 self.approved_awaiting_upload = true;
                 self.error_message = None;
                 self.live_step_label = if is_zh {
-                    "AI 辅助评估完成，正在提交至 Fabushi 人工审核队列…".to_string()
+                    "正在执行 Fabushi 官方订阅模型 AI 审核并自动上架…".to_string()
                 } else {
-                    "Advisory AI screening complete — submitting to Fabushi Review Queue…".to_string()
+                    "Running Fabushi Official Subscription AI Review & auto-publishing…".to_string()
                 };
             }
             ReviewProgressEvent::Published {
@@ -412,11 +416,16 @@ impl MiniAppReviewAuthCard {
                 deep_link,
                 review_score,
             } => {
-                let is_live = status.eq_ignore_ascii_case("published");
-                self.phase = if is_live {
+                self.phase = if status.eq_ignore_ascii_case("private")
+                    || status.eq_ignore_ascii_case("private_exempt")
+                {
+                    MiniAppReviewCardPhase::PrivatePublished
+                } else if status.eq_ignore_ascii_case("published")
+                    || status.eq_ignore_ascii_case("approved")
+                {
                     MiniAppReviewCardPhase::Published
                 } else {
-                    MiniAppReviewCardPhase::PendingHumanReview
+                    MiniAppReviewCardPhase::NeedsFixes
                 };
                 self.is_publishing_step = false;
                 self.approved_awaiting_upload = false;
@@ -482,7 +491,7 @@ impl MiniAppReviewAuthCard {
                     if !matches!(
                         self.phase,
                         MiniAppReviewCardPhase::Published
-                            | MiniAppReviewCardPhase::PendingHumanReview
+                            | MiniAppReviewCardPhase::PrivatePublished
                     ) {
                         self.phase = MiniAppReviewCardPhase::NeedsFixes;
                         self.is_publishing_step = false;
@@ -502,9 +511,10 @@ impl MiniAppReviewAuthCard {
                 }
             }
             SubmissionStatus::PendingAdminReview => {
-                self.phase = MiniAppReviewCardPhase::PendingHumanReview;
+                // Legacy persisted status upgraded to instant official AI review flow.
+                self.phase = MiniAppReviewCardPhase::NeedsFixes;
                 self.approved_awaiting_upload = false;
-                self.store_status = Some("pending_admin_review".to_string());
+                self.store_status = Some("changes_requested".to_string());
                 if self.deep_link.is_none() && !self.slug.is_empty() {
                     self.deep_link = Some(format!("fabushi://apps/{}", self.slug));
                 }
@@ -525,13 +535,19 @@ impl MiniAppReviewAuthCard {
         }
     }
 
-    /// Applies a confirmed Official Fabushi App Store submission response (`published` vs `pending_admin_review`).
+    /// Applies a confirmed Official Fabushi App Store submission response
+    /// (`published`, `private`/`private_exempt`, or AI review feedback).
     pub fn apply_store_published(&mut self, resp: &SubmitStoreAppResponse) {
-        let is_live = resp.status.eq_ignore_ascii_case("published");
-        self.phase = if is_live {
+        self.phase = if resp.status.eq_ignore_ascii_case("private")
+            || resp.status.eq_ignore_ascii_case("private_exempt")
+        {
+            MiniAppReviewCardPhase::PrivatePublished
+        } else if resp.status.eq_ignore_ascii_case("published")
+            || resp.status.eq_ignore_ascii_case("approved")
+        {
             MiniAppReviewCardPhase::Published
         } else {
-            MiniAppReviewCardPhase::PendingHumanReview
+            MiniAppReviewCardPhase::NeedsFixes
         };
         self.is_publishing_step = false;
         self.approved_awaiting_upload = false;
@@ -614,7 +630,7 @@ impl MiniAppReviewAuthCard {
             MiniAppReviewCardPhase::PendingDomainVerification => 340.0,
             MiniAppReviewCardPhase::AwaitingConsent => 266.0,
             MiniAppReviewCardPhase::Reviewing => 236.0,
-            MiniAppReviewCardPhase::PendingHumanReview => 246.0,
+            MiniAppReviewCardPhase::PrivatePublished => 226.0,
             MiniAppReviewCardPhase::Published => 236.0,
             MiniAppReviewCardPhase::NeedsFixes => {
                 (216.0 + (self.issues.len() as f32 * 44.0)).min(430.0)
@@ -707,7 +723,7 @@ fn render_step_row(
 }
 
 /// Renders the compact 5-step publication lifecycle stepper:
-/// `1. 域名验证 -> 2. 自动预检 -> 3. AI 辅助评估 -> 4. 人工审核 -> 5. 正式上架`.
+/// `1. 域名验证 -> 2. 自动预检 -> 3. 确认提交 -> 4. 官方 AI 审核与自动上架 -> 5. 正式上架`.
 fn render_five_step_progress_bar(
     card: &MiniAppReviewAuthCard,
     palette: &TdesktopThemePalette,
@@ -725,9 +741,8 @@ fn render_five_step_progress_bar(
         MiniAppReviewCardPhase::AwaitingConsent => 2,
         MiniAppReviewCardPhase::Reviewing if card.is_publishing_step => 3,
         MiniAppReviewCardPhase::Reviewing => 2,
-        MiniAppReviewCardPhase::PendingHumanReview => 3,
-        MiniAppReviewCardPhase::Published => 5,
-        MiniAppReviewCardPhase::NeedsFixes => 2,
+        MiniAppReviewCardPhase::PrivatePublished | MiniAppReviewCardPhase::Published => 5,
+        MiniAppReviewCardPhase::NeedsFixes => 3,
         MiniAppReviewCardPhase::Failed | MiniAppReviewCardPhase::Cancelled => {
             if card.approved_awaiting_upload {
                 3
@@ -742,8 +757,8 @@ fn render_five_step_progress_bar(
     let steps: &[(&str, &str)] = &[
         ("1. 域名验证", "1. Domain"),
         ("2. 自动预检", "2. Preflight"),
-        ("3. AI 评估", "3. AI Screen"),
-        ("4. 人工审核", "4. Review"),
+        ("3. 确认提交", "3. Submit"),
+        ("4. 官方 AI 审核与自动上架", "4. Official AI Auto-Publish"),
         ("5. 正式上架", "5. Live"),
     ];
 
@@ -760,8 +775,8 @@ fn render_five_step_progress_bar(
             let (fg, bg, bd) = if completed {
                 (succ, Rgba { a: 0.12, ..succ }, Rgba { a: 0.28, ..succ })
             } else if current {
-                let c = if card.phase == MiniAppReviewCardPhase::PendingHumanReview
-                    || card.phase == MiniAppReviewCardPhase::PendingDomainVerification
+                let c = if card.phase == MiniAppReviewCardPhase::PendingDomainVerification
+                    || card.phase == MiniAppReviewCardPhase::NeedsFixes
                 {
                     warn
                 } else {
@@ -835,31 +850,39 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
             IconName::ShieldMod,
             accent,
             if card.is_publishing_step {
-                tr_str(lang_id, "提交审核队列中…", "Submitting to Queue…")
+                tr_str(lang_id, "官方 AI 审核并上架中…", "Official AI Reviewing…")
             } else {
-                tr_str(lang_id, "AI 辅助评估中…", "AI Screening…")
+                tr_str(lang_id, "官方 AI 审核中…", "Official AI Reviewing…")
             },
             accent,
         ),
-        MiniAppReviewCardPhase::PendingHumanReview => (
-            Rgba { a: 0.48, ..warn },
-            IconName::ShieldMod,
-            warn,
-            tr_str(lang_id, "待人工审核", "Pending Human Review"),
-            warn,
+        MiniAppReviewCardPhase::PrivatePublished => (
+            Rgba { a: 0.42, ..accent },
+            IconName::SelectCheck,
+            accent,
+            tr_str(lang_id, "私密发布 · 仅自己可见（免审核）", "Private · Only Me (No Review)"),
+            accent,
         ),
         MiniAppReviewCardPhase::Published => (
             Rgba { a: 0.48, ..succ },
             IconName::SelectCheck,
             succ,
-            tr_str(lang_id, "已审核并上架", "Published"),
+            tr_str(
+                lang_id,
+                "官方订阅模型 AI 审核通过 · 已自动上架",
+                "Official AI Approved · Auto-Published",
+            ),
             succ,
         ),
         MiniAppReviewCardPhase::NeedsFixes => (
             Rgba { a: 0.48, ..warn },
             IconName::ShieldMod,
             warn,
-            tr_str(lang_id, "需要调整", "Needs Fixes"),
+            tr_str(
+                lang_id,
+                "AI 审核未通过 · 请按建议修改",
+                "AI Review Failed · Needs Fixes",
+            ),
             warn,
         ),
         MiniAppReviewCardPhase::Failed => (
@@ -895,23 +918,28 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
     let header_title = match card.phase {
         MiniAppReviewCardPhase::PendingDomainVerification => tr_str(
             lang_id,
-            "请验证域名所有权后提交商店审核",
-            "Verify Domain Ownership Before Store Submission",
+            "请验证域名所有权后提交官方 AI 审核",
+            "Verify Domain Ownership Before Official AI Review",
         ),
-        MiniAppReviewCardPhase::PendingHumanReview => tr_str(
+        MiniAppReviewCardPhase::PrivatePublished => tr_str(
             lang_id,
-            "已提交人工审核队列（等待审核员批准）",
-            "Submitted to Human Review Queue (Awaiting Moderator Approval)",
+            "私密发布 · 仅自己可见（免审核）",
+            "Published Privately · Only Visible to You (No Review)",
         ),
         MiniAppReviewCardPhase::Published => tr_str(
             lang_id,
-            "已通过审核并正式上架 Fabushi 商店",
-            "Approved & Live in Fabushi Store",
+            "官方订阅模型 AI 审核通过 · 已自动上架",
+            "Approved by Official Subscription AI Reviewer · Auto-Published",
+        ),
+        MiniAppReviewCardPhase::NeedsFixes => tr_str(
+            lang_id,
+            "AI 审核未通过 · 请按建议修改",
+            "Official AI Review Did Not Pass · Please Revise",
         ),
         _ => tr_str(
             lang_id,
-            "Fabushi 标准商店提交与审核",
-            "Fabushi Standard Store Submission & Review",
+            "Fabushi 官方订阅模型 AI 审核与自动上架",
+            "Fabushi Official AI Review & Auto-Publish",
         ),
     };
 
@@ -1318,8 +1346,8 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                 .text_color(ob.text_secondary())
                 .child(tr_str(
                     lang_id,
-                    "授权后将在本机独立隔离执行 AI 辅助安全评估，随后提交至 Fabushi 人工审核队列，由审核员批准后正式上架公开商店。",
-                    "Runs isolated advisory AI screening on your local AI quota, then submits your app to the Fabushi human review queue for moderator approval before public listing.",
+                    "公开发布审核仅由 Fabushi 官方订阅指定模型在服务端权威执行（不支持本地/免费模型），官方 AI 审核通过后即自动上架公开商店，无需等待人工审核。",
+                    "Public Store moderation runs exclusively server-side on Fabushi official subscription models (local/free models are disallowed). Approved apps go live automatically with no human wait.",
                 ));
 
             let cid_cancel = card.card_id.clone();
@@ -1414,8 +1442,8 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                 let act_ok = on_action;
                 let primary_label = tr_str(
                     lang_id,
-                    "授权本机 AI 额度并提交人工审核",
-                    "Authorize Local AI & Submit for Review",
+                    "确认提交官方 AI 审核并自动上架",
+                    "Submit for Official AI Auto-Publish",
                 );
                 let mut auth_btn = div()
                     .id(SharedString::from(format!(
@@ -1467,28 +1495,28 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
             let step2_label = if step2_done {
                 if let Some(score) = card.overall_score {
                     if is_zh {
-                        format!("AI 辅助安全评估完成（{score}/100）")
+                        format!("安全预审与签名校验完成（{score}/100）")
                     } else {
-                        format!("Advisory AI screening completed ({score}/100)")
+                        format!("Safety pre-check & attestation completed ({score}/100)")
                     }
                 } else {
-                    tr_str(lang_id, "AI 辅助安全评估已完成", "Advisory AI screening completed")
+                    tr_str(lang_id, "安全预审与签名校验已完成", "Safety pre-check completed")
                         .to_string()
                 }
             } else if card.dimensions_completed > 0 {
                 if is_zh {
-                    format!("AI 辅助评估进行中（{}/6 项）…", card.dimensions_completed)
+                    format!("官方 AI 审核进行中（{}/6 项）…", card.dimensions_completed)
                 } else {
                     format!(
-                        "Advisory AI screening in progress ({}/6)…",
+                        "Official AI review in progress ({}/6)…",
                         card.dimensions_completed
                     )
                 }
             } else {
                 tr_str(
                     lang_id,
-                    "AI 辅助安全评估正在独立审查…",
-                    "Advisory AI Reviewer auditing…",
+                    "官方订阅模型 AI 审核员正在独立审查…",
+                    "Official Subscription AI Reviewer auditing…",
                 )
                 .to_string()
             };
@@ -1517,15 +1545,15 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                     if card.is_publishing_step {
                         tr_str(
                             lang_id,
-                            "正在提交至 Fabushi 人工审核队列…",
-                            "Submitting to Fabushi Human Review Queue…",
+                            "正在由 Fabushi 官方订阅模型 AI 审核并自动上架…",
+                            "Running Official Subscription AI Review & auto-publishing…",
                         )
                         .to_string()
                     } else {
                         tr_str(
                             lang_id,
-                            "评估完成后提交 Fabushi 人工审核队列",
-                            "Submit to Fabushi Human Review Queue upon completion",
+                            "完成后由官方订阅模型 AI 审核通过即自动上架",
+                            "Auto-publishes immediately once Official AI Reviewer approves",
                         )
                         .to_string()
                     },
@@ -1543,23 +1571,23 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                 )
             });
         }
-        MiniAppReviewCardPhase::PendingHumanReview => {
+        MiniAppReviewCardPhase::PrivatePublished => {
             root = root.child(
                 div()
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(Rgba { a: 0.10, ..warn })
+                    .bg(Rgba { a: 0.10, ..accent })
                     .border_1()
-                    .border_color(Rgba { a: 0.28, ..warn })
+                    .border_color(Rgba { a: 0.28, ..accent })
                     .text_size(px(11.5))
                     .line_height(px(17.0))
                     .text_color(ob.text_primary())
                     .child(tr_str(
                         lang_id,
-                        "已通过自动安全预检与 AI 辅助评估，当前已进入 Fabushi 人工审核队列。审核员批准后将正式上架公开商店，您可在「小程序 -> 我的发布」中实时查看进度与审核反馈。",
-                        "Automated preflight and advisory AI screening completed. Your submission is now in the Fabushi human review queue and will appear publicly once approved by a moderator. Track progress in Mini Apps -> My Submissions.",
+                        "私密发布 · 仅自己可见（免审核）：已直接保存至您的个人空间，不消耗官方 AI 审核额度且不会出现在公开商店。如需面向他人公开，可随时切换为公开并由官方订阅模型 AI 审核自动上架。",
+                        "Published privately (only visible to you, no review required): saved with zero official AI moderation quota and hidden from the public store.",
                     )),
             );
             if let Some(ref summary) = card.review_summary {
@@ -1584,7 +1612,7 @@ pub fn render_miniapp_review_auth_card<V: 'static>(
                     .child(
                         div()
                             .id(SharedString::from(format!(
-                                "miniapp-review-pending-store-{}",
+                                "miniapp-review-private-store-{}",
                                 card.draft_id
                             )))
                             .cursor_pointer()
@@ -2165,7 +2193,7 @@ mod tests {
     }
 
     #[std::prelude::v1::test]
-    fn pending_admin_review_transitions_to_pending_human_review_not_published() {
+    fn official_ai_auto_publish_and_private_publish_transitions_cleanly() {
         let draft = sample_web_draft();
         let provider = ReviewQuotaProviderInfo {
             ready: true,
@@ -2176,32 +2204,37 @@ mod tests {
         let mut card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
         assert_eq!(card.phase, MiniAppReviewCardPhase::AwaitingConsent);
 
-        let pending_resp = SubmitStoreAppResponse {
+        let rejected_resp = SubmitStoreAppResponse {
             app_id: draft.app_id.clone(),
             slug: draft.slug.clone(),
             version: "1.0.0".to_string(),
             distribution_kind: ProtoAppDistributionKind::HostedUrl,
-            status: "pending_admin_review".to_string(),
+            status: "changes_requested".to_string(),
             trust_tier: ProtoAppTrustTier::Community,
             content_sha256: "a".repeat(64),
-            review_score: 92,
-            rubric_version: "fabushi.review.v1".to_string(),
+            review_score: 72,
+            rubric_version: "fabushi.moderation.v1".to_string(),
             deep_link: "fabushi://apps/example-com".to_string(),
             audit_id: "aud_1".to_string(),
             published_at: "2026-12-09T08:00:00Z".to_string(),
-            message: "Queued for moderator approval".to_string(),
+            message: "AI review requested fixes".to_string(),
         };
-        card.apply_store_published(&pending_resp);
-        assert_eq!(
-            card.phase,
-            MiniAppReviewCardPhase::PendingHumanReview,
-            "pending_admin_review must NOT collapse into Published"
-        );
-        assert_eq!(card.status(), AssistCardStatus::AwaitingUser);
+        card.apply_store_published(&rejected_resp);
+        assert_eq!(card.phase, MiniAppReviewCardPhase::NeedsFixes);
+        assert_eq!(card.status(), AssistCardStatus::Denied);
+
+        let private_resp = SubmitStoreAppResponse {
+            status: "private_exempt".to_string(),
+            ..rejected_resp.clone()
+        };
+        card.apply_store_published(&private_resp);
+        assert_eq!(card.phase, MiniAppReviewCardPhase::PrivatePublished);
+        assert_eq!(card.status(), AssistCardStatus::Completed);
 
         let live_resp = SubmitStoreAppResponse {
             status: "published".to_string(),
-            ..pending_resp
+            review_score: 94,
+            ..rejected_resp
         };
         card.apply_store_published(&live_resp);
         assert_eq!(card.phase, MiniAppReviewCardPhase::Published);

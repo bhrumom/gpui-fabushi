@@ -128,7 +128,7 @@ pub(crate) fn hydrate_actor_viewer_flags(
     Ok(())
 }
 
-pub(crate) fn insert_notification_conn(
+pub fn insert_notification_conn(
     conn: &Connection,
     recipient_actor_id: &str,
     actor_id: &str,

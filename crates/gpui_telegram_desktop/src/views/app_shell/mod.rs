@@ -91,6 +91,7 @@ pub mod shell_panels;
 pub mod shell_panels_sync;
 pub mod shell_pts_updates;
 pub mod shell_reactions_sync;
+pub mod shell_scenes;
 pub mod shell_settings_sync;
 pub mod shell_shortcuts;
 pub mod shell_stage_actions;

@@ -124,6 +124,7 @@ impl AppShell {
                 | NavDestination::Calls
                 | NavDestination::Browser
                 | NavDestination::Community
+                | NavDestination::Scenes
                 | NavDestination::OrcaBots
                 | NavDestination::OrcaIde
                 | NavDestination::OpenBot
@@ -146,6 +147,9 @@ impl AppShell {
         }
         if dest != NavDestination::Community {
             self.leave_community_panel_if_active(cx);
+        }
+        if dest != NavDestination::Scenes {
+            self.leave_scenes_panel_if_active(cx);
         }
         match dest {
             NavDestination::Chats | NavDestination::Folders => {
@@ -288,6 +292,9 @@ impl AppShell {
             NavDestination::Community => {
                 self.open_community_workspace(cx);
             }
+            NavDestination::Scenes => {
+                self.open_scenes_workspace(cx);
+            }
             NavDestination::OrcaBots => {
                 let _ = self.open_orca_bots_workspace(cx);
             }
@@ -327,6 +334,7 @@ impl AppShell {
                 | NavDestination::RemoteComputer
                 | NavDestination::Browser
                 | NavDestination::Community
+                | NavDestination::Scenes
                 | NavDestination::OrcaBots
                 | NavDestination::OrcaIde
                 | NavDestination::TaskCenter

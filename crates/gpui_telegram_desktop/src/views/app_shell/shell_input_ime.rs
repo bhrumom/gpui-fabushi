@@ -295,6 +295,10 @@ impl AppShell {
                 ShellInputTarget::Absorbed
             };
         }
+        // Z #1: Base Workspace — ScenesWorkspace (Douyin-style vertical code scenes)
+        if self.active_panel == ActiveWorkspacePanel::Scenes {
+            return ShellInputTarget::Absorbed;
+        }
         // Z #1: Base Workspace — OpenBotWorkspaceShell
         if self.active_panel == ActiveWorkspacePanel::OpenBot {
             return if !self.main_menu_drawer.read(cx).is_open && self.openbot_workspace.is_some() {

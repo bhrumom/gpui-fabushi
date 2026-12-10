@@ -1130,6 +1130,10 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
+    pub fn scenes(&self) -> crate::net::ScenesClient {
+        crate::net::ScenesClient::new(self.http_client.clone())
+    }
+
     pub fn shop(&self) -> crate::net::ShopClient {
         crate::net::ShopClient::new(self.http_client.clone())
     }

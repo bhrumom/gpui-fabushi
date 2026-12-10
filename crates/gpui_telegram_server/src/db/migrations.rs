@@ -132,6 +132,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             64,
             crate::db::fapp_domain_verify_store::MIGRATION_V64_MINIAPP_DOMAIN_VERIFY_AND_MODERATION,
         ),
+        (
+            65,
+            crate::db::scenes_store::MIGRATION_V65_FABUSHI_CODE_SCENES,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

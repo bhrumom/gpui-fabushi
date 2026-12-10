@@ -25,6 +25,7 @@ pub mod modal_boxes_suite;
 pub mod nav_rail;
 pub mod openbot;
 pub mod remote_terminal_view;
+pub mod scenes;
 pub mod settings;
 pub mod settings_workspace;
 pub mod shell;

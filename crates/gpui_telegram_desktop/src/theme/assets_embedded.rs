@@ -130,6 +130,7 @@ define_icons! {
         HubCreations => "hub_creations.svg",
         HubPublish => "hub_publish.svg",
         HubSparkles => "hub_sparkles.svg",
+        HubScenes => "hub_scenes.svg",
         CommunityGlobe => "community_globe.svg",
         UpvoteArrow => "community_upvote.svg",
         DownvoteArrow => "community_downvote.svg",

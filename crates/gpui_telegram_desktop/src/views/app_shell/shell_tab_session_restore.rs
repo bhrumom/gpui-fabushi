@@ -605,6 +605,9 @@ impl AppShell {
             ActiveWorkspacePanel::Community => {
                 let _ = self.open_community_workspace(cx);
             }
+            ActiveWorkspacePanel::Scenes => {
+                self.open_scenes_workspace(cx);
+            }
             ActiveWorkspacePanel::OpenBot => {
                 let _ = self.open_openbot_workspace(cx);
             }

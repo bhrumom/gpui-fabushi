@@ -26,6 +26,7 @@ pub mod fabushi_harness;
 pub mod fabushi_miniapp_mount;
 pub mod fabushi_miniapp_proxy;
 pub mod fabushi_moments;
+pub mod fabushi_scenes;
 pub mod fabushi_shop;
 pub mod fabushi_workflows;
 pub mod fapp_apps;

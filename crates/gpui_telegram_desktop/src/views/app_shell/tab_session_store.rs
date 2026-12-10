@@ -111,7 +111,7 @@ mirror_unit_enum!(pub enum PersistedFloatingMediaKind <=> GlobalFloatingMediaKin
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedActiveWorkspacePanel {
-    Chats, Calls, TaskCenter, McpTools, Browser, Community, OrcaBots, OrcaIde, Settings, RemoteComputers, OpenBot,
+    Chats, Calls, TaskCenter, McpTools, Browser, Community, Scenes, OrcaBots, OrcaIde, Settings, RemoteComputers, OpenBot,
     ContentHub(PersistedContentHubSection),
 }
 macro_rules! impl_panel_from {
@@ -121,6 +121,7 @@ macro_rules! impl_panel_from {
                 match v {
                     $src::Chats => Self::Chats, $src::Calls => Self::Calls, $src::TaskCenter => Self::TaskCenter,
                     $src::McpTools => Self::McpTools, $src::Browser => Self::Browser, $src::Community => Self::Community,
+                    $src::Scenes => Self::Scenes,
                     $src::OrcaBots => Self::OrcaBots, $src::OrcaIde => Self::OrcaIde, $src::Settings => Self::Settings,
                     $src::RemoteComputers => Self::RemoteComputers, $src::OpenBot => Self::OpenBot,
                     $src::ContentHub(s) => Self::ContentHub(s.into()),

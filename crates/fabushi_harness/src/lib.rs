@@ -24,6 +24,7 @@ pub mod memory;
 pub mod miniapp;
 pub mod opencode_ops;
 pub mod runtime_downloads;
+pub mod scenes;
 pub mod scheduler;
 pub mod security;
 pub mod server_ops;

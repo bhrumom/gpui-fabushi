@@ -82,22 +82,30 @@ const LEGACY_V1_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 5] = [
     AppleSidebarSection::AppStore,
 ];
 
-/// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
-/// placing `Workflows` first and exposing `RemoteComputer` (Fabushi Remote) in 1 click.
-/// Music, Books, and Games now live inside Moments (`动态`), while Mini-Apps (`小程序应用`)
-/// live inside the unified Marketplace (`市场`).
-pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
+/// Legacy v2 default pinned sections before Code Scenes (`视界`) was promoted into the default rail.
+const LEGACY_V2_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
     AppleSidebarSection::RemoteComputer,
 ];
 
-/// Complete ordered catalog of all 10 pinnable `RailMoreMenu` destinations
-/// (excludes fixed `Chats`, bottom-rail `Marketplace`, retired `Schedule`/`McpTools`,
-/// Moments-hosted `Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
-pub const PINNABLE_SECTIONS: [AppleSidebarSection; 10] = [
+/// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
+/// exposing `Workflows`, `Community` (`动态`), `Scenes` (`视界` — Douyin-style vertical code
+/// scenes), and `RemoteComputer` (`远程电脑`) in 1 click.
+pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 4] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
+    AppleSidebarSection::Scenes,
+    AppleSidebarSection::RemoteComputer,
+];
+
+/// Complete ordered catalog of all 11 pinnable `RailMoreMenu` destinations
+/// (excludes fixed `Chats`, bottom-rail `Marketplace`, retired `Schedule`/`McpTools`,
+/// Moments-hosted `Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
+pub const PINNABLE_SECTIONS: [AppleSidebarSection; 11] = [
+    AppleSidebarSection::Workflows,
+    AppleSidebarSection::Community,
+    AppleSidebarSection::Scenes,
     AppleSidebarSection::MyCreations,
     AppleSidebarSection::Contacts,
     AppleSidebarSection::Calls,
@@ -115,6 +123,7 @@ pub enum AppleSidebarSection {
     Chats,
     Marketplace,
     Community,
+    Scenes,
     Books,
     Music,
     Games,
@@ -181,6 +190,7 @@ impl AppleSidebarSection {
             Self::Chats => IconName::BotRobot,
             Self::Marketplace => IconName::MarketplaceStore,
             Self::Community => IconName::CommunityGlobe,
+            Self::Scenes => IconName::HubScenes,
             Self::Books => IconName::HubBooks,
             Self::Music => IconName::HubMusic,
             Self::Games => IconName::HubGames,
@@ -205,6 +215,7 @@ impl AppleSidebarSection {
             Self::Chats => tr_str(lang, "消息", "Chats"),
             Self::Marketplace => tr_str(lang, "市场", "Marketplace"),
             Self::Community => tr_str(lang, "动态", "Feed"),
+            Self::Scenes => tr_str(lang, "视界", "Scenes"),
             Self::Books => tr_str(lang, "图书", "Books"),
             Self::Music => tr_str(lang, "音乐", "Music"),
             Self::Games => tr_str(lang, "游戏", "Games"),
@@ -229,6 +240,7 @@ impl AppleSidebarSection {
             Self::Chats => "apple-sidebar-nav-chats",
             Self::Marketplace => "apple-sidebar-nav-marketplace",
             Self::Community => "apple-sidebar-nav-community",
+            Self::Scenes => "apple-sidebar-nav-scenes",
             Self::Books => "apple-sidebar-nav-books",
             Self::Music => "apple-sidebar-nav-music",
             Self::Games => "apple-sidebar-nav-games",
@@ -311,9 +323,21 @@ pub fn load_page_rail_pins(preferences_dir: &Path) -> Vec<AppleSidebarSection> {
         .collect();
     let is_legacy_v1_defaults =
         version < 2 && parsed.as_slice() == LEGACY_V1_DEFAULT_PINNED_SECTIONS.as_slice();
+    let is_legacy_v2_defaults =
+        version < 3 && parsed.as_slice() == LEGACY_V2_DEFAULT_PINNED_SECTIONS.as_slice();
     let mut pins = sanitize_pinned_sections(parsed);
     if is_legacy_v1_defaults && !pins.contains(&AppleSidebarSection::Workflows) {
         pins.insert(0, AppleSidebarSection::Workflows);
+    }
+    if (is_legacy_v1_defaults || is_legacy_v2_defaults)
+        && !pins.contains(&AppleSidebarSection::Scenes)
+    {
+        let insert_at = pins
+            .iter()
+            .position(|s| *s == AppleSidebarSection::Community)
+            .map(|idx| idx + 1)
+            .unwrap_or(pins.len());
+        pins.insert(insert_at, AppleSidebarSection::Scenes);
     }
     pins
 }
@@ -349,7 +373,7 @@ pub fn save_page_rail_prefs(
 ) -> std::io::Result<()> {
     let path = preferences_dir.join(PAGE_RAIL_PINS_FILE);
     let payload = PageRailPinsPersisted {
-        version: 2,
+        version: 3,
         pinned_sections: sanitize_pinned_sections(pins.to_vec()),
         hidden_bottom_items: sanitize_hidden_bottom_items(hidden.to_vec()),
     };

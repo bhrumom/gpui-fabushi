@@ -1659,6 +1659,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
         .merge(routes::fabushi_moments::router())
+        .merge(routes::fabushi_scenes::router())
         .merge(routes::fabushi_shop::router())
         .merge(routes::fapp_apps::router())
         .merge(routes::fapp_moderation::router())

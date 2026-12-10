@@ -242,6 +242,7 @@ pub const fn window_page_kind(panel: ActiveWorkspacePanel) -> ShellWindowPageKin
         | ActiveWorkspacePanel::McpTools
         | ActiveWorkspacePanel::Browser
         | ActiveWorkspacePanel::Community
+        | ActiveWorkspacePanel::Scenes
         | ActiveWorkspacePanel::OrcaBots
         | ActiveWorkspacePanel::OrcaIde
         | ActiveWorkspacePanel::RemoteComputers

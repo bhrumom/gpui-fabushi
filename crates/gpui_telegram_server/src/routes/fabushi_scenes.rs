@@ -1,0 +1,430 @@
+//! Canonical HTTP routes for Fabushi Code Scenes ("视界 · 代码场景" / `/api/v1/fabushi/scenes/*`).
+//!
+//! Public guest-readable feed (`GET /api/v1/fabushi/scenes`, `/bundle`, `/comments`,
+//! `/vendor/three.module.js`, `/assets/{slug}/poster.jpg`) paired with `AuthBearer`-gated
+//! publishing (`POST /api/v1/fabushi/scenes`), likes, bookmarks, comments, and owner deletion.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    handler::Handler,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Json, Response},
+    routing::{get, post},
+};
+use fabushi_harness::scenes::{
+    builtin_scene_poster_by_slug, bundled_three_r180_module_js, sanitize_scene_slug,
+    validate_scene_html_bundle, validate_scene_resource_url,
+};
+use gpui_telegram_core::types::UserId;
+use gpui_telegram_proto::fabushi_scenes_contracts::{
+    CreateCodeSceneRequest, CreateSceneCommentRequest, DEFAULT_SCENE_ASPECT_RATIO,
+    DeleteCodeSceneResponse, MAX_SCENE_COMMENT_CHARS, MAX_SCENE_CONTROLS_HINT_CHARS,
+    MAX_SCENE_DESCRIPTION_CHARS, MAX_SCENE_SUBTITLE_CHARS, MAX_SCENE_TAG_CHARS, MAX_SCENE_TAGS,
+    MAX_SCENE_TECH_STACK, MAX_SCENE_TITLE_CHARS, SceneCommentMutationResponse,
+    SceneCommentsResponse, SceneMutationResponse, ScenesListQuery, ScenesListResponse,
+};
+
+use crate::db::scenes_store::NewCodeSceneInput;
+use crate::routes::hermes::caller_is_admin;
+use crate::routes::{err_resp, map_telegram_err};
+use crate::server::{AppState, AuthBearer, OptionalAuthBearer};
+
+/// Maximum JSON request body size for publishing a code scene (3 MiB to hold up to 2 MiB HTML + JSON escaping).
+const MAX_SCENE_PUBLISH_BODY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_SCENE_COMMENT_BODY_BYTES: usize = 16 * 1024;
+
+/// Builds the Axum router mounting all canonical `/api/v1/fabushi/scenes/*` routes.
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/api/v1/fabushi/scenes",
+            get(scenes_list).post(
+                scenes_create.layer(DefaultBodyLimit::max(MAX_SCENE_PUBLISH_BODY_BYTES)),
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/scenes/vendor/three.module.js",
+            get(scenes_vendor_three),
+        )
+        .route(
+            "/api/v1/fabushi/scenes/assets/{slug}/poster.jpg",
+            get(scenes_asset_poster),
+        )
+        .route(
+            "/api/v1/fabushi/scenes/{id}",
+            get(scenes_get).delete(scenes_delete),
+        )
+        .route("/api/v1/fabushi/scenes/{id}/bundle", get(scenes_bundle))
+        .route("/api/v1/fabushi/scenes/{id}/like", post(scenes_toggle_like))
+        .route(
+            "/api/v1/fabushi/scenes/{id}/bookmark",
+            post(scenes_toggle_bookmark),
+        )
+        .route("/api/v1/fabushi/scenes/{id}/view", post(scenes_record_view))
+        .route(
+            "/api/v1/fabushi/scenes/{id}/comments",
+            get(scenes_comments_list).post(
+                scenes_comments_create.layer(DefaultBodyLimit::max(MAX_SCENE_COMMENT_BODY_BYTES)),
+            ),
+        )
+}
+
+fn resolve_verified_human_author(state: &AppState, user_id: UserId) -> (String, String, String) {
+    let uid = user_id.0;
+    let actor_id = format!("user:{uid}");
+    if let Ok(Some(contact)) = state.db.miniapp_get_user_contact_row(user_id) {
+        let display = format!(
+            "{} {}",
+            contact.first_name.trim(),
+            contact.last_name.as_deref().unwrap_or("").trim()
+        )
+        .trim()
+        .to_string();
+        let name = if !display.is_empty() {
+            display
+        } else if let Some(u) = contact.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            u.to_string()
+        } else {
+            format!("Creator {uid}")
+        };
+        let handle = contact
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("@{}", u.trim_start_matches('@')))
+            .unwrap_or_else(|| format!("@user_{uid}"));
+        return (name, handle, actor_id);
+    }
+    (format!("Creator {uid}"), format!("@user_{uid}"), actor_id)
+}
+
+fn clean_string_list(raw: &[String], max_items: usize, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        if out.len() >= max_items {
+            break;
+        }
+        let cleaned: String = item
+            .trim()
+            .trim_start_matches('#')
+            .chars()
+            .take(max_chars)
+            .collect();
+        if !cleaned.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&cleaned)) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+fn uid_i64(user_id: UserId) -> i64 {
+    user_id.0 as i64
+}
+
+/// `GET /api/v1/fabushi/scenes`
+async fn scenes_list(
+    State(state): State<Arc<AppState>>,
+    OptionalAuthBearer(opt_auth): OptionalAuthBearer,
+    Query(query): Query<ScenesListQuery>,
+) -> Response {
+    let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
+    match state.db.list_code_scenes(&query, viewer_uid) {
+        Ok((scenes, total)) => Json(ScenesListResponse { scenes, total }).into_response(),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `GET /api/v1/fabushi/scenes/{id}`
+async fn scenes_get(
+    State(state): State<Arc<AppState>>,
+    OptionalAuthBearer(opt_auth): OptionalAuthBearer,
+    Path(scene_id): Path<String>,
+) -> Response {
+    let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
+    match state.db.get_code_scene(&scene_id, viewer_uid) {
+        Ok(Some(scene)) => Json(SceneMutationResponse { scene }).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `GET /api/v1/fabushi/scenes/{id}/bundle`
+async fn scenes_bundle(
+    State(state): State<Arc<AppState>>,
+    Path(scene_id): Path<String>,
+) -> Response {
+    match state.db.get_code_scene_html_bundle(&scene_id) {
+        Ok(Some((_slug, html))) => {
+            let mut resp = (StatusCode::OK, html).into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            resp
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene bundle not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `GET /api/v1/fabushi/scenes/vendor/three.module.js`
+async fn scenes_vendor_three() -> Response {
+    let mut resp = (StatusCode::OK, bundled_three_r180_module_js().as_bytes().to_vec()).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+/// `GET /api/v1/fabushi/scenes/assets/{slug}/poster.jpg`
+async fn scenes_asset_poster(Path(slug): Path<String>) -> Response {
+    let Some((bytes, mime)) = builtin_scene_poster_by_slug(&slug) else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "Scene poster not found");
+    };
+    let mut resp = (StatusCode::OK, bytes.to_vec()).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
+/// `POST /api/v1/fabushi/scenes`
+async fn scenes_create(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Json(req): Json<CreateCodeSceneRequest>,
+) -> Response {
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_SCENE_TITLE_CHARS {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_title",
+            "Scene title must be 1..=96 characters",
+        );
+    }
+    let subtitle: String = req.subtitle.trim().chars().take(MAX_SCENE_SUBTITLE_CHARS).collect();
+    let description: String = req
+        .description
+        .trim()
+        .chars()
+        .take(MAX_SCENE_DESCRIPTION_CHARS)
+        .collect();
+    let controls_hint: String = req
+        .controls_hint
+        .trim()
+        .chars()
+        .take(MAX_SCENE_CONTROLS_HINT_CHARS)
+        .collect();
+
+    let html_bundle = match validate_scene_html_bundle(&req.html_bundle) {
+        Ok(h) => h,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_html_bundle", &msg),
+    };
+
+    let video_url = match req.video_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => match validate_scene_resource_url(u, "video_url") {
+            Ok(valid) => Some(valid),
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_video_url", &msg),
+        },
+        None => None,
+    };
+    let cover_image_url = match req
+        .cover_image_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => match validate_scene_resource_url(u, "cover_image_url") {
+            Ok(valid) => Some(valid),
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_cover_image_url", &msg),
+        },
+        None => None,
+    };
+    let source_repo_url = match req
+        .source_repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => match validate_scene_resource_url(u, "source_repo_url") {
+            Ok(valid) => Some(valid),
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_source_repo_url", &msg),
+        },
+        None => None,
+    };
+
+    let slug = sanitize_scene_slug(req.slug.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(title));
+    let aspect_ratio = match req.aspect_ratio.trim() {
+        "9:16" => "9:16".to_string(),
+        "1:1" => "1:1".to_string(),
+        "16:9" => "16:9".to_string(),
+        _ => DEFAULT_SCENE_ASPECT_RATIO.to_string(),
+    };
+    let tags = clean_string_list(&req.tags, MAX_SCENE_TAGS, MAX_SCENE_TAG_CHARS);
+    let tech_stack = clean_string_list(&req.tech_stack, MAX_SCENE_TECH_STACK, 48);
+    let (author_name, author_handle, author_actor_id) =
+        resolve_verified_human_author(&state, auth.user_id);
+
+    let input = NewCodeSceneInput {
+        owner_user_id: uid_i64(auth.user_id),
+        author_name,
+        author_handle,
+        author_actor_id,
+        author_avatar_color: Some("#6366F1".to_string()),
+        slug,
+        title: title.to_string(),
+        subtitle,
+        description,
+        runtime_kind: req.runtime_kind,
+        aspect_ratio,
+        duration_secs: req.duration_secs.min(3600),
+        tags,
+        controls_hint,
+        tech_stack,
+        source_repo_url,
+        video_url,
+        cover_image_url,
+        html_bundle,
+    };
+
+    match state.db.create_code_scene(&input) {
+        Ok(scene) => (StatusCode::CREATED, Json(SceneMutationResponse { scene })).into_response(),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `POST /api/v1/fabushi/scenes/{id}/like`
+async fn scenes_toggle_like(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Path(scene_id): Path<String>,
+) -> Response {
+    match state.db.toggle_code_scene_like(&scene_id, uid_i64(auth.user_id)) {
+        Ok(Some(eng)) => Json(eng).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `POST /api/v1/fabushi/scenes/{id}/bookmark`
+async fn scenes_toggle_bookmark(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Path(scene_id): Path<String>,
+) -> Response {
+    match state.db.toggle_code_scene_bookmark(&scene_id, uid_i64(auth.user_id)) {
+        Ok(Some(eng)) => Json(eng).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `POST /api/v1/fabushi/scenes/{id}/view`
+async fn scenes_record_view(
+    State(state): State<Arc<AppState>>,
+    OptionalAuthBearer(opt_auth): OptionalAuthBearer,
+    Path(scene_id): Path<String>,
+) -> Response {
+    let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
+    match state.db.record_code_scene_view(&scene_id, viewer_uid) {
+        Ok(Some(eng)) => Json(eng).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `GET /api/v1/fabushi/scenes/{id}/comments`
+async fn scenes_comments_list(
+    State(state): State<Arc<AppState>>,
+    Path(scene_id): Path<String>,
+) -> Response {
+    match state.db.list_code_scene_comments(&scene_id) {
+        Ok(Some((comments, total))) => {
+            Json(SceneCommentsResponse { comments, total }).into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `POST /api/v1/fabushi/scenes/{id}/comments`
+async fn scenes_comments_create(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Path(scene_id): Path<String>,
+    Json(req): Json<CreateSceneCommentRequest>,
+) -> Response {
+    let body = req.body.trim();
+    if body.is_empty() || body.chars().count() > MAX_SCENE_COMMENT_CHARS {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_comment",
+            "Comment must be 1..=500 characters",
+        );
+    }
+    let (author_name, author_handle, author_actor_id) =
+        resolve_verified_human_author(&state, auth.user_id);
+    match state.db.create_code_scene_comment(
+        &scene_id,
+        uid_i64(auth.user_id),
+        &author_name,
+        &author_handle,
+        &author_actor_id,
+        body,
+    ) {
+        Ok(Some((comment, comments_count))) => (
+            StatusCode::CREATED,
+            Json(SceneCommentMutationResponse {
+                comment,
+                comments_count,
+            }),
+        )
+            .into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}
+
+/// `DELETE /api/v1/fabushi/scenes/{id}`
+async fn scenes_delete(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Path(scene_id): Path<String>,
+) -> Response {
+    let is_admin = caller_is_admin(&state, auth.user_id);
+    match state.db.delete_code_scene(&scene_id, uid_i64(auth.user_id), is_admin) {
+        Ok(Some(deleted_id)) => Json(DeleteCodeSceneResponse {
+            deleted: true,
+            scene_id: deleted_id,
+        })
+        .into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Err(err) => map_telegram_err(err),
+    }
+}

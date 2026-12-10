@@ -24,6 +24,7 @@ pub mod m2_dtos;
 pub mod moments_client;
 pub mod orca_client;
 pub mod proxy;
+pub mod scenes_client;
 pub mod shop_client;
 pub mod tailnet;
 pub mod ws_channel;
@@ -263,6 +264,14 @@ pub use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
     FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
     FabushiMomentsListResponse,
+};
+pub use scenes_client::ScenesClient;
+pub use gpui_telegram_proto::fabushi_scenes_contracts::{
+    CodeSceneCommentDto, CodeSceneDto, CodeSceneFeedTab, CodeScenePlaybackMode,
+    CodeSceneRuntimeKind, CreateCodeSceneRequest, CreateSceneCommentRequest,
+    DeleteCodeSceneResponse, SCENE_SLUG_THE_PILOT, SceneCommentMutationResponse,
+    SceneCommentsResponse, SceneEngagementResponse, SceneMutationResponse, ScenesListQuery,
+    ScenesListResponse,
 };
 pub use shop_client::ShopClient;
 pub use gpui_telegram_proto::fabushi_shop_contracts::{

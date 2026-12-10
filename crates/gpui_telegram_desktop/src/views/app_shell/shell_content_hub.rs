@@ -490,6 +490,7 @@ impl AppShell {
                 (AppleSidebarSection::from_content_hub_section(sec), true)
             }
             ActiveWorkspacePanel::Community => (AppleSidebarSection::Community, true),
+            ActiveWorkspacePanel::Scenes => (AppleSidebarSection::Scenes, true),
             ActiveWorkspacePanel::RemoteComputers => (AppleSidebarSection::RemoteComputer, true),
             _ => (AppleSidebarSection::Chats, false),
         };
@@ -519,6 +520,7 @@ impl AppShell {
                     Some(AppleSidebarSection::from_content_hub_section(sec))
                 }
                 ActiveWorkspacePanel::Community => Some(AppleSidebarSection::Community),
+                ActiveWorkspacePanel::Scenes => Some(AppleSidebarSection::Scenes),
                 ActiveWorkspacePanel::Calls => Some(AppleSidebarSection::Calls),
                 ActiveWorkspacePanel::TaskCenter => Some(AppleSidebarSection::Tasks),
                 ActiveWorkspacePanel::McpTools => None,
@@ -635,6 +637,10 @@ impl AppShell {
             self.open_community_workspace(cx);
             return;
         }
+        if section == AppleSidebarSection::Scenes {
+            self.open_scenes_workspace(cx);
+            return;
+        }
         if let Some(hub_section) = section.to_content_hub_section() {
             if hub_section == ContentHubSection::MyCreations
                 && !self.require_auth_or_prompt_login(
@@ -743,6 +749,7 @@ impl AppShell {
             }
             AppleSidebarSection::Marketplace
             | AppleSidebarSection::Community
+            | AppleSidebarSection::Scenes
             | AppleSidebarSection::Books
             | AppleSidebarSection::Music
             | AppleSidebarSection::Games
@@ -809,6 +816,7 @@ impl AppShell {
     pub(crate) fn leave_workspace_modal_panel_for_hub(&mut self, cx: &mut Context<Self>) {
         self.leave_browser_panel_if_active(cx);
         self.leave_community_panel_if_active(cx);
+        self.leave_scenes_panel_if_active(cx);
         self.cleanup_settings_panel_if_active(cx);
         if matches!(
             self.active_panel,

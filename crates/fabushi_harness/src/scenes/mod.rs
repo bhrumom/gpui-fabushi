@@ -1,0 +1,165 @@
+//! Unified Fabushi Code Scenes runtime kernel (`fabushi_harness::scenes`).
+//!
+//! Single authoritative Layer-1 engine shared by Desktop and Server:
+//! - Curated built-in interactive WebGL2/Three.js code scenes (headlined by *The Pilot*
+//!   from `RezAIT00/agent-demos/prompts/the-pilot`, bundled offline with Three.js r180)
+//! - Fail-closed URL & HTML bundle validation
+//! - Sandboxed loopback scene runtime server (`127.0.0.1:0` with 128-bit CSPRNG path token)
+//!   supporting both live interactive code playback and 4:5 HD video toggle, plus Douyin-style
+//!   vertical swipe bridge events.
+
+pub mod builtin_html;
+pub mod catalog;
+pub mod runtime_server;
+
+pub use builtin_html::{
+    SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
+};
+pub use catalog::{
+    BuiltinCodeSceneSeed, SCENE_SLUG_CYBER_INK, SCENE_SLUG_ORBITAL_PENDULUM, SCENE_SLUG_THE_PILOT,
+    SCENE_SLUG_TORUS_CATHEDRAL, builtin_code_scenes, builtin_scene_by_slug,
+    builtin_scene_html_by_slug, builtin_scene_poster_by_slug, bundled_three_r180_module_js,
+};
+pub use runtime_server::{
+    DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
+};
+
+/// Maximum accepted scene HTML bundle size (2 MiB).
+pub const MAX_SCENE_HTML_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum slug length.
+pub const MAX_SCENE_SLUG_LEN: usize = 64;
+
+/// Sanitizes a human title or raw slug into a safe URL-friendly lowercase kebab-case slug.
+pub fn sanitize_scene_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SCENE_SLUG_LEN));
+    let mut prev_dash = true;
+    for ch in raw.trim().chars() {
+        if out.len() >= MAX_SCENE_SLUG_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "code-scene".to_string()
+    } else {
+        out
+    }
+}
+
+/// Validates an external scene resource URL (`video_url`, `cover_image_url`, `source_repo_url`).
+///
+/// Allows either:
+/// - Strict relative server asset paths under `/api/v1/fabushi/scenes/assets/` or `/api/v1/media/`
+/// - Public HTTP(S) URLs vetted fail-closed via `browser_policy::is_public_http_url` (blocking
+///   private LAN, loopback, IMDS, `file://`, `javascript:`, `data:`, and credentialed URLs).
+pub fn validate_scene_resource_url(raw: &str, field_name: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field_name} cannot be empty"));
+    }
+    if trimmed.len() > 2048 {
+        return Err(format!("{field_name} exceeds maximum length of 2048 bytes"));
+    }
+    if trimmed.starts_with("/api/v1/fabushi/scenes/assets/")
+        || trimmed.starts_with("/api/v1/media/")
+    {
+        if trimmed.contains("..") || trimmed.contains('\\') || trimmed.chars().any(char::is_control)
+        {
+            return Err(format!("{field_name} contains unsafe relative path tokens"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if !browser_policy::is_public_http_url(trimmed) {
+        return Err(format!(
+            "{field_name} must be a public http(s) URL (private/loopback/local schemes blocked)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a user-submitted HTML scene bundle before storing or rendering it.
+pub fn validate_scene_html_bundle(html: &str) -> Result<String, String> {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return Err("html_bundle cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_SCENE_HTML_BUNDLE_BYTES {
+        return Err(format!(
+            "html_bundle exceeds maximum size of {} bytes",
+            MAX_SCENE_HTML_BUNDLE_BYTES
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_html = lower.contains("<html")
+        || lower.contains("<!doctype")
+        || lower.contains("<canvas")
+        || lower.contains("<script")
+        || lower.contains("<svg")
+        || lower.contains("<div");
+    if !looks_like_html {
+        return Err(
+            "html_bundle must contain valid HTML markup (e.g. <!doctype html>, <canvas>, or <script>)"
+                .to_string(),
+        );
+    }
+    // Block raw file:// links or host-bridge injection attempts inside untrusted community scenes.
+    if lower.contains("file:///") || lower.contains("fabushi-app://") {
+        return Err("html_bundle may not reference local file:// or fabushi-app:// URIs".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_slug_normalizes_and_bounds() {
+        assert_eq!(sanitize_scene_slug("The Pilot! (5-Tier Mech)"), "the-pilot-5-tier-mech");
+        assert_eq!(sanitize_scene_slug("   ---   "), "code-scene");
+        let long = "a".repeat(120);
+        assert_eq!(sanitize_scene_slug(&long).len(), MAX_SCENE_SLUG_LEN);
+    }
+
+    #[test]
+    fn validate_scene_url_blocks_ssrf_and_allows_public_and_safe_assets() {
+        assert!(
+            validate_scene_resource_url(
+                "https://github.com/RezAIT00/agent-demos/tree/main/prompts/the-pilot",
+                "source_repo_url"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_scene_resource_url(
+                "/api/v1/fabushi/scenes/assets/the-pilot/poster.jpg",
+                "cover_image_url"
+            )
+            .is_ok()
+        );
+        assert!(validate_scene_resource_url("http://127.0.0.1:8080/x", "video_url").is_err());
+        assert!(validate_scene_resource_url("http://169.254.169.254/latest", "video_url").is_err());
+        assert!(validate_scene_resource_url("file:///etc/passwd", "video_url").is_err());
+        assert!(
+            validate_scene_resource_url("/api/v1/fabushi/scenes/assets/../secret", "cover")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_html_bundle_accepts_scene_and_rejects_invalid() {
+        assert!(validate_scene_html_bundle("<!doctype html><html><body><canvas></canvas></body></html>").is_ok());
+        assert!(validate_scene_html_bundle("").is_err());
+        assert!(validate_scene_html_bundle("plain text without markup").is_err());
+        assert!(validate_scene_html_bundle("<script>fetch('file:///etc/passwd')</script>").is_err());
+    }
+}

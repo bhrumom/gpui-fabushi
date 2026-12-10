@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.40.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.40.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新抖音式竖屏交互「视界 · 代码场景（Scenes）」入口：左侧 52px 主导航栏默认固定「视界」图标（升级用户自动平滑迁移），点入即直达暗黑沉浸式 4:5 竖屏代码场景舞台；支持鼠标滚轮防抖上下切屏、右侧上下切屏按钮、键盘 `↑`/`↓`/`J`/`K`/`PageUp`/`PageDown` 以及实时 WebView 手势桥接，并可在「↕ 滚轮上下切屏」与「🕹 自由交互」模式间一键切换，原生 GPU 渲染 WebGL2 / Three.js / WebAudio 实时交互场景。",
+            "首发置顶上架《The Pilot · 机甲驾驶员》（源自 `RezAIT00/agent-demos/tree/main/prompts/the-pilot`）完整实时代码场景与配套高清演示视频：内置离线 `three@0.180.0` ES 模块与首帧海报，自动修复无交互冷启动 `AudioContext` 时钟冻结问题，支持 40 秒五级尺度机甲无缝循环、底部直控暂停/重播/挥手（G）/自由探索（E），并内置回环字节范围 MP4 流代理，点击右侧或顶部按钮即可在「⚡ 实时代码场景」与「🎬 高清视频（`the-pilot_share.mp4`）」间瞬切；同屏预置 3 个原创交互式 Three.js 场景（轨道钟摆交响、赛博流体墨阵、无限环形圣殿），打开即可上下刷看。",
+            "全栈打通代码场景社区生态与创作者上架流：服务端新增 SQLite V65 迁移表与规范 `/api/v1/fabushi/scenes/*` REST 接口，支持访客即开即看与登录后点赞、收藏（`收藏` 标签页）、评论抽屉、分享卡片以及点击「+ 上架场景」粘贴单文件 HTML/Three.js 源码（附一键 3D 模板）和配套视频直链立即发布上架，支持跨重启工作区标签持久化恢复。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "全面强化代码场景沙箱与跨平台呈现安全：本地回环场景运行时采用 128 位恒定时间能力令牌路径隔离（`/s/<token>/*`），MP4 视频代理接入 `SafePublicDnsResolver` 与重定向 SSRF 复检并将 GitHub 原始 `application/octet-stream` 规范改写为 `video/mp4`；macOS `WKWebView` 舞台与所有 GPUI 工具栏/评论抽屉/上架弹窗完全零重叠并支持 BGRA8 冻结帧防穿帮。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the Douyin/TikTok-style vertical interactive Code Scenes entry (`Scenes` / 视界): pinned by default on the 52px `PageRail` (with automatic v2→v3 pin migration for upgrading users), opening straight into a dark cinema 4:5 live WebGL2/Three.js/WebAudio stage with smooth vertical up/down switching via debounced wheel, right-rail `▲`/`▼` buttons, keyboard (`↑`/`↓`/`J`/`K`/`PageUp`/`PageDown`), and live WebView gesture bridging, plus a one-click `↕ Swipe Feed ⇄ 🕹 Explore` interaction toggle.",
+            "Published and pinned *The Pilot* (`RezAIT00/agent-demos/tree/main/prompts/the-pilot`) at Slot #1 with both its interactive 40-second 5-tier nested mech code scene (bundled with offline `three@0.180.0`, Frame 0 poster, autoplay `AudioContext` clock patch, and direct `Play/Pause`, `Replay`, `Gesture (G)`, and `Explore (E)` controls) and its companion `the-pilot_share.mp4` showcase video with instant `⚡ Live Code ⇄ 🎬 Video` switching via a local byte-range MP4 streaming proxy, alongside 3 original interactive Three.js scenes (*Orbital Pendulum Symphony*, *Cyber Ink Fluid*, *Infinite Torus Cathedral*) ready for immediate vertical browsing.",
+            "Shipped the full end-to-end Code Scenes backend, client SDK, and creator publishing flow: SQLite Migration V65 + canonical `/api/v1/fabushi/scenes/*` routes, guest-readable feed & bundles, authenticated likes, bookmarks (`Saved` tab), slide-out comments drawer, chat share cards, `+ Publish Scene` modal (with built-in 3D starter template & optional companion video URL), and workspace tab persistence across restarts."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened code-scene sandboxing and cross-platform rendering: protected the local loopback scene server with 128-bit constant-time capability tokens (`/s/<token>/*`), enforced `SafePublicDnsResolver` + redirect SSRF guards on the byte-range video proxy (rewriting GitHub raw `application/octet-stream` to `video/mp4` for native `WKWebView`/`CEF` playback), and ensured zero GPUI-over-`WKWebView` overlap with BGRA8 freeze-frame occlusion safety."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.39.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.39.0",

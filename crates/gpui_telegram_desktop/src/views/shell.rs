@@ -91,6 +91,7 @@ use crate::views::{
     ConversationStage, DownloadsManagerView, GlobalAudioPlayerBar, GlobalTasksWorkspace,
     MainMenuDrawer, MediaViewer, NavRail, UsageDialogView,
 };
+use crate::views::scenes::ScenesWorkspace;
 use crate::window::WindowSubsystemRuntime;
 use opencode_core::{
     CompiledOverlayStack, DEFAULT_COALESCE_MS, DraftJournal, FlushReason, HostOs, Keymap,
@@ -114,6 +115,7 @@ pub enum ActiveWorkspacePanel {
     McpTools,
     Browser,
     Community,
+    Scenes,
     OrcaBots,
     OrcaIde,
     Settings,
@@ -186,6 +188,7 @@ pub struct AppShell {
     pub browser_workspace: Option<Entity<BrowserWorkspace>>,
     pub openbot_workspace: Option<Entity<OpenBotWorkspaceShell>>,
     pub community_workspace: Option<Entity<CommunityWorkspace>>,
+    pub scenes_workspace: Option<Entity<ScenesWorkspace>>,
     /// Unified single local Fabushi Agent Harness anchor coordinating brand paths (`~/.fabushi/`),
     /// durable WAL state (`FabushiStateDb`), approval ledger, and per-account runtime roots.
     pub fabushi_harness: Option<Arc<FabushiLocalHarness>>,
@@ -446,6 +449,7 @@ impl AppShell {
             browser_workspace: None,
             openbot_workspace: None,
             community_workspace: None,
+            scenes_workspace: None,
             fabushi_harness: init_fabushi_harness,
             community_ime_preedit_input_gen: None,
             community_pending_share: None,
@@ -2260,6 +2264,7 @@ impl AppShell {
             ActiveWorkspacePanel::McpTools => NavDestination::McpTools,
             ActiveWorkspacePanel::Browser => NavDestination::Browser,
             ActiveWorkspacePanel::Community => NavDestination::Community,
+            ActiveWorkspacePanel::Scenes => NavDestination::Scenes,
             ActiveWorkspacePanel::OrcaBots => NavDestination::OrcaBots,
             ActiveWorkspacePanel::OrcaIde => NavDestination::OrcaIde,
             ActiveWorkspacePanel::OpenBot => NavDestination::OpenBot,
@@ -4225,6 +4230,7 @@ impl AppShell {
                 self.active_panel,
                 ActiveWorkspacePanel::Browser
                     | ActiveWorkspacePanel::Community
+                    | ActiveWorkspacePanel::Scenes
                     | ActiveWorkspacePanel::OrcaBots
                     | ActiveWorkspacePanel::OrcaIde
                     | ActiveWorkspacePanel::OpenBot
@@ -5765,6 +5771,45 @@ impl Render for AppShell {
             }
         }
 
+        if let Some(sw) = self.scenes_workspace.clone() {
+            if self.active_panel == ActiveWorkspacePanel::Scenes && !self.overlays.login_modal_open {
+                let occluded = self.has_browser_visual_occlusion_overlay(cx)
+                    || rail_more_open
+                    || rail_help_open
+                    || global_search_open;
+                let pal = self.theme_state.palette;
+                let lang = self.active_lang_id().to_string();
+                let is_authed = self.is_authenticated;
+                let needs_update = {
+                    let r = sw.read(cx);
+                    r.externally_occluded != occluded
+                        || r.is_authenticated != is_authed
+                        || r.palette != pal
+                        || r.language_id != lang
+                };
+                if needs_update {
+                    sw.update(cx, |w, wcx| {
+                        w.set_authenticated(is_authed);
+                        if w.palette != pal {
+                            w.set_palette(pal, wcx);
+                        }
+                        if w.language_id != lang {
+                            w.set_language(lang, wcx);
+                        }
+                        w.set_externally_occluded(occluded, false, wcx);
+                    });
+                }
+            } else {
+                let needs_hide = !sw.read(cx).externally_occluded;
+                if needs_hide {
+                    sw.update(cx, |w, wcx| {
+                        w.set_externally_occluded(true, false, wcx);
+                        w.hide_native_surfaces(wcx);
+                    });
+                }
+            }
+        }
+
         let cdp_surface_focused =
             !self.overlays.login_modal_open && self.is_browser_cdp_viewport_focused(window, cx);
         if let Some(ref cc) = self.channel_create_dialog {
@@ -5895,6 +5940,7 @@ impl Render for AppShell {
             self.active_panel,
             ActiveWorkspacePanel::Browser
                 | ActiveWorkspacePanel::Community
+                | ActiveWorkspacePanel::Scenes
                 | ActiveWorkspacePanel::OrcaBots
                 | ActiveWorkspacePanel::OrcaIde
                 | ActiveWorkspacePanel::OpenBot
@@ -6428,6 +6474,23 @@ impl Render for AppShell {
                             .flex_col()
                             .overflow_hidden()
                             .child(cw.clone()),
+                    )
+                } else {
+                    row
+                }
+            })
+            .when(self.active_panel == ActiveWorkspacePanel::Scenes, |row| {
+                if let Some(ref sw) = self.scenes_workspace {
+                    row.child(
+                        div()
+                            .id("app-shell-scenes-slot")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(sw.clone()),
                     )
                 } else {
                     row

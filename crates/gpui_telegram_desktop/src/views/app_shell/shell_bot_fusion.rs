@@ -5381,6 +5381,12 @@ impl AppShell {
 
             let mut sections: Vec<AnyElement> = Vec::new();
 
+            if let Some(cid) = self.stage.read(cx).active_chat_id {
+                if let Some(cua_pill) = self.render_cua_chat_action_pill(cid, &pal, lang, cx) {
+                    sections.push(cua_pill);
+                }
+            }
+
             // 1. Active inline `ask_ui` approval cards
             for (idx, card) in snap.ask_cards.iter().enumerate() {
                 let wf_ok = card.workflow_id.clone();

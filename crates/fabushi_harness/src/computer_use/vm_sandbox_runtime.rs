@@ -343,3 +343,68 @@ async fn read_stream_capped<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usiz
     }
     out
 }
+
+/// Hard response size cap for `fabushi-guestd` control-plane JSON responses (512 KiB).
+pub(super) const MAX_GUESTD_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+/// Default timeout for loopback HTTP calls to `fabushi-guestd`.
+pub(super) const DEFAULT_GUESTD_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Redacts a known sandbox secret token (plus general sensitive patterns) from diagnostics.
+pub(super) fn redact_sandbox_secret(text: &str, secret: &str) -> String {
+    let stripped = if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[REDACTED_SANDBOX_TOKEN]")
+    };
+    redact_sensitive_text(&stripped)
+}
+
+/// Builds a strictly loopback-only HTTP client (no proxies, no redirects, explicit timeouts).
+pub(super) fn build_loopback_guestd_client(
+    timeout: Duration,
+) -> Result<reqwest::Client, SandboxError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .connect_timeout(timeout.min(Duration::from_secs(3)))
+        .timeout(timeout)
+        .build()
+        .map_err(|err| SandboxError::GuestStreamError {
+            sandbox_id: "loopback_client".to_string(),
+            reason: err.to_string(),
+        })
+}
+
+/// Sends a bounded loopback HTTP request with Bearer token auth to `127.0.0.1:<host_port><path>`.
+pub(super) async fn send_guestd_loopback_request(
+    sandbox_id: &str,
+    method: reqwest::Method,
+    host_port: u16,
+    path: &str,
+    token: &str,
+    json_body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(reqwest::StatusCode, Vec<u8>), SandboxError> {
+    let url = SandboxReadinessProbe::build_loopback_http_url(host_port, path)?;
+    let client = build_loopback_guestd_client(timeout)?;
+    let mut req = client.request(method, url).bearer_auth(token);
+    if let Some(payload) = json_body {
+        req = req.json(payload);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|err| SandboxError::GuestStreamError {
+            sandbox_id: sandbox_id.to_string(),
+            reason: redact_sandbox_secret(&err.to_string(), token),
+        })?;
+    let status = resp.status();
+    let body = read_body_bounded(&mut resp, MAX_GUESTD_HTTP_RESPONSE_BYTES)
+        .await
+        .map_err(|err| SandboxError::GuestStreamError {
+            sandbox_id: sandbox_id.to_string(),
+            reason: err.to_string(),
+        })?;
+    Ok((status, body))
+}
+

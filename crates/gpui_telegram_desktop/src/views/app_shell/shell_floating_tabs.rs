@@ -179,6 +179,9 @@ pub enum FloatingTabContent {
     },
     CustomTab(WorkspaceCustomTab),
     SidePane(SidePanelPaneKind),
+    ComputerWindowStream(
+        crate::views::app_shell::shell_floating_cua::FloatingComputerStreamState,
+    ),
 }
 
 impl FloatingTabContent {
@@ -212,6 +215,7 @@ impl FloatingTabContent {
                     is_zh,
                 )
                 .to_string(),
+            Self::ComputerWindowStream(state) => state.display_title(is_zh),
         }
     }
 
@@ -244,12 +248,17 @@ impl FloatingTabContent {
                 SidePanelPaneKind::Tasks => tr_str(lang, "任务", "Tasks"),
                 SidePanelPaneKind::Review => tr_str(lang, "变更", "Diff"),
             },
+            Self::ComputerWindowStream(state) => state.source.badge_label(is_zh),
         }
     }
 
     pub fn default_size(&self) -> (f32, f32) {
         match self {
             Self::MiniApp(_) => (FLOATING_MINIAPP_DEFAULT_W, FLOATING_MINIAPP_DEFAULT_H),
+            Self::ComputerWindowStream(_) => (
+                crate::views::app_shell::shell_floating_cua::FLOATING_CUA_DEFAULT_W,
+                crate::views::app_shell::shell_floating_cua::FLOATING_CUA_DEFAULT_H,
+            ),
             _ => (FLOATING_TAB_DEFAULT_W, FLOATING_TAB_DEFAULT_H),
         }
     }
@@ -293,6 +302,11 @@ pub struct ShellFloatingTabsState {
     pub resizing_window: Option<FloatingWindowResizeState>,
     /// Floating window ID currently focused for custom Page/Presentation keyboard input.
     pub focused_custom_tab_window_id: Option<String>,
+    /// Floating CUA software window ID currently focused for Interactive keyboard forwarding.
+    pub focused_cua_stream_window_id: Option<String>,
+    /// Per-chat CUA stream IDs explicitly closed/dismissed by the user so routine updates
+    /// do not annoyingly re-pop them (overridden automatically on `HumanCheckpointTriggered`).
+    pub dismissed_cua_streams_by_chat: HashMap<u64, HashSet<String>>,
 }
 
 impl ShellFloatingTabsState {
@@ -535,6 +549,9 @@ impl ShellFloatingTabsState {
         if self.focused_custom_tab_window_id.as_deref() == Some(window_id) {
             self.focused_custom_tab_window_id = None;
         }
+        if self.focused_cua_stream_window_id.as_deref() == Some(window_id) {
+            self.focused_cua_stream_window_id = None;
+        }
         if self
             .resizing_window
             .as_ref()
@@ -576,6 +593,8 @@ impl ShellFloatingTabsState {
         self.last_chat_column_size = None;
         self.resizing_window = None;
         self.focused_custom_tab_window_id = None;
+        self.focused_cua_stream_window_id = None;
+        self.dismissed_cua_streams_by_chat.clear();
     }
 }
 
@@ -1707,6 +1726,20 @@ impl AppShell {
             FloatingTabContent::SidePane(pane) => {
                 self.open_unified_side_panel_pane(pane, cx);
             }
+            FloatingTabContent::ComputerWindowStream(state) => {
+                let target_node = if state.node_id.trim().is_empty()
+                    || state.node_id.starts_with("local:")
+                {
+                    self.computers
+                        .current_host_node_id
+                        .clone()
+                        .unwrap_or_else(|| state.node_id.clone())
+                } else {
+                    state.node_id.clone()
+                };
+                self.cleanup_closing_floating_cua_window(window_id, fw.bound_chat_id, state, cx);
+                self.open_remote_workbench_for_node(target_node, cx);
+            }
         }
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
@@ -1824,6 +1857,9 @@ impl AppShell {
                 }
             }
             FloatingTabContent::SidePane(_) => {}
+            FloatingTabContent::ComputerWindowStream(state) => {
+                self.cleanup_closing_floating_cua_window(window_id, fw.bound_chat_id, state, cx);
+            }
         }
         self.sync_floating_counts_to_sidebar(cx);
         self.persist_workspace_tab_session_now(cx);
@@ -2159,6 +2195,13 @@ impl AppShell {
                         _ => {}
                     }
                     sections.push(block);
+                }
+                FloatingTabContent::ComputerWindowStream(state) => {
+                    let summary = state.build_bot_context_summary();
+                    sections.push(format!(
+                        "### Floating Window #{num} [Live Computer Window] (window_id={}, stream_id={}, collapsed={})\n{summary}",
+                        fw.id, state.stream_id, fw.collapsed
+                    ));
                 }
             }
         }

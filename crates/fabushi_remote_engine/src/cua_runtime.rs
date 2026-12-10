@@ -8,23 +8,29 @@
 
 use crate::accessibility::AccessibilityEngine;
 use crate::capabilities::{current_display_server, probe_host_capabilities};
+use crate::capture::window_stream::WindowStreamHub;
 use crate::capture::{CaptureFormat, ScreenCaptureEngine};
 use crate::control_lease::RemoteControlHub;
+use crate::cursor_overlay::NativeCursorOverlayManager;
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::focus_guard::{FocusGuard, PerPidMutationLock};
+use crate::grounding::{GroundedWindowView, GroundingOptions, VisualGrounder};
 use crate::input::{
     BackgroundRefusal, KeyboardActionParams, MouseActionParams, NativeInputEngine,
     WindowBackgroundRequest,
 };
 use crate::presence::CursorPresenceHub;
 use crate::snapshot_store::SnapshotStore;
+use crate::trajectory::{RecordStepInput, TrajectoryRecorder};
 use crate::verify_state::{VerifyStateEngine, VerifyStateRequest};
 use gpui_telegram_proto::{
-    ActionTarget, AgentCursorPresenceDto, AppInfoDto, HostCapabilitiesDto, InputDeliveryMode,
-    VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
+    ActionTarget, AgentCursorPresenceDto, AppInfoDto, CuaTrajectoryDto, HostCapabilitiesDto,
+    InputDeliveryMode, NativeCursorOverlayConfigDto, VerifyStateResultDto, WindowCaptureMode,
+    WindowInfoDto, WindowStateSnapshotDto,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Request payload for [`FabushiCuaRuntime::get_window_state`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -107,6 +113,10 @@ pub struct FabushiCuaRuntime {
     capture: Arc<ScreenCaptureEngine>,
     input: Arc<NativeInputEngine>,
     presence: Arc<CursorPresenceHub>,
+    window_streams: Arc<WindowStreamHub>,
+    cursor_overlay: Arc<NativeCursorOverlayManager>,
+    grounder: Arc<VisualGrounder>,
+    trajectory: Arc<TrajectoryRecorder>,
     verify_engine: VerifyStateEngine,
     daemon_version: String,
 }
@@ -161,6 +171,19 @@ impl FabushiCuaRuntime {
         presence: Arc<CursorPresenceHub>,
         daemon_version: impl Into<String>,
     ) -> Self {
+        let cursor_overlay = presence
+            .overlay()
+            .unwrap_or_else(|| {
+                let mgr = Arc::new(NativeCursorOverlayManager::new());
+                presence.attach_overlay(Arc::clone(&mgr));
+                mgr
+            });
+        let window_streams = Arc::new(WindowStreamHub::new(
+            Arc::clone(&capture),
+            Arc::clone(&presence),
+        ));
+        let grounder = Arc::new(VisualGrounder::new());
+        let trajectory = Arc::new(TrajectoryRecorder::new());
         let verify_engine = VerifyStateEngine::new(Arc::clone(&accessibility));
         Self {
             control_hub,
@@ -171,6 +194,10 @@ impl FabushiCuaRuntime {
             capture,
             input,
             presence,
+            window_streams,
+            cursor_overlay,
+            grounder,
+            trajectory,
             verify_engine,
             daemon_version: daemon_version.into(),
         }
@@ -216,6 +243,76 @@ impl FabushiCuaRuntime {
 
     pub fn presence(&self) -> &Arc<CursorPresenceHub> {
         &self.presence
+    }
+
+    pub fn window_streams(&self) -> &Arc<WindowStreamHub> {
+        &self.window_streams
+    }
+
+    pub fn cursor_overlay(&self) -> &Arc<NativeCursorOverlayManager> {
+        &self.cursor_overlay
+    }
+
+    pub fn grounder(&self) -> &Arc<VisualGrounder> {
+        &self.grounder
+    }
+
+    pub fn trajectory(&self) -> &Arc<TrajectoryRecorder> {
+        &self.trajectory
+    }
+
+    /// Updates local click-through Agent cursor overlay configuration.
+    pub fn set_cursor_overlay_config(
+        &self,
+        config: NativeCursorOverlayConfigDto,
+    ) -> EngineResult<NativeCursorOverlayConfigDto> {
+        self.cursor_overlay.set_config(config)
+    }
+
+    /// Lists all recorded CUA trajectories held in bounded ring memory.
+    pub fn list_trajectories(&self) -> Vec<CuaTrajectoryDto> {
+        self.trajectory.list_trajectories()
+    }
+
+    /// Exports a recorded CUA trajectory as structured JSON timeline data.
+    pub fn export_trajectory_json(&self, trajectory_id: &str) -> EngineResult<String> {
+        self.trajectory.export_timeline_json(trajectory_id)
+    }
+
+    /// Captures a window state snapshot and fuses AX tokens + Set-of-Marks + optional OS OCR
+    /// and precision `crop_bounds` / `zoom` inspection via [`VisualGrounder`].
+    pub fn ground_window_state(
+        &self,
+        req: &WindowStateRequest,
+        options: &GroundingOptions,
+    ) -> EngineResult<GroundedWindowView> {
+        let snap = self.get_window_state(req)?;
+        let rgba = if options.annotate_som_image || options.include_ocr || options.crop_bounds.is_some() {
+            let display_id = self
+                .accessibility
+                .find_window_record(snap.pid, Some(snap.window_id))
+                .ok()
+                .and_then(|w| w.display_id)
+                .unwrap_or(0);
+            let fallback_bounds = (snap.bounds[2] > 0 && snap.bounds[3] > 0).then_some(snap.bounds);
+            let frame = self.capture.capture_window_by_id(
+                snap.window_id,
+                display_id,
+                fallback_bounds,
+                options.max_image_dimension,
+                CaptureFormat::Png,
+            )?;
+            Some(
+                image::load_from_memory(&frame.data)
+                    .map(|img| img.to_rgba8())
+                    .map_err(|e| {
+                        RemoteEngineError::Other(format!("grounding frame decode error: {e}"))
+                    })?,
+            )
+        } else {
+            None
+        };
+        self.grounder.ground_window(&snap, rgba.as_ref(), options)
     }
 
     /// Probes host capabilities honestly without faking unsupported backends.
@@ -331,7 +428,8 @@ impl FabushiCuaRuntime {
         &self,
         req: &VerifyStateRequest,
     ) -> EngineResult<VerifyStateResultDto> {
-        self.verify_engine
+        let result = self
+            .verify_engine
             .verify(
                 req,
                 &self.snapshot_store,
@@ -341,7 +439,16 @@ impl FabushiCuaRuntime {
                     None
                 },
             )
-            .await
+            .await?;
+        if let Some(sid) = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.trajectory.attach_verify_result(sid, None, &result);
+        }
+        Ok(result)
     }
 
     /// Returns all currently active human & AI agent cursors.
@@ -378,6 +485,105 @@ impl FabushiCuaRuntime {
     /// 4. Strict `ActionTarget::Desktop + InputDeliveryMode::Background` refusal.
     /// 5. Guaranteed prior-focus and prior-cursor restoration on `Foreground` delivery.
     pub async fn execute_targeted_action(
+        &self,
+        req: &TargetedActionRequest,
+    ) -> EngineResult<TargetedActionResult> {
+        let capture_thumbs = self.trajectory.capture_thumbnails_enabled();
+        let before_frame = if capture_thumbs {
+            self.capture_trajectory_thumbnail_frame(&req.target)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let result = self.execute_targeted_action_inner(req).await?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let after_frame = if capture_thumbs {
+            self.capture_trajectory_thumbnail_frame(&req.target)
+        } else {
+            None
+        };
+
+        let traj_id = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let (cursor_x, cursor_y) = self.resolve_recorded_cursor_coords(req);
+        let target_summary = format_action_target_summary(req, &result);
+        let _ = self.trajectory.record_step(
+            traj_id,
+            RecordStepInput {
+                timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+                action_name: result.action.clone(),
+                target_summary,
+                cursor_x,
+                cursor_y,
+                delivery_mode: result.delivered_mode,
+                before_frame,
+                after_frame,
+                before_frame_b64: None,
+                after_frame_b64: None,
+                verify_passed: None,
+                verify_summary: None,
+                duration_ms,
+            },
+        );
+        Ok(result)
+    }
+
+    fn capture_trajectory_thumbnail_frame(
+        &self,
+        target: &ActionTarget,
+    ) -> Option<crate::capture::CapturedFrame> {
+        match target {
+            ActionTarget::Window { window_id, .. } => self
+                .capture
+                .capture_window_by_id(
+                    *window_id,
+                    0,
+                    None,
+                    Some(480),
+                    CaptureFormat::Jpeg { quality: 68 },
+                )
+                .ok(),
+            ActionTarget::Desktop { display_id } => {
+                let idx = display_id.parse::<u32>().unwrap_or(0);
+                self.capture
+                    .capture_screen_scaled(
+                        idx,
+                        CaptureFormat::Jpeg { quality: 68 },
+                        Some(480),
+                        Some(480),
+                    )
+                    .ok()
+            }
+        }
+    }
+
+    fn resolve_recorded_cursor_coords(
+        &self,
+        req: &TargetedActionRequest,
+    ) -> (Option<i32>, Option<i32>) {
+        if let Some(sid) = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(entry) = self
+                .presence
+                .snapshot_active()
+                .into_iter()
+                .find(|c| c.session_id == sid)
+            {
+                return (Some(entry.x), Some(entry.y));
+            }
+        }
+        (req.x, req.y)
+    }
+
+    async fn execute_targeted_action_inner(
         &self,
         req: &TargetedActionRequest,
     ) -> EngineResult<TargetedActionResult> {
@@ -1245,4 +1451,20 @@ fn is_clickable_semantic_action(action: &str) -> bool {
 
 fn is_px_to_ax_promotable_action(action_low: &str) -> bool {
     matches!(action_low, "click" | "left_click" | "right_click")
+}
+
+fn format_action_target_summary(
+    req: &TargetedActionRequest,
+    res: &TargetedActionResult,
+) -> String {
+    if let Some(ref token) = res.element_token {
+        return match (res.pid, res.window_id) {
+            (Some(pid), Some(wid)) => format!("element:{token} (pid={pid}, window={wid})"),
+            _ => format!("element:{token}"),
+        };
+    }
+    match &req.target {
+        ActionTarget::Window { pid, window_id } => format!("window(pid={pid}, id={window_id})"),
+        ActionTarget::Desktop { display_id } => format!("desktop({display_id})"),
+    }
 }

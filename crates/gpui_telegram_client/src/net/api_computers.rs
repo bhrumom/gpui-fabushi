@@ -3944,6 +3944,467 @@ impl HttpClient {
     }
 }
 
+/// Hard ceiling on incoming `fabushi-guestd` HTTP JSON responses (16 MiB).
+const MAX_GUESTD_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on incoming `fabushi-guestd` `/media` WebSocket JSON messages (6 MiB).
+const MAX_GUESTD_WS_MSG_BYTES: usize = 6 * 1024 * 1024;
+/// Hard ceiling on Teleport tar archive payload bytes built on the client (16 MiB).
+const MAX_CLIENT_TELEPORT_TAR_BYTES: usize = 16 * 1024 * 1024;
+
+/// Validates that a `fabushi-guestd` HTTP or WebSocket URL resolves strictly to loopback
+/// (`127.0.0.1`, `localhost`, or `::1`), refusing remote/SSRF targets fail-closed.
+pub fn validate_loopback_guestd_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty guestd endpoint URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid guestd URL '{trimmed}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" | "ws" | "wss" => {}
+        other => {
+            return Err(format!("unsupported guestd URL scheme '{other}'"));
+        }
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "guestd URL missing host".to_string())?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if !is_loopback {
+        return Err(format!(
+            "refused non-loopback guestd host '{host}' (loopback-only invariant)"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn build_loopback_guestd_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build loopback HTTP client: {e}"))
+}
+
+async fn read_bounded_http_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    use futures::StreamExt as _;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("failed reading guestd response body: {e}"))?;
+        if buf.len().saturating_add(bytes.len()) > MAX_GUESTD_HTTP_BODY_BYTES {
+            return Err("guestd HTTP response exceeded 16 MiB safety limit".to_string());
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(buf)
+}
+
+/// Opens a ticketed media stream session on a loopback `fabushi-guestd` sandbox daemon.
+pub async fn guestd_open_window_stream(
+    endpoint_loopback: &str,
+    bearer_token: Option<&str>,
+    req: &gpui_telegram_proto::remote_control_contracts::OpenWindowStreamRequest,
+) -> Result<gpui_telegram_proto::remote_control_contracts::WindowStreamTicketDto, String> {
+    let base = validate_loopback_guestd_url(endpoint_loopback)?;
+    let url = format!(
+        "{}/api/v1/guest/media/open",
+        base.as_str().trim_end_matches('/')
+    );
+    let client = build_loopback_guestd_http_client()?;
+    let mut rb = client.post(&url).json(req);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        rb = rb.bearer_auth(tok);
+    }
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("guestd media/open request failed: {e}"))?;
+    let status = resp.status();
+    let bytes = read_bounded_http_body(resp).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "guestd media/open rejected ({}): {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid WindowStreamTicketDto JSON from guestd: {e}"))
+}
+
+/// Closes an active media stream session on a loopback `fabushi-guestd` daemon.
+pub async fn guestd_close_window_stream(
+    endpoint_loopback: &str,
+    bearer_token: Option<&str>,
+    session_id: &str,
+) -> Result<(), String> {
+    let base = validate_loopback_guestd_url(endpoint_loopback)?;
+    let sid = percent_encode_rfc3986(session_id.trim());
+    let url = format!(
+        "{}/api/v1/guest/media/{sid}",
+        base.as_str().trim_end_matches('/')
+    );
+    let client = build_loopback_guestd_http_client()?;
+    let mut rb = client.delete(&url);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        rb = rb.bearer_auth(tok);
+    }
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("guestd media close failed: {e}"))?;
+    if resp.status().is_success() || resp.status().as_u16() == 404 || resp.status().as_u16() == 410 {
+        Ok(())
+    } else {
+        Err(format!("guestd media close returned HTTP {}", resp.status().as_u16()))
+    }
+}
+
+/// Lists recent structured action trajectories recorded inside a loopback `fabushi-guestd` sandbox.
+pub async fn guestd_list_trajectories(
+    endpoint_loopback: &str,
+    bearer_token: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<gpui_telegram_proto::computer_contracts::CuaTrajectoryDto>, String> {
+    let base = validate_loopback_guestd_url(endpoint_loopback)?;
+    let mut url = format!(
+        "{}/api/v1/guest/trajectories",
+        base.as_str().trim_end_matches('/')
+    );
+    if let Some(lim) = limit {
+        url.push_str(&format!("?limit={}", lim.clamp(1, 64)));
+    }
+    let client = build_loopback_guestd_http_client()?;
+    let mut rb = client.get(&url);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        rb = rb.bearer_auth(tok);
+    }
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("guestd trajectories request failed: {e}"))?;
+    let status = resp.status();
+    let bytes = read_bounded_http_body(resp).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "guestd trajectories rejected ({}): {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid Vec<CuaTrajectoryDto> JSON from guestd: {e}"))
+}
+
+/// Calls `POST /api/v1/guest/teleport/import` on a loopback `fabushi-guestd` sandbox daemon
+/// with a user-confirmed [`TeleportApprovalDto`] and SHA-256 verified POSIX tar archive.
+pub async fn guestd_import_teleport(
+    endpoint_loopback: &str,
+    bearer_token: Option<&str>,
+    manifest: &gpui_telegram_proto::computer_contracts::TeleportManifestDto,
+    approval: &gpui_telegram_proto::computer_contracts::TeleportApprovalDto,
+    archive_bytes: &[u8],
+) -> Result<gpui_telegram_proto::computer_contracts::TeleportTransferResultDto, String> {
+    let base = validate_loopback_guestd_url(endpoint_loopback)?;
+    if archive_bytes.len() > MAX_CLIENT_TELEPORT_TAR_BYTES {
+        return Err("Teleport archive exceeds 16 MiB client safety cap".to_string());
+    }
+    manifest.validate_approval(approval)?;
+    let url = format!(
+        "{}/api/v1/guest/teleport/import",
+        base.as_str().trim_end_matches('/')
+    );
+    let archive_b64 = base64::engine::general_purpose::STANDARD.encode(archive_bytes);
+    let body = serde_json::json!({
+        "approval": approval,
+        "manifest": manifest,
+        "archive_b64": archive_b64,
+    });
+    let client = build_loopback_guestd_http_client()?;
+    let mut rb = client.post(&url).json(&body);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        rb = rb.bearer_auth(tok);
+    }
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("guestd teleport/import request failed: {e}"))?;
+    let bytes = read_bounded_http_body(resp).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid TeleportTransferResultDto from guestd: {e}"))
+}
+
+/// Builds a strictly confined POSIX ustar tar archive from `(relative_path, content_bytes)` pairs
+/// compatible with `fabushi-guestd`'s `/api/v1/guest/teleport/import` extractor.
+///
+/// Rejects absolute paths, `..` traversal segments, backslashes, NUL bytes, and archives > 16 MiB.
+pub fn build_posix_ustar_teleport_archive(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for (raw_name, data) in entries {
+        let clean = raw_name.trim().trim_start_matches("./");
+        if clean.is_empty()
+            || clean.starts_with('/')
+            || clean.contains('\\')
+            || clean.contains('\0')
+            || clean.split('/').any(|seg| seg == ".." || seg.is_empty())
+        {
+            return Err(format!(
+                "refused unsafe Teleport archive entry path '{raw_name}'"
+            ));
+        }
+        let name_bytes = clean.as_bytes();
+        if name_bytes.len() > 100 {
+            return Err(format!(
+                "Teleport entry filename exceeds 100-byte ustar limit: '{clean}'"
+            ));
+        }
+        let padded_data_len = (data.len() + 511) & !511;
+        if out
+            .len()
+            .saturating_add(512)
+            .saturating_add(padded_data_len)
+            .saturating_add(1024)
+            > MAX_CLIENT_TELEPORT_TAR_BYTES
+        {
+            return Err("Teleport tar archive exceeds 16 MiB client safety cap".to_string());
+        }
+
+        let mut header = [0u8; 512];
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        // mode: 0000644\0
+        header[100..108].copy_from_slice(b"0000644\0");
+        // uid / gid: 0000000\0
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        // size in 11 octal digits + NUL
+        let size_oct = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        // mtime
+        let mtime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mtime_oct = format!("{mtime:011o}\0");
+        header[136..148].copy_from_slice(mtime_oct.as_bytes());
+        // checksum field filled with spaces during checksum calculation
+        header[148..156].fill(b' ');
+        // typeflag '0' (regular file)
+        header[156] = b'0';
+        // ustar magic + version
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let chk_oct = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(chk_oct.as_bytes());
+
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        let pad = padded_data_len - data.len();
+        if pad > 0 {
+            out.resize(out.len() + pad, 0u8);
+        }
+    }
+    // Standard POSIX tar two 512-byte zero blocks trailer.
+    out.resize(out.len() + 1024, 0u8);
+    Ok(out)
+}
+
+/// Incoming events parsed from a ticketed `fabushi-guestd` `/media` WebSocket session.
+#[derive(Debug, Clone)]
+pub enum GuestdMediaEvent {
+    Frame(gpui_telegram_proto::remote_control_contracts::WindowStreamFrameDto),
+    Presence(Vec<AgentCursorPresenceDto>),
+    TakeoverState(gpui_telegram_proto::computer_contracts::TakeoverController),
+    Error { code: String, message: String },
+    Closed(String),
+}
+
+/// Outbound interactive commands forwarded over a live `fabushi-guestd` `/media` WebSocket.
+#[derive(Debug, Clone)]
+pub enum GuestdMediaClientCmd {
+    Pointer {
+        action: String,
+        nx: f32,
+        ny: f32,
+        scroll_x: Option<i32>,
+        scroll_y: Option<i32>,
+    },
+    Keyboard {
+        action: String,
+        key: Option<String>,
+        text: Option<String>,
+        modifiers: Vec<String>,
+    },
+    Takeover,
+    Handback,
+    RequestKeyframe,
+    Close,
+}
+
+/// Connects to a ticketed `fabushi-guestd` `/media` WebSocket stream, enforcing loopback-only
+/// validation when `ticket.policy.loopback_only` is set and capping inbound frame sizes.
+pub async fn spawn_guestd_media_ws_stream(
+    ticket: &gpui_telegram_proto::remote_control_contracts::WindowStreamTicketDto,
+) -> Result<
+    (
+        tokio::sync::mpsc::UnboundedSender<GuestdMediaClientCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<GuestdMediaEvent>,
+    ),
+    String,
+> {
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    if ticket.policy.loopback_only {
+        validate_loopback_guestd_url(&ticket.media_ws_url)?;
+    }
+    let mut req = ticket
+        .media_ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| format!("invalid guestd media WS URL: {e}"))?;
+    if let Some(tok) = ticket
+        .ticket_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(val) =
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+                "fabushi.media.v1, fabushi.ticket.{tok}"
+            ))
+        {
+            req.headers_mut().insert("Sec-WebSocket-Protocol", val);
+        }
+    }
+
+    let (ws_stream, _resp) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "guestd media WebSocket connection timed out".to_string())?
+    .map_err(|e| format!("guestd media WebSocket connect failed: {e}"))?;
+
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<GuestdMediaClientCmd>();
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<GuestdMediaEvent>();
+
+    tokio::spawn(async move {
+        let mut close_reason = "disconnected".to_string();
+        loop {
+            tokio::select! {
+                Some(cmd) = cmd_rx.recv() => {
+                    match cmd {
+                        GuestdMediaClientCmd::Close => {
+                            let _ = ws_sink.send(Message::Text(r#"{"type":"close"}"#.into())).await;
+                            let _ = ws_sink.close().await;
+                            close_reason = "client_closed".to_string();
+                            break;
+                        }
+                        other => {
+                            let payload = match other {
+                                GuestdMediaClientCmd::Pointer { action, nx, ny, scroll_x, scroll_y } => serde_json::json!({
+                                    "type": "pointer",
+                                    "action": action,
+                                    "nx": nx,
+                                    "ny": ny,
+                                    "scroll_x": scroll_x,
+                                    "scroll_y": scroll_y,
+                                }),
+                                GuestdMediaClientCmd::Keyboard { action, key, text, modifiers } => serde_json::json!({
+                                    "type": "keyboard",
+                                    "action": action,
+                                    "key": key,
+                                    "text": text,
+                                    "modifiers": modifiers,
+                                }),
+                                GuestdMediaClientCmd::Takeover => serde_json::json!({ "type": "takeover" }),
+                                GuestdMediaClientCmd::Handback => serde_json::json!({ "type": "handback" }),
+                                GuestdMediaClientCmd::RequestKeyframe => serde_json::json!({ "type": "request_keyframe" }),
+                                GuestdMediaClientCmd::Close => unreachable!(),
+                            };
+                            if ws_sink.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                close_reason = "write_failed".to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+                msg_opt = ws_source.next() => {
+                    let Some(msg_res) = msg_opt else {
+                        break;
+                    };
+                    match msg_res {
+                        Ok(Message::Text(txt)) => {
+                            if txt.len() > MAX_GUESTD_WS_MSG_BYTES {
+                                let _ = ev_tx.send(GuestdMediaEvent::Error {
+                                    code: "frame_too_large".to_string(),
+                                    message: "Incoming media WS message exceeded 6 MiB safety cap".to_string(),
+                                });
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                                    "frame" => {
+                                        if let Some(f_val) = val.get("frame") {
+                                            if let Ok(frame) = serde_json::from_value(f_val.clone()) {
+                                                let _ = ev_tx.send(GuestdMediaEvent::Frame(frame));
+                                            }
+                                        }
+                                    }
+                                    "presence" => {
+                                        if let Some(c_val) = val.get("cursors") {
+                                            if let Ok(cursors) = serde_json::from_value(c_val.clone()) {
+                                                let _ = ev_tx.send(GuestdMediaEvent::Presence(cursors));
+                                            }
+                                        }
+                                    }
+                                    "takeover_state" => {
+                                        if let Some(c_val) = val.get("controller") {
+                                            if let Ok(ctrl) = serde_json::from_value(c_val.clone()) {
+                                                let _ = ev_tx.send(GuestdMediaEvent::TakeoverState(ctrl));
+                                            }
+                                        }
+                                    }
+                                    "error" => {
+                                        let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("error").to_string();
+                                        let message = val.get("message").and_then(|v| v.as_str()).unwrap_or("media stream error").to_string();
+                                        let _ = ev_tx.send(GuestdMediaEvent::Error { code, message });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(Message::Close(frame)) => {
+                            close_reason = frame
+                                .map(|f| f.reason.to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "remote_closed".to_string());
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            close_reason = format!("ws_error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ev_tx.send(GuestdMediaEvent::Closed(close_reason));
+    });
+
+    Ok((cmd_tx, ev_rx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5121,5 +5582,33 @@ mod tests {
         );
 
         engine.reset_kill_switch();
+    }
+
+    #[test]
+    fn guestd_loopback_url_validation_rejects_remote_hosts() {
+        assert!(validate_loopback_guestd_url("http://127.0.0.1:3211").is_ok());
+        assert!(validate_loopback_guestd_url("ws://localhost:3211/media?ticket=abc").is_ok());
+        assert!(validate_loopback_guestd_url("http://[::1]:3211").is_ok());
+        assert!(validate_loopback_guestd_url("http://169.254.169.254/latest").is_err());
+        assert!(validate_loopback_guestd_url("ws://192.168.1.20:3211/media").is_err());
+        assert!(validate_loopback_guestd_url("https://example.com").is_err());
+        assert!(validate_loopback_guestd_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn posix_ustar_teleport_archive_builds_valid_tar_and_rejects_traversal() {
+        let tar_bytes = build_posix_ustar_teleport_archive(&[
+            ("notes.txt", b"hello sandbox"),
+            ("src/app.rs", b"fn main() {}"),
+        ])
+        .expect("valid tar archive");
+        assert_eq!(tar_bytes.len() % 512, 0);
+        assert!(tar_bytes.len() >= 512 * 6);
+        assert_eq!(&tar_bytes[..9], b"notes.txt");
+        assert_eq!(&tar_bytes[257..263], b"ustar\0");
+
+        assert!(build_posix_ustar_teleport_archive(&[("../escape.txt", b"x")]).is_err());
+        assert!(build_posix_ustar_teleport_archive(&[("/etc/passwd", b"x")]).is_err());
+        assert!(build_posix_ustar_teleport_archive(&[("bad\\path.txt", b"x")]).is_err());
     }
 }

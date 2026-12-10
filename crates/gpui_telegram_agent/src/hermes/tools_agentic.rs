@@ -6,7 +6,9 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
-use crate::computer::cua_executor::{TargetedCuaRequest, format_cua_refusal_for_llm};
+use crate::computer::cua_executor::{
+    SandboxToolRequest, TargetedCuaRequest, format_cua_refusal_for_llm,
+};
 use crate::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
     CUA_BACKEND_UNAVAILABLE_ERR, ComputerCloudProvider, CuaAction, CuaExecutor,
@@ -15,10 +17,18 @@ use crate::computer::{
 use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
 use crate::tasks::{CronExecutionRecord, CronRoutine};
-use fabushi_harness::sanitize_tool_arguments;
-use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+use fabushi_harness::computer_use::{
+    ComputerUsePermissionMode, ComputerUsePolicyGate, CuaDriverSidecarConfig,
+    LiveComputerUseCoordinator, SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
+    TeleportManifestProposalRequest,
 };
+use fabushi_harness::sanitize_tool_arguments;
+use fabushi_harness::security::approval::ApprovalLedger;
+use gpui_telegram_proto::computer_contracts::{
+    ActionTarget, AgentCursorPresenceDto, InputDeliveryMode, StatePredicateDto, TakeoverController,
+    TeleportItemKind, TrajectoryStepDto, WindowCaptureMode,
+};
+use gpui_telegram_proto::remote_control_contracts::{StreamTargetKind, WindowStreamMode};
 
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -206,6 +216,9 @@ pub async fn execute_agentic_tool(
         "computer_windows" => tool_computer_windows(args, ctx).await,
         "computer_window_state" => tool_computer_window_state(args, ctx).await,
         "computer_verify_state" => tool_computer_verify_state(args, ctx).await,
+        "computer_sandbox" => tool_computer_sandbox(args, ctx).await,
+        "computer_teleport_prepare" => tool_computer_teleport_prepare(args, ctx).await,
+        "computer_trajectory" => tool_computer_trajectory(args, ctx).await,
         "voice_session" => tool_voice_session(args, ctx),
         "manage_connections" => tool_manage_connections(args, ctx).await,
         "think" | "reason" => tool_reasoning(name, args),
@@ -1644,6 +1657,19 @@ const FORBIDDEN_CUA_TRUST_KEYS: &[&str] = &[
     "lease_valid",
     "sessionid",
     "session_id",
+    "approved",
+    "bypass",
+    "token",
+    "authtoken",
+    "auth_token",
+    "guesttoken",
+    "guest_token",
+    "defaultselected",
+    "default_selected",
+    "teleportapproval",
+    "teleport_approval",
+    "acknowledgedsensitiveids",
+    "acknowledged_sensitive_ids",
 ];
 
 fn strip_forbidden_cua_keys(val: &mut Value) {
@@ -1865,14 +1891,26 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 .and_then(|v| v.as_str())
                 .unwrap_or("local_desktop");
             match broker.acquire_lease(&ctx.session_id, device_id) {
-                Some(lease) => HermesToolResult::ok(
-                    "computer_use",
-                    format!(
-                        "Acquired ComputerControlLease {} (gen={}, device={})",
-                        lease.lease_id, lease.generation, lease.target_device_id
-                    ),
-                    Some(serde_json::to_value(&lease).unwrap_or_default()),
-                ),
+                Some(lease) => {
+                    if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                        let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+                        coord.emit_takeover_state_changed(
+                            ctx.session_id.clone(),
+                            bound_chat_id,
+                            lease.target_device_id.clone(),
+                            StreamTargetKind::Desktop { display_id: None },
+                            TakeoverController::Agent,
+                        );
+                    }
+                    HermesToolResult::ok(
+                        "computer_use",
+                        format!(
+                            "Acquired ComputerControlLease {} (gen={}, device={})",
+                            lease.lease_id, lease.generation, lease.target_device_id
+                        ),
+                        Some(serde_json::to_value(&lease).unwrap_or_default()),
+                    )
+                }
                 None => {
                     HermesToolResult::err("computer_use", "Failed to acquire ComputerControlLease")
                 }
@@ -1900,6 +1938,16 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 return HermesToolResult::err("computer_use", "ComputerLeaseBroker lock poisoned");
             };
             let generation = broker.emergency_takeover();
+            if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+                coord.emit_takeover_state_changed(
+                    ctx.session_id.clone(),
+                    bound_chat_id,
+                    "local:desktop",
+                    StreamTargetKind::Desktop { display_id: None },
+                    TakeoverController::User,
+                );
+            }
             HermesToolResult::ok(
                 "computer_use",
                 format!(
@@ -2226,6 +2274,47 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     modifiers,
                     expected_frame_id,
                 };
+                let step_started = std::time::Instant::now();
+                let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+                let stream_target = action_target_to_stream_target(&target, &args);
+                let target_node_label = resolved_node
+                    .clone()
+                    .unwrap_or_else(|| lease.target_device_id.clone());
+                if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                    coord.emit_stream_opened(
+                        ctx.session_id.clone(),
+                        bound_chat_id,
+                        target_node_label.clone(),
+                        stream_target.clone(),
+                        None,
+                        WindowStreamMode::Watch,
+                        Some("native".to_string()),
+                    );
+                    if let (Some(cx), Some(cy)) = (x, y) {
+                        coord.emit_agent_cursor_moved(
+                            ctx.session_id.clone(),
+                            bound_chat_id,
+                            target_node_label.clone(),
+                            stream_target.clone(),
+                            AgentCursorPresenceDto {
+                                session_id: ctx.session_id.clone(),
+                                label: ctx
+                                    .bot_name
+                                    .clone()
+                                    .unwrap_or_else(|| "Fabushi Agent".to_string()),
+                                x: cx,
+                                y: cy,
+                                nx: 0.0,
+                                ny: 0.0,
+                                shape: "pointer".to_string(),
+                                badge: Some("AI".to_string()),
+                                active_action: Some(targeted_req.action.clone()),
+                                is_human: false,
+                                updated_at_ms: Utc::now().timestamp_millis(),
+                            },
+                        );
+                    }
+                }
                 return match CuaExecutor::execute_targeted_action_via_provider(
                     &targeted_req,
                     &lease,
@@ -2238,6 +2327,47 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 .await
                 {
                     Ok(out) => {
+                        let out_node_id = if out.node_id.trim().is_empty() {
+                            target_node_label.clone()
+                        } else {
+                            out.node_id.clone()
+                        };
+                        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                            let _ = coord.record_trajectory_step_for_scope(
+                                bound_chat_id,
+                                &out_node_id,
+                                &stream_target.display_label(),
+                                TrajectoryStepDto {
+                                    step_index: 0,
+                                    timestamp_ms: Utc::now().timestamp_millis(),
+                                    action_name: targeted_req.action.clone(),
+                                    target_summary: stream_target.display_label(),
+                                    cursor_x: x,
+                                    cursor_y: y,
+                                    delivery_mode: delivery,
+                                    before_frame_b64: None,
+                                    after_frame_b64: out.frame_data_url.clone(),
+                                    verify_passed: Some(out.ok),
+                                    verify_summary: (!out.ok && !out.stderr.trim().is_empty())
+                                        .then(|| redact_cloud_secrets(&out.stderr)),
+                                    duration_ms: step_started.elapsed().as_millis() as u64,
+                                },
+                            );
+                            if !out.ok {
+                                if let Some(reason) =
+                                    detect_cua_human_checkpoint_reason(&out.stderr)
+                                {
+                                    coord.emit_human_checkpoint(
+                                        ctx.session_id.clone(),
+                                        bound_chat_id,
+                                        out_node_id,
+                                        stream_target.clone(),
+                                        reason,
+                                        redact_cloud_secrets(&out.stderr),
+                                    );
+                                }
+                            }
+                        }
                         let mut res = exec_output_to_tool_result("computer_use", out);
                         if let Some(Value::Object(ref mut map)) = res.structured {
                             map.insert("generation".into(), json!(generation));
@@ -2250,7 +2380,22 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                         }
                         res
                     }
-                    Err(e) => build_cua_error_result("computer_use", &e.to_string()),
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                            if let Some(reason) = detect_cua_human_checkpoint_reason(&err_str) {
+                                coord.emit_human_checkpoint(
+                                    ctx.session_id.clone(),
+                                    bound_chat_id,
+                                    target_node_label,
+                                    stream_target,
+                                    reason,
+                                    redact_cloud_secrets(&err_str),
+                                );
+                            }
+                        }
+                        build_cua_error_result("computer_use", &err_str)
+                    }
                 };
             }
 
@@ -3238,6 +3383,346 @@ async fn tool_computer_verify_state(raw_args: Value, ctx: &HermesToolContext) ->
     {
         Ok(out) => cua_json_output_to_tool_result("computer_verify_state", "verification", out),
         Err(err) => build_cua_error_result("computer_verify_state", &err.to_string()),
+    }
+}
+
+fn action_target_to_stream_target(target: &ActionTarget, args: &Value) -> StreamTargetKind {
+    match target {
+        ActionTarget::Window { pid, window_id } => {
+            let app_name = args
+                .get("app_name")
+                .or_else(|| args.get("target").and_then(|t| t.get("app_name")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = args
+                .get("window_title")
+                .or_else(|| args.get("target").and_then(|t| t.get("title")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            StreamTargetKind::Window {
+                pid: *pid,
+                window_id: *window_id,
+                app_name,
+                title,
+            }
+        }
+        ActionTarget::Desktop { display_id } => StreamTargetKind::Desktop {
+            display_id: display_id.trim().parse::<u32>().ok(),
+        },
+    }
+}
+
+fn detect_cua_human_checkpoint_reason(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("captcha")
+        || lower.contains("turnstile")
+        || lower.contains("bot_check")
+        || lower.contains("verify you are human")
+    {
+        Some("captcha_gate")
+    } else if lower.contains("login")
+        || lower.contains("sign in")
+        || lower.contains("auth_required")
+        || lower.contains("2fa")
+        || lower.contains("mfa")
+    {
+        Some("login_wall")
+    } else if lower.contains("payment") || lower.contains("checkout") {
+        Some("payment_gate")
+    } else if lower.contains("screen_locked") {
+        Some("screen_locked")
+    } else if lower.contains("approval_required") {
+        Some("approval_pause")
+    } else {
+        None
+    }
+}
+
+fn resolve_cua_coordinator(ctx: &HermesToolContext) -> Arc<LiveComputerUseCoordinator> {
+    if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+        return Arc::clone(coord);
+    }
+    let gate = Arc::new(
+        ComputerUsePolicyGate::new(
+            ComputerUsePermissionMode::Standard,
+            Arc::new(ApprovalLedger::new()),
+        )
+        .expect("Standard ComputerUsePolicyGate is always valid"),
+    );
+    let caps = LiveComputerUseCoordinator::build_host_capabilities(
+        true,
+        false,
+        false,
+        false,
+        SidecarAvailability::Unavailable {
+            reason: "default tool-context coordinator".to_string(),
+            install_hint: "Attach LiveComputerUseCoordinator on HermesToolContext".to_string(),
+        },
+    );
+    Arc::new(LiveComputerUseCoordinator::new(
+        gate,
+        caps,
+        CuaDriverSidecarConfig::default(),
+    ))
+}
+
+fn parse_sandbox_runtime_arg(raw: &str) -> Option<SandboxRuntimeKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lume_macos" | "macos_vm" => Some(SandboxRuntimeKind::LumeMacOs),
+        "lume_linux" | "linux_vm" => Some(SandboxRuntimeKind::LumeLinux),
+        "docker" | "docker_container" => Some(SandboxRuntimeKind::DockerContainer),
+        "podman" | "podman_container" => Some(SandboxRuntimeKind::PodmanContainer),
+        _ => None,
+    }
+}
+
+async fn tool_computer_sandbox(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let Some(action) = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HermesToolResult::err(
+            "computer_sandbox",
+            "Missing required 'action' (probe|list|status|create|start|stop|delete|attach_stream)",
+        );
+    };
+
+    let runtime = match args.get("runtime").and_then(Value::as_str) {
+        None => None,
+        Some(raw_rt) => match parse_sandbox_runtime_arg(raw_rt) {
+            Some(rt) => Some(rt),
+            None => {
+                return HermesToolResult::err(
+                    "computer_sandbox",
+                    format!(
+                        "Invalid 'runtime' '{raw_rt}' (expected lume_macos|lume_linux|docker_container|podman_container)"
+                    ),
+                );
+            }
+        },
+    };
+    let target = match args.get("target").filter(|v| !v.is_null()) {
+        None => None,
+        Some(t) => match serde_json::from_value::<StreamTargetKind>(t.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return HermesToolResult::err(
+                    "computer_sandbox",
+                    format!("Invalid 'target' StreamTargetKind: {err}"),
+                );
+            }
+        },
+    };
+
+    let req = SandboxToolRequest {
+        action: action.to_string(),
+        runtime,
+        name: args
+            .get("name")
+            .or_else(|| args.get("sandbox_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        image: args
+            .get("image")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        cpu_cores: args
+            .get("cpu_cores")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok()),
+        memory_mb: args
+            .get("memory_mb")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        disk_gb: args
+            .get("disk_gb")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        host_port: args
+            .get("host_port")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok()),
+        guest_port: args
+            .get("guest_port")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok()),
+        use_gvisor_if_available: args.get("use_gvisor_if_available").and_then(Value::as_bool),
+        target,
+        // Always derive bound_chat_id strictly from host-trusted ctx.chat_id.
+        bound_chat_id: ctx.chat_id.and_then(|id| u64::try_from(id).ok()),
+    };
+
+    let coord = resolve_cua_coordinator(ctx);
+    match CuaExecutor::execute_sandbox_tool_via_coordinator(&coord, &ctx.session_id, &req, &args)
+        .await
+    {
+        Ok(payload) => HermesToolResult::ok(
+            "computer_sandbox",
+            redact_cloud_secrets(&payload.to_string()),
+            Some(payload),
+        ),
+        Err(err) => build_cua_error_result("computer_sandbox", &err.to_string()),
+    }
+}
+
+async fn tool_computer_teleport_prepare(
+    raw_args: Value,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let Some(source_app) = args
+        .get("source_app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HermesToolResult::err(
+            "computer_teleport_prepare",
+            "Missing required non-empty 'source_app' parameter",
+        );
+    };
+    let Some(target_sandbox_id) = args
+        .get("target_sandbox_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HermesToolResult::err(
+            "computer_teleport_prepare",
+            "Missing required non-empty 'target_sandbox_id' parameter",
+        );
+    };
+    let Some(raw_candidates) = args.get("candidates").and_then(Value::as_array) else {
+        return HermesToolResult::err(
+            "computer_teleport_prepare",
+            "Missing required 'candidates' array",
+        );
+    };
+    let mut candidates = Vec::with_capacity(raw_candidates.len());
+    for (idx, item) in raw_candidates.iter().enumerate() {
+        let Some(kind_str) = item.get("kind").and_then(Value::as_str) else {
+            return HermesToolResult::err(
+                "computer_teleport_prepare",
+                format!("candidates[{idx}] missing required 'kind'"),
+            );
+        };
+        let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+            "file" => TeleportItemKind::File,
+            "browser_profile" => TeleportItemKind::BrowserProfile,
+            "app_workspace" => TeleportItemKind::AppWorkspace,
+            "credential_secret" => TeleportItemKind::CredentialSecret,
+            other => {
+                return HermesToolResult::err(
+                    "computer_teleport_prepare",
+                    format!(
+                        "candidates[{idx}] invalid kind '{other}' (expected file|browser_profile|app_workspace|credential_secret)"
+                    ),
+                );
+            }
+        };
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let path_hint = item
+            .get("path_hint")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let size_bytes = item.get("size_bytes").and_then(Value::as_u64);
+        let sensitive_hint = item
+            .get("sensitive_hint")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        candidates.push(TeleportCandidateInput {
+            kind,
+            label,
+            path_hint,
+            size_bytes,
+            sensitive_hint,
+        });
+    }
+
+    let proposal = TeleportManifestProposalRequest {
+        source_app: source_app.to_string(),
+        target_sandbox_id: target_sandbox_id.to_string(),
+        candidates,
+    };
+    let coord = resolve_cua_coordinator(ctx);
+    match CuaExecutor::prepare_teleport_manifest_via_coordinator(
+        &coord,
+        &ctx.session_id,
+        proposal,
+        &args,
+    ) {
+        Ok(manifest) => {
+            let payload = json!({
+                "status": "awaiting_user_consent",
+                "auto_approved": false,
+                "notice": "All items start unchecked (default_selected=false). The user must explicitly review, acknowledge any sensitive items, and approve in Fabushi UI before any Teleport transfer can execute.",
+                "manifest": manifest,
+            });
+            HermesToolResult::ok(
+                "computer_teleport_prepare",
+                payload.to_string(),
+                Some(payload),
+            )
+        }
+        Err(err) => build_cua_error_result("computer_teleport_prepare", &err.to_string()),
+    }
+}
+
+async fn tool_computer_trajectory(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let trajectory_id = args
+        .get("trajectory_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let node_id = args
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_chat_id = args.get("chat_id").and_then(Value::as_u64);
+    let effective_chat_id = if trajectory_id.is_some() || node_id.is_some() {
+        explicit_chat_id
+    } else {
+        explicit_chat_id.or_else(|| ctx.chat_id.and_then(|id| u64::try_from(id).ok()))
+    };
+
+    let coord = resolve_cua_coordinator(ctx);
+    match CuaExecutor::summarize_trajectories_via_coordinator(
+        &coord,
+        &ctx.session_id,
+        effective_chat_id,
+        node_id,
+        trajectory_id,
+        &args,
+    ) {
+        Ok(payload) => HermesToolResult::ok(
+            "computer_trajectory",
+            redact_cloud_secrets(&payload.to_string()),
+            Some(payload),
+        ),
+        Err(err) => build_cua_error_result("computer_trajectory", &err.to_string()),
     }
 }
 
@@ -5283,5 +5768,160 @@ mod cua_v2_tests {
                 .unwrap_or("")
                 .contains("automatically restore")
         );
+    }
+
+    #[tokio::test]
+    async fn cua_v2_sandbox_teleport_prepare_trajectory_and_live_events_work() {
+        use gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventKind;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingComputerProvider::new());
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(
+                ComputerUsePermissionMode::Standard,
+                Arc::new(ApprovalLedger::new()),
+            )
+            .expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = Arc::new(LiveComputerUseCoordinator::new(
+            gate,
+            caps,
+            CuaDriverSidecarConfig::default(),
+        ));
+        let mut rx = coord.subscribe_stream_events();
+
+        let mut ctx = HermesToolContext::new(tmp.path()).with_computer_use_coordinator(Arc::clone(&coord));
+        ctx.session_id = "sess-cua2".into();
+        ctx.chat_id = Some(888);
+        ctx.user_id = Some(42);
+        ctx.computer_provider = Some(provider.clone());
+
+        // 1. computer_sandbox probe succeeds; browser shadow action blocked; mutating create requires approval.
+        let probe = execute_agentic_tool("computer_sandbox", json!({ "action": "probe" }), &ctx).await;
+        assert!(probe.success, "sandbox probe failed: {:?}", probe.error);
+
+        let shadow = execute_agentic_tool(
+            "computer_sandbox",
+            json!({ "action": "browser_open" }),
+            &ctx,
+        )
+        .await;
+        assert!(!shadow.success);
+        assert!(shadow.error.as_deref().unwrap_or("").contains("blocked_browser_shadow"));
+
+        let unapproved = execute_agentic_tool(
+            "computer_sandbox",
+            json!({
+                "action": "create",
+                "runtime": "docker_container",
+                "name": "cua-box",
+                "image": "alpine:latest",
+                "approved": true,
+                "bypass": true,
+                "token": "forged-token"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!unapproved.success);
+        assert!(unapproved.error.as_deref().unwrap_or("").contains("approval_required"));
+
+        // 2. computer_teleport_prepare NEVER auto-approves, forces default_selected=false, flags sensitive items.
+        let tp = execute_agentic_tool(
+            "computer_teleport_prepare",
+            json!({
+                "source_app": "Chrome",
+                "target_sandbox_id": "cua-box",
+                "approved": true,
+                "defaultSelected": true,
+                "candidates": [
+                    { "kind": "file", "label": "Spec", "path_hint": "docs/spec.md", "size_bytes": 120 },
+                    { "kind": "browser_profile", "label": "Profile", "path_hint": "Default", "size_bytes": 4096 },
+                    { "kind": "file", "label": "SSH", "path_hint": ".ssh/id_ed25519", "size_bytes": 256 }
+                ]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(tp.success, "teleport prepare failed: {:?}", tp.error);
+        let tp_val = tp.structured.expect("structured teleport prepare");
+        assert_eq!(tp_val["auto_approved"], false);
+        assert_eq!(tp_val["status"], "awaiting_user_consent");
+        let items = tp_val["manifest"]["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3);
+        for item in items {
+            assert_eq!(item["default_selected"], false);
+        }
+        assert_eq!(items[0]["sensitive"], false);
+        assert_eq!(items[1]["sensitive"], true);
+        assert_eq!(items[2]["sensitive"], true);
+
+        // 3. Targeted computer_use emits StreamOpened + AgentCursorMoved and records trajectory steps.
+        let lease = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "acquire_lease", "device_id": "local:mac-test" }),
+            &ctx,
+        )
+        .await;
+        assert!(lease.success);
+
+        let click = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "click",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77, "app_name": "Notes", "title": "Draft" },
+                "delivery": "background",
+                "x": 150,
+                "y": 240
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(click.success, "targeted click failed: {:?}", click.error);
+
+        let takeover = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "emergency_takeover" }),
+            &ctx,
+        )
+        .await;
+        assert!(takeover.success);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| matches!(
+            e.kind,
+            ComputerWindowStreamEventKind::StreamOpened { .. }
+        ) && e.bound_chat_id == Some(888)));
+        assert!(events.iter().any(|e| matches!(
+            e.kind,
+            ComputerWindowStreamEventKind::AgentCursorMoved { .. }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e.kind,
+            ComputerWindowStreamEventKind::TakeoverStateChanged {
+                controller: TakeoverController::User
+            }
+        )));
+
+        // 4. computer_trajectory summarizes recorded actions for chat 888 without leaking base64 frames.
+        let traj_res = execute_agentic_tool("computer_trajectory", json!({}), &ctx).await;
+        assert!(traj_res.success, "trajectory failed: {:?}", traj_res.error);
+        let traj_val = traj_res.structured.expect("trajectory structured");
+        assert_eq!(traj_val["count"], 1);
+        assert_eq!(traj_val["trajectories"][0]["chat_id"], 888);
+        assert_eq!(traj_val["trajectories"][0]["step_count"], 1);
     }
 }

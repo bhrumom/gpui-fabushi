@@ -15,6 +15,7 @@ pub mod connect;
 pub mod content_hub;
 pub mod context_inspector;
 pub mod conversation_stage;
+pub mod cua_pip_window;
 pub mod drawer;
 pub mod field_autocomplete;
 pub mod global_tasks_workspace;

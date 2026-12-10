@@ -1,0 +1,560 @@
+//! Integration tests for Fabushi CUA 2.0 Chat-Bound Live Software Floating Windows,
+//! strict per-chat binding, user-dismiss respect vs HumanCheckpoint auto-surface,
+//! real RenderImage frame decoding & multi-cursor overlays, Consented Session Teleport
+//! (zero default selection, sensitive warning & explicit ack, SHA-256 POSIX ustar tar),
+//! Trajectory Timeline scrubbing, and System PiP shared state sync.
+
+use std::path::PathBuf;
+
+use base64::Engine as _;
+use gpui_telegram_desktop::theme::TdesktopThemePalette;
+use gpui_telegram_desktop::views::app_shell::shell_floating_cua::{
+    CuaStreamEventOutcome, FloatingComputerStreamState, FloatingCuaConnectionStatus,
+    FloatingCuaSourceKind, PendingCuaTeleportModal, ShellCuaRuntimeState, compute_sha256_hex,
+};
+use gpui_telegram_desktop::views::app_shell::shell_floating_tabs::{
+    FloatingTabContent, ShellFloatingTabsState, fence_chat_floating_tabs_context,
+};
+use gpui_telegram_desktop::views::computer_workbench::{
+    decode_frame_payload_to_render_image, raw_bgra8_to_render_image,
+};
+use gpui_telegram_desktop::views::cua_pip_window::{CuaPipDisplayMode, CuaPipStatus};
+use gpui_telegram_proto::computer_contracts::{
+    AgentCursorPresenceDto, ComputerWindowStreamEventDto, ComputerWindowStreamEventKind,
+    CuaTrajectoryDto, InputDeliveryMode, SandboxStreamAttachmentDto, TakeoverController,
+    TeleportItemKind, TrajectoryStepDto,
+};
+use gpui_telegram_proto::remote_control_contracts::{
+    StreamTargetKind, WindowStreamFrameDto, WindowStreamMode, WindowStreamPolicyDto,
+    WindowStreamTicketDto,
+};
+
+fn sample_png_base64(width: u32, height: u32) -> String {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgba([(x * 7) as u8, (y * 11) as u8, 200, 255]);
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode test PNG");
+    base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+}
+
+fn sample_local_window_opened_event(
+    chat_id: Option<u64>,
+    session_id: &str,
+    pid: u32,
+    window_id: u64,
+) -> ComputerWindowStreamEventDto {
+    ComputerWindowStreamEventDto {
+        session_id: session_id.to_string(),
+        bound_chat_id: chat_id,
+        node_id: "local:desktop".to_string(),
+        target: StreamTargetKind::Window {
+            pid,
+            window_id,
+            app_name: "Keynote".to_string(),
+            title: "Q4 Deck.key".to_string(),
+        },
+        timestamp_ms: 1_760_000_000_000,
+        kind: ComputerWindowStreamEventKind::StreamOpened {
+            ticket: None,
+            mode: WindowStreamMode::Watch,
+            runtime_kind: None,
+        },
+    }
+}
+
+#[test]
+fn cua_floating_window_auto_pop_up_bottom_right_and_strict_per_chat_isolation() {
+    let mut tabs = ShellFloatingTabsState::new();
+    tabs.clamp_windows_to_viewport(840.0, 680.0);
+
+    // Events without bound_chat_id are safely ignored (strict chat binding).
+    let no_chat = sample_local_window_opened_event(None, "sess-orphan", 4201, 901);
+    assert_eq!(
+        tabs.apply_cua_stream_event(&no_chat),
+        CuaStreamEventOutcome::IgnoredNoChat
+    );
+    assert!(tabs.windows.is_empty());
+
+    // StreamOpened on chat 101 auto-pops bottom-right floating software window.
+    let ev_101 = sample_local_window_opened_event(Some(101), "sess-101", 4201, 901);
+    let win_id = match tabs.apply_cua_stream_event(&ev_101) {
+        CuaStreamEventOutcome::Opened {
+            chat_id,
+            window_id,
+            stream_id,
+        } => {
+            assert_eq!(chat_id, 101);
+            assert_eq!(stream_id, "sess-101");
+            window_id
+        }
+        other => panic!("expected Opened, got {other:?}"),
+    };
+
+    // Strict per-chat isolation: visible only in chat 101, hidden in chat 202.
+    assert_eq!(tabs.windows_for_chat(101).len(), 1);
+    assert!(tabs.windows_for_chat(202).is_empty());
+    let fw = tabs.windows_for_chat(101)[0];
+    assert_eq!(fw.id, win_id);
+    assert!(
+        fw.pos_x >= 12.0 && fw.pos_x + fw.width <= 840.0 - 12.0 + 0.01,
+        "floating window x bounds ({}, {}) must stay inside chat column",
+        fw.pos_x,
+        fw.width
+    );
+    assert!(
+        fw.pos_y >= 12.0 && fw.pos_y + fw.height <= 680.0 - 16.0 + 0.01,
+        "floating window y bounds ({}, {}) must stay inside chat column",
+        fw.pos_y,
+        fw.height
+    );
+    // Positioned toward the right half (bottom-right anchor) on an 840px column.
+    assert!(
+        fw.pos_x > 200.0,
+        "expected bottom-right placement, got pos_x={}",
+        fw.pos_x
+    );
+
+    // Explicit user drag-to-chat rebinds strictly from chat 101 to chat 202.
+    assert!(tabs.move_window_to_chat(&win_id, 202));
+    assert!(tabs.windows_for_chat(101).is_empty());
+    assert_eq!(tabs.windows_for_chat(202).len(), 1);
+}
+
+#[test]
+fn cua_floating_window_respects_user_dismiss_and_auto_surfaces_on_human_checkpoint() {
+    let mut tabs = ShellFloatingTabsState::new();
+    let ev_open = sample_local_window_opened_event(Some(55), "sess-alpha", 5100, 77);
+    let win_id = match tabs.apply_cua_stream_event(&ev_open) {
+        CuaStreamEventOutcome::Opened { window_id, .. } => window_id,
+        other => panic!("expected Opened, got {other:?}"),
+    };
+
+    // User explicitly closes/dismisses the floating window for this stream.
+    let removed = tabs.remove_window(&win_id).expect("window existed");
+    assert_eq!(removed.bound_chat_id, 55);
+    tabs.mark_cua_stream_dismissed(55, "sess-alpha");
+    assert!(tabs.is_cua_stream_dismissed(55, "sess-alpha"));
+
+    // Routine StreamOpened / FrameUpdated / AgentCursorMoved MUST NOT annoyingly re-pop it.
+    assert_eq!(
+        tabs.apply_cua_stream_event(&ev_open),
+        CuaStreamEventOutcome::SuppressedByUserDismiss {
+            chat_id: 55,
+            stream_id: "sess-alpha".to_string(),
+        }
+    );
+    let frame_ev = ComputerWindowStreamEventDto {
+        session_id: "sess-alpha".to_string(),
+        bound_chat_id: Some(55),
+        node_id: "local:desktop".to_string(),
+        target: ev_open.target.clone(),
+        timestamp_ms: 1_760_000_000_500,
+        kind: ComputerWindowStreamEventKind::FrameUpdated {
+            frame: WindowStreamFrameDto {
+                session_id: "sess-alpha".to_string(),
+                seq: 2,
+                timestamp_ms: 1_760_000_000_500,
+                width: 16,
+                height: 16,
+                codec: "png".to_string(),
+                is_keyframe: true,
+                payload_b64: sample_png_base64(16, 16),
+                cursor_overlay: Vec::new(),
+                dirty_rect: None,
+            },
+        },
+    };
+    assert_eq!(
+        tabs.apply_cua_stream_event(&frame_ev),
+        CuaStreamEventOutcome::SuppressedByUserDismiss {
+            chat_id: 55,
+            stream_id: "sess-alpha".to_string(),
+        }
+    );
+    assert!(tabs.windows_for_chat(55).is_empty());
+
+    // HumanCheckpointTriggered MUST override dismissal and auto-surface the window immediately!
+    let cp_ev = ComputerWindowStreamEventDto {
+        session_id: "sess-alpha".to_string(),
+        bound_chat_id: Some(55),
+        node_id: "local:desktop".to_string(),
+        target: ev_open.target.clone(),
+        timestamp_ms: 1_760_000_001_000,
+        kind: ComputerWindowStreamEventKind::HumanCheckpointTriggered {
+            reason: "2fa_prompt".to_string(),
+            message: "Enter authenticator code to continue".to_string(),
+        },
+    };
+    let surfaced_wid = match tabs.apply_cua_stream_event(&cp_ev) {
+        CuaStreamEventOutcome::Opened { window_id, .. } => window_id,
+        other => panic!("expected checkpoint Opened, got {other:?}"),
+    };
+    assert!(!tabs.is_cua_stream_dismissed(55, "sess-alpha"));
+    let st = tabs
+        .cua_stream_state(&surfaced_wid)
+        .expect("surfaced stream state");
+    assert_eq!(
+        st.checkpoint_banner,
+        Some((
+            "2fa_prompt".to_string(),
+            "Enter authenticator code to continue".to_string()
+        ))
+    );
+    assert!(matches!(
+        st.status,
+        FloatingCuaConnectionStatus::HumanCheckpoint { .. }
+    ));
+
+    // Even if user collapses the window, a subsequent HumanCheckpoint uncollapses & raises it.
+    assert!(tabs.toggle_collapsed(&surfaced_wid));
+    assert!(tabs.windows_for_chat(55)[0].collapsed);
+    match tabs.apply_cua_stream_event(&cp_ev) {
+        CuaStreamEventOutcome::Updated {
+            surfaced_checkpoint,
+            ..
+        } => assert!(surfaced_checkpoint),
+        other => panic!("expected checkpoint Updated, got {other:?}"),
+    }
+    assert!(!tabs.windows_for_chat(55)[0].collapsed);
+}
+
+#[test]
+fn cua_floating_window_live_frame_decoding_cursors_and_takeover_transitions() {
+    let mut tabs = ShellFloatingTabsState::new();
+    let ev_open = sample_local_window_opened_event(Some(88), "sess-live", 7700, 303);
+    let win_id = match tabs.apply_cua_stream_event(&ev_open) {
+        CuaStreamEventOutcome::Opened { window_id, .. } => window_id,
+        other => panic!("expected Opened, got {other:?}"),
+    };
+
+    // Valid PNG decodes into a live RenderImage with exact dimensions.
+    let png_b64 = sample_png_base64(32, 24);
+    let frame_ev = ComputerWindowStreamEventDto {
+        session_id: "sess-live".to_string(),
+        bound_chat_id: Some(88),
+        node_id: "local:desktop".to_string(),
+        target: ev_open.target.clone(),
+        timestamp_ms: 1_760_000_002_000,
+        kind: ComputerWindowStreamEventKind::FrameUpdated {
+            frame: WindowStreamFrameDto {
+                session_id: "sess-live".to_string(),
+                seq: 1,
+                timestamp_ms: 1_760_000_002_000,
+                width: 32,
+                height: 24,
+                codec: "png".to_string(),
+                is_keyframe: true,
+                payload_b64: png_b64,
+                cursor_overlay: Vec::new(),
+                dirty_rect: None,
+            },
+        },
+    };
+    let _ = tabs.apply_cua_stream_event(&frame_ev);
+    let st = tabs.cua_stream_state(&win_id).expect("stream state");
+    assert!(st.latest_frame.is_some());
+    assert_eq!(st.frame_width, 32);
+    assert_eq!(st.frame_height, 24);
+    assert_eq!(st.status, FloatingCuaConnectionStatus::Live);
+
+    // Invalid/empty/oversized payloads fail closed (never synthesize fake gray frames).
+    assert!(decode_frame_payload_to_render_image("png", "not-valid-base64!!!", 0, 0).is_none());
+    assert!(raw_bgra8_to_render_image(0, 10, &[]).is_none());
+    assert!(raw_bgra8_to_render_image(16, 16, &[0u8; 4]).is_none());
+    assert!(raw_bgra8_to_render_image(4, 4, &[255u8; 64]).is_some());
+
+    // Multi-cursor updates upsert by session_id cleanly.
+    let cursor_ev_1 = ComputerWindowStreamEventDto {
+        session_id: "sess-live".to_string(),
+        bound_chat_id: Some(88),
+        node_id: "local:desktop".to_string(),
+        target: ev_open.target.clone(),
+        timestamp_ms: 1_760_000_002_100,
+        kind: ComputerWindowStreamEventKind::AgentCursorMoved {
+            cursor: AgentCursorPresenceDto {
+                session_id: "agent-a".to_string(),
+                label: "Fabushi Planner".to_string(),
+                x: 100,
+                y: 200,
+                nx: 0.25,
+                ny: 0.5,
+                shape: "arrow".to_string(),
+                badge: None,
+                active_action: Some("click".to_string()),
+                is_human: false,
+                updated_at_ms: 1_760_000_002_100,
+            },
+        },
+    };
+    let _ = tabs.apply_cua_stream_event(&cursor_ev_1);
+    assert_eq!(tabs.cua_stream_state(&win_id).unwrap().agent_cursors.len(), 1);
+
+    // Takeover Watch -> Interactive -> Watch roundtrip.
+    let takeover_ev = ComputerWindowStreamEventDto {
+        session_id: "sess-live".to_string(),
+        bound_chat_id: Some(88),
+        node_id: "local:desktop".to_string(),
+        target: ev_open.target.clone(),
+        timestamp_ms: 1_760_000_002_200,
+        kind: ComputerWindowStreamEventKind::TakeoverStateChanged {
+            controller: TakeoverController::User,
+        },
+    };
+    let _ = tabs.apply_cua_stream_event(&takeover_ev);
+    let st = tabs.cua_stream_state(&win_id).unwrap();
+    assert!(st.is_interactive());
+    assert_eq!(st.mode, WindowStreamMode::Interactive);
+    assert_eq!(st.controller, TakeoverController::User);
+
+    let handback_ev = ComputerWindowStreamEventDto {
+        kind: ComputerWindowStreamEventKind::TakeoverStateChanged {
+            controller: TakeoverController::Agent,
+        },
+        ..takeover_ev
+    };
+    let _ = tabs.apply_cua_stream_event(&handback_ev);
+    let st = tabs.cua_stream_state(&win_id).unwrap();
+    assert!(!st.is_interactive());
+    assert_eq!(st.mode, WindowStreamMode::Watch);
+    assert_eq!(st.controller, TakeoverController::Agent);
+}
+
+#[test]
+fn cua_floating_window_bot_context_summary_never_leaks_media_ticket_secrets() {
+    let ticket = WindowStreamTicketDto {
+        session_id: "sbx-sess-1".to_string(),
+        target: StreamTargetKind::Desktop { display_id: Some(0) },
+        media_ws_url: "ws://127.0.0.1:3211/media?ticket=ultra-secret-ticket-999".to_string(),
+        ticket_token: Some("ultra-secret-ticket-999".to_string()),
+        ticket_expires_at_ms: 1_900_000_000_000,
+        codecs: vec!["jpeg".to_string()],
+        max_fps: 15,
+        max_dimension: 1280,
+        interactive: true,
+        policy: WindowStreamPolicyDto::default(),
+    };
+    let attachment = SandboxStreamAttachmentDto {
+        sandbox_id: "lume-dev-1".to_string(),
+        runtime_kind: "lume_macos".to_string(),
+        guestd_endpoint_loopback: "http://127.0.0.1:3211".to_string(),
+        media_ticket: Some(ticket),
+        capabilities: None,
+    };
+    let state = FloatingComputerStreamState::new_sandbox(attachment, "macOS Sequoia VM");
+    let raw_summary = state.build_bot_context_summary();
+    let fenced = fence_chat_floating_tabs_context(42, &raw_summary)
+        .expect("non-empty fenced floating context");
+
+    assert!(fenced.contains("<fabushi_chat_floating_tabs nonce=\""));
+    assert!(fenced.contains("chat_id=42"));
+    assert!(fenced.contains("Lume VM"));
+    assert!(fenced.contains("macOS Sequoia VM"));
+    assert!(
+        !fenced.contains("ultra-secret-ticket-999"),
+        "media ticket token must NEVER leak into LLM floating-tab context"
+    );
+}
+
+#[test]
+fn cua_consented_teleport_enforces_unchecked_default_sensitive_ack_and_sha256_tar() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let safe_file = tmp.path().join("report.txt");
+    let env_secret = tmp.path().join(".env.production");
+    let cookie_db = tmp.path().join("Cookies");
+    std::fs::write(&safe_file, b"Quarterly metrics summary").expect("write safe_file");
+    std::fs::write(&env_secret, b"API_KEY=redacted-test-value").expect("write env_secret");
+    std::fs::write(&cookie_db, b"sqlite-cookie-fixture").expect("write cookie_db");
+
+    let paths: Vec<PathBuf> = vec![safe_file.clone(), env_secret.clone(), cookie_db.clone()];
+    let manifest = PendingCuaTeleportModal::build_manifest_from_local_paths(
+        "Fabushi Desktop",
+        "docker-sbx-42",
+        &paths,
+    );
+    assert_eq!(manifest.items.len(), 3);
+    assert_eq!(manifest.items[0].kind, TeleportItemKind::File);
+    assert!(!manifest.items[0].is_sensitive());
+    assert_eq!(manifest.items[1].kind, TeleportItemKind::CredentialSecret);
+    assert!(manifest.items[1].is_sensitive());
+    assert_eq!(manifest.items[2].kind, TeleportItemKind::BrowserProfile);
+    assert!(manifest.items[2].is_sensitive());
+
+    let mut modal = PendingCuaTeleportModal::from_manifest(101, "float-win-1", manifest, paths);
+
+    // INVARIANT 1: Every item starts strictly UNCHECKED (`default_selected == false`).
+    assert!(modal.manifest.items.iter().all(|it| !it.default_selected));
+    assert!(modal.selected_item_ids.is_empty());
+    assert!(modal.acknowledged_sensitive_ids.is_empty());
+    assert!(!modal.can_confirm());
+
+    let safe_id = modal.manifest.items[0].item_id.clone();
+    let secret_id = modal.manifest.items[1].item_id.clone();
+
+    // INVARIANT 2: Checking a sensitive item WITHOUT explicit sensitive ack MUST block confirm!
+    modal.toggle_item(&secret_id);
+    assert!(modal.selected_item_ids.contains(&secret_id));
+    assert!(!modal.can_confirm());
+    assert!(modal.build_approval_dto(b"dummy").is_err());
+
+    // INVARIANT 3: Explicit sensitive ack unlocks confirm and builds SHA-256 verified POSIX tar!
+    modal.toggle_sensitive_ack(&secret_id);
+    modal.toggle_item(&safe_id);
+    assert!(modal.can_confirm());
+
+    let tar_bytes = modal
+        .build_selected_payload_bytes()
+        .expect("build POSIX ustar tar payload");
+    assert_eq!(tar_bytes.len() % 512, 0, "tar archive must be 512-byte aligned");
+    assert_eq!(&tar_bytes[257..263], b"ustar\0");
+
+    let approval = modal
+        .build_approval_dto(&tar_bytes)
+        .expect("validated approval DTO");
+    assert_eq!(approval.sha256_digest, compute_sha256_hex(&tar_bytes));
+    assert_eq!(approval.sha256_digest.len(), 64);
+    assert_eq!(approval.approved_item_ids.len(), 2);
+    assert_eq!(approval.acknowledged_sensitive_ids, vec![secret_id.clone()]);
+    modal
+        .manifest
+        .validate_approval(&approval)
+        .expect("proto manifest validation passes");
+
+    // Deselecting the sensitive item automatically clears its acknowledgement.
+    modal.toggle_item(&secret_id);
+    assert!(!modal.acknowledged_sensitive_ids.contains(&secret_id));
+    assert!(modal.can_confirm()); // safe_id is still selected
+}
+
+#[test]
+fn cua_trajectory_timeline_scrubbing_and_pip_shared_state_sync() {
+    let mut state = FloatingComputerStreamState::new_local_window(9001, 44, "Notes", "Sprint");
+    let png_b64 = sample_png_base64(24, 16);
+    let traj = CuaTrajectoryDto {
+        trajectory_id: "traj-77".to_string(),
+        chat_id: Some(303),
+        node_id: "local:desktop".to_string(),
+        title: "Create Sprint Notes".to_string(),
+        started_at_ms: 1_760_000_000_000,
+        ended_at_ms: Some(1_760_000_003_000),
+        steps: vec![
+            TrajectoryStepDto {
+                step_index: 0,
+                timestamp_ms: 1_760_000_001_000,
+                action_name: "click".to_string(),
+                target_summary: "AXButton 'New Note'".to_string(),
+                cursor_x: Some(12),
+                cursor_y: Some(8),
+                delivery_mode: InputDeliveryMode::Background,
+                before_frame_b64: Some(png_b64.clone()),
+                after_frame_b64: Some(png_b64.clone()),
+                verify_passed: Some(true),
+                verify_summary: Some("Note editor opened".to_string()),
+                duration_ms: 320,
+            },
+            TrajectoryStepDto {
+                step_index: 1,
+                timestamp_ms: 1_760_000_002_000,
+                action_name: "type".to_string(),
+                target_summary: "AXTextArea".to_string(),
+                cursor_x: Some(18),
+                cursor_y: Some(10),
+                delivery_mode: InputDeliveryMode::Background,
+                before_frame_b64: Some(png_b64.clone()),
+                after_frame_b64: Some(png_b64),
+                verify_passed: Some(false),
+                verify_summary: Some("Focus shifted before commit".to_string()),
+                duration_ms: 410,
+            },
+        ],
+        ffmpeg_render_available: false,
+    };
+
+    state.set_trajectory(traj.clone());
+    assert_eq!(state.selected_trajectory_step().unwrap().step_index, 1);
+    state.step_prev();
+    assert_eq!(state.selected_trajectory_step().unwrap().step_index, 0);
+    state.step_prev(); // clamps at 0
+    assert_eq!(state.selected_trajectory_step().unwrap().step_index, 0);
+    state.step_next();
+    assert_eq!(state.selected_trajectory_step().unwrap().step_index, 1);
+    state.scrub_step(99); // clamps to last index
+    assert_eq!(state.selected_trajectory_step().unwrap().step_index, 1);
+
+    let mut runtime = ShellCuaRuntimeState::new();
+    runtime.record_trajectory(303, traj);
+    assert_eq!(
+        runtime.latest_trajectory_for_chat(303).unwrap().steps.len(),
+        2
+    );
+
+    // System PiP shared state sync mirrors mode, status, and source badge accurately.
+    state.controller = TakeoverController::User;
+    state.mode = WindowStreamMode::Interactive;
+    state.status = FloatingCuaConnectionStatus::HumanCheckpoint {
+        reason: "login".to_string(),
+        message: "Sign in to workspace".to_string(),
+    };
+    let pip = state.to_pip_shared_state("float-win-9", 303, false, TdesktopThemePalette::default());
+    assert_eq!(pip.window_id, "float-win-9");
+    assert_eq!(pip.bound_chat_id, 303);
+    assert_eq!(pip.mode, CuaPipDisplayMode::Interactive);
+    assert_eq!(pip.source_badge, "Local Window");
+    assert!(matches!(pip.status, CuaPipStatus::HumanCheckpoint { .. }));
+}
+
+#[test]
+fn cua_floating_source_classification_and_non_loopback_sandbox_rejection() {
+    let lume = FloatingCuaSourceKind::from_event(
+        "lume-vm-1",
+        &StreamTargetKind::Desktop { display_id: None },
+        Some("lume_macos"),
+    );
+    assert!(matches!(lume, FloatingCuaSourceKind::LumeVm { .. }));
+    assert!(lume.is_sandbox());
+    assert_eq!(lume.badge_label(false), "Lume VM");
+
+    let docker = FloatingCuaSourceKind::from_event(
+        "sandbox:dev-01",
+        &StreamTargetKind::Desktop { display_id: None },
+        Some("docker"),
+    );
+    assert!(matches!(docker, FloatingCuaSourceKind::DockerSandbox { .. }));
+    assert!(docker.is_sandbox());
+    assert_eq!(docker.badge_label(false), "Docker Sandbox");
+
+    let local = FloatingCuaSourceKind::from_event(
+        "local:desktop",
+        &StreamTargetKind::Window {
+            pid: 1234,
+            window_id: 99,
+            app_name: "Figma".to_string(),
+            title: "Design".to_string(),
+        },
+        None,
+    );
+    assert!(matches!(local, FloatingCuaSourceKind::LocalWindow { .. }));
+    assert!(!local.is_sandbox());
+
+    // Non-loopback sandbox attachment MUST fail closed with honest Unavailable status.
+    let bad_attachment = SandboxStreamAttachmentDto {
+        sandbox_id: "docker-evil".to_string(),
+        runtime_kind: "docker".to_string(),
+        guestd_endpoint_loopback: "http://192.168.1.99:3211".to_string(),
+        media_ticket: None,
+        capabilities: None,
+    };
+    let bad_state = FloatingComputerStreamState::new_sandbox(bad_attachment, "Evil");
+    assert!(matches!(
+        bad_state.status,
+        FloatingCuaConnectionStatus::Unavailable(_)
+    ));
+
+    // FloatingTabContent::ComputerWindowStream uses CUA default size & delegates display_title.
+    let content = FloatingTabContent::ComputerWindowStream(bad_state);
+    assert_eq!(content.kind_badge(false), "Docker Sandbox");
+    assert_eq!(content.display_title(false), "Evil");
+}

@@ -1,10 +1,13 @@
 //! Multiplayer cursor presence hub tracking active human and AI agent cursors
-//! with automatic idle expiration (15s for AI agents, 60s for humans).
+//! with automatic idle expiration (15s for AI agents, 60s for humans) and automatic
+//! synchronization with [`crate::cursor_overlay::NativeCursorOverlayManager`].
 
+use crate::cursor_overlay::NativeCursorOverlayManager;
 use crate::error::{EngineResult, RemoteEngineError};
 use gpui_telegram_proto::AgentCursorPresenceDto;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Default idle expiration window for AI agent cursors (15 seconds).
 pub const AGENT_CURSOR_TTL_MS: i64 = 15_000;
@@ -16,6 +19,7 @@ pub const HUMAN_CURSOR_TTL_MS: i64 = 60_000;
 #[derive(Debug)]
 pub struct CursorPresenceHub {
     entries: RwLock<HashMap<String, AgentCursorPresenceDto>>,
+    overlay: RwLock<Option<Arc<NativeCursorOverlayManager>>>,
     agent_ttl_ms: i64,
     human_ttl_ms: i64,
 }
@@ -34,9 +38,28 @@ impl CursorPresenceHub {
     pub fn with_ttls(agent_ttl_ms: i64, human_ttl_ms: i64) -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            overlay: RwLock::new(None),
             agent_ttl_ms: agent_ttl_ms.max(1),
             human_ttl_ms: human_ttl_ms.max(1),
         }
+    }
+
+    /// Attaches a [`NativeCursorOverlayManager`] so every non-human AI agent cursor update
+    /// automatically synchronizes both remote/floating-window streams and the local transparent
+    /// click-through overlay (when enabled).
+    pub fn attach_overlay(&self, overlay: Arc<NativeCursorOverlayManager>) {
+        *self.overlay.write() = Some(overlay);
+    }
+
+    /// Detaches the currently attached native cursor overlay (hiding it if visible).
+    pub fn detach_overlay(&self) {
+        if let Some(prev) = self.overlay.write().take() {
+            prev.hide();
+        }
+    }
+
+    pub fn overlay(&self) -> Option<Arc<NativeCursorOverlayManager>> {
+        self.overlay.read().clone()
     }
 
     pub fn agent_ttl_ms(&self) -> i64 {
@@ -98,12 +121,28 @@ impl CursorPresenceHub {
         let mut guard = self.entries.write();
         guard.insert(sid, cursor.clone());
         self.retain_active(&mut guard, prune_ref);
+        drop(guard);
+
+        if !cursor.is_human {
+            if let Some(overlay) = self.overlay.read().clone() {
+                let _ = overlay.sync_from_presence(&cursor);
+            }
+        }
         Ok(cursor)
     }
 
     /// Explicitly removes a session's cursor from active presence.
     pub fn leave(&self, session_id: &str) -> bool {
-        self.entries.write().remove(session_id.trim()).is_some()
+        let mut guard = self.entries.write();
+        let removed = guard.remove(session_id.trim()).is_some();
+        let any_agent_left = guard.values().any(|c| !c.is_human);
+        drop(guard);
+        if removed && !any_agent_left {
+            if let Some(overlay) = self.overlay.read().clone() {
+                overlay.hide();
+            }
+        }
+        removed
     }
 
     /// Prunes expired cursors relative to `now_ms`, returning the count removed.
@@ -111,7 +150,15 @@ impl CursorPresenceHub {
         let mut guard = self.entries.write();
         let before = guard.len();
         self.retain_active(&mut guard, now_ms);
-        before.saturating_sub(guard.len())
+        let removed = before.saturating_sub(guard.len());
+        let any_agent_left = guard.values().any(|c| !c.is_human);
+        drop(guard);
+        if removed > 0 && !any_agent_left {
+            if let Some(overlay) = self.overlay.read().clone() {
+                overlay.hide();
+            }
+        }
+        removed
     }
 
     /// Returns all currently active (non-expired) cursors sorted deterministically by `session_id`.
@@ -123,7 +170,16 @@ impl CursorPresenceHub {
     pub fn snapshot_active_at(&self, now_ms: i64) -> Vec<AgentCursorPresenceDto> {
         let mut guard = self.entries.write();
         self.retain_active(&mut guard, now_ms);
+        let any_agent_left = guard.values().any(|c| !c.is_human);
         let mut list: Vec<AgentCursorPresenceDto> = guard.values().cloned().collect();
+        drop(guard);
+        if !any_agent_left {
+            if let Some(overlay) = self.overlay.read().clone() {
+                if overlay.state_snapshot().visible {
+                    overlay.hide();
+                }
+            }
+        }
         list.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         list
     }
@@ -131,6 +187,9 @@ impl CursorPresenceHub {
     /// Clears all tracked cursors.
     pub fn clear(&self) {
         self.entries.write().clear();
+        if let Some(overlay) = self.overlay.read().clone() {
+            overlay.hide();
+        }
     }
 
     fn retain_active(&self, map: &mut HashMap<String, AgentCursorPresenceDto>, now_ms: i64) {

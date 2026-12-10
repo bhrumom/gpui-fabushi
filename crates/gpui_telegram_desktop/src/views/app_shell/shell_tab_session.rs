@@ -294,6 +294,7 @@ fn capture_floating_window(fw: &ChatFloatingWindow, cx: &App) -> Option<Persiste
             PersistedFloatingTabContent::CustomTab(capture_custom_tab(tab))
         }
         FloatingTabContent::SidePane(pane) => PersistedFloatingTabContent::SidePane(*pane),
+        FloatingTabContent::ComputerWindowStream(_) => return None,
     };
     Some(PersistedFloatingWindow {
         id: fw.id.clone(),

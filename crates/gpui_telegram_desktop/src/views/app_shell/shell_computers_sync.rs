@@ -3517,6 +3517,92 @@ impl AppShell {
                 });
                 return;
             }
+            WorkbenchCommand::RefreshLocalWindows => {
+                self.refresh_cua_local_windows_and_sandboxes(cx);
+                return;
+            }
+            WorkbenchCommand::AttachLocalWindowInChat {
+                pid,
+                window_id,
+                app_name,
+                title,
+            } => {
+                let target_chat = self
+                    .stage
+                    .read(cx)
+                    .active_chat_id
+                    .or_else(|| self.sidebar.read(cx).active_chat_id)
+                    .unwrap_or(1);
+                let _ = self.open_floating_local_window_stream_in_chat(
+                    target_chat,
+                    *pid,
+                    *window_id,
+                    app_name.clone(),
+                    title.clone(),
+                    cx,
+                );
+                self.hide_remote_computer(cx);
+                cx.notify();
+                return;
+            }
+            WorkbenchCommand::LaunchLocalSandbox { runtime_kind } => {
+                let target_chat = self
+                    .stage
+                    .read(cx)
+                    .active_chat_id
+                    .or_else(|| self.sidebar.read(cx).active_chat_id)
+                    .unwrap_or(1);
+                let kind_owned = runtime_kind.clone();
+                self.quick_launch_local_sandbox_in_chat(target_chat, &kind_owned, cx);
+                self.hide_remote_computer(cx);
+                cx.notify();
+                return;
+            }
+            WorkbenchCommand::PopOutSystemPip => {
+                let target_chat = self
+                    .stage
+                    .read(cx)
+                    .active_chat_id
+                    .or_else(|| self.sidebar.read(cx).active_chat_id)
+                    .unwrap_or(1);
+                let existing_wid = self
+                    .floating_tabs
+                    .windows_for_chat(target_chat)
+                    .into_iter()
+                    .rev()
+                    .find(|fw| {
+                        matches!(
+                            fw.content,
+                            crate::views::app_shell::FloatingTabContent::ComputerWindowStream(_)
+                        )
+                    })
+                    .map(|fw| fw.id.clone());
+                let wid = existing_wid.unwrap_or_else(|| {
+                    let display_name = overlay.read(cx).device.name.clone();
+                    let ev = gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventDto {
+                        session_id: format!("workbench-{node_id}"),
+                        bound_chat_id: Some(target_chat),
+                        node_id: node_id.clone(),
+                        target: gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Desktop {
+                            display_id: None,
+                        },
+                        timestamp_ms: unix_now_ms(),
+                        kind: gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventKind::StreamOpened {
+                            ticket: None,
+                            mode: gpui_telegram_proto::remote_control_contracts::WindowStreamMode::SystemPip,
+                            runtime_kind: Some(display_name),
+                        },
+                    };
+                    let state =
+                        crate::views::app_shell::FloatingComputerStreamState::from_stream_event(&ev);
+                    self.floating_tabs
+                        .add_cua_window_bottom_right(target_chat, state)
+                });
+                self.toggle_cua_system_pip_for_window(&wid, cx);
+                self.hide_remote_computer(cx);
+                cx.notify();
+                return;
+            }
             _ => {}
         }
 
@@ -3820,7 +3906,11 @@ impl AppShell {
             | WorkbenchCommand::ReconnectNow
             | WorkbenchCommand::UploadLocalFile { .. }
             | WorkbenchCommand::DownloadRemoteFile { .. }
-            | WorkbenchCommand::KillSwitchTakeover => unreachable!(),
+            | WorkbenchCommand::KillSwitchTakeover
+            | WorkbenchCommand::RefreshLocalWindows
+            | WorkbenchCommand::AttachLocalWindowInChat { .. }
+            | WorkbenchCommand::LaunchLocalSandbox { .. }
+            | WorkbenchCommand::PopOutSystemPip => unreachable!(),
         };
 
         let caller_label = self
@@ -4183,7 +4273,11 @@ impl AppShell {
                                 | WorkbenchCommand::ReconnectNow
                                 | WorkbenchCommand::UploadLocalFile { .. }
                                 | WorkbenchCommand::DownloadRemoteFile { .. }
-                                | WorkbenchCommand::KillSwitchTakeover => {}
+                                | WorkbenchCommand::KillSwitchTakeover
+                                | WorkbenchCommand::RefreshLocalWindows
+                                | WorkbenchCommand::AttachLocalWindowInChat { .. }
+                                | WorkbenchCommand::LaunchLocalSandbox { .. }
+                                | WorkbenchCommand::PopOutSystemPip => {}
                             }
                             wcx.notify();
                         });

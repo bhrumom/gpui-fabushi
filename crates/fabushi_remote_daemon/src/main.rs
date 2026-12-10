@@ -1,1371 +1,17 @@
-use fabushi_remote_engine::accessibility::AccessibilityEngine;
-use fabushi_remote_engine::audio::AudioPipeline;
-use fabushi_remote_engine::capture::{CaptureFormat, ScreenCaptureEngine};
-use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
-use fabushi_remote_engine::control_lease::RemoteControlHub;
-use fabushi_remote_engine::cua_runtime::{
-    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+//! Entrypoint for `fabushi-remote-daemon` (supporting both host Local IPC mode and
+//! `--guest-mode` / `fabushi-guestd` HTTP + ticketed WebSocket `/media` mode).
+
+#![forbid(unsafe_code)]
+
+use fabushi_remote_daemon::cli::{DaemonEnvInputs, parse_daemon_cli_args_with_env};
+use fabushi_remote_daemon::guest_http::GuestDaemonServer;
+use fabushi_remote_daemon::ipc_daemon::{
+    DaemonServices, STANDBY_REBIND_INTERVAL, bind_ipc_server_with_standby,
+    default_guest_workspace_dir, default_transfer_state_dir, log_daemon_event,
+    wait_for_shutdown_signal,
 };
-use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
-use fabushi_remote_engine::file_transfer::FileTransferManager;
-use fabushi_remote_engine::input::{KeyboardActionParams, MouseActionParams, NativeInputEngine};
-use fabushi_remote_engine::ipc::{
-    default_ipc_endpoint, BoxFuture, LocalIpcClient, LocalIpcHandler, LocalIpcServer,
-};
-use fabushi_remote_engine::power::PowerManager;
-use fabushi_remote_engine::terminal::{handle_terminal_ipc_method, PtyMuxServer};
-use fabushi_remote_engine::verify_state::VerifyStateRequest;
-use fabushi_remote_engine::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
-};
-use gpui_telegram_proto::remote_control_contracts::{
-    ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, PowerActionKind, RemoteSessionDto,
-};
-use serde_json::Value;
-use std::path::PathBuf;
+use fabushi_remote_engine::ipc::{LocalIpcClient, LocalIpcHandler, default_ipc_endpoint};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DaemonRunMode {
-    Daemon,
-    Agent,
-    Foreground,
-}
-
-fn log_daemon_event(level: &str, event: &str, details: Value) {
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let line = serde_json::json!({
-        "ts_ms": ts_ms,
-        "service": "fabushi-remote-daemon",
-        "pid": std::process::id(),
-        "level": level,
-        "event": event,
-        "details": details,
-    });
-    eprintln!("{line}");
-}
-
-/// Strictly parses a required JSON boolean. Never defaults missing, typo'd, or non-bool values
-/// to `false` (fail-closed — e.g. prevents `{"enable": true}` from disabling privacy screen).
-fn require_bool(params: &Value, key: &str) -> Result<bool, String> {
-    let Some(obj) = params.as_object() else {
-        return Err(format!(
-            "params must be a JSON object containing required boolean '{key}'"
-        ));
-    };
-    let Some(val) = obj.get(key) else {
-        let typo_hint = if key == "enabled" && obj.contains_key("enable") {
-            " (found typo key 'enable'; rename to 'enabled')"
-        } else {
-            ""
-        };
-        return Err(format!(
-            "missing required boolean parameter '{key}'{typo_hint}; expected JSON true/false (refusing fail-open default)"
-        ));
-    };
-    val.as_bool().ok_or_else(|| {
-        format!(
-            "invalid boolean parameter '{key}': expected JSON true/false, got {val} (refusing fail-open default)"
-        )
-    })
-}
-
-fn optional_bool(params: &Value, key: &str) -> Result<Option<bool>, String> {
-    let Some(val) = params.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    val.as_bool()
-        .map(Some)
-        .ok_or_else(|| format!("invalid boolean parameter '{key}': expected JSON true/false, got {val}"))
-}
-
-fn optional_u32(params: &Value, key: &str) -> Result<Option<u32>, String> {
-    let Some(val) = params.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = val.as_u64().ok_or_else(|| {
-        format!(
-            "invalid unsigned integer parameter '{key}': expected integer in 0..={}, got {val}",
-            u32::MAX
-        )
-    })?;
-    u32::try_from(raw).map(Some).map_err(|_| {
-        format!(
-            "parameter '{key}' value {raw} exceeds u32::MAX ({}); refusing truncating cast",
-            u32::MAX
-        )
-    })
-}
-
-fn require_u32(params: &Value, key: &str) -> Result<u32, String> {
-    optional_u32(params, key)?.ok_or_else(|| {
-        format!(
-            "missing required unsigned integer parameter '{key}' (expected integer in 0..={})",
-            u32::MAX
-        )
-    })
-}
-
-fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, String> {
-    let Some(val) = params.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    val.as_u64()
-        .map(Some)
-        .ok_or_else(|| format!("invalid unsigned integer parameter '{key}': got {val}"))
-}
-
-fn require_u64(params: &Value, key: &str) -> Result<u64, String> {
-    optional_u64(params, key)?
-        .ok_or_else(|| format!("missing required unsigned integer parameter '{key}'"))
-}
-
-fn optional_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
-    let Some(val) = params.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    val.as_str()
-        .map(Some)
-        .ok_or_else(|| format!("invalid string parameter '{key}': expected JSON string, got {val}"))
-}
-
-fn require_non_empty_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
-    let s = optional_str(params, key)?
-        .ok_or_else(|| format!("missing required non-empty string parameter '{key}'"))?;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err(format!("parameter '{key}' must not be empty"));
-    }
-    Ok(trimmed)
-}
-
-pub struct DaemonServices {
-    pub mode: DaemonRunMode,
-    pub embedded: bool,
-    pub host_bundle_id: Option<String>,
-    pub control_hub: Arc<RemoteControlHub>,
-    pub pty_mux: Arc<PtyMuxServer>,
-    pub capture: Arc<ScreenCaptureEngine>,
-    pub input: Arc<NativeInputEngine>,
-    pub clipboard: Arc<ClipboardSyncEngine>,
-    pub display_privacy: Arc<DisplayPrivacyManager>,
-    pub accessibility: Arc<AccessibilityEngine>,
-    pub cua_runtime: Arc<FabushiCuaRuntime>,
-    pub audio: Arc<AudioPipeline>,
-    pub file_transfer: Arc<FileTransferManager>,
-}
-
-impl DaemonServices {
-    pub fn new(mode: DaemonRunMode, state_dir: PathBuf) -> EngineResult<Self> {
-        Self::with_control_hub(mode, state_dir, RemoteControlHub::shared())
-    }
-
-    pub fn with_control_hub(
-        mode: DaemonRunMode,
-        state_dir: PathBuf,
-        control_hub: Arc<RemoteControlHub>,
-    ) -> EngineResult<Self> {
-        let host_id = format!("daemon-{}", std::process::id());
-        let capture = Arc::new(ScreenCaptureEngine::new());
-        let input = Arc::new(NativeInputEngine::new());
-        let accessibility = Arc::new(AccessibilityEngine);
-        let cua_runtime = Arc::new(FabushiCuaRuntime::with_daemon_version(
-            Arc::clone(&control_hub),
-            Arc::clone(&accessibility),
-            Arc::clone(&capture),
-            Arc::clone(&input),
-            env!("CARGO_PKG_VERSION"),
-        ));
-        Ok(Self {
-            mode,
-            embedded: false,
-            host_bundle_id: None,
-            control_hub,
-            pty_mux: Arc::new(PtyMuxServer::new()),
-            capture,
-            input,
-            clipboard: Arc::new(ClipboardSyncEngine::new(host_id)),
-            display_privacy: Arc::new(DisplayPrivacyManager::new()),
-            accessibility,
-            cua_runtime,
-            audio: Arc::new(AudioPipeline::new()),
-            file_transfer: Arc::new(FileTransferManager::new(state_dir)?),
-        })
-    }
-
-    pub fn with_embedded_context(mut self, embedded: bool, host_bundle_id: Option<String>) -> Self {
-        self.embedded = embedded;
-        self.host_bundle_id = host_bundle_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self
-    }
-
-    /// Enforces kill-switch preemption and active lease authorization before executing
-    /// privileged desktop/input/display/power/audio/AX control operations.
-    fn enforce_control_lease(
-        &self,
-        req_id: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<u64, LocalIpcResponse> {
-        let session_id = match optional_str(params, "session_id") {
-            Ok(v) => v,
-            Err(msg) => {
-                log_daemon_event(
-                    "warn",
-                    "invalid_control_params",
-                    serde_json::json!({ "req_id": req_id, "method": method, "error": msg }),
-                );
-                return Err(LocalIpcResponse::err(req_id, "invalid_params", msg));
-            }
-        };
-        let expected_epoch = match optional_u64(params, "override_epoch") {
-            Ok(v) => v,
-            Err(msg) => {
-                log_daemon_event(
-                    "warn",
-                    "invalid_control_params",
-                    serde_json::json!({ "req_id": req_id, "method": method, "error": msg }),
-                );
-                return Err(LocalIpcResponse::err(req_id, "invalid_params", msg));
-            }
-        };
-        match self
-            .control_hub
-            .verify_control_lease(session_id, expected_epoch)
-        {
-            Ok(epoch) => Ok(epoch),
-            Err(RemoteEngineError::InvalidArgument(msg)) => {
-                log_daemon_event(
-                    "warn",
-                    "invalid_control_lease_arg",
-                    serde_json::json!({ "req_id": req_id, "method": method, "error": msg }),
-                );
-                Err(LocalIpcResponse::err(req_id, "invalid_params", msg))
-            }
-            Err(err) => {
-                let current_epoch = self.control_hub.override_epoch();
-                log_daemon_event(
-                    "warn",
-                    "privileged_action_preempted",
-                    serde_json::json!({
-                        "req_id": req_id,
-                        "method": method,
-                        "session_id": session_id,
-                        "caller_epoch": expected_epoch,
-                        "current_epoch": current_epoch,
-                        "active_sessions": self.control_hub.active_count(),
-                        "error": err.to_string(),
-                    }),
-                );
-                Err(LocalIpcResponse::err(
-                    req_id,
-                    "preempted",
-                    format!("method '{method}' blocked: {err}"),
-                ))
-            }
-        }
-    }
-}
-
-impl LocalIpcHandler for DaemonServices {
-    fn handle(&self, req: LocalIpcRequest) -> BoxFuture<'_, LocalIpcResponse> {
-        Box::pin(async move {
-            if let Some(resp) = handle_terminal_ipc_method(&self.pty_mux, &req).await {
-                return resp;
-            }
-            let p = &req.params;
-            match req.method.as_str() {
-                "status" => LocalIpcResponse::ok(
-                    req.id,
-                    serde_json::json!({
-                        "service": "fabushi-remote-daemon",
-                        "mode": match self.mode {
-                            DaemonRunMode::Daemon => "daemon",
-                            DaemonRunMode::Agent => "agent",
-                            DaemonRunMode::Foreground => "foreground",
-                        },
-                        "embedded": self.embedded,
-                        "host_bundle_id": self.host_bundle_id,
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "pid": std::process::id(),
-                        "active_sessions": self.control_hub.active_count(),
-                        "terminal_sessions": self.pty_mux.list_sessions().len(),
-                        "privacy_screen": self.display_privacy.is_privacy_screen_enabled(),
-                        "override_epoch": self.control_hub.override_epoch(),
-                    }),
-                ),
-                "echo" => LocalIpcResponse::ok(req.id, req.params),
-                "sessions.list" => LocalIpcResponse::ok(
-                    req.id,
-                    serde_json::json!({ "sessions": self.control_hub.list_sessions() }),
-                ),
-                "sessions.register" => {
-                    match serde_json::from_value::<RemoteSessionDto>(p.clone()) {
-                        Ok(dto) => {
-                            if dto.session_id.trim().is_empty() {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    "RemoteSessionDto.session_id must not be empty",
-                                );
-                            }
-                            let registered = self.control_hub.register_session(dto);
-                            match serde_json::to_value(registered) {
-                                Ok(val) => LocalIpcResponse::ok(req.id, val),
-                                Err(err) => LocalIpcResponse::err(
-                                    req.id,
-                                    "serialization_failed",
-                                    err.to_string(),
-                                ),
-                            }
-                        }
-                        Err(err) => LocalIpcResponse::err(
-                            req.id,
-                            "invalid_params",
-                            format!("invalid RemoteSessionDto: {err}"),
-                        ),
-                    }
-                }
-                "sessions.acquire_lease" => {
-                    let allow_preempt_ai = match optional_bool(p, "allow_preempt_ai") {
-                        Ok(v) => v.unwrap_or(true),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match serde_json::from_value::<RemoteSessionDto>(p.clone()) {
-                        Ok(dto) => match self.control_hub.acquire_exclusive_lease(dto, allow_preempt_ai)
-                        {
-                            Ok(acquired) => LocalIpcResponse::ok(
-                                req.id,
-                                serde_json::json!({
-                                    "session": acquired,
-                                    "override_epoch": self.control_hub.override_epoch(),
-                                }),
-                            ),
-                            Err(RemoteEngineError::InvalidArgument(msg)) => {
-                                LocalIpcResponse::err(req.id, "invalid_params", msg)
-                            }
-                            Err(RemoteEngineError::SessionRejected(msg)) => {
-                                LocalIpcResponse::err(req.id, "session_rejected", msg)
-                            }
-                            Err(err) => {
-                                LocalIpcResponse::err(req.id, "lease_failed", err.to_string())
-                            }
-                        },
-                        Err(err) => LocalIpcResponse::err(
-                            req.id,
-                            "invalid_params",
-                            format!("invalid RemoteSessionDto: {err}"),
-                        ),
-                    }
-                }
-                "sessions.disconnect" => {
-                    let sid = match require_non_empty_str(p, "session_id") {
-                        Ok(s) => s,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let disconnected = self.control_hub.disconnect_session(sid);
-                    self.cua_runtime.leave_session(sid);
-                    LocalIpcResponse::ok(
-                        req.id,
-                        serde_json::json!({
-                            "disconnected": disconnected,
-                            "session_id": sid,
-                            "override_epoch": self.control_hub.override_epoch(),
-                        }),
-                    )
-                }
-                "sessions.disconnect_all" => {
-                    let active_ids: Vec<String> = self
-                        .control_hub
-                        .list_sessions()
-                        .into_iter()
-                        .map(|s| s.session_id)
-                        .collect();
-                    let count = self.control_hub.disconnect_all();
-                    for sid in active_ids {
-                        self.cua_runtime.leave_session(&sid);
-                    }
-                    let epoch = self.control_hub.override_epoch();
-                    log_daemon_event(
-                        "warn",
-                        "kill_switch_disconnect_all",
-                        serde_json::json!({
-                            "req_id": req.id,
-                            "disconnected": count,
-                            "override_epoch": epoch,
-                        }),
-                    );
-                    LocalIpcResponse::ok(
-                        req.id,
-                        serde_json::json!({
-                            "disconnected": count,
-                            "override_epoch": epoch,
-                        }),
-                    )
-                }
-                "screen.displays" => match self.capture.list_displays() {
-                    Ok(displays) => LocalIpcResponse::ok(
-                        req.id,
-                        serde_json::json!({ "displays": displays }),
-                    ),
-                    Err(err) => LocalIpcResponse::err(req.id, "display_list_failed", err.to_string()),
-                },
-                "screen.capture" => {
-                    let display_idx = match optional_u32(p, "display_index") {
-                        Ok(Some(idx)) => idx,
-                        Ok(None) => self.display_privacy.active_display_index(),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let fmt = match optional_str(p, "format") {
-                        Ok(Some("png")) => CaptureFormat::Png,
-                        Ok(Some("jpeg" | "jpg")) | Ok(None) => CaptureFormat::Jpeg { quality: 82 },
-                        Ok(Some(other)) => {
-                            return LocalIpcResponse::err(
-                                req.id,
-                                "invalid_params",
-                                format!(
-                                    "unsupported capture format '{other}': expected 'png' or 'jpeg'"
-                                ),
-                            );
-                        }
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.capture.capture_or_cached(display_idx, 120, fmt) {
-                        Ok(frame) => LocalIpcResponse::ok(
-                            req.id,
-                            serde_json::json!({
-                                "width": frame.width,
-                                "height": frame.height,
-                                "mime_type": frame.mime_type,
-                                "data_b64": frame.to_base64(),
-                                "captured_at_ms": frame.captured_at_ms,
-                                "display_id": frame.display_id,
-                            }),
-                        ),
-                        Err(err) => LocalIpcResponse::err(req.id, "capture_failed", err.to_string()),
-                    }
-                }
-                "input.mouse" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "input.mouse", p) {
-                        return resp;
-                    }
-                    match serde_json::from_value::<MouseActionParams>(p.clone()) {
-                        Ok(params) => match self.input.execute_mouse_action(&params) {
-                            Ok(()) => {
-                                LocalIpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
-                            }
-                            Err(err) => {
-                                LocalIpcResponse::err(req.id, "input_failed", err.to_string())
-                            }
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, "invalid_params", err.to_string())
-                        }
-                    }
-                }
-                "input.keyboard" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "input.keyboard", p) {
-                        return resp;
-                    }
-                    match serde_json::from_value::<KeyboardActionParams>(p.clone()) {
-                        Ok(params) => match self.input.execute_keyboard_action(&params) {
-                            Ok(()) => {
-                                LocalIpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
-                            }
-                            Err(err) => {
-                                LocalIpcResponse::err(req.id, "input_failed", err.to_string())
-                            }
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, "invalid_params", err.to_string())
-                        }
-                    }
-                }
-                "input.relative_mouse" => {
-                    if let Err(resp) =
-                        self.enforce_control_lease(&req.id, "input.relative_mouse", p)
-                    {
-                        return resp;
-                    }
-                    let enabled = match require_bool(p, "enabled") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.input.set_relative_mouse(enabled) {
-                        Ok(()) => LocalIpcResponse::ok(
-                            req.id,
-                            serde_json::json!({ "relative_mouse": enabled }),
-                        ),
-                        Err(err) => LocalIpcResponse::err(req.id, "input_failed", err.to_string()),
-                    }
-                }
-                "clipboard.get" => match self.clipboard.get_local() {
-                    Ok(payload) => match serde_json::to_value(payload) {
-                        Ok(val) => LocalIpcResponse::ok(req.id, val),
-                        Err(err) => LocalIpcResponse::err(
-                            req.id,
-                            "serialization_failed",
-                            err.to_string(),
-                        ),
-                    },
-                    Err(err) => LocalIpcResponse::err(req.id, "clipboard_failed", err.to_string()),
-                },
-                "clipboard.set" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "clipboard.set", p) {
-                        return resp;
-                    }
-                    if let Ok(payload) = serde_json::from_value::<ClipboardPayloadDto>(p.clone()) {
-                        if !payload.origin_id.is_empty() && payload.seq > 0 {
-                            match self.clipboard.apply_remote(&payload) {
-                                Ok(applied) => LocalIpcResponse::ok(
-                                    req.id,
-                                    serde_json::json!({ "applied": applied }),
-                                ),
-                                Err(err) => {
-                                    LocalIpcResponse::err(req.id, "clipboard_failed", err.to_string())
-                                }
-                            }
-                        } else if let Some(text) = payload.text.as_deref() {
-                            match self.clipboard.set_local_text(text) {
-                                Ok(res) => match serde_json::to_value(res) {
-                                    Ok(val) => LocalIpcResponse::ok(req.id, val),
-                                    Err(err) => LocalIpcResponse::err(
-                                        req.id,
-                                        "serialization_failed",
-                                        err.to_string(),
-                                    ),
-                                },
-                                Err(err) => {
-                                    LocalIpcResponse::err(req.id, "clipboard_failed", err.to_string())
-                                }
-                            }
-                        } else if let Some(img) = payload.image_b64.as_deref() {
-                            match self.clipboard.set_local_image_png_b64(img) {
-                                Ok(res) => match serde_json::to_value(res) {
-                                    Ok(val) => LocalIpcResponse::ok(req.id, val),
-                                    Err(err) => LocalIpcResponse::err(
-                                        req.id,
-                                        "serialization_failed",
-                                        err.to_string(),
-                                    ),
-                                },
-                                Err(err) => {
-                                    LocalIpcResponse::err(req.id, "clipboard_failed", err.to_string())
-                                }
-                            }
-                        } else {
-                            LocalIpcResponse::err(req.id, "invalid_params", "missing clipboard content")
-                        }
-                    } else {
-                        LocalIpcResponse::err(req.id, "invalid_params", "invalid clipboard payload")
-                    }
-                }
-                "display.switch" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "display.switch", p) {
-                        return resp;
-                    }
-                    let idx = match require_u32(p, "display_index") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.display_privacy.switch_display(idx) {
-                        Ok(active) => LocalIpcResponse::ok(
-                            req.id,
-                            serde_json::json!({ "display_index": active }),
-                        ),
-                        Err(err) => LocalIpcResponse::err(req.id, "display_failed", err.to_string()),
-                    }
-                }
-                "display.privacy" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "display.privacy", p) {
-                        return resp;
-                    }
-                    let enabled = match require_bool(p, "enabled") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            log_daemon_event(
-                                "warn",
-                                "privacy_screen_invalid_params",
-                                serde_json::json!({ "req_id": req.id, "error": msg }),
-                            );
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let message = match optional_str(p, "message") {
-                        Ok(m) => m.map(ToString::to_string),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.display_privacy.set_privacy_screen(enabled, message) {
-                        Ok(state) => LocalIpcResponse::ok(
-                            req.id,
-                            serde_json::json!({ "privacy_screen": state }),
-                        ),
-                        Err(err) => LocalIpcResponse::err(req.id, "privacy_failed", err.to_string()),
-                    }
-                }
-                "power.action" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "power.action", p) {
-                        return resp;
-                    }
-                    match serde_json::from_value::<PowerActionKind>(p.clone()) {
-                        Ok(action) => match PowerManager::execute_power_action(&action) {
-                            Ok(msg) => LocalIpcResponse::ok(
-                                req.id,
-                                serde_json::json!({ "ok": true, "message": msg }),
-                            ),
-                            Err(err) => {
-                                LocalIpcResponse::err(req.id, "power_failed", err.to_string())
-                            }
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, "invalid_params", err.to_string())
-                        }
-                    }
-                }
-                "ax.tree" => {
-                    let max_depth = match optional_u32(p, "max_depth") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.accessibility.capture_tree(max_depth) {
-                        Ok(tree) => match serde_json::to_value(tree) {
-                            Ok(val) => LocalIpcResponse::ok(req.id, val),
-                            Err(err) => LocalIpcResponse::err(
-                                req.id,
-                                "serialization_failed",
-                                err.to_string(),
-                            ),
-                        },
-                        Err(err) => LocalIpcResponse::err(req.id, "ax_failed", err.to_string()),
-                    }
-                }
-                "ax.action" => {
-                    if let Err(resp) = self.enforce_control_lease(&req.id, "ax.action", p) {
-                        return resp;
-                    }
-                    let element_id = match require_non_empty_str(p, "element_id") {
-                        Ok(s) => s,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let action = match require_non_empty_str(p, "action") {
-                        Ok(s) => s,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let value = match optional_str(p, "value") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self
-                        .accessibility
-                        .perform_semantic_action(element_id, action, value)
-                    {
-                        Ok(()) => LocalIpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
-                        Err(err) => LocalIpcResponse::err(req.id, "ax_failed", err.to_string()),
-                    }
-                }
-                "audio.mic_passthrough" => {
-                    if let Err(resp) =
-                        self.enforce_control_lease(&req.id, "audio.mic_passthrough", p)
-                    {
-                        return resp;
-                    }
-                    let enabled = match require_bool(p, "enabled") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.audio.set_mic_passthrough(enabled) {
-                        Ok(()) => LocalIpcResponse::ok(
-                            req.id,
-                            serde_json::json!({ "mic_passthrough": enabled }),
-                        ),
-                        Err(err) => {
-                            log_daemon_event(
-                                "error",
-                                "mic_passthrough_failed",
-                                serde_json::json!({
-                                    "req_id": req.id,
-                                    "enabled": enabled,
-                                    "error": err.to_string(),
-                                }),
-                            );
-                            LocalIpcResponse::err(
-                                req.id,
-                                "audio_failed",
-                                format!("failed to set mic passthrough to {enabled}: {err}"),
-                            )
-                        }
-                    }
-                }
-                "file.tasks" => LocalIpcResponse::ok(
-                    req.id,
-                    serde_json::json!({ "tasks": self.file_transfer.list_tasks() }),
-                ),
-                "cua.capabilities" => {
-                    let caps = self.cua_runtime.get_capabilities();
-                    match serde_json::to_value(caps) {
-                        Ok(val) => LocalIpcResponse::ok(req.id, val),
-                        Err(err) => LocalIpcResponse::err(
-                            req.id,
-                            "serialization_failed",
-                            err.to_string(),
-                        ),
-                    }
-                }
-                "cua.list_apps" => match self.cua_runtime.list_apps() {
-                    Ok(apps) => match serde_json::to_value(apps) {
-                        Ok(val) => LocalIpcResponse::ok(req.id, val),
-                        Err(err) => LocalIpcResponse::err(
-                            req.id,
-                            "serialization_failed",
-                            err.to_string(),
-                        ),
-                    },
-                    Err(err) => LocalIpcResponse::err(req.id, err.error_code(), err.to_string()),
-                },
-                "cua.list_windows" => {
-                    let pid = match optional_u32(p, "pid") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    match self.cua_runtime.list_windows(pid) {
-                        Ok(windows) => match serde_json::to_value(windows) {
-                            Ok(val) => LocalIpcResponse::ok(req.id, val),
-                            Err(err) => LocalIpcResponse::err(
-                                req.id,
-                                "serialization_failed",
-                                err.to_string(),
-                            ),
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
-                        }
-                    }
-                }
-                "cua.get_window_state" => {
-                    let session_id = match optional_str(p, "session_id") {
-                        Ok(Some(s)) => {
-                            let trimmed = s.trim();
-                            if trimmed.is_empty() {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    "parameter 'session_id' must not be empty",
-                                );
-                            }
-                            trimmed.to_string()
-                        }
-                        Ok(None) => "default".to_string(),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let pid = match require_u32(p, "pid") {
-                        Ok(v) if v > 0 => v,
-                        Ok(_) => {
-                            return LocalIpcResponse::err(
-                                req.id,
-                                "invalid_params",
-                                "parameter 'pid' must be a positive process ID",
-                            );
-                        }
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let window_id = match optional_u64(p, "window_id") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let max_depth = match optional_u32(p, "max_depth") {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let include_screenshot = match optional_bool(p, "include_screenshot") {
-                        Ok(v) => v.unwrap_or(false),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let capture_mode = match optional_str(p, "capture_mode") {
-                        Ok(Some(raw)) => {
-                            let trimmed = raw.trim();
-                            if trimmed.is_empty() {
-                                None
-                            } else if let Some(parsed) = WindowCaptureMode::parse_opt(trimmed) {
-                                Some(parsed)
-                            } else {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!(
-                                        "invalid 'capture_mode' value '{trimmed}': expected som|ax|vision"
-                                    ),
-                                );
-                            }
-                        }
-                        Ok(None) => None,
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let crop_bounds = if let Some(cb) =
-                        p.get("crop_bounds").filter(|v| !v.is_null())
-                    {
-                        match serde_json::from_value::<[i32; 4]>(cb.clone()) {
-                            Ok(bounds) => Some(bounds),
-                            Err(err) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("invalid 'crop_bounds': {err}"),
-                                );
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let state_req = WindowStateRequest {
-                        session_id,
-                        pid,
-                        window_id,
-                        max_depth,
-                        include_screenshot,
-                        capture_mode,
-                        crop_bounds,
-                    };
-                    match self.cua_runtime.get_window_state(&state_req) {
-                        Ok(snapshot) => match serde_json::to_value(snapshot) {
-                            Ok(val) => LocalIpcResponse::ok(req.id, val),
-                            Err(err) => LocalIpcResponse::err(
-                                req.id,
-                                "serialization_failed",
-                                err.to_string(),
-                            ),
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
-                        }
-                    }
-                }
-                "cua.targeted_action" => {
-                    let verified_epoch =
-                        match self.enforce_control_lease(&req.id, "cua.targeted_action", p) {
-                            Ok(ep) => ep,
-                            Err(resp) => return resp,
-                        };
-                    let session_id = match optional_str(p, "session_id") {
-                        Ok(v) => v
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let action = match require_non_empty_str(p, "action") {
-                        Ok(s) => s.to_string(),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let target = if let Some(tv) = p.get("target").filter(|v| !v.is_null()) {
-                        match serde_json::from_value::<ActionTarget>(tv.clone()) {
-                            Ok(t) => t,
-                            Err(err) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("invalid 'target': {err}"),
-                                );
-                            }
-                        }
-                    } else {
-                        let pid_opt = match optional_u32(p, "pid") {
-                            Ok(v) => v,
-                            Err(msg) => {
-                                return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                            }
-                        };
-                        let wid_opt = match optional_u64(p, "window_id") {
-                            Ok(v) => v,
-                            Err(msg) => {
-                                return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                            }
-                        };
-                        match (pid_opt, wid_opt) {
-                            (Some(pid), Some(window_id)) => ActionTarget::Window { pid, window_id },
-                            _ => ActionTarget::default(),
-                        }
-                    };
-                    let delivery = if let Some(dv) = p
-                        .get("delivery")
-                        .or_else(|| p.get("delivery_mode"))
-                        .filter(|v| !v.is_null())
-                    {
-                        match serde_json::from_value::<InputDeliveryMode>(dv.clone()) {
-                            Ok(d) => d,
-                            Err(err) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("invalid 'delivery': {err}"),
-                                );
-                            }
-                        }
-                    } else {
-                        InputDeliveryMode::Auto
-                    };
-                    let element_token = match optional_str(p, "element_token") {
-                        Ok(v) => v
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        Err(msg) => {
-                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
-                        }
-                    };
-                    let parse_opt_i32 = |key: &str| -> Result<Option<i32>, String> {
-                        let Some(val) = p.get(key) else {
-                            return Ok(None);
-                        };
-                        if val.is_null() {
-                            return Ok(None);
-                        }
-                        let raw = val.as_i64().ok_or_else(|| {
-                            format!("invalid integer parameter '{key}': got {val}")
-                        })?;
-                        i32::try_from(raw).map(Some).map_err(|_| {
-                            format!("parameter '{key}' value {raw} out of i32 range")
-                        })
-                    };
-                    let x = match parse_opt_i32("x") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let y = match parse_opt_i32("y") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let end_x = match parse_opt_i32("end_x") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let end_y = match parse_opt_i32("end_y") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let scroll_x = match parse_opt_i32("scroll_x") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let scroll_y = match parse_opt_i32("scroll_y") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let text = match optional_str(p, "text") {
-                        Ok(v) => v.map(ToString::to_string),
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let key = match optional_str(p, "key") {
-                        Ok(v) => v
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let modifiers = if let Some(mv) = p.get("modifiers").filter(|v| !v.is_null()) {
-                        match serde_json::from_value::<Vec<String>>(mv.clone()) {
-                            Ok(m) => m,
-                            Err(err) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("invalid 'modifiers': {err}"),
-                                );
-                            }
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    let expected_frame_id = match optional_u64(p, "expected_frame_id") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let action_req = TargetedActionRequest {
-                        session_id,
-                        expected_override_epoch: Some(verified_epoch),
-                        target,
-                        delivery,
-                        action,
-                        element_token,
-                        x,
-                        y,
-                        end_x,
-                        end_y,
-                        scroll_x,
-                        scroll_y,
-                        text,
-                        key,
-                        modifiers,
-                        expected_frame_id,
-                    };
-                    match self.cua_runtime.execute_targeted_action(&action_req).await {
-                        Ok(res) => match serde_json::to_value(res) {
-                            Ok(val) => LocalIpcResponse::ok(req.id, val),
-                            Err(err) => LocalIpcResponse::err(
-                                req.id,
-                                "serialization_failed",
-                                err.to_string(),
-                            ),
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
-                        }
-                    }
-                }
-                "cua.verify_state" => {
-                    let session_id = match optional_str(p, "session_id") {
-                        Ok(v) => v
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let pid = match require_u32(p, "pid") {
-                        Ok(v) if v > 0 => v,
-                        Ok(_) => {
-                            return LocalIpcResponse::err(
-                                req.id,
-                                "invalid_params",
-                                "parameter 'pid' must be a positive process ID",
-                            );
-                        }
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let window_id = match require_u64(p, "window_id") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let predicates = match p.get("predicates") {
-                        Some(pv) => match serde_json::from_value::<Vec<StatePredicateDto>>(pv.clone())
-                        {
-                            Ok(preds) => preds,
-                            Err(err) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("invalid 'predicates': {err}"),
-                                );
-                            }
-                        },
-                        None => {
-                            return LocalIpcResponse::err(
-                                req.id,
-                                "invalid_params",
-                                "missing required 'predicates' array",
-                            );
-                        }
-                    };
-                    let timeout_ms = match optional_u64(p, "timeout_ms") {
-                        Ok(v) => v,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let stable_samples = match optional_u32(p, "stable_samples") {
-                        Ok(Some(v)) => match u8::try_from(v) {
-                            Ok(s) => Some(s),
-                            Err(_) => {
-                                return LocalIpcResponse::err(
-                                    req.id,
-                                    "invalid_params",
-                                    format!("parameter 'stable_samples' value {v} exceeds u8::MAX"),
-                                );
-                            }
-                        },
-                        Ok(None) => None,
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let include_screenshot = match optional_bool(p, "include_screenshot") {
-                        Ok(v) => v.unwrap_or(false),
-                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
-                    };
-                    let verify_req = VerifyStateRequest {
-                        session_id,
-                        pid,
-                        window_id,
-                        predicates,
-                        timeout_ms,
-                        stable_samples,
-                        include_screenshot,
-                    };
-                    match self.cua_runtime.verify_state(&verify_req).await {
-                        Ok(res) => match serde_json::to_value(res) {
-                            Ok(val) => LocalIpcResponse::ok(req.id, val),
-                            Err(err) => LocalIpcResponse::err(
-                                req.id,
-                                "serialization_failed",
-                                err.to_string(),
-                            ),
-                        },
-                        Err(err) => {
-                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
-                        }
-                    }
-                }
-                "cua.presence" => match serde_json::to_value(self.cua_runtime.list_presence()) {
-                    Ok(val) => LocalIpcResponse::ok(req.id, val),
-                    Err(err) => {
-                        LocalIpcResponse::err(req.id, "serialization_failed", err.to_string())
-                    }
-                },
-                other => LocalIpcResponse::err(
-                    req.id,
-                    "method_not_found",
-                    format!("unknown daemon IPC method '{other}'"),
-                ),
-            }
-        })
-    }
-}
-
-fn default_transfer_state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FABUSHI_TRANSFER_STATE_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    if let Some(home) = std::env::var_os("FABUSHI_HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join("transfers");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".fabushi").join("transfers");
-        }
-    }
-    std::env::temp_dir().join("fabushi-transfers")
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-const STANDBY_REBIND_INTERVAL: Duration = Duration::from_secs(60);
-
-fn is_ipc_endpoint_already_active(err: &RemoteEngineError) -> bool {
-    match err {
-        RemoteEngineError::Ipc(msg) => msg.contains("is already active"),
-        RemoteEngineError::Io(io_err) => io_err.kind() == std::io::ErrorKind::AddrInUse,
-        _ => false,
-    }
-}
-
-async fn bind_ipc_server_with_standby<F>(
-    endpoint: PathBuf,
-    handler: Arc<dyn LocalIpcHandler>,
-    mode: DaemonRunMode,
-    standby_interval: Duration,
-    shutdown_fut: F,
-) -> EngineResult<Option<LocalIpcServer>>
-where
-    F: std::future::Future<Output = ()>,
-{
-    tokio::pin!(shutdown_fut);
-    let mut logged_standby = false;
-    loop {
-        match LocalIpcServer::bind(endpoint.clone(), Arc::clone(&handler)).await {
-            Ok(server) => {
-                if logged_standby {
-                    log_daemon_event(
-                        "info",
-                        "daemon_acquired_endpoint_after_standby",
-                        serde_json::json!({
-                            "endpoint": endpoint.display().to_string(),
-                            "mode": format!("{mode:?}"),
-                        }),
-                    );
-                }
-                return Ok(Some(server));
-            }
-            Err(err)
-                if mode != DaemonRunMode::Foreground && is_ipc_endpoint_already_active(&err) =>
-            {
-                if !logged_standby {
-                    logged_standby = true;
-                    log_daemon_event(
-                        "info",
-                        "daemon_standby_endpoint_owned",
-                        serde_json::json!({
-                            "endpoint": endpoint.display().to_string(),
-                            "mode": format!("{mode:?}"),
-                            "retry_interval_secs": standby_interval.as_secs(),
-                        }),
-                    );
-                }
-                tokio::select! {
-                    _ = &mut shutdown_fut => {
-                        return Ok(None);
-                    }
-                    _ = tokio::time::sleep(standby_interval) => {}
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DaemonCliConfig {
-    socket_override: Option<PathBuf>,
-    mode: DaemonRunMode,
-    status_only: bool,
-    embedded: bool,
-    host_bundle_id: Option<String>,
-}
-
-fn env_flag_truthy(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .map(|s| s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"))
-        .unwrap_or(false)
-}
-
-fn parse_daemon_cli_args(
-    args: &[String],
-    env_embedded: Option<&str>,
-    env_host_bundle_id: Option<&str>,
-) -> Result<DaemonCliConfig, String> {
-    let mut socket_override: Option<PathBuf> = None;
-    let mut mode = DaemonRunMode::Foreground;
-    let mut status_only = false;
-    let mut embedded = env_flag_truthy(env_embedded);
-    let mut host_bundle_id = env_host_bundle_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--socket" => {
-                let Some(path) = args.get(i + 1) else {
-                    return Err("--socket requires a path argument".to_string());
-                };
-                if path.trim().is_empty() {
-                    return Err("--socket path must not be empty".to_string());
-                }
-                socket_override = Some(PathBuf::from(path));
-                i += 2;
-            }
-            "--daemon" => {
-                mode = DaemonRunMode::Daemon;
-                i += 1;
-            }
-            "--agent" => {
-                mode = DaemonRunMode::Agent;
-                i += 1;
-            }
-            "--status" => {
-                status_only = true;
-                i += 1;
-            }
-            "--embedded" => {
-                embedded = true;
-                i += 1;
-            }
-            "--host-bundle-id" => {
-                let Some(bundle) = args.get(i + 1) else {
-                    return Err("--host-bundle-id requires a bundle identifier argument".to_string());
-                };
-                let trimmed = bundle.trim();
-                if trimmed.is_empty() {
-                    return Err("--host-bundle-id must not be empty".to_string());
-                }
-                host_bundle_id = Some(trimmed.to_string());
-                i += 2;
-            }
-            other => {
-                return Err(format!(
-                    "unrecognized flag '{other}'; supported flags: --socket <path>, --daemon, --agent, --embedded, --host-bundle-id <id>, --status, --version"
-                ));
-            }
-        }
-    }
-
-    Ok(DaemonCliConfig {
-        socket_override,
-        mode,
-        status_only,
-        embedded,
-        host_bundle_id,
-    })
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1375,9 +21,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let env_embedded = std::env::var("FABUSHI_REMOTE_DAEMON_EMBEDDED").ok();
-    let env_host_bundle = std::env::var("FABUSHI_REMOTE_DAEMON_HOST_BUNDLE_ID").ok();
-    let cli = match parse_daemon_cli_args(&args, env_embedded.as_deref(), env_host_bundle.as_deref()) {
+    let env_inputs = DaemonEnvInputs::from_process_env();
+    let cli = match parse_daemon_cli_args_with_env(&args, &env_inputs) {
         Ok(cfg) => cfg,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1401,48 +46,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let services: Arc<dyn LocalIpcHandler> = Arc::new(
+    let daemon_services = Arc::new(
         DaemonServices::new(mode, default_transfer_state_dir())?
             .with_embedded_context(cli.embedded, cli.host_bundle_id.clone()),
     );
-    let Some(server) = bind_ipc_server_with_standby(
-        endpoint.clone(),
-        services,
-        mode,
-        STANDBY_REBIND_INTERVAL,
-        wait_for_shutdown_signal(),
-    )
-    .await?
-    else {
-        log_daemon_event("info", "daemon_stopped_in_standby", serde_json::json!({}));
-        return Ok(());
+
+    let guest_server = if let Some(listen_addr) = cli.listen_addr {
+        let workspace_dir = cli
+            .workspace_dir
+            .clone()
+            .unwrap_or_else(default_guest_workspace_dir);
+        let server = match GuestDaemonServer::bind(
+            listen_addr,
+            cli.guest_token.as_deref(),
+            Arc::clone(&daemon_services),
+            workspace_dir.clone(),
+        )
+        .await
+        {
+            Ok(srv) => srv,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        log_daemon_event(
+            "info",
+            "guestd_started",
+            serde_json::json!({
+                "listen_addr": server.local_addr().to_string(),
+                "auth_required": cli.guest_token.is_some() || !server.local_addr().ip().is_loopback(),
+                "workspace_dir": workspace_dir.display().to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+        );
+        Some(server)
+    } else {
+        None
     };
-    log_daemon_event(
-        "info",
-        "daemon_started",
-        serde_json::json!({
-            "endpoint": endpoint.display().to_string(),
-            "mode": format!("{mode:?}"),
-            "embedded": cli.embedded,
-            "host_bundle_id": cli.host_bundle_id,
-            "version": env!("CARGO_PKG_VERSION"),
-        }),
-    );
+
+    let ipc_server = if !cli.disable_local_ipc {
+        let handler: Arc<dyn LocalIpcHandler> = daemon_services;
+        match bind_ipc_server_with_standby(
+            endpoint.clone(),
+            handler,
+            mode,
+            STANDBY_REBIND_INTERVAL,
+            wait_for_shutdown_signal(),
+        )
+        .await?
+        {
+            Some(server) => {
+                log_daemon_event(
+                    "info",
+                    "daemon_started",
+                    serde_json::json!({
+                        "endpoint": endpoint.display().to_string(),
+                        "mode": format!("{mode:?}"),
+                        "embedded": cli.embedded,
+                        "host_bundle_id": cli.host_bundle_id,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                );
+                Some(server)
+            }
+            None => {
+                log_daemon_event("info", "daemon_stopped_in_standby", serde_json::json!({}));
+                if let Some(gs) = guest_server {
+                    gs.shutdown();
+                    gs.wait_stopped().await;
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     wait_for_shutdown_signal().await;
-    server.shutdown();
-    server.wait_stopped().await;
+
+    if let Some(gs) = guest_server {
+        gs.shutdown();
+        gs.wait_stopped().await;
+    }
+    if let Some(server) = ipc_server {
+        server.shutdown();
+        server.wait_stopped().await;
+    }
     log_daemon_event("info", "daemon_stopped", serde_json::json!({}));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use fabushi_remote_engine::audio::AudioBackend;
+    use fabushi_remote_daemon::cli::{DaemonRunMode, parse_daemon_cli_args};
+    use fabushi_remote_daemon::ipc_daemon::{
+        DaemonServices, bind_ipc_server_with_standby, default_transfer_state_dir,
+    };
+    use fabushi_remote_engine::audio::{AudioBackend, AudioPipeline};
+    use fabushi_remote_engine::control_lease::RemoteControlHub;
+    use fabushi_remote_engine::ipc::{LocalIpcClient, LocalIpcHandler, LocalIpcServer};
+    use fabushi_remote_engine::{EngineResult, RemoteEngineError};
     use gpui_telegram_proto::remote_control_contracts::{
-        LocalIpcEnvelope, RemoteControlMode, RemoteControllerKind,
+        LocalIpcEnvelope, RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
     };
     use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     struct FailingAudioBackend;
     impl AudioBackend for FailingAudioBackend {
@@ -1573,7 +283,6 @@ mod tests {
             "modifiers": [],
         });
 
-        // 1. Without an active control session, privileged actions MUST fail closed with "preempted".
         for (method, params) in [
             ("input.mouse", mouse_payload.clone()),
             ("input.keyboard", keyboard_payload.clone()),
@@ -1593,7 +302,6 @@ mod tests {
             );
         }
 
-        // 2. Acquire an exclusive lease -> privileged actions succeed.
         let acquired = client
             .call(
                 "sessions.acquire_lease",
@@ -1618,7 +326,6 @@ mod tests {
         assert!(ok_priv.success);
         assert_eq!(ok_priv.data.as_ref().unwrap()["privacy_screen"], true);
 
-        // 3. Stale override_epoch is rejected even while session exists.
         let stale = client
             .call(
                 "display.privacy",
@@ -1629,7 +336,6 @@ mod tests {
         assert!(!stale.success);
         assert_eq!(stale.error.as_ref().unwrap().code, "preempted");
 
-        // 4. Local user bumps override epoch (user grabbed local mouse/keyboard) -> blocked immediately!
         hub.bump_user_override();
         let blocked_after_override = client
             .call("input.keyboard", keyboard_payload.clone())
@@ -1641,7 +347,6 @@ mod tests {
             "preempted"
         );
 
-        // 5. Re-register, then invoke kill-switch `sessions.disconnect_all` -> ALL privileged actions blocked!
         let rereg = client
             .call(
                 "sessions.register",
@@ -1699,7 +404,6 @@ mod tests {
             .expect("bind");
         let client = LocalIpcClient::new(sock);
 
-        // Register active session so validation & backend error paths are reached.
         let reg = client
             .call(
                 "sessions.register",
@@ -1709,7 +413,6 @@ mod tests {
             .expect("register");
         assert!(reg.success);
 
-        // Turn privacy screen ON cleanly.
         let on_resp = client
             .call("display.privacy", serde_json::json!({ "enabled": true }))
             .await
@@ -1717,8 +420,6 @@ mod tests {
         assert!(on_resp.success);
         assert!(services.display_privacy.is_privacy_screen_enabled());
 
-        // Typo `{"enable": true}` or string `"true"` or missing `enabled` MUST fail closed
-        // and MUST NOT silently turn privacy screen OFF!
         for bad_payload in [
             serde_json::json!({ "enable": true }),
             serde_json::json!({ "enabled": "true" }),
@@ -1737,7 +438,6 @@ mod tests {
             );
         }
 
-        // Same strict bool validation for `input.relative_mouse`.
         let bad_rel = client
             .call("input.relative_mouse", serde_json::json!({ "enable": true }))
             .await
@@ -1745,7 +445,6 @@ mod tests {
         assert!(!bad_rel.success);
         assert_eq!(bad_rel.error.as_ref().unwrap().code, "invalid_params");
 
-        // Overflowing u64 `display_index` (e.g. 2^32) MUST NOT wrap around to display 0!
         let overflow_idx = (u32::MAX as u64) + 1;
         let bad_switch = client
             .call(
@@ -1767,7 +466,6 @@ mod tests {
         assert!(!bad_capture.success);
         assert_eq!(bad_capture.error.as_ref().unwrap().code, "invalid_params");
 
-        // `audio.mic_passthrough` MUST propagate AudioPipeline errors instead of swallowing them!
         let mic_err = client
             .call("audio.mic_passthrough", serde_json::json!({ "enabled": true }))
             .await
@@ -1914,7 +612,6 @@ mod tests {
             .expect("bind");
         let client = LocalIpcClient::new(sock);
 
-        // Status reports embedded TCC context cleanly.
         let status = client.call("status", serde_json::json!({})).await.expect("status");
         assert!(status.success);
         assert_eq!(status.data.as_ref().unwrap()["embedded"], true);
@@ -1923,7 +620,6 @@ mod tests {
             "com.fabushi.desktop"
         );
 
-        // 1. Read-only cua.capabilities / cua.list_apps / cua.list_windows / cua.presence work without a control lease.
         let caps = client
             .call("cua.capabilities", serde_json::json!({}))
             .await
@@ -1991,7 +687,6 @@ mod tests {
         assert!(presence_resp.success);
         assert!(presence_resp.data.as_ref().unwrap().is_array());
 
-        // 2. cua.targeted_action MUST fail closed with "preempted" without an active lease.
         let blocked_no_lease = client
             .call(
                 "cua.targeted_action",
@@ -2009,7 +704,6 @@ mod tests {
         assert!(!blocked_no_lease.success);
         assert_eq!(blocked_no_lease.error.as_ref().unwrap().code, "preempted");
 
-        // 3. Acquire lease -> valid semantic targeted_action succeeds, while stale token / frame mismatch / unsupported background pixel delivery return exact error codes!
         let acq = client
             .call(
                 "sessions.acquire_lease",
@@ -2091,7 +785,6 @@ mod tests {
             "unsupported_delivery"
         );
 
-        // Verify capture_mode + crop_bounds forwarding and fail-closed validation on cua.get_window_state.
         let vision_snap = client
             .call(
                 "cua.get_window_state",
@@ -2129,7 +822,6 @@ mod tests {
         assert!(!bad_capture.success);
         assert_eq!(bad_capture.error.as_ref().unwrap().code, "invalid_params");
 
-        // Verify Window + Background raw drag & scroll forwarding via JSON-RPC.
         let bg_drag = client
             .call(
                 "cua.targeted_action",
@@ -2174,7 +866,6 @@ mod tests {
             bg_scroll.error
         );
 
-        // 4. Unified Kill-Switch (`sessions.disconnect_all`) immediately blocks cua.targeted_action!
         let kill = client
             .call("sessions.disconnect_all", serde_json::json!({}))
             .await

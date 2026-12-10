@@ -802,3 +802,64 @@ fn capture_via_import(xid: u32) -> EngineResult<RgbaImage> {
         .map(|img| img.to_rgba8())
         .map_err(|e| RemoteEngineError::Other(format!("failed to decode import PNG: {e}")))
 }
+
+/// Honestly probes the active Linux single-window streaming backend (X11 XComposite/MIT-SHM
+/// vs Wayland PipeWire portal availability).
+pub fn probe_linux_window_stream_backend() -> (&'static str, bool, Option<String>) {
+    let display = current_display();
+    let has_wayland = non_empty_env("WAYLAND_DISPLAY").is_some()
+        || non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        || non_empty_env("XDG_SESSION_TYPE")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wayland"));
+
+    if !display.is_empty() {
+        if let Ok((conn, _)) = RustConnection::connect(Some(&display)) {
+            let has_composite = conn
+                .query_extension(b"Composite")
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.present);
+            let has_shm = conn
+                .shm_query_version()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            if has_composite && has_shm {
+                return ("linux_x11_xcomposite_shm", true, None);
+            }
+            if has_shm {
+                return (
+                    "linux_x11_shm_getimage",
+                    true,
+                    Some(
+                        "X11 MIT-SHM active without XComposite extension; occluded windows may require visibility"
+                            .to_string(),
+                    ),
+                );
+            }
+            return (
+                "linux_x11_xgetimage",
+                true,
+                Some("X11 XGetImage active without MIT-SHM/XComposite".to_string()),
+            );
+        }
+    }
+
+    if has_wayland {
+        let pipewire_present = find_binary_on_path("pw-cli").is_some()
+            || find_binary_on_path("pipewire").is_some();
+        let detail = if pipewire_present {
+            "Wayland PipeWire detected, but single-window capture requires an interactive xdg-desktop-portal ScreenCast session"
+        } else {
+            "Wayland session detected without PipeWire/xdg-desktop-portal ScreenCast session; arbitrary single-window capture is blocked by Wayland security model"
+        };
+        return ("linux_wayland_pipewire_portal_required", false, Some(detail.to_string()));
+    }
+
+    (
+        "linux_no_display",
+        false,
+        Some("no active X11 DISPLAY or Wayland compositor detected".to_string()),
+    )
+}

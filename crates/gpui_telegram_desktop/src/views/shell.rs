@@ -222,6 +222,7 @@ pub struct AppShell {
     pub bot_browser: ShellBotBrowserState,
     pub bot_fusion: ShellBotFusionState,
     pub floating_tabs: ShellFloatingTabsState,
+    pub cua_runtime: crate::views::app_shell::ShellCuaRuntimeState,
     pub(crate) tab_session: crate::views::app_shell::ShellTabSessionState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
@@ -479,6 +480,7 @@ impl AppShell {
             bot_browser: ShellBotBrowserState::new(),
             bot_fusion: ShellBotFusionState::default(),
             floating_tabs: ShellFloatingTabsState::new(),
+            cua_runtime: crate::views::app_shell::ShellCuaRuntimeState::new(),
             tab_session: crate::views::app_shell::ShellTabSessionState::default(),
             theme_state: init_theme_state,
             last_window_appearance: None,
@@ -1633,6 +1635,11 @@ impl AppShell {
         self.sync_fapp_host_auth_delegate();
         self.miniapps.reset();
         self.floating_tabs.reset();
+        let pip_wids: Vec<String> = self.cua_runtime.pip_windows.keys().cloned().collect();
+        for wid in pip_wids {
+            self.close_cua_pip_window_for(&wid, cx);
+        }
+        self.cua_runtime.reset();
         self.sidebar.update(cx, |sb, _| {
             sb.pending_drop_tab_to_chat = None;
             sb.floating_window_counts_by_chat.clear();
@@ -7707,6 +7714,7 @@ impl Render for AppShell {
                 el.child(self.render_publish_review_modal_overlay(cx))
             })
             .when_some(self.overlays.computer_overlay.clone(), |el, ov| el.child(self.render_remote_computer_overlay(ov)))
+            .when_some(self.render_cua_teleport_consent_modal(cx), |el, ov| el.child(ov))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.usage_dialog.clone(), |el, ov| {
                 el.child(self.render_usage_dialog_overlay(ov, cx))

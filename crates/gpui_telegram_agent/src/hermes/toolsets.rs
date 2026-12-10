@@ -470,6 +470,9 @@ impl LockedToolPolicy {
             "computer_windows",
             "computer_window_state",
             "computer_verify_state",
+            "computer_sandbox",
+            "computer_teleport_prepare",
+            "computer_trajectory",
             "mcp_call",
             "mcp_list_tools",
             "sleep_and_watch",
@@ -1416,6 +1419,9 @@ pub struct HermesToolContext {
     pub mcp_registry: Arc<RwLock<McpRegistry>>,
     pub computer_broker: Arc<Mutex<ComputerLeaseBroker>>,
     pub computer_provider: Option<Arc<dyn ComputerCloudProvider>>,
+    /// Optional Layer-1 Computer-Use 2.0 coordinator (policy gate, sandbox manager,
+    /// consented Teleport coordinator, live UI stream event bus, and trajectory store).
+    pub computer_use_coordinator: Option<Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>>,
     pub talk_coordinator: Arc<Mutex<TalkCoordinator>>,
     pub todos: Arc<Mutex<TodoStore>>,
     pub agentic_store: Arc<Mutex<LocalAgenticStore>>,
@@ -1514,6 +1520,7 @@ impl HermesToolContext {
             mcp_registry: Arc::new(RwLock::new(McpRegistry::new())),
             computer_broker: Arc::new(Mutex::new(ComputerLeaseBroker::new())),
             computer_provider: None,
+            computer_use_coordinator: None,
             talk_coordinator: Arc::new(Mutex::new(TalkCoordinator::new())),
             todos: Arc::new(Mutex::new(TodoStore::new())),
             agentic_store: Arc::new(Mutex::new(LocalAgenticStore::new())),
@@ -1565,6 +1572,14 @@ impl HermesToolContext {
             allow_local_scripts: true,
             bot_access_level: None,
         }
+    }
+
+    pub fn with_computer_use_coordinator(
+        mut self,
+        coordinator: Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>,
+    ) -> Self {
+        self.computer_use_coordinator = Some(coordinator);
+        self
     }
 
     pub fn with_workflow_service(
@@ -2822,6 +2837,83 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             true,
         ),
         HermesToolSpec::new(
+            "computer_sandbox",
+            ToolsetId::ComputerUse,
+            "Manage isolated local Lume VM / Docker / Podman(gVisor) sandboxes with loopback fabushi-guestd bootstrap and live stream attachment (actions: probe|list|status|create|start|stop|delete|attach_stream).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["probe", "list", "status", "create", "start", "stop", "delete", "attach_stream"]
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["lume_macos", "lume_linux", "docker_container", "podman_container"]
+                    },
+                    "name": {"type": "string", "description": "Sandbox identifier matching ^[a-z0-9][a-z0-9_-]{0,62}$."},
+                    "image": {"type": "string", "description": "Container image or Lume VM image/IPSW reference."},
+                    "cpu_cores": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "memory_mb": {"type": "integer", "minimum": 256, "maximum": 262144},
+                    "disk_gb": {"type": "integer", "minimum": 1, "maximum": 4096},
+                    "host_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "guest_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "use_gvisor_if_available": {"type": "boolean"},
+                    "target": {"type": "object", "description": "Optional StreamTargetKind ({kind:'desktop'} or {kind:'window', pid, window_id, app_name, title}) for attach_stream."}
+                },
+                "required": ["action"]
+            }),
+            ToolRiskLevel::High,
+            true,
+        )
+        .with_parallel_safe(false),
+        HermesToolSpec::new(
+            "computer_teleport_prepare",
+            ToolsetId::ComputerUse,
+            "Propose an inspectable Consented Session Teleport manifest for user review before transferring state into a local sandbox. NEVER auto-approves or transfers files; every item starts unchecked (default_selected=false) and sensitive items are explicitly flagged.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source_app": {"type": "string", "description": "Source application or workspace label."},
+                    "target_sandbox_id": {"type": "string", "description": "Target local sandbox identifier."},
+                    "candidates": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 128,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["file", "browser_profile", "app_workspace", "credential_secret"]},
+                                "label": {"type": "string"},
+                                "path_hint": {"type": "string"},
+                                "size_bytes": {"type": "integer", "minimum": 0},
+                                "sensitive_hint": {"type": "boolean"}
+                            },
+                            "required": ["kind", "label", "path_hint"]
+                        }
+                    }
+                },
+                "required": ["source_app", "target_sandbox_id", "candidates"]
+            }),
+            ToolRiskLevel::ReadOnly,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_trajectory",
+            ToolsetId::ComputerUse,
+            "Inspect structured summaries of recorded Computer-Use action trajectories for the active chat, a node, or a specific trajectory_id (omits raw base64 frame blobs).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "trajectory_id": {"type": "string"},
+                    "chat_id": {"type": "integer", "minimum": 0},
+                    "node_id": {"type": "string"}
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            false,
+        ),
+        HermesToolSpec::new(
             "computer_list",
             ToolsetId::ComputerUse,
             "List all logged-in local computers and configured cloud servers accessible to the user.",
@@ -3740,6 +3832,9 @@ impl HermesToolExecutor {
             "computer_windows",
             "computer_window_state",
             "computer_verify_state",
+            "computer_sandbox",
+            "computer_teleport_prepare",
+            "computer_trajectory",
         ];
 
         if !ctx.computer_use_enabled && REMOTE_COMPUTER_TOOLS.contains(&effective_name) {
@@ -4165,6 +4260,9 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_windows",
     "computer_window_state",
     "computer_verify_state",
+    "computer_sandbox",
+    "computer_teleport_prepare",
+    "computer_trajectory",
 ];
 
 const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
@@ -5793,7 +5891,26 @@ async fn execute_computer_use_tool(
         .unwrap_or(ApprovalMode::Prompt);
 
     match spec_name {
-        "computer_list" | "computer_configure_cloud" => {
+        "computer_list"
+        | "computer_configure_cloud"
+        | "computer_teleport_prepare"
+        | "computer_trajectory" => {
+            return execute_agentic_tool(spec_name, args, ctx).await;
+        }
+        "computer_sandbox" => {
+            let sub = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_read_only_sandbox = matches!(sub.as_str(), "probe" | "runtimes" | "list" | "status");
+            if approval_mode == ApprovalMode::Deny && !is_read_only_sandbox {
+                return HermesToolResult::err(
+                    spec_name,
+                    "Computer sandbox mutation denied by active ApprovalMode::Deny policy",
+                );
+            }
             return execute_agentic_tool(spec_name, args, ctx).await;
         }
         "computer_status" => {

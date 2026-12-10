@@ -798,6 +798,7 @@ impl AppShell {
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
             || self.overlays.computer_overlay.is_some()
+            || self.cua_runtime.pending_teleport_modal.is_some()
             || self.overlays.floating_dock.is_full_view()
             || self.miniapps.pending_miniapp_confirm.is_some()
             || self.miniapps.pending_launch_mode_choice.is_some()

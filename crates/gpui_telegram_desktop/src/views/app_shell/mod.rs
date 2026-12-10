@@ -60,9 +60,16 @@ pub use shell_e2ee::ShellE2eeState;
 pub mod shell_extension_bridge;
 pub use shell_extension_bridge::{DesktopExtensionSnapshot, ShellExtensionBridgeState};
 pub mod shell_fapp_host;
+pub mod shell_floating_cua;
+pub mod shell_floating_cua_render;
 pub mod shell_floating_dock;
 pub mod shell_floating_tabs;
 pub mod shell_floating_tabs_render;
+pub use shell_floating_cua::{
+    CuaStreamEventOutcome, FLOATING_CUA_DEFAULT_H, FLOATING_CUA_DEFAULT_W,
+    FloatingComputerStreamState, FloatingCuaConnectionStatus, FloatingCuaSourceKind,
+    PendingCuaTeleportModal, ShellCuaRuntimeState, compute_sha256_hex,
+};
 pub use shell_floating_tabs::{
     ChatFloatingWindow, FloatingTabContent, ShellFloatingTabsState, SidePanelMiniAppTab,
     TabDragGhostView, TabDragPayload, TabDragSource,

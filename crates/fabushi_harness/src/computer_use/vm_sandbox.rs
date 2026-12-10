@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use super::sandbox_guest::SandboxGuestTokenStore;
 use super::vm_sandbox_runtime::{
     parse_container_list_json_impl, parse_lume_list_json_impl, run_supervised_cli,
     verify_loopback_http_probe, verify_loopback_tcp_probe,
@@ -445,12 +447,19 @@ pub enum SandboxError {
     ReadinessFailed { probe: String, reason: String },
     #[error("failed parsing sandbox runtime output: {0}")]
     ParseError(String),
+    #[error("sandbox `{sandbox_id}` has no registered loopback fabushi-guestd binding")]
+    UnknownSandbox { sandbox_id: String },
+    #[error("sandbox `{sandbox_id}` guestd stream error: {reason}")]
+    GuestStreamError { sandbox_id: String, reason: String },
+    #[error("sandbox guest auth token error: {0}")]
+    AuthTokenError(String),
 }
 
 /// Daemon-agnostic local VM (`lume`) and container (`docker`/`podman`) lifecycle manager.
 #[derive(Debug, Clone)]
 pub struct LocalSandboxManager {
-    command_timeout: Duration,
+    pub(super) command_timeout: Duration,
+    pub(super) guest_bindings: Arc<SandboxGuestTokenStore>,
 }
 
 impl Default for LocalSandboxManager {
@@ -463,6 +472,7 @@ impl LocalSandboxManager {
     pub fn new() -> Self {
         Self {
             command_timeout: Duration::from_millis(DEFAULT_SANDBOX_CMD_TIMEOUT_MS),
+            guest_bindings: Arc::new(SandboxGuestTokenStore::new()),
         }
     }
 
@@ -594,7 +604,10 @@ impl LocalSandboxManager {
         }
     }
 
-    fn resolve_runtime_binary(&self, runtime: SandboxRuntimeKind) -> Result<PathBuf, SandboxError> {
+    pub(super) fn resolve_runtime_binary(
+        &self,
+        runtime: SandboxRuntimeKind,
+    ) -> Result<PathBuf, SandboxError> {
         if runtime == SandboxRuntimeKind::LumeMacOs && !cfg!(target_os = "macos") {
             return Err(SandboxError::RuntimeUnavailable {
                 runtime,
@@ -667,6 +680,7 @@ impl LocalSandboxManager {
         let binary = self.resolve_runtime_binary(runtime)?;
         let (_, args) = Self::build_stop_argv(runtime, name)?;
         let _ = run_supervised_cli(&binary, &args, self.command_timeout).await?;
+        let _ = self.guest_bindings.remove(name);
         Ok(())
     }
 
@@ -679,6 +693,7 @@ impl LocalSandboxManager {
         let binary = self.resolve_runtime_binary(runtime)?;
         let (_, args) = Self::build_delete_argv(runtime, name)?;
         let _ = run_supervised_cli(&binary, &args, self.command_timeout).await?;
+        let _ = self.guest_bindings.remove(name);
         Ok(())
     }
 

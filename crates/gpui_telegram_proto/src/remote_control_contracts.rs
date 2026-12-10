@@ -729,10 +729,267 @@ pub struct RemoteAuditListResponse {
     pub total: usize,
 }
 
+/// Target scope for a live software window or full-desktop media stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamTargetKind {
+    Desktop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<u32>,
+    },
+    Window {
+        pid: u32,
+        window_id: u64,
+        #[serde(default)]
+        app_name: String,
+        #[serde(default)]
+        title: String,
+    },
+}
+
+impl Default for StreamTargetKind {
+    fn default() -> Self {
+        Self::Desktop { display_id: None }
+    }
+}
+
+impl StreamTargetKind {
+    pub fn is_window(&self) -> bool {
+        matches!(self, Self::Window { .. })
+    }
+
+    pub fn is_desktop(&self) -> bool {
+        matches!(self, Self::Desktop { .. })
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Desktop {
+                display_id: Some(id),
+            } => format!("Desktop #{id}"),
+            Self::Desktop { display_id: None } => "Desktop".to_string(),
+            Self::Window {
+                window_id,
+                app_name,
+                title,
+                ..
+            } => {
+                let trimmed_app = app_name.trim();
+                let trimmed_title = title.trim();
+                match (trimmed_app.is_empty(), trimmed_title.is_empty()) {
+                    (false, false) => format!("{trimmed_app} — {trimmed_title}"),
+                    (false, true) => trimmed_app.to_string(),
+                    (true, false) => trimmed_title.to_string(),
+                    (true, true) => format!("Window #{window_id}"),
+                }
+            }
+        }
+    }
+
+    pub fn to_action_target(&self) -> crate::computer_contracts::ActionTarget {
+        match self {
+            Self::Window { pid, window_id, .. } => crate::computer_contracts::ActionTarget::Window {
+                pid: *pid,
+                window_id: *window_id,
+            },
+            Self::Desktop { display_id } => crate::computer_contracts::ActionTarget::Desktop {
+                display_id: display_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "primary".to_string()),
+            },
+        }
+    }
+}
+
+/// Viewing and interaction mode for a chat-bound or popped-out live software window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowStreamMode {
+    #[default]
+    Watch,
+    Interactive,
+    SystemPip,
+}
+
+impl WindowStreamMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Interactive => "interactive",
+            Self::SystemPip => "system_pip",
+        }
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
+/// Security and resource policy enforced on a ticketed live window/desktop media stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowStreamPolicyDto {
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+    pub loopback_only: bool,
+    pub max_frame_bytes: u32,
+    pub max_viewers: u8,
+    pub revoke_on_token_rotation: bool,
+}
+
+impl Default for WindowStreamPolicyDto {
+    fn default() -> Self {
+        Self {
+            allow_input: false,
+            allow_clipboard: false,
+            loopback_only: true,
+            max_frame_bytes: 4 * 1024 * 1024,
+            max_viewers: 1,
+            revoke_on_token_rotation: true,
+        }
+    }
+}
+
+/// Request payload for `POST /api/v1/guest/media/open` to mint a short-lived stream ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OpenWindowStreamRequest {
+    pub target: StreamTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_codecs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dimension: Option<u32>,
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_chat_id: Option<u64>,
+}
+
+/// Short-lived ticket granting bounded WebSocket media access to a single window or desktop.
+///
+/// Security note: `media_ws_url` and `ticket_token` are bearer capabilities and must never
+/// be logged verbatim or exposed to LLM tool parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowStreamTicketDto {
+    pub session_id: String,
+    pub target: StreamTargetKind,
+    pub media_ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_token: Option<String>,
+    pub ticket_expires_at_ms: i64,
+    pub codecs: Vec<String>,
+    pub max_fps: u32,
+    pub max_dimension: u32,
+    pub interactive: bool,
+    pub policy: WindowStreamPolicyDto,
+}
+
+impl Default for WindowStreamTicketDto {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            target: StreamTargetKind::default(),
+            media_ws_url: String::new(),
+            ticket_token: None,
+            ticket_expires_at_ms: 0,
+            codecs: Vec::new(),
+            max_fps: 30,
+            max_dimension: 1920,
+            interactive: false,
+            policy: WindowStreamPolicyDto::default(),
+        }
+    }
+}
+
+impl WindowStreamTicketDto {
+    pub fn is_expired(&self, now_ms: i64) -> bool {
+        self.ticket_expires_at_ms <= now_ms
+    }
+}
+
+/// Single encoded frame emitted over a live window or desktop stream session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowStreamFrameDto {
+    pub session_id: String,
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub is_keyframe: bool,
+    pub payload_b64: String,
+    #[serde(default)]
+    pub cursor_overlay: Vec<crate::computer_contracts::AgentCursorPresenceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_rect: Option<RemoteDirtyRectDto>,
+}
+
+/// Visual rendering style for the native click-through Agent cursor overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeCursorOverlayStyle {
+    Classic,
+    Magnetic,
+    #[default]
+    Adaptive,
+}
+
+impl NativeCursorOverlayStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Magnetic => "magnetic",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
+/// Configuration for the native non-activating click-through Agent cursor overlay
+/// rendered over visible local desktop windows during CUA actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeCursorOverlayConfigDto {
+    pub enabled: bool,
+    pub style: NativeCursorOverlayStyle,
+    pub halo: bool,
+    pub click_ripple: bool,
+    pub session_color_hex: String,
+}
+
+impl Default for NativeCursorOverlayConfigDto {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: NativeCursorOverlayStyle::Adaptive,
+            halo: true,
+            click_ripple: true,
+            session_color_hex: "#3B82F6".to_string(),
+        }
+    }
+}
+
+impl NativeCursorOverlayConfigDto {
+    /// Returns `true` when `session_color_hex` is a valid `#RRGGBB` or `#RRGGBBAA` hex string.
+    pub fn is_valid_color_hex(&self) -> bool {
+        let Some(hex) = self.session_color_hex.strip_prefix('#') else {
+            return false;
+        };
+        (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer_contracts::{ComputerNodeDto, RemoteComputerOp};
+    use crate::computer_contracts::{
+        ActionTarget, AgentCursorPresenceDto, ComputerNodeDto, RemoteComputerOp,
+    };
     use crate::tailnet_contracts::{DerpClientFrame, DerpServerFrame};
 
     #[test]
@@ -839,5 +1096,186 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize RemoteComputerOp");
             assert_eq!(parsed, op);
         }
+    }
+
+    #[test]
+    fn window_stream_ticket_frame_mode_and_target_roundtrip() {
+        let win_target = StreamTargetKind::Window {
+            pid: 4242,
+            window_id: 9001,
+            app_name: "Safari".to_string(),
+            title: "Docs".to_string(),
+        };
+        assert!(win_target.is_window());
+        assert!(!win_target.is_desktop());
+        assert_eq!(win_target.display_label(), "Safari — Docs");
+        assert_eq!(
+            win_target.to_action_target(),
+            ActionTarget::Window {
+                pid: 4242,
+                window_id: 9001,
+            }
+        );
+
+        let target_json = serde_json::to_string(&win_target).expect("serialize StreamTargetKind");
+        let target_val: serde_json::Value =
+            serde_json::from_str(&target_json).expect("parse StreamTargetKind json");
+        assert_eq!(target_val["kind"], "window");
+        let parsed_target: StreamTargetKind =
+            serde_json::from_str(&target_json).expect("deserialize StreamTargetKind");
+        assert_eq!(parsed_target, win_target);
+
+        let sparse_desktop: StreamTargetKind =
+            serde_json::from_str(r#"{"kind":"desktop"}"#).expect("sparse desktop target");
+        assert_eq!(sparse_desktop, StreamTargetKind::Desktop { display_id: None });
+        assert!(sparse_desktop.is_desktop());
+        assert_eq!(sparse_desktop.display_label(), "Desktop");
+        assert_eq!(
+            sparse_desktop.to_action_target(),
+            ActionTarget::Desktop {
+                display_id: "primary".to_string(),
+            }
+        );
+
+        assert_eq!(WindowStreamMode::default(), WindowStreamMode::Watch);
+        assert!(!WindowStreamMode::Watch.is_interactive());
+        assert!(WindowStreamMode::Interactive.is_interactive());
+        assert!(!WindowStreamMode::SystemPip.is_interactive());
+        for (mode, expected) in [
+            (WindowStreamMode::Watch, "\"watch\""),
+            (WindowStreamMode::Interactive, "\"interactive\""),
+            (WindowStreamMode::SystemPip, "\"system_pip\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize WindowStreamMode");
+            assert_eq!(encoded, expected);
+            let decoded: WindowStreamMode =
+                serde_json::from_str(&encoded).expect("deserialize WindowStreamMode");
+            assert_eq!(decoded, mode);
+            assert_eq!(format!("\"{}\"", mode.as_str()), expected);
+        }
+
+        let open_req = OpenWindowStreamRequest {
+            target: win_target.clone(),
+            preferred_codecs: Some(vec!["h264".to_string(), "png".to_string()]),
+            max_fps: Some(24),
+            max_dimension: Some(1600),
+            interactive: false,
+            ttl_seconds: Some(120),
+            bound_chat_id: Some(77),
+        };
+        let parsed_req: OpenWindowStreamRequest = serde_json::from_str(
+            &serde_json::to_string(&open_req).expect("serialize OpenWindowStreamRequest"),
+        )
+        .expect("deserialize OpenWindowStreamRequest");
+        assert_eq!(parsed_req, open_req);
+
+        let ticket = WindowStreamTicketDto {
+            session_id: "ws-sess-1".to_string(),
+            target: win_target,
+            media_ws_url: "ws://127.0.0.1:3211/media?ticket=opaque".to_string(),
+            ticket_token: Some("opaque".to_string()),
+            ticket_expires_at_ms: 1_765_000_060_000,
+            codecs: vec!["h264".to_string(), "png".to_string()],
+            max_fps: 30,
+            max_dimension: 1920,
+            interactive: true,
+            policy: WindowStreamPolicyDto {
+                allow_input: true,
+                ..WindowStreamPolicyDto::default()
+            },
+        };
+        assert!(!ticket.is_expired(1_765_000_059_999));
+        assert!(ticket.is_expired(1_765_000_060_000));
+        let parsed_ticket: WindowStreamTicketDto = serde_json::from_str(
+            &serde_json::to_string(&ticket).expect("serialize WindowStreamTicketDto"),
+        )
+        .expect("deserialize WindowStreamTicketDto");
+        assert_eq!(parsed_ticket, ticket);
+
+        let sparse_ticket: WindowStreamTicketDto =
+            serde_json::from_str(r#"{"session_id":"s1","media_ws_url":"ws://127.0.0.1:3211/media"}"#)
+                .expect("sparse WindowStreamTicketDto must deserialize");
+        assert_eq!(sparse_ticket.max_fps, 30);
+        assert_eq!(sparse_ticket.max_dimension, 1920);
+        assert!(sparse_ticket.policy.loopback_only);
+        assert!(!sparse_ticket.policy.allow_input);
+
+        let frame = WindowStreamFrameDto {
+            session_id: "ws-sess-1".to_string(),
+            seq: 12,
+            timestamp_ms: 1_765_000_000_120,
+            width: 1280,
+            height: 800,
+            codec: "png".to_string(),
+            is_keyframe: true,
+            payload_b64: "iVBORw0KGgo=".to_string(),
+            cursor_overlay: vec![AgentCursorPresenceDto {
+                session_id: "ws-sess-1".to_string(),
+                label: "Fabushi Agent".to_string(),
+                x: 320,
+                y: 240,
+                nx: 0.25,
+                ny: 0.30,
+                shape: "pointer".to_string(),
+                badge: Some("AI".to_string()),
+                active_action: Some("click".to_string()),
+                is_human: false,
+                updated_at_ms: 1_765_000_000_120,
+            }],
+            dirty_rect: Some(RemoteDirtyRectDto {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            }),
+        };
+        let parsed_frame: WindowStreamFrameDto = serde_json::from_str(
+            &serde_json::to_string(&frame).expect("serialize WindowStreamFrameDto"),
+        )
+        .expect("deserialize WindowStreamFrameDto");
+        assert_eq!(parsed_frame, frame);
+    }
+
+    #[test]
+    fn native_cursor_overlay_config_roundtrip_and_color_validation() {
+        let default_cfg = NativeCursorOverlayConfigDto::default();
+        assert!(default_cfg.enabled);
+        assert_eq!(default_cfg.style, NativeCursorOverlayStyle::Adaptive);
+        assert!(default_cfg.halo);
+        assert!(default_cfg.click_ripple);
+        assert!(default_cfg.is_valid_color_hex());
+
+        for (style, expected) in [
+            (NativeCursorOverlayStyle::Classic, "\"classic\""),
+            (NativeCursorOverlayStyle::Magnetic, "\"magnetic\""),
+            (NativeCursorOverlayStyle::Adaptive, "\"adaptive\""),
+        ] {
+            let encoded = serde_json::to_string(&style).expect("serialize NativeCursorOverlayStyle");
+            assert_eq!(encoded, expected);
+            let decoded: NativeCursorOverlayStyle =
+                serde_json::from_str(&encoded).expect("deserialize NativeCursorOverlayStyle");
+            assert_eq!(decoded, style);
+            assert_eq!(format!("\"{}\"", style.as_str()), expected);
+        }
+
+        let custom = NativeCursorOverlayConfigDto {
+            enabled: true,
+            style: NativeCursorOverlayStyle::Magnetic,
+            halo: false,
+            click_ripple: true,
+            session_color_hex: "#10B981CC".to_string(),
+        };
+        assert!(custom.is_valid_color_hex());
+        let parsed: NativeCursorOverlayConfigDto = serde_json::from_str(
+            &serde_json::to_string(&custom).expect("serialize NativeCursorOverlayConfigDto"),
+        )
+        .expect("deserialize NativeCursorOverlayConfigDto");
+        assert_eq!(parsed, custom);
+
+        let bad_color = NativeCursorOverlayConfigDto {
+            session_color_hex: "blue".to_string(),
+            ..NativeCursorOverlayConfigDto::default()
+        };
+        assert!(!bad_color.is_valid_color_hex());
     }
 }

@@ -664,6 +664,184 @@ pub(crate) fn render_hud_popover(
             }
             box_el = box_el.child(grid);
         }
+        WorkbenchHudPopover::Sandboxes => {
+            let my_pid = std::process::id();
+            let runtime_hint = wb.sandbox_runtimes_summary.clone().unwrap_or_else(|| {
+                tr_str(
+                    lang,
+                    "在本地启动 Lume 虚拟机 / Docker 沙盒，或将单个应用窗口附着到当前对话悬浮窗",
+                    "Launch a local Lume VM / Docker sandbox or attach a single app window to the active chat",
+                )
+                .to_string()
+            });
+            let mut panel = div()
+                .w(px(320.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .child(tr_str(
+                            lang,
+                            "Fabushi 空间与本地窗口",
+                            "Fabushi Spaces & Local Windows",
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(0x94A3B8))
+                        .child(runtime_hint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(hud_chip_dynamic(
+                            "wb-sandbox-launch-lume",
+                            tr_str(lang, "启动 Lume 虚拟机", "Launch Lume VM"),
+                            false,
+                            0x8B5CF6,
+                            cx.listener(|this, _, _, cx| {
+                                this.hud_active_popover = None;
+                                this.enqueue_command(WorkbenchCommand::LaunchLocalSandbox {
+                                    runtime_kind: "lume".to_string(),
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(hud_chip_dynamic(
+                            "wb-sandbox-launch-docker",
+                            tr_str(lang, "启动 Docker 沙盒", "Launch Docker Sandbox"),
+                            false,
+                            0x06B6D4,
+                            cx.listener(|this, _, _, cx| {
+                                this.hud_active_popover = None;
+                                this.enqueue_command(WorkbenchCommand::LaunchLocalSandbox {
+                                    runtime_kind: "docker".to_string(),
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgba(0xFFFFFF18))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xCBD5E1))
+                                .child(tr_str(
+                                    lang,
+                                    "选择本地应用窗口（单窗口捕获，无镜面递归）",
+                                    "Attach Local App Window (single-window capture)",
+                                )),
+                        )
+                        .child(hud_chip_dynamic(
+                            "wb-sandbox-refresh-wins",
+                            "↻",
+                            false,
+                            pal.accent,
+                            cx.listener(|this, _, _, cx| {
+                                this.enqueue_command(WorkbenchCommand::RefreshLocalWindows);
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+            let filtered: Vec<_> = wb
+                .available_local_windows
+                .iter()
+                .filter(|w| w.pid != my_pid)
+                .take(8)
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                panel = panel.child(
+                    div()
+                        .py(px(6.0))
+                        .text_size(px(10.5))
+                        .text_color(rgb(0x64748B))
+                        .child(tr_str(
+                            lang,
+                            "暂无可附着的外部应用窗口，点击刷新重新探测",
+                            "No external app windows listed yet — click refresh to probe",
+                        )),
+                );
+            } else {
+                let mut list = div().flex().flex_col().gap(px(4.0));
+                for (idx, w) in filtered.into_iter().enumerate() {
+                    let pid = w.pid;
+                    let wid = w.window_id;
+                    let app_name = w.app_name.clone();
+                    let title = w.title.clone();
+                    let row_label = if title.trim().is_empty() {
+                        format!("{app_name} (#{wid})")
+                    } else {
+                        format!("{app_name} — {title}")
+                    };
+                    list = list.child(
+                        div()
+                            .id(("wb-local-win-row", idx))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0xFFFFFF0D))
+                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.hud_active_popover = None;
+                                    this.enqueue_command(
+                                        WorkbenchCommand::AttachLocalWindowInChat {
+                                            pid,
+                                            window_id: wid,
+                                            app_name: app_name.clone(),
+                                            title: title.clone(),
+                                        },
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(row_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(tr_str(lang, "附着到对话", "Attach")),
+                            ),
+                    );
+                }
+                panel = panel.child(list);
+            }
+            box_el = box_el.child(panel);
+        }
     }
     box_el.into_any_element()
 }

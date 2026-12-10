@@ -292,7 +292,253 @@ mod imp {
             ))
         })
     }
+
+    const FABUSHI_SCK_UNAVAILABLE: i32 = 2;
+    const FABUSHI_SCK_NO_NEW_FRAME: i32 = 5;
+
+    #[repr(C)]
+    struct FabushiSckStreamPollResultC {
+        status: i32,
+        seq: u64,
+        frame_hash: u64,
+        timestamp_ms: i64,
+        width: u32,
+        height: u32,
+        data: *mut u8,
+        data_len: usize,
+        error_msg: [c_char; 512],
+    }
+
+    unsafe extern "C" {
+        fn fabushi_sck_window_stream_start(
+            window_id: u32,
+            target_fps: u32,
+            max_dimension: u32,
+            out_status: *mut i32,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> u64;
+        fn fabushi_sck_window_stream_poll(
+            handle_id: u64,
+            last_seen_seq: u64,
+            format: i32,
+            jpeg_quality: u8,
+        ) -> FabushiSckStreamPollResultC;
+        fn fabushi_sck_window_stream_update_config(
+            handle_id: u64,
+            target_fps: u32,
+            max_dimension: u32,
+        ) -> bool;
+        fn fabushi_sck_window_stream_stop(handle_id: u64);
+    }
+
+    /// Fresh dirty frame yielded by a persistent macOS `SCStream` single-window session.
+    pub struct MacOsStreamFrame {
+        pub seq: u64,
+        pub frame_hash: u64,
+        pub timestamp_ms: i64,
+        pub rgba: RgbaImage,
+    }
+
+    /// RAII handle to a persistent macOS ScreenCaptureKit `SCStream` single-window session.
+    ///
+    /// Automatically stops the native `SCStream` on drop so GPU capture resources are never leaked.
+    pub struct MacOsWindowStreamHandle {
+        handle_id: u64,
+        window_id: u64,
+        last_seen_seq: u64,
+    }
+
+    impl MacOsWindowStreamHandle {
+        /// Starts a persistent `SCStream` session bound to `window_id`.
+        ///
+        /// Fails closed with `PermissionDenied` if Screen Recording permission is missing,
+        /// `NotFound` if the window no longer exists, or `Unavailable` if `SCStream` cannot
+        /// be activated on this macOS version (allowing clean fallback to `fabushi_sck_capture_window`).
+        pub fn start(
+            window_id: u64,
+            target_fps: u32,
+            max_dimension: u32,
+        ) -> EngineResult<Self> {
+            let wid = u32::try_from(window_id)
+                .ok()
+                .filter(|&id| id != 0)
+                .ok_or_else(|| {
+                    RemoteEngineError::InvalidArgument(format!(
+                        "invalid macOS CGWindowID {window_id}"
+                    ))
+                })?;
+
+            if !crate::macos_permissions::preflight_screen_capture_access()
+                && !crate::macos_permissions::is_sck_live_verified()
+            {
+                return Err(RemoteEngineError::PermissionDenied(
+                    "Screen Recording permission required in System Settings > Privacy & Security"
+                        .to_string(),
+                ));
+            }
+
+            let mut status: i32 = FABUSHI_SCK_UNAVAILABLE;
+            let mut err_buf = [0 as c_char; 512];
+            let handle_id = unsafe {
+                fabushi_sck_window_stream_start(
+                    wid,
+                    target_fps.clamp(1, 30),
+                    max_dimension.clamp(240, 2560),
+                    &mut status,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            let err_msg = cstr_array_to_string(&err_buf);
+            if status == FABUSHI_SCK_OK && handle_id != 0 {
+                crate::macos_permissions::mark_sck_live_verified();
+                return Ok(Self {
+                    handle_id,
+                    window_id,
+                    last_seen_seq: 0,
+                });
+            }
+
+            let detail = if err_msg.is_empty() {
+                format!("SCStream start failed for window {wid} (status={status})")
+            } else {
+                err_msg
+            };
+            match status {
+                FABUSHI_SCK_PERMISSION_DENIED => {
+                    crate::macos_permissions::clear_sck_live_verified();
+                    Err(RemoteEngineError::PermissionDenied(detail))
+                }
+                FABUSHI_SCK_NOT_FOUND => Err(RemoteEngineError::NotFound(detail)),
+                FABUSHI_SCK_UNAVAILABLE => Err(RemoteEngineError::Unavailable(detail)),
+                _ => Err(RemoteEngineError::Other(detail)),
+            }
+        }
+
+        pub fn window_id(&self) -> u64 {
+            self.window_id
+        }
+
+        /// Polls the latest dirty RGBA8 frame from the persistent `SCStream` without blocking.
+        /// Returns `Ok(None)` when the window has not produced a new dirty frame since the last poll.
+        pub fn poll_latest_rgba(&mut self) -> EngineResult<Option<MacOsStreamFrame>> {
+            if self.handle_id == 0 {
+                return Err(RemoteEngineError::Unavailable(
+                    "macOS SCStream session is closed".to_string(),
+                ));
+            }
+            let raw = unsafe {
+                fabushi_sck_window_stream_poll(
+                    self.handle_id,
+                    self.last_seen_seq,
+                    FABUSHI_FMT_RGBA8,
+                    100,
+                )
+            };
+            let err_msg = cstr_array_to_string(&raw.error_msg);
+
+            if raw.status == FABUSHI_SCK_NO_NEW_FRAME {
+                if !raw.data.is_null() {
+                    unsafe { fabushi_sck_free_buffer(raw.data) };
+                }
+                return Ok(None);
+            }
+
+            if raw.status == FABUSHI_SCK_OK
+                && !raw.data.is_null()
+                && raw.data_len > 0
+                && raw.width > 0
+                && raw.height > 0
+            {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(raw.data, raw.data_len) }.to_vec();
+                unsafe { fabushi_sck_free_buffer(raw.data) };
+                let expected = (raw.width as usize)
+                    .checked_mul(raw.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| {
+                        RemoteEngineError::Other(format!(
+                            "SCStream frame dimensions overflow ({}x{})",
+                            raw.width, raw.height
+                        ))
+                    })?;
+                if bytes.len() != expected {
+                    return Err(RemoteEngineError::Other(format!(
+                        "SCStream RGBA buffer mismatch: got {}, expected {expected}",
+                        bytes.len()
+                    )));
+                }
+                let rgba = RgbaImage::from_raw(raw.width, raw.height, bytes).ok_or_else(|| {
+                    RemoteEngineError::Other(format!(
+                        "failed to build RgbaImage ({}x{}) from SCStream",
+                        raw.width, raw.height
+                    ))
+                })?;
+                self.last_seen_seq = raw.seq;
+                return Ok(Some(MacOsStreamFrame {
+                    seq: raw.seq,
+                    frame_hash: raw.frame_hash,
+                    timestamp_ms: raw.timestamp_ms,
+                    rgba,
+                }));
+            }
+
+            if !raw.data.is_null() {
+                unsafe { fabushi_sck_free_buffer(raw.data) };
+            }
+            let detail = if err_msg.is_empty() {
+                format!(
+                    "SCStream poll failed for window {} (status={})",
+                    self.window_id, raw.status
+                )
+            } else {
+                err_msg
+            };
+            match raw.status {
+                FABUSHI_SCK_PERMISSION_DENIED => {
+                    crate::macos_permissions::clear_sck_live_verified();
+                    Err(RemoteEngineError::PermissionDenied(detail))
+                }
+                FABUSHI_SCK_NOT_FOUND => Err(RemoteEngineError::NotFound(detail)),
+                FABUSHI_SCK_UNAVAILABLE => Err(RemoteEngineError::Unavailable(detail)),
+                _ => Err(RemoteEngineError::Other(detail)),
+            }
+        }
+
+        /// Dynamically updates the active `SCStream` FPS cap and max output dimension.
+        pub fn update_config(&self, target_fps: u32, max_dimension: u32) -> bool {
+            if self.handle_id == 0 {
+                return false;
+            }
+            unsafe {
+                fabushi_sck_window_stream_update_config(
+                    self.handle_id,
+                    target_fps.clamp(1, 30),
+                    max_dimension.clamp(240, 2560),
+                )
+            }
+        }
+
+        /// Explicitly stops the persistent `SCStream` session.
+        pub fn stop(&mut self) {
+            if self.handle_id != 0 {
+                let id = self.handle_id;
+                self.handle_id = 0;
+                unsafe { fabushi_sck_window_stream_stop(id) };
+            }
+        }
+    }
+
+    impl Drop for MacOsWindowStreamHandle {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{capture_window_by_id, capture_window_rgba_by_id, is_window_off_active_space};
+pub use imp::{
+    MacOsStreamFrame, MacOsWindowStreamHandle, capture_window_by_id, capture_window_rgba_by_id,
+    is_window_off_active_space,
+};

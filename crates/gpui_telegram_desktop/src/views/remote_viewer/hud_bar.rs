@@ -427,6 +427,27 @@ pub(crate) fn render_floating_hud(
                     }),
                 ))
                 .child(hud_chip_dynamic(
+                    "wb-hud-sandboxes-btn",
+                    tr_str(lang, "空间/沙盒", "Spaces"),
+                    wb.hud_active_popover == Some(WorkbenchHudPopover::Sandboxes),
+                    0x8B5CF6,
+                    cx.listener(|this, _, _, cx| {
+                        this.enqueue_command(WorkbenchCommand::RefreshLocalWindows);
+                        this.toggle_popover(WorkbenchHudPopover::Sandboxes);
+                        cx.notify();
+                    }),
+                ))
+                .child(hud_chip_dynamic(
+                    "wb-hud-pip-btn",
+                    tr_str(lang, "置顶画中画", "PiP"),
+                    false,
+                    0x38BDF8,
+                    cx.listener(|this, _, _, cx| {
+                        this.enqueue_command(WorkbenchCommand::PopOutSystemPip);
+                        cx.notify();
+                    }),
+                ))
+                .child(hud_chip_dynamic(
                     "wb-hud-power-btn",
                     tr_str(lang, "电源", "Power"),
                     wb.hud_active_popover == Some(WorkbenchHudPopover::Power),

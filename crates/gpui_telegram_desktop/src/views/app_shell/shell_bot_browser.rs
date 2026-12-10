@@ -3329,6 +3329,7 @@ impl AppShell {
         self.ensure_local_webmcp_bridge_listener(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.ensure_feed_event_listener(cx);
+        self.ensure_cua_stream_event_subscription(cx);
         if let Some(cw) = self.community_workspace.clone() {
             let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
             let needs_attach = cw

@@ -70,7 +70,10 @@ impl AppShell {
                 FloatingTabContent::BrowserTab { url, .. } => browser_compact_host_label(url),
                 FloatingTabContent::CustomTab(tab) => tab.terminal_cwd.clone(),
                 FloatingTabContent::SidePane(_) => String::new(),
+                FloatingTabContent::ComputerWindowStream(state) => state.source.subtitle(),
             };
+            let is_cua_stream =
+                matches!(fw.content, FloatingTabContent::ComputerWindowStream(_));
             let drag_payload = TabDragPayload {
                 source: TabDragSource::FloatingWindow {
                     window_id: win_id.clone(),
@@ -101,6 +104,14 @@ impl AppShell {
                 }
                 FloatingTabContent::SidePane(pane) => {
                     tg_icon_rgba(pane.icon(), 13.0, ob.text_primary()).into_any_element()
+                }
+                FloatingTabContent::ComputerWindowStream(state) => {
+                    tg_icon_rgba(
+                        IconName::ComputerDesktop,
+                        13.0,
+                        rgb(state.source.badge_color_hex()).into(),
+                    )
+                    .into_any_element()
                 }
             };
 
@@ -193,30 +204,35 @@ impl AppShell {
                                 )
                                 .child(if fw.collapsed { "▢" } else { "—" }),
                         )
-                        .child(
-                            div()
-                                .id(("chat-floating-win-dock", idx))
-                                .cursor_pointer()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.bg_control_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.dock_floating_window_to_side_panel(&win_id_dock, cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::PanelRight,
-                                    12.0,
-                                    ob.text_muted(),
-                                )),
-                        )
+                        .when(!is_cua_stream, |row| {
+                            row.child(
+                                div()
+                                    .id(("chat-floating-win-dock", idx))
+                                    .cursor_pointer()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.dock_floating_window_to_side_panel(
+                                                &win_id_dock,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::PanelRight,
+                                        12.0,
+                                        ob.text_muted(),
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .id(("chat-floating-win-close", idx))
@@ -581,6 +597,9 @@ impl AppShell {
             }
             FloatingTabContent::SidePane(pane) => {
                 self.render_unified_side_pane_body(*pane, false, pal, lang, cx)
+            }
+            FloatingTabContent::ComputerWindowStream(state) => {
+                self.render_floating_cua_window_body(idx, window_id, state, width, height, pal, lang, cx)
             }
         }
     }

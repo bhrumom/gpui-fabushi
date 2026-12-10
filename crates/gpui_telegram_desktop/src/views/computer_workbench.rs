@@ -34,6 +34,11 @@ use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::remote_terminal_view::{RemoteTerminalAction, RemoteTerminalView};
 use serde::{Deserialize, Serialize};
 
+pub use self::remote_viewer::cursors::{
+    decode_data_url_to_render_image, decode_encoded_bytes_to_render_image,
+    decode_frame_payload_to_render_image, raw_bgra8_to_render_image, raw_rgba8_to_render_image,
+    render_agent_cursors_overlay_layer, replace_render_image_slot,
+};
 pub use self::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, RenderedImageRect, ViewportFitMode,
     compute_rendered_image_rect, map_viewport_point_to_remote, parse_resolution_dims,
@@ -93,6 +98,7 @@ pub enum WorkbenchHudPopover {
     InputClip,
     Power,
     Telemetry,
+    Sandboxes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +194,17 @@ pub enum WorkbenchCommand {
     },
     TerminalAction(RemoteTerminalAction),
     KillSwitchTakeover,
+    RefreshLocalWindows,
+    AttachLocalWindowInChat {
+        pid: u32,
+        window_id: u64,
+        app_name: String,
+        title: String,
+    },
+    LaunchLocalSandbox {
+        runtime_kind: String,
+    },
+    PopOutSystemPip,
 }
 
 /// Decodes raw base64 image payload with explicit format hint into `(Arc<gpui::Image>, raw_bytes, gpui::ImageFormat)`.
@@ -376,6 +393,8 @@ pub struct ComputerWorkbench {
     pub desktop_ime_preedit: Option<String>,
     pub active_agent_cursors: Vec<AgentCursorPresenceDto>,
     pub host_capabilities: Option<HostCapabilitiesDto>,
+    pub available_local_windows: Vec<gpui_telegram_proto::WindowInfoDto>,
+    pub sandbox_runtimes_summary: Option<String>,
     cached_frame_src: Option<String>,
     cached_frame_image: Option<Arc<gpui::Image>>,
     viewport_bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>,
@@ -475,6 +494,8 @@ impl ComputerWorkbench {
             desktop_ime_preedit: None,
             active_agent_cursors: Vec::new(),
             host_capabilities: None,
+            available_local_windows: Vec::new(),
+            sandbox_runtimes_summary: None,
             cached_frame_src: None,
             cached_frame_image: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
@@ -2068,86 +2089,15 @@ impl ComputerWorkbench {
             .count();
 
         let mut layer = div().absolute().inset_0();
-        if let Some(rect) = frame_rect {
-            for (idx, cursor) in self.active_agent_cursors.iter().take(16).enumerate() {
-                let pin_x = rect.x + cursor.nx.clamp(0.0, 1.0) * rect.width;
-                let pin_y = rect.y + cursor.ny.clamp(0.0, 1.0) * rect.height;
-                let pin_color = if cursor.is_human { 0x38BDF8 } else { pal.accent };
-                let label = if cursor.label.trim().is_empty() {
-                    if cursor.is_human {
-                        "Human".to_string()
-                    } else {
-                        "AI Agent".to_string()
-                    }
-                } else {
-                    cursor.label.clone()
-                };
-                let action_badge = cursor
-                    .active_action
-                    .as_deref()
-                    .or(cursor.badge.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-
-                layer = layer.child(
-                    div()
-                        .id(("wb-agent-cursor", idx))
-                        .absolute()
-                        .left(px(pin_x))
-                        .top(px(pin_y))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded(px(999.0))
-                                .bg(rgb(pin_color))
-                                .border_1()
-                                .border_color(rgb(0xFFFFFF))
-                                .shadow_lg(),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(rgba(0x0B1120E6))
-                                .border_1()
-                                .border_color(rgb(pin_color))
-                                .shadow_lg()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xF8FAFC))
-                                        .child(label),
-                                )
-                                .when_some(action_badge, |pill, act| {
-                                    pill.child(
-                                        div()
-                                            .px(px(4.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                pin_color, 0.28,
-                                            ))
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0xE2E8F0))
-                                            .child(act),
-                                    )
-                                }),
-                        ),
-                );
-            }
+        if let Some(cursors_el) = render_agent_cursors_overlay_layer(
+            &self.active_agent_cursors,
+            frame_rect,
+            pal,
+            lang,
+            "wb-agent-cursor",
+            false,
+        ) {
+            layer = layer.child(cursors_el);
         }
 
         if ai_count > 0 {

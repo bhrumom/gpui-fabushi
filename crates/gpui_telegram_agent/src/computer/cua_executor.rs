@@ -1,8 +1,17 @@
+use std::collections::BTreeMap;
+
+use fabushi_harness::computer_use::{
+    ComputerPolicyDecision, CuaToolActionClass, DEFAULT_GUESTD_PORT, LiveComputerUseCoordinator,
+    LocalSandboxManager, LocalSandboxSpec, SandboxGuestBootstrapConfig, SandboxRuntimeKind,
+    TeleportManifestProposalRequest, classify_computer_tool, trajectory_summary_json,
+};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+    ActionTarget, InputDeliveryMode, StatePredicateDto, TeleportManifestDto, WindowCaptureMode,
 };
+use gpui_telegram_proto::remote_control_contracts::StreamTargetKind;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 pub use mahayana_host_protocol::{
     ComputerAction, ComputerActionKind, ComputerMouseButton, ComputerPoint, ComputerActionResult,
@@ -176,6 +185,35 @@ pub enum CuaAction {
     TypeString { text: String },
     TakeScreenshot,
     Wait { wait_ms: u32 },
+}
+
+/// Structured sandbox lifecycle & guestd stream attachment request routed through
+/// [`CuaExecutor::execute_sandbox_tool_via_coordinator`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SandboxToolRequest {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<SandboxRuntimeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_gvisor_if_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<StreamTargetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_chat_id: Option<u64>,
 }
 
 pub struct CuaExecutor;
@@ -790,6 +828,356 @@ impl CuaExecutor {
             base, token_part, descriptor.network_token
         )
     }
+
+    /// Evaluates [`fabushi_harness::computer_use::ComputerUsePolicyGate`] fail-closed for any
+    /// CUA 2.0 tool invocation, unconditionally blocking browser/CDP shadow tools and returning
+    /// recursively sanitized arguments when allowed.
+    pub fn enforce_cua_policy_gate(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        tool_name: &str,
+        raw_args: &Value,
+    ) -> Result<Value> {
+        let clean_tool = tool_name.trim();
+        if classify_computer_tool(clean_tool) == CuaToolActionClass::BlockedBrowserShadow {
+            return Err(TelegramError::AuthFailed(format!(
+                "[blocked_browser_shadow] Tool `{clean_tool}` is unconditionally blocked: use Fabushi's sole browser stack (`crates/bot-browser`)."
+            )));
+        }
+        match coordinator
+            .policy_gate()
+            .evaluate_call(session_id, clean_tool, raw_args)
+        {
+            ComputerPolicyDecision::Allowed { sanitized_args, .. } => Ok(sanitized_args),
+            ComputerPolicyDecision::PolicyDenied { code, reason } => {
+                Err(TelegramError::AuthFailed(format!("[{code}] {reason}")))
+            }
+            ComputerPolicyDecision::ApprovalRequired {
+                tool_name,
+                args_sha256,
+                reason,
+                ..
+            } => Err(TelegramError::AuthFailed(format!(
+                "[approval_required] Tool `{tool_name}` requires explicit value-bound approval (args_sha256={args_sha256}): {reason}"
+            ))),
+        }
+    }
+
+    /// Executes `computer_sandbox` lifecycle and loopback `fabushi-guestd` stream attachment
+    /// operations gated by [`LiveComputerUseCoordinator`] / [`ComputerUsePolicyGate`].
+    ///
+    /// Never leaks per-sandbox auth tokens or raw WebSocket bearer ticket tokens into LLM output.
+    pub async fn execute_sandbox_tool_via_coordinator(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        req: &SandboxToolRequest,
+        raw_args: &Value,
+    ) -> Result<Value> {
+        let action = req.action.trim().to_ascii_lowercase();
+        if action.is_empty() {
+            return Err(TelegramError::Validation(
+                "computer_sandbox requires a non-empty 'action' (probe|list|status|create|start|stop|delete|attach_stream)".into(),
+            ));
+        }
+        if classify_computer_tool(&action) == CuaToolActionClass::BlockedBrowserShadow {
+            return Err(TelegramError::AuthFailed(format!(
+                "[blocked_browser_shadow] Sandbox action `{action}` is unconditionally blocked: use `crates/bot-browser`."
+            )));
+        }
+
+        let policy_tool = match action.as_str() {
+            "probe" | "runtimes" | "status" => "computer_sandbox_status",
+            "list" => "computer_sandbox_list",
+            _ => "computer_sandbox",
+        };
+        let _sanitized =
+            Self::enforce_cua_policy_gate(coordinator, session_id, policy_tool, raw_args)?;
+
+        match action.as_str() {
+            "probe" | "runtimes" => {
+                let runtimes = LocalSandboxManager::probe_runtimes();
+                let bindings = coordinator.sandbox_manager().list_guest_bindings();
+                Ok(json!({
+                    "action": "probe",
+                    "runtimes": {
+                        "lume": runtimes.lume.is_some(),
+                        "docker": runtimes.docker.is_some(),
+                        "podman": runtimes.podman.is_some(),
+                        "gvisor_runsc": runtimes.runsc.is_some(),
+                    },
+                    "active_guest_bindings": bindings,
+                }))
+            }
+            "status" => {
+                if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let info = coordinator.sandbox_manager().guest_binding_info(name);
+                    Ok(json!({
+                        "action": "status",
+                        "sandbox_id": name,
+                        "registered": info.is_some(),
+                        "guest_binding": info,
+                    }))
+                } else {
+                    Ok(json!({
+                        "action": "status",
+                        "active_guest_bindings": coordinator.sandbox_manager().list_guest_bindings(),
+                    }))
+                }
+            }
+            "list" => {
+                let runtimes_probed = LocalSandboxManager::probe_runtimes();
+                let target_runtimes: Vec<SandboxRuntimeKind> = if let Some(rt) = req.runtime {
+                    vec![rt]
+                } else {
+                    let mut list = Vec::new();
+                    if cfg!(target_os = "macos") && runtimes_probed.lume.is_some() {
+                        list.push(SandboxRuntimeKind::LumeMacOs);
+                        list.push(SandboxRuntimeKind::LumeLinux);
+                    }
+                    if runtimes_probed.docker.is_some() {
+                        list.push(SandboxRuntimeKind::DockerContainer);
+                    }
+                    if runtimes_probed.podman.is_some() {
+                        list.push(SandboxRuntimeKind::PodmanContainer);
+                    }
+                    list
+                };
+                let mut instances = Vec::new();
+                let mut errors = Vec::new();
+                for rt in target_runtimes {
+                    match coordinator.sandbox_manager().list(rt).await {
+                        Ok(rows) => instances.extend(rows),
+                        Err(err) => errors.push(json!({
+                            "runtime": rt.as_str(),
+                            "error": err.to_string(),
+                        })),
+                    }
+                }
+                Ok(json!({
+                    "action": "list",
+                    "instances": instances,
+                    "active_guest_bindings": coordinator.sandbox_manager().list_guest_bindings(),
+                    "runtime_errors": errors,
+                }))
+            }
+            "create" | "start" => {
+                let runtime = req.runtime.ok_or_else(|| {
+                    TelegramError::Validation(
+                        "computer_sandbox create/start requires 'runtime' (lume_macos|lume_linux|docker_container|podman_container)".into(),
+                    )
+                })?;
+                let name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TelegramError::Validation(
+                            "computer_sandbox create/start requires non-empty 'name'".into(),
+                        )
+                    })?
+                    .to_string();
+                let image = req
+                    .image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TelegramError::Validation(
+                            "computer_sandbox create/start requires non-empty 'image'".into(),
+                        )
+                    })?
+                    .to_string();
+                let host_port = req.host_port.unwrap_or(13_211);
+                let guest_port = req.guest_port.unwrap_or(DEFAULT_GUESTD_PORT);
+                let spec = LocalSandboxSpec {
+                    name,
+                    runtime,
+                    image,
+                    cpu_cores: req.cpu_cores.unwrap_or(2),
+                    memory_mb: req.memory_mb.unwrap_or(4096),
+                    disk_gb: req.disk_gb.unwrap_or(20),
+                    ports: vec![(host_port, guest_port)],
+                    env: BTreeMap::new(),
+                    use_gvisor_if_available: req.use_gvisor_if_available.unwrap_or(true),
+                    readiness_probes: Vec::new(),
+                };
+                let mut guest_cfg = SandboxGuestBootstrapConfig::new(host_port);
+                guest_cfg.guest_port = guest_port;
+
+                let (instance, guest_info) = coordinator
+                    .sandbox_manager()
+                    .create_and_start_with_guestd(&spec, &guest_cfg)
+                    .await
+                    .map_err(|e| TelegramError::Internal(e.to_string()))?;
+                Ok(json!({
+                    "action": action,
+                    "instance": instance,
+                    "guest_binding": guest_info,
+                }))
+            }
+            "stop" => {
+                let runtime = req.runtime.ok_or_else(|| {
+                    TelegramError::Validation("computer_sandbox stop requires 'runtime'".into())
+                })?;
+                let name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TelegramError::Validation("computer_sandbox stop requires 'name'".into())
+                    })?;
+                coordinator
+                    .sandbox_manager()
+                    .stop(runtime, name)
+                    .await
+                    .map_err(|e| TelegramError::Internal(e.to_string()))?;
+                Ok(json!({
+                    "action": "stop",
+                    "runtime": runtime.as_str(),
+                    "name": name,
+                    "stopped": true,
+                }))
+            }
+            "delete" => {
+                let runtime = req.runtime.ok_or_else(|| {
+                    TelegramError::Validation("computer_sandbox delete requires 'runtime'".into())
+                })?;
+                let name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TelegramError::Validation("computer_sandbox delete requires 'name'".into())
+                    })?;
+                coordinator
+                    .sandbox_manager()
+                    .delete(runtime, name)
+                    .await
+                    .map_err(|e| TelegramError::Internal(e.to_string()))?;
+                Ok(json!({
+                    "action": "delete",
+                    "runtime": runtime.as_str(),
+                    "name": name,
+                    "deleted": true,
+                }))
+            }
+            "attach_stream" => {
+                let name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TelegramError::Validation(
+                            "computer_sandbox attach_stream requires 'name' (sandbox_id)".into(),
+                        )
+                    })?;
+                let target = req.target.clone().unwrap_or_default();
+                let attachment = coordinator
+                    .attach_sandbox_stream(name, target.clone(), req.bound_chat_id, None)
+                    .await
+                    .map_err(|e| TelegramError::Internal(e.to_string()))?;
+                // Deliberately strip raw ticket_token & query-bearing media_ws_url from LLM output;
+                // Desktop UI already receives the live ticket over ComputerStreamEventBus.
+                let ticket_summary = attachment.media_ticket.as_ref().map(|t| {
+                    json!({
+                        "session_id": t.session_id,
+                        "target": t.target,
+                        "ticket_expires_at_ms": t.ticket_expires_at_ms,
+                        "codecs": t.codecs,
+                        "max_fps": t.max_fps,
+                        "max_dimension": t.max_dimension,
+                        "interactive": t.interactive,
+                    })
+                });
+                Ok(json!({
+                    "action": "attach_stream",
+                    "sandbox_id": attachment.sandbox_id,
+                    "runtime_kind": attachment.runtime_kind,
+                    "guestd_endpoint_loopback": attachment.guestd_endpoint_loopback,
+                    "stream_attached": attachment.media_ticket.is_some(),
+                    "stream_ticket_summary": ticket_summary,
+                    "capabilities": attachment.capabilities,
+                }))
+            }
+            other => Err(TelegramError::Validation(format!(
+                "Unknown computer_sandbox action '{other}' (expected probe|list|status|create|start|stop|delete|attach_stream)"
+            ))),
+        }
+    }
+
+    /// Prepares an inspectable Consented Session Teleport manifest via
+    /// [`LiveComputerUseCoordinator::prepare_teleport_manifest`].
+    ///
+    /// Security invariant: NEVER auto-approves, NEVER mints a `TeleportApprovalDto`, NEVER executes
+    /// a transfer, and asserts every returned item has `default_selected == false`.
+    pub fn prepare_teleport_manifest_via_coordinator(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        proposal: TeleportManifestProposalRequest,
+        raw_args: &Value,
+    ) -> Result<TeleportManifestDto> {
+        let _sanitized = Self::enforce_cua_policy_gate(
+            coordinator,
+            session_id,
+            "computer_teleport_prepare",
+            raw_args,
+        )?;
+        let manifest = coordinator
+            .prepare_teleport_manifest(proposal)
+            .map_err(|e| TelegramError::Validation(e.to_string()))?;
+        if manifest.items.iter().any(|item| item.default_selected) {
+            return Err(TelegramError::Internal(
+                "teleport manifest invariant violated: default_selected must be false".into(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// Returns a compact, LLM-safe summary of recorded CUA trajectories (with raw base64 frame
+    /// blobs stripped) gated through [`ComputerUsePolicyGate`].
+    pub fn summarize_trajectories_via_coordinator(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        chat_id: Option<u64>,
+        node_id: Option<&str>,
+        trajectory_id: Option<&str>,
+        raw_args: &Value,
+    ) -> Result<Value> {
+        let _sanitized = Self::enforce_cua_policy_gate(
+            coordinator,
+            session_id,
+            "computer_trajectory",
+            raw_args,
+        )?;
+        if let Some(tid) = trajectory_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let summary = coordinator
+                .trajectory_store()
+                .summarize_for_llm(tid)
+                .map_err(|e| TelegramError::Validation(e.to_string()))?;
+            return Ok(json!({
+                "mode": "single",
+                "trajectory": summary,
+            }));
+        }
+        let rows = if let Some(cid) = chat_id {
+            coordinator.list_chat_trajectories(cid)
+        } else if let Some(nid) = node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            coordinator.list_node_trajectories(nid)
+        } else {
+            coordinator.trajectory_store().list_all()
+        };
+        let summaries: Vec<Value> = rows.iter().map(trajectory_summary_json).collect();
+        Ok(json!({
+            "mode": "list",
+            "count": summaries.len(),
+            "ffmpeg_render_available": coordinator.trajectory_store().ffmpeg_available(),
+            "trajectories": summaries,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1177,5 +1565,131 @@ mod tests {
             CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
             Some("local:mac-1")
         );
+    }
+
+    #[tokio::test]
+    async fn coordinator_wrappers_gate_sandbox_teleport_prepare_trajectory_and_block_browser_shadows() {
+        use fabushi_harness::computer_use::{
+            ComputerUsePermissionMode, ComputerUsePolicyGate, CuaDriverSidecarConfig,
+            SidecarAvailability, TeleportCandidateInput,
+        };
+        use fabushi_harness::security::approval::ApprovalLedger;
+        use gpui_telegram_proto::computer_contracts::{TeleportItemKind, TrajectoryStepDto};
+        use std::sync::Arc;
+
+        let ledger = Arc::new(ApprovalLedger::new());
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(ComputerUsePermissionMode::Standard, Arc::clone(&ledger))
+                .expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = LiveComputerUseCoordinator::new(gate, caps, CuaDriverSidecarConfig::default());
+
+        // Browser shadow tool is unconditionally blocked.
+        let blocked = CuaExecutor::enforce_cua_policy_gate(
+            &coord,
+            "sess-1",
+            "browser_click",
+            &json!({ "x": 10 }),
+        )
+        .expect_err("browser shadow must be blocked");
+        assert!(blocked.to_string().contains("blocked_browser_shadow"));
+
+        // Read-only sandbox probe succeeds under Standard mode.
+        let probe = CuaExecutor::execute_sandbox_tool_via_coordinator(
+            &coord,
+            "sess-1",
+            &SandboxToolRequest {
+                action: "probe".to_string(),
+                ..SandboxToolRequest::default()
+            },
+            &json!({ "action": "probe" }),
+        )
+        .await
+        .expect("sandbox probe ok");
+        assert_eq!(probe["action"], "probe");
+        assert!(probe.get("runtimes").is_some());
+
+        // Mutating sandbox create fails closed without value-bound approval under Standard mode.
+        let denied_create = CuaExecutor::execute_sandbox_tool_via_coordinator(
+            &coord,
+            "sess-1",
+            &SandboxToolRequest {
+                action: "create".to_string(),
+                runtime: Some(SandboxRuntimeKind::DockerContainer),
+                name: Some("dev-box".to_string()),
+                image: Some("alpine:latest".to_string()),
+                ..SandboxToolRequest::default()
+            },
+            &json!({ "action": "create", "name": "dev-box", "approved": true }),
+        )
+        .await
+        .expect_err("mutating sandbox create must require approval");
+        assert!(denied_create.to_string().contains("approval_required"));
+
+        // Teleport prepare ALWAYS returns default_selected=false and flags sensitive items.
+        let manifest = CuaExecutor::prepare_teleport_manifest_via_coordinator(
+            &coord,
+            "sess-1",
+            TeleportManifestProposalRequest {
+                source_app: "Chrome".to_string(),
+                target_sandbox_id: "dev-box".to_string(),
+                candidates: vec![
+                    TeleportCandidateInput {
+                        kind: TeleportItemKind::File,
+                        label: "README".to_string(),
+                        path_hint: "README.md".to_string(),
+                        size_bytes: Some(12),
+                        sensitive_hint: false,
+                    },
+                    TeleportCandidateInput {
+                        kind: TeleportItemKind::CredentialSecret,
+                        label: "API Key".to_string(),
+                        path_hint: ".env".to_string(),
+                        size_bytes: Some(32),
+                        sensitive_hint: false,
+                    },
+                ],
+            },
+            &json!({ "approved": true, "defaultSelected": true }),
+        )
+        .expect("teleport prepare ok");
+        assert_eq!(manifest.items.len(), 2);
+        assert!(manifest.items.iter().all(|i| !i.default_selected));
+        assert!(manifest.items[1].sensitive);
+
+        // Trajectory summary strips base64 frame blobs.
+        let traj = coord.start_trajectory(Some(77), "local:mac-1", "Demo");
+        let _ = coord
+            .record_trajectory_step(
+                &traj.trajectory_id,
+                TrajectoryStepDto {
+                    action_name: "click".to_string(),
+                    target_summary: "Send".to_string(),
+                    after_frame_b64: Some("U0VDUkVUX0ZSQU1F".to_string()),
+                    ..TrajectoryStepDto::default()
+                },
+            )
+            .expect("record step");
+        let summary = CuaExecutor::summarize_trajectories_via_coordinator(
+            &coord,
+            "sess-1",
+            Some(77),
+            None,
+            None,
+            &json!({ "chat_id": 77 }),
+        )
+        .expect("trajectory summary ok");
+        assert_eq!(summary["count"], 1);
+        assert!(!summary.to_string().contains("U0VDUkVUX0ZSQU1F"));
     }
 }

@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.39.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.39.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新聊天绑定「实时软件悬浮窗」与系统级置顶画中画（System PiP）：当 Fabushi Agent 操作本地应用窗口、Lume 虚拟机、Docker/Podman(gVisor) 沙箱或远程节点时，聊天右下角自动弹出并聚焦对应的单窗口实时画面悬浮窗（严格绑定当前对话、切换对话自动隐藏、尊重手动关闭并在触发人工登录/验证码/付款检查点时自动浮现）；支持「观看 ⇄ 接管」一键切换（实时暂停 Agent 租约并转发鼠标键盘操作，一键交还 Agent）、多光标协同覆盖层，以及一键弹出无边框系统置顶画中画窗口跨应用监看与接管。",
+            "全面升级原生 CUA 2.0 单窗口持久化流式采集、透明穿透光标覆盖层与 MIT/OS 原生视觉定位：`fabushi_remote_engine` 新增持久化单窗口实时流（macOS ScreenCaptureKit `SCStream` 脏帧推送与无权限诚实降级、Windows WGC `CreateForWindow` 挂钩、Linux XComposite/PipeWire 探测，彻底杜绝全桌面镜像套娃与假灰帧）、非激活点击穿透原生虚拟 Agent 光标覆盖层（macOS AppKit `ignoresMouseEvents` 浮窗 + Windows `WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST` 光晕与点击波纹）、以及融合辅助功能语义树 + 确定性 SoM 编号框 + macOS Vision OCR 的无 AGPL 视觉定位与区域裁剪放大。",
+            "推出全 MIT 清洁实现 `fabushi-guestd` 沙箱守护进程、知情同意会话传送（Consented Teleport）与操作轨迹回放：为本地 Lume VM 与 Docker/Podman(gVisor) 沙箱提供仅限 `127.0.0.1` 回环绑定的短时随机/HMAC 票据化 `/media` WebSocket 流与 Bearer 鉴权控制面；支持向沙箱悬浮窗拖拽文件/会话发起「知情同意传送」（所有条目默认严格未勾选 `default_selected=false`、敏感凭据/浏览器配置强制二次确认 + 单次值绑定审批 + SHA-256 校验与路径隔离解压）；同步上线「时间线 / 轨迹回放」抽屉，支持逐步检视前后截图、光标锚点、状态验证徽章、JSON 导出及本机无 Shell 的 `ffmpeg` 视频导出。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "全面强化 CUA 2.0 信任边界与流式媒体安全：LLM 工具输出自动剥离媒体票据令牌与带查询串的 WebSocket URL，禁止 LLM 入参传入审批/绕过/令牌字段；`fabushi-guestd` 强制非回环无令牌拒绝启动、防跳过的 tar/gzip 压缩炸弹有界解压、并发与内联清单重放原子拦截；客户端回环 HTTP 请求禁用重定向与代理，并修复交互接管时人工光标存在状态被内部动作覆盖的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Chat-Bound Live Software Floating Windows and Always-on-Top System PiP: whenever a Fabushi Agent operates a local app window, Lume VM, Docker/Podman(gVisor) sandbox, or remote node, a live single-window stream automatically pops up in the bottom-right corner of that chat (strictly bound to `bound_chat_id`, hidden on chat switch, honoring explicit user dismiss while auto-surfacing on `HumanCheckpointTriggered` login/CAPTCHA/payment pauses). Supports instant Watch ⇄ Interactive Takeover with lease handoff, multi-cursor overlays, quick Spaces/Local Window launching, and one-click borderless always-on-top System PiP pop-out over any OS app.",
+            "Upgraded native CUA 2.0 streaming, click-through Agent cursor overlays, and MIT/OS-native visual grounding in `fabushi_remote_engine`: added persistent single-window dirty-frame streaming (`WindowStreamHub` with macOS ScreenCaptureKit `SCStream`, Windows WGC `CreateForWindow`, and Linux XComposite/PipeWire probes — zero desktop mirror recursion and zero fake gray frames), non-activating click-through native Agent cursor overlays (macOS AppKit `ignoresMouseEvents` floating window + Windows `WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST` with halo & click ripple), and AGPL-free AX + deterministic SoM + macOS Vision OCR visual grounding with region crop/zoom.",
+            "Shipped the MIT/Apache-2.0 `fabushi-guestd` sandbox daemon, Consented Session Teleport, and Action Trajectory Replay: bootstraps isolated Lume VMs and Docker/Podman(gVisor) containers over strict `127.0.0.1` loopback mappings with per-sandbox 256-bit CSPRNG Bearer tokens and short-lived HMAC-bound `/media` WebSocket tickets; adds drag-and-drop Consented Teleport where every item defaults unchecked (`default_selected=false`) with explicit sensitive-item acknowledgement, single-use value-bound `ApprovalLedger` grants, and SHA-256 verified confined extraction; and adds a toggleable Trajectory Timeline & Replay drawer with step scrubbing, verification badges, JSON export, and optional shell-free `ffmpeg` MP4 rendering."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened CUA 2.0 trust boundaries and streaming security end-to-end: stripped raw media ticket tokens and query-bearing WebSocket URLs from LLM tool outputs and floating-tab bot context summaries, enforced fail-closed non-loopback token requirements and bounded gzip/tar extraction with atomic single-use Teleport replay guards in `fabushi-guestd`, disabled HTTP redirects/proxies on loopback guestd clients, and ensured interactive human pointer input preserves `is_human: true` cursor presence."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.38.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.38.0",

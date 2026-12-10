@@ -4,9 +4,12 @@
 //! bot-to-computer bindings, and remote operation/approval DTOs shared across proto, client,
 //! server, and desktop crates.
 
-use crate::remote_control_contracts::PowerActionKind;
+use crate::remote_control_contracts::{
+    PowerActionKind, StreamTargetKind, WindowStreamFrameDto, WindowStreamMode,
+    WindowStreamTicketDto,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Classification of a controllable computer node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -901,10 +904,394 @@ pub struct ComputerListResponse {
     pub pending_approvals: Vec<PendingComputerCommandDto>,
 }
 
+/// Active input controller for a live software/computer stream session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverController {
+    #[default]
+    Agent,
+    User,
+}
+
+impl TakeoverController {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::User => "user",
+        }
+    }
+}
+
+/// Event-specific payload carried by [`ComputerWindowStreamEventDto`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ComputerWindowStreamEventKind {
+    StreamOpened {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<WindowStreamTicketDto>,
+        #[serde(default)]
+        mode: WindowStreamMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_kind: Option<String>,
+    },
+    FrameUpdated {
+        frame: WindowStreamFrameDto,
+    },
+    AgentCursorMoved {
+        cursor: AgentCursorPresenceDto,
+    },
+    HumanCheckpointTriggered {
+        reason: String,
+        message: String,
+    },
+    TakeoverStateChanged {
+        controller: TakeoverController,
+    },
+    StreamClosed {
+        reason: String,
+    },
+}
+
+impl Default for ComputerWindowStreamEventKind {
+    fn default() -> Self {
+        Self::StreamClosed {
+            reason: String::new(),
+        }
+    }
+}
+
+/// Live CUA 2.0 software window / sandbox stream event broadcast from
+/// `LiveComputerUseCoordinator` to Desktop UI and chat-bound floating windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ComputerWindowStreamEventDto {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_chat_id: Option<u64>,
+    pub node_id: String,
+    pub target: StreamTargetKind,
+    pub timestamp_ms: i64,
+    pub kind: ComputerWindowStreamEventKind,
+}
+
+/// Category of host state that may be inspected and explicitly approved for Sandbox Teleport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TeleportItemKind {
+    #[default]
+    File,
+    BrowserProfile,
+    AppWorkspace,
+    CredentialSecret,
+}
+
+impl TeleportItemKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::BrowserProfile => "browser_profile",
+            Self::AppWorkspace => "app_workspace",
+            Self::CredentialSecret => "credential_secret",
+        }
+    }
+
+    /// Returns `true` for item kinds that always carry sensitive credentials, cookies,
+    /// or session tokens and require explicit per-item user acknowledgement.
+    pub fn is_inherently_sensitive(&self) -> bool {
+        matches!(self, Self::BrowserProfile | Self::CredentialSecret)
+    }
+}
+
+fn deserialize_must_be_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = bool::deserialize(deserializer)?;
+    if value {
+        return Err(serde::de::Error::custom(
+            "TeleportManifestItemDto.default_selected must always be false",
+        ));
+    }
+    Ok(false)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Single inspectable candidate entry inside a [`TeleportManifestDto`].
+///
+/// Security invariant: `default_selected` MUST ALWAYS be `false` so no host file,
+/// browser profile, workspace, or secret can ever be exported silently by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TeleportManifestItemDto {
+    pub item_id: String,
+    pub kind: TeleportItemKind,
+    pub label: String,
+    pub path_hint: String,
+    pub size_bytes: u64,
+    pub sensitive: bool,
+    #[serde(default, deserialize_with = "deserialize_must_be_false")]
+    pub default_selected: bool,
+}
+
+impl TeleportManifestItemDto {
+    /// Constructs a Teleport item enforcing `default_selected = false` and forcing
+    /// `sensitive = true` for inherently sensitive kinds (`BrowserProfile`, `CredentialSecret`).
+    pub fn new(
+        item_id: impl Into<String>,
+        kind: TeleportItemKind,
+        label: impl Into<String>,
+        path_hint: impl Into<String>,
+        size_bytes: u64,
+        sensitive: bool,
+    ) -> Self {
+        Self {
+            item_id: item_id.into(),
+            kind,
+            label: label.into(),
+            path_hint: path_hint.into(),
+            size_bytes,
+            sensitive: sensitive || kind.is_inherently_sensitive(),
+            default_selected: false,
+        }
+    }
+
+    /// Returns `true` if this item is flagged sensitive or belongs to an inherently sensitive kind.
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive || self.kind.is_inherently_sensitive()
+    }
+
+    /// Validates fail-closed security invariants for this manifest item.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.item_id.trim().is_empty() {
+            return Err("teleport manifest item_id must not be empty".to_string());
+        }
+        if self.default_selected {
+            return Err(format!(
+                "teleport manifest item '{}' violates invariant: default_selected must be false",
+                self.item_id
+            ));
+        }
+        if self.kind.is_inherently_sensitive() && !self.sensitive {
+            return Err(format!(
+                "teleport manifest item '{}' of kind '{}' must be flagged sensitive",
+                self.item_id,
+                self.kind.as_str()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Inspectable session Teleport proposal presented to the user for explicit consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TeleportManifestDto {
+    pub manifest_id: String,
+    pub source_app: String,
+    pub target_sandbox_id: String,
+    pub items: Vec<TeleportManifestItemDto>,
+    pub created_at_ms: i64,
+}
+
+impl TeleportManifestDto {
+    /// Validates manifest-level and per-item invariants (fail-closed).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.manifest_id.trim().is_empty() {
+            return Err("teleport manifest_id must not be empty".to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for item in &self.items {
+            item.validate()?;
+            if !seen.insert(item.item_id.as_str()) {
+                return Err(format!(
+                    "duplicate teleport manifest item_id '{}'",
+                    item.item_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that a host-minted [`TeleportApprovalDto`] explicitly approves valid items,
+    /// explicitly acknowledges every selected sensitive item, and carries a valid SHA-256 digest.
+    pub fn validate_approval(&self, approval: &TeleportApprovalDto) -> Result<(), String> {
+        self.validate()?;
+        if approval.manifest_id.trim().is_empty() || approval.manifest_id != self.manifest_id {
+            return Err("teleport approval manifest_id mismatch".to_string());
+        }
+        if approval.approved_item_ids.is_empty() {
+            return Err("teleport approval must include at least one approved item".to_string());
+        }
+        if !is_valid_sha256_hex(&approval.sha256_digest) {
+            return Err("teleport approval sha256_digest must be a 64-character hex string".to_string());
+        }
+        for approved_id in &approval.approved_item_ids {
+            let Some(item) = self.items.iter().find(|entry| entry.item_id == *approved_id) else {
+                return Err(format!(
+                    "teleport approval references unknown item_id '{approved_id}'"
+                ));
+            };
+            if item.is_sensitive()
+                && !approval
+                    .acknowledged_sensitive_ids
+                    .iter()
+                    .any(|ack_id| ack_id == approved_id)
+            {
+                return Err(format!(
+                    "sensitive teleport item '{approved_id}' was not explicitly acknowledged"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Host-minted explicit user consent payload required before executing a Teleport transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TeleportApprovalDto {
+    pub manifest_id: String,
+    pub approved_item_ids: Vec<String>,
+    pub acknowledged_sensitive_ids: Vec<String>,
+    pub sha256_digest: String,
+    pub approved_at_ms: i64,
+}
+
+/// Lifecycle status of a consented Teleport import transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TeleportTransferStatus {
+    #[default]
+    Pending,
+    Completed,
+    Rejected,
+    Failed,
+}
+
+impl TeleportTransferStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Result returned after verifying and importing consented Teleport items into a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TeleportTransferResultDto {
+    pub manifest_id: String,
+    pub status: TeleportTransferStatus,
+    pub imported_count: u32,
+    pub sha256_verified: bool,
+    pub destination_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Single recorded CUA action step with bounded before/after thumbnails and verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TrajectoryStepDto {
+    pub step_index: u32,
+    pub timestamp_ms: i64,
+    pub action_name: String,
+    pub target_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_y: Option<i32>,
+    pub delivery_mode: InputDeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_frame_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frame_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_summary: Option<String>,
+    pub duration_ms: u64,
+}
+
+/// Structured replayable CUA action trajectory bound to a computer node and optional chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaTrajectoryDto {
+    pub trajectory_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<u64>,
+    pub node_id: String,
+    pub title: String,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default)]
+    pub steps: Vec<TrajectoryStepDto>,
+    #[serde(default)]
+    pub ffmpeg_render_available: bool,
+}
+
+/// Loopback guest daemon endpoint, live media ticket, and host capabilities
+/// attached to a running local VM or container sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SandboxStreamAttachmentDto {
+    pub sandbox_id: String,
+    pub runtime_kind: String,
+    pub guestd_endpoint_loopback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ticket: Option<WindowStreamTicketDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<HostCapabilitiesDto>,
+}
+
+impl SandboxStreamAttachmentDto {
+    /// Returns `true` only when `guestd_endpoint_loopback` uses `http://` or `https://`
+    /// and targets a strict loopback host (`127.0.0.1`, `[::1]`, or `localhost`).
+    pub fn is_loopback_endpoint(&self) -> bool {
+        let trimmed = self.guestd_endpoint_loopback.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("https://") {
+            r
+        } else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+            return after_bracket.is_empty()
+                || after_bracket
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        }
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port_opt {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        }
+        host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_control_contracts::AccessibilityNodeDto;
+    use crate::remote_control_contracts::{
+        AccessibilityNodeDto, RemoteDirtyRectDto, WindowStreamPolicyDto,
+    };
 
     #[test]
     fn local_vm_node_kind_policy_and_serde_roundtrip() {
@@ -1332,5 +1719,363 @@ mod tests {
                 expected_frame_id: None,
             }
         );
+    }
+
+    #[test]
+    fn computer_window_stream_event_all_variants_roundtrip() {
+        assert_eq!(TakeoverController::default(), TakeoverController::Agent);
+        assert_eq!(
+            serde_json::to_string(&TakeoverController::Agent).expect("serialize Agent"),
+            "\"agent\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TakeoverController::User).expect("serialize User"),
+            "\"user\""
+        );
+        assert_eq!(TakeoverController::Agent.as_str(), "agent");
+        assert_eq!(TakeoverController::User.as_str(), "user");
+
+        let target = StreamTargetKind::Window {
+            pid: 700,
+            window_id: 1234,
+            app_name: "Finder".to_string(),
+            title: "Downloads".to_string(),
+        };
+        let events = vec![
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: Some(9001),
+                node_id: "local:1:dev-a".to_string(),
+                target: target.clone(),
+                timestamp_ms: 1_765_000_001_000,
+                kind: ComputerWindowStreamEventKind::StreamOpened {
+                    ticket: Some(WindowStreamTicketDto {
+                        session_id: "sess-stream-1".to_string(),
+                        target: target.clone(),
+                        media_ws_url: "ws://127.0.0.1:3211/media?ticket=tok123".to_string(),
+                        ticket_token: Some("tok123".to_string()),
+                        ticket_expires_at_ms: 1_765_000_061_000,
+                        codecs: vec!["h264".to_string(), "png".to_string()],
+                        max_fps: 24,
+                        max_dimension: 1440,
+                        interactive: false,
+                        policy: WindowStreamPolicyDto::default(),
+                    }),
+                    mode: WindowStreamMode::Watch,
+                    runtime_kind: Some("local_window".to_string()),
+                },
+            },
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: Some(9001),
+                node_id: "local:1:dev-a".to_string(),
+                target: target.clone(),
+                timestamp_ms: 1_765_000_001_050,
+                kind: ComputerWindowStreamEventKind::FrameUpdated {
+                    frame: WindowStreamFrameDto {
+                        session_id: "sess-stream-1".to_string(),
+                        seq: 1,
+                        timestamp_ms: 1_765_000_001_050,
+                        width: 1280,
+                        height: 720,
+                        codec: "png".to_string(),
+                        is_keyframe: true,
+                        payload_b64: "AAAA".to_string(),
+                        cursor_overlay: Vec::new(),
+                        dirty_rect: Some(RemoteDirtyRectDto {
+                            x: 0,
+                            y: 0,
+                            width: 1280,
+                            height: 720,
+                        }),
+                    },
+                },
+            },
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: Some(9001),
+                node_id: "local:1:dev-a".to_string(),
+                target: target.clone(),
+                timestamp_ms: 1_765_000_001_100,
+                kind: ComputerWindowStreamEventKind::AgentCursorMoved {
+                    cursor: AgentCursorPresenceDto {
+                        session_id: "sess-stream-1".to_string(),
+                        label: "Fabushi Agent".to_string(),
+                        x: 240,
+                        y: 180,
+                        nx: 0.2,
+                        ny: 0.25,
+                        shape: "pointer".to_string(),
+                        badge: Some("AI".to_string()),
+                        active_action: Some("click".to_string()),
+                        is_human: false,
+                        updated_at_ms: 1_765_000_001_100,
+                    },
+                },
+            },
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: Some(9001),
+                node_id: "local:1:dev-a".to_string(),
+                target: target.clone(),
+                timestamp_ms: 1_765_000_001_200,
+                kind: ComputerWindowStreamEventKind::HumanCheckpointTriggered {
+                    reason: "login_wall".to_string(),
+                    message: "Please sign in to continue.".to_string(),
+                },
+            },
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: Some(9001),
+                node_id: "local:1:dev-a".to_string(),
+                target: target.clone(),
+                timestamp_ms: 1_765_000_001_300,
+                kind: ComputerWindowStreamEventKind::TakeoverStateChanged {
+                    controller: TakeoverController::User,
+                },
+            },
+            ComputerWindowStreamEventDto {
+                session_id: "sess-stream-1".to_string(),
+                bound_chat_id: None,
+                node_id: "local:1:dev-a".to_string(),
+                target,
+                timestamp_ms: 1_765_000_001_400,
+                kind: ComputerWindowStreamEventKind::StreamClosed {
+                    reason: "user_closed".to_string(),
+                },
+            },
+        ];
+
+        for event in events {
+            let encoded =
+                serde_json::to_string(&event).expect("serialize ComputerWindowStreamEventDto");
+            let decoded: ComputerWindowStreamEventDto =
+                serde_json::from_str(&encoded).expect("deserialize ComputerWindowStreamEventDto");
+            assert_eq!(decoded, event);
+        }
+    }
+
+    #[test]
+    fn consented_teleport_invariants_and_roundtrip() {
+        assert!(!TeleportItemKind::File.is_inherently_sensitive());
+        assert!(!TeleportItemKind::AppWorkspace.is_inherently_sensitive());
+        assert!(TeleportItemKind::BrowserProfile.is_inherently_sensitive());
+        assert!(TeleportItemKind::CredentialSecret.is_inherently_sensitive());
+        assert!(!TeleportManifestItemDto::default().default_selected);
+
+        // Constructor must always keep default_selected = false and force sensitive on secret kinds.
+        let file_item = TeleportManifestItemDto::new(
+            "item-doc",
+            TeleportItemKind::File,
+            "Project Brief",
+            "~/Documents/brief.md",
+            4096,
+            false,
+        );
+        assert!(!file_item.default_selected);
+        assert!(!file_item.is_sensitive());
+
+        let profile_item = TeleportManifestItemDto::new(
+            "item-chrome",
+            TeleportItemKind::BrowserProfile,
+            "Chrome Profile",
+            "~/Library/Application Support/Google/Chrome/Default",
+            10_485_760,
+            false,
+        );
+        assert!(!profile_item.default_selected);
+        assert!(profile_item.sensitive);
+        assert!(profile_item.is_sensitive());
+
+        // Deserializing default_selected = true MUST fail closed.
+        let forged_true = serde_json::from_str::<TeleportManifestItemDto>(
+            r#"{"item_id":"x","kind":"file","label":"x","path_hint":"/tmp/x","size_bytes":10,"sensitive":false,"default_selected":true}"#,
+        );
+        assert!(
+            forged_true.is_err(),
+            "default_selected=true must be rejected during deserialization"
+        );
+
+        // Omitting default_selected deserializes safely to false.
+        let omitted_default: TeleportManifestItemDto = serde_json::from_str(
+            r#"{"item_id":"y","kind":"app_workspace","label":"Workspace","path_hint":"/tmp/ws","size_bytes":512,"sensitive":false}"#,
+        )
+        .expect("omitted default_selected should default to false");
+        assert!(!omitted_default.default_selected);
+
+        let manifest = TeleportManifestDto {
+            manifest_id: "tp-001".to_string(),
+            source_app: "Fabushi".to_string(),
+            target_sandbox_id: "sbx-lume-1".to_string(),
+            items: vec![file_item, profile_item],
+            created_at_ms: 1_765_000_010_000,
+        };
+        assert!(manifest.validate().is_ok());
+        let parsed_manifest: TeleportManifestDto = serde_json::from_str(
+            &serde_json::to_string(&manifest).expect("serialize TeleportManifestDto"),
+        )
+        .expect("deserialize TeleportManifestDto");
+        assert_eq!(parsed_manifest, manifest);
+
+        let valid_sha = "a".repeat(64);
+        // Selecting a sensitive item without acknowledging it MUST fail closed.
+        let unack_approval = TeleportApprovalDto {
+            manifest_id: "tp-001".to_string(),
+            approved_item_ids: vec!["item-doc".to_string(), "item-chrome".to_string()],
+            acknowledged_sensitive_ids: Vec::new(),
+            sha256_digest: valid_sha.clone(),
+            approved_at_ms: 1_765_000_015_000,
+        };
+        assert!(manifest.validate_approval(&unack_approval).is_err());
+
+        // Invalid SHA-256 hex MUST fail closed.
+        let bad_sha_approval = TeleportApprovalDto {
+            manifest_id: "tp-001".to_string(),
+            approved_item_ids: vec!["item-doc".to_string()],
+            acknowledged_sensitive_ids: Vec::new(),
+            sha256_digest: "not-a-sha256".to_string(),
+            approved_at_ms: 1_765_000_015_000,
+        };
+        assert!(manifest.validate_approval(&bad_sha_approval).is_err());
+
+        // Valid approval acknowledging the sensitive item passes and round-trips.
+        let valid_approval = TeleportApprovalDto {
+            manifest_id: "tp-001".to_string(),
+            approved_item_ids: vec!["item-doc".to_string(), "item-chrome".to_string()],
+            acknowledged_sensitive_ids: vec!["item-chrome".to_string()],
+            sha256_digest: valid_sha,
+            approved_at_ms: 1_765_000_015_000,
+        };
+        assert!(manifest.validate_approval(&valid_approval).is_ok());
+        let parsed_approval: TeleportApprovalDto = serde_json::from_str(
+            &serde_json::to_string(&valid_approval).expect("serialize TeleportApprovalDto"),
+        )
+        .expect("deserialize TeleportApprovalDto");
+        assert_eq!(parsed_approval, valid_approval);
+
+        // Manually violated struct invariant also fails validate().
+        let mut tampered_manifest = manifest.clone();
+        tampered_manifest.items[0].default_selected = true;
+        assert!(tampered_manifest.validate().is_err());
+
+        let result = TeleportTransferResultDto {
+            manifest_id: "tp-001".to_string(),
+            status: TeleportTransferStatus::Completed,
+            imported_count: 2,
+            sha256_verified: true,
+            destination_hint: "/var/lib/fabushi/teleport/tp-001".to_string(),
+            error: None,
+        };
+        assert_eq!(result.status.as_str(), "completed");
+        let parsed_result: TeleportTransferResultDto = serde_json::from_str(
+            &serde_json::to_string(&result).expect("serialize TeleportTransferResultDto"),
+        )
+        .expect("deserialize TeleportTransferResultDto");
+        assert_eq!(parsed_result, result);
+    }
+
+    #[test]
+    fn trajectory_and_sandbox_stream_attachment_roundtrip() {
+        let trajectory = CuaTrajectoryDto {
+            trajectory_id: "traj-42".to_string(),
+            chat_id: Some(777),
+            node_id: "local:1:dev-a".to_string(),
+            title: "Submit expense report".to_string(),
+            started_at_ms: 1_765_000_100_000,
+            ended_at_ms: Some(1_765_000_105_250),
+            steps: vec![
+                TrajectoryStepDto {
+                    step_index: 0,
+                    timestamp_ms: 1_765_000_100_100,
+                    action_name: "click".to_string(),
+                    target_summary: "AXButton 'Submit'".to_string(),
+                    cursor_x: Some(640),
+                    cursor_y: Some(420),
+                    delivery_mode: InputDeliveryMode::Background,
+                    before_frame_b64: Some("YmVmb3Jl".to_string()),
+                    after_frame_b64: Some("YWZ0ZXI=".to_string()),
+                    verify_passed: Some(true),
+                    verify_summary: Some("status changed to Submitted".to_string()),
+                    duration_ms: 180,
+                },
+                TrajectoryStepDto {
+                    step_index: 1,
+                    timestamp_ms: 1_765_000_100_500,
+                    action_name: "verify_state".to_string(),
+                    target_summary: "WindowExists".to_string(),
+                    cursor_x: None,
+                    cursor_y: None,
+                    delivery_mode: InputDeliveryMode::Auto,
+                    before_frame_b64: None,
+                    after_frame_b64: None,
+                    verify_passed: Some(true),
+                    verify_summary: None,
+                    duration_ms: 45,
+                },
+            ],
+            ffmpeg_render_available: false,
+        };
+        let parsed_traj: CuaTrajectoryDto = serde_json::from_str(
+            &serde_json::to_string(&trajectory).expect("serialize CuaTrajectoryDto"),
+        )
+        .expect("deserialize CuaTrajectoryDto");
+        assert_eq!(parsed_traj, trajectory);
+
+        let attachment = SandboxStreamAttachmentDto {
+            sandbox_id: "sbx-lume-1".to_string(),
+            runtime_kind: "lume_macos".to_string(),
+            guestd_endpoint_loopback: "http://127.0.0.1:3211".to_string(),
+            media_ticket: Some(WindowStreamTicketDto {
+                session_id: "ws-sbx-1".to_string(),
+                target: StreamTargetKind::Desktop { display_id: Some(0) },
+                media_ws_url: "ws://127.0.0.1:3211/media?ticket=abc".to_string(),
+                ticket_token: Some("abc".to_string()),
+                ticket_expires_at_ms: 1_765_000_200_000,
+                codecs: vec!["h264".to_string(), "png".to_string()],
+                max_fps: 30,
+                max_dimension: 1920,
+                interactive: true,
+                policy: WindowStreamPolicyDto {
+                    allow_input: true,
+                    ..WindowStreamPolicyDto::default()
+                },
+            }),
+            capabilities: Some(HostCapabilitiesDto {
+                os: "macos".to_string(),
+                arch: "aarch64".to_string(),
+                daemon_version: "2.38.0".to_string(),
+                runtime_kind: "lume_macos".to_string(),
+                ..HostCapabilitiesDto::default()
+            }),
+        };
+        assert!(attachment.is_loopback_endpoint());
+        let parsed_att: SandboxStreamAttachmentDto = serde_json::from_str(
+            &serde_json::to_string(&attachment).expect("serialize SandboxStreamAttachmentDto"),
+        )
+        .expect("deserialize SandboxStreamAttachmentDto");
+        assert_eq!(parsed_att, attachment);
+
+        for (endpoint, expected) in [
+            ("http://127.0.0.1:3211", true),
+            ("https://127.0.0.1:3211/health", true),
+            ("http://[::1]:3211", true),
+            ("http://localhost:3211", true),
+            ("http://127.0.0.1.evil.com:3211", false),
+            ("http://127.0.0.1@evil.com:3211", false),
+            ("http://0.0.0.0:3211", false),
+            ("http://192.168.1.50:3211", false),
+            ("ws://127.0.0.1:3211", false),
+            ("http://127.0.0.1:notaport", false),
+        ] {
+            let probe = SandboxStreamAttachmentDto {
+                guestd_endpoint_loopback: endpoint.to_string(),
+                ..SandboxStreamAttachmentDto::default()
+            };
+            assert_eq!(
+                probe.is_loopback_endpoint(),
+                expected,
+                "unexpected loopback check result for {endpoint}"
+            );
+        }
     }
 }

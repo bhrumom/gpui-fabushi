@@ -4,6 +4,7 @@ pub mod macos_window;
 pub mod windows_window;
 #[cfg(target_os = "linux")]
 pub mod linux_window;
+pub mod window_stream;
 
 use crate::codec::{
     compute_dirty_rects, compute_frame_hash, AbrController, AbrDecision, NetworkMetricsSample,
@@ -688,6 +689,10 @@ impl ScreenCaptureEngine {
 
     pub fn list_displays(&self) -> EngineResult<Vec<DisplayInfoDto>> {
         self.backend.list_displays()
+    }
+
+    pub(crate) fn backend_ref(&self) -> &Arc<dyn ScreenCaptureBackend> {
+        &self.backend
     }
 
     /// Updates active stream settings (e.g. from `RemoteComputerOp::SetStreamConfig`) so

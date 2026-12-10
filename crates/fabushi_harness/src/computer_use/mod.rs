@@ -16,12 +16,17 @@
 pub mod live_coordinator;
 pub mod policy;
 pub mod router;
+pub mod sandbox_guest;
 pub mod sidecar_driver;
+pub mod stream_events;
+pub mod teleport;
 pub mod vm_sandbox;
 mod vm_sandbox_runtime;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cua_v2;
 #[cfg(test)]
 mod tests_sandbox_router;
 
@@ -39,11 +44,30 @@ pub use router::{
     ComputerExecutionBackend, ComputerUseRouter, HostComputerCapabilities, HostOs, RouteDecision,
     RouteRefusal, RouteRefusalCode, RouteRequest, RouteTargetSpec,
 };
+pub use sandbox_guest::{
+    DEFAULT_GUESTD_PORT, GUESTD_BINARY_NAME, GUESTD_CAPABILITIES_PATH, GUESTD_HEALTH_PATH,
+    GUESTD_LISTEN_ENV, GUESTD_MEDIA_CLOSE_PREFIX, GUESTD_MEDIA_OPEN_PATH, GUESTD_MODE_ENV,
+    GUESTD_TELEPORT_IMPORT_PATH, GUESTD_TELEPORT_INSPECT_PATH, GUESTD_TOKEN_ENV,
+    GUESTD_WORKSPACE_ENV, SandboxGuestBootstrapConfig, SandboxGuestBootstrapPlan, SandboxGuestInfo,
+    SandboxStreamOpenOptions, generate_sandbox_guest_token, normalize_ticket_ws_url_to_loopback,
+};
 pub use sidecar_driver::{
     CUA_DRIVER_BINARY_NAME, CUA_DRIVER_MCP_SERVER_ID, CuaDriverEmbeddedProcess,
     CuaDriverMcpAdapter, CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, ENV_CUA_DRIVER_EMBEDDED,
     ENV_CUA_DRIVER_HOST_BUNDLE_ID, SidecarAvailability, SidecarDriverError,
     SidecarRegistrationReport, probe_cua_driver_sidecar,
+};
+pub use stream_events::{
+    ComputerStreamEventBus, DEFAULT_MAX_STEPS_PER_TRAJECTORY, DEFAULT_MAX_TOTAL_TRAJECTORIES,
+    DEFAULT_STREAM_EVENT_BUS_CAPACITY, MAX_RECENT_STREAM_EVENTS,
+    MAX_TRAJECTORY_THUMBNAIL_B64_BYTES, TrajectoryStore, TrajectoryStoreError,
+    trajectory_summary_json,
+};
+pub use teleport::{
+    MAX_PENDING_TELEPORT_MANIFESTS, MAX_TELEPORT_ARCHIVE_BYTES, MAX_TELEPORT_MANIFEST_ITEMS,
+    TELEPORT_APPROVAL_TOOL_NAME, TELEPORT_MANIFEST_TTL_MS, TeleportCandidateInput,
+    TeleportCoordinator, TeleportError, TeleportManifestProposalRequest,
+    build_teleport_tar_gz_archive, is_sensitive_teleport_path,
 };
 pub use vm_sandbox::{
     DEFAULT_SANDBOX_CMD_TIMEOUT_MS, FORBIDDEN_SANDBOX_ENV_KEYS, HostSandboxRuntimes,

@@ -874,3 +874,40 @@ fn is_xaml_host_hwnd(hwnd: HWND) -> bool {
     ) || (exe == "notepad.exe"
         && (full.contains("\\windowsapps\\") || full.contains("/windowsapps/")))
 }
+
+/// Honestly probes whether Windows.Graphics.Capture (`IGraphicsCaptureItemInterop::CreateForWindow`)
+/// is available in the current Windows runtime.
+pub fn probe_wgc_window_stream_available() -> bool {
+    let ensure_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if ensure_com.is_err() && ensure_com != RPC_E_CHANGED_MODE {
+        return false;
+    }
+    windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().is_ok()
+}
+
+/// Captures a single Windows HWND preferring Windows.Graphics.Capture (`CreateForWindow`)
+/// for smooth single-window streaming, cleanly falling back to `capture_window_rgba_by_id`
+/// (`PrintWindow` / unoccluded `BitBlt`) while preserving honest refusal errors.
+pub fn capture_window_wgc_first_rgba(window_id: u64) -> EngineResult<RgbaImage> {
+    if window_id == 0 {
+        return Err(RemoteEngineError::NotFound(
+            "[window_not_found] window_id 0 is not a valid HWND".to_string(),
+        ));
+    }
+    let _dpi_guard = ThreadDpiV2Guard::enter();
+    let hwnd = HWND(window_id as usize as *mut c_void);
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err(RemoteEngineError::NotFound(format!(
+            "[window_not_found] window 0x{window_id:x} no longer exists"
+        )));
+    }
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err(RemoteEngineError::Unavailable(format!(
+            "[minimized_or_hidden_window] cannot stream minimized window 0x{window_id:x}"
+        )));
+    }
+    if let Ok((bgra, w, h)) = capture_via_wgc_with_warp_fallback(hwnd) {
+        return bgra_to_rgba_image(&bgra, w, h);
+    }
+    capture_window_rgba_by_id(window_id)
+}

@@ -5,6 +5,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Security/Security.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Vision/Vision.h>
 #import <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -27,13 +30,15 @@
 @implementation FabushiSckShotBox
 @end
 
-// Status codes returned by fabushi_sck_capture_display & fabushi_sck_probe_access
+// Status codes returned by fabushi_sck_capture_display, fabushi_sck_probe_access,
+// persistent SCStream window stream helpers, and Vision OCR.
 enum {
     FABUSHI_SCK_OK = 0,
     FABUSHI_SCK_PERMISSION_DENIED = 1,
     FABUSHI_SCK_UNAVAILABLE = 2,
     FABUSHI_SCK_NOT_FOUND = 3,
     FABUSHI_SCK_ERROR = 4,
+    FABUSHI_SCK_NO_NEW_FRAME = 5,
 };
 
 // Format enum matching Rust CaptureFormat (plus internal straight-alpha RGBA8)
@@ -1666,3 +1671,1169 @@ bool fabushi_pid_app_metadata(
     }
 }
 
+// ============================================================================
+// CUA 2.0 Persistent SCStream Single-Window Continuous Streaming
+// ============================================================================
+
+typedef struct {
+    int32_t status;
+    uint64_t seq;
+    uint64_t frame_hash;
+    int64_t timestamp_ms;
+    uint32_t width;
+    uint32_t height;
+    uint8_t *data;
+    size_t data_len;
+    char error_msg[512];
+} FabushiSckStreamPollResultC;
+
+static uint64_t fabushi_fnv1a_64(const uint8_t *bytes, size_t len) {
+    const uint64_t kOffset = 0xcbf29ce484222325ULL;
+    const uint64_t kPrime = 0x00000100000001b3ULL;
+    uint64_t hash = kOffset ^ (uint64_t)len;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t word = 0;
+        memcpy(&word, bytes + i, 8);
+        hash ^= word;
+        hash *= kPrime;
+        i += 8;
+    }
+    while (i < len) {
+        hash ^= (uint64_t)bytes[i];
+        hash *= kPrime;
+        i += 1;
+    }
+    return hash;
+}
+
+static int64_t fabushi_now_epoch_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+#define FABUSHI_MAX_WINDOW_STREAMS 32
+
+API_AVAILABLE(macos(12.3))
+@interface FabushiSckWindowStreamSession : NSObject <SCStreamOutput, SCStreamDelegate> {
+@public
+    pthread_mutex_t _frameLock;
+    uint8_t *_latestBgra;
+    size_t _latestLen;
+    uint32_t _latestWidth;
+    uint32_t _latestHeight;
+    uint64_t _latestSeq;
+    uint64_t _latestHash;
+    int64_t _latestTimestampMs;
+    bool _hasUnreadFrame;
+    bool _stopped;
+    int32_t _lastErrorStatus;
+    char _lastErrorMsg[512];
+}
+@property (nonatomic, assign) uint64_t handleId;
+@property (nonatomic, assign) uint32_t windowId;
+@property (nonatomic, assign) uint32_t targetFps;
+@property (nonatomic, assign) uint32_t maxDimension;
+@property (nonatomic, assign) size_t basePixelWidth;
+@property (nonatomic, assign) size_t basePixelHeight;
+@property (nonatomic, strong) SCStream *stream;
+@property (nonatomic, strong) dispatch_queue_t sampleQueue;
+@end
+
+@implementation FabushiSckWindowStreamSession
+
+- (instancetype)initWithHandle:(uint64_t)handleId
+                      windowId:(uint32_t)windowId
+                     targetFps:(uint32_t)targetFps
+                  maxDimension:(uint32_t)maxDimension {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_frameLock, NULL);
+        _latestBgra = NULL;
+        _latestLen = 0;
+        _latestWidth = 0;
+        _latestHeight = 0;
+        _latestSeq = 0;
+        _latestHash = 0;
+        _latestTimestampMs = 0;
+        _hasUnreadFrame = false;
+        _stopped = false;
+        _lastErrorStatus = FABUSHI_SCK_OK;
+        _lastErrorMsg[0] = '\0';
+        _handleId = handleId;
+        _windowId = windowId;
+        _targetFps = targetFps;
+        _maxDimension = maxDimension;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_lock(&_frameLock);
+    if (_latestBgra) {
+        free(_latestBgra);
+        _latestBgra = NULL;
+    }
+    _latestLen = 0;
+    pthread_mutex_unlock(&_frameLock);
+    pthread_mutex_destroy(&_frameLock);
+}
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type API_AVAILABLE(macos(12.3)) {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+
+    // Only accept complete frames; ignore idle/blank/suspended frames so we never emit fake gray frames.
+    CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachmentsArray && CFArrayGetCount(attachmentsArray) > 0) {
+        CFDictionaryRef attachments = (CFDictionaryRef)CFArrayGetValueAtIndex(attachmentsArray, 0);
+        if (attachments) {
+            NSNumber *statusNum = ((__bridge NSDictionary *)attachments)[SCStreamFrameInfoStatus];
+            if (statusNum && (SCFrameStatus)statusNum.integerValue != SCFrameStatusComplete) {
+                return;
+            }
+        }
+    }
+
+    CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuffer) {
+        return;
+    }
+
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return;
+    }
+
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    const uint8_t *baseAddr = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
+
+    const size_t kMaxDim = 16384;
+    if (!baseAddr || width == 0 || height == 0 || width > kMaxDim || height > kMaxDim || bytesPerRow < width * 4) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
+    size_t rowBytes = width * 4;
+    size_t totalBytes = rowBytes * height;
+    uint8_t *packed = (uint8_t *)malloc(totalBytes);
+    if (!packed) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
+    if (bytesPerRow == rowBytes) {
+        memcpy(packed, baseAddr, totalBytes);
+    } else {
+        for (size_t row = 0; row < height; row++) {
+            memcpy(packed + row * rowBytes, baseAddr + row * bytesPerRow, rowBytes);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    // Reject completely transparent frames (empty WindowServer surface).
+    bool hasVisible = false;
+    for (size_t i = 3; i < totalBytes; i += 4) {
+        if (packed[i] != 0) {
+            hasVisible = true;
+            break;
+        }
+    }
+    if (!hasVisible) {
+        free(packed);
+        return;
+    }
+
+    uint64_t hash = fabushi_fnv1a_64(packed, totalBytes);
+    int64_t nowMs = fabushi_now_epoch_ms();
+
+    pthread_mutex_lock(&_frameLock);
+    if (_stopped) {
+        pthread_mutex_unlock(&_frameLock);
+        free(packed);
+        return;
+    }
+    if (_latestSeq > 0 && _latestHash == hash && _latestWidth == (uint32_t)width && _latestHeight == (uint32_t)height) {
+        pthread_mutex_unlock(&_frameLock);
+        free(packed);
+        return;
+    }
+    if (_latestBgra) {
+        free(_latestBgra);
+    }
+    _latestBgra = packed;
+    _latestLen = totalBytes;
+    _latestWidth = (uint32_t)width;
+    _latestHeight = (uint32_t)height;
+    _latestHash = hash;
+    _latestSeq += 1;
+    _latestTimestampMs = nowMs;
+    _hasUnreadFrame = true;
+    pthread_mutex_unlock(&_frameLock);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error API_AVAILABLE(macos(12.3)) {
+    (void)stream;
+    pthread_mutex_lock(&_frameLock);
+    _stopped = true;
+    if (error) {
+        _lastErrorStatus = fabushi_is_tcc_denied_error(error)
+            ? FABUSHI_SCK_PERMISSION_DENIED
+            : FABUSHI_SCK_ERROR;
+        NSString *msg = [NSString stringWithFormat:@"SCStream stopped [%@ %ld]: %@",
+                         error.domain ?: @"SCStreamErrorDomain",
+                         (long)error.code,
+                         error.localizedDescription ?: @"unknown error"];
+        fabushi_copy_cstr(_lastErrorMsg, sizeof(_lastErrorMsg), msg);
+    } else {
+        _lastErrorStatus = FABUSHI_SCK_ERROR;
+        strlcpy(_lastErrorMsg, "SCStream stopped unexpectedly", sizeof(_lastErrorMsg));
+    }
+    pthread_mutex_unlock(&_frameLock);
+}
+
+@end
+
+static pthread_mutex_t g_window_streams_mutex = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, id> *g_window_streams = nil;
+static uint64_t g_window_stream_next_handle = 1;
+
+static void fabushi_compute_clamped_dims(
+    size_t src_w,
+    size_t src_h,
+    uint32_t max_dimension,
+    size_t *out_w,
+    size_t *out_h
+) {
+    size_t w = src_w;
+    size_t h = src_h;
+    if (max_dimension > 0) {
+        size_t max_side = (w > h) ? w : h;
+        if (max_side > (size_t)max_dimension) {
+            double scale = (double)max_dimension / (double)max_side;
+            w = (size_t)((double)w * scale + 0.5);
+            h = (size_t)((double)h * scale + 0.5);
+        }
+    }
+    if (w < 2) w = 2;
+    if (h < 2) h = 2;
+    *out_w = w;
+    *out_h = h;
+}
+
+uint64_t fabushi_sck_window_stream_start(
+    uint32_t window_id,
+    uint32_t target_fps,
+    uint32_t max_dimension,
+    int32_t *out_status,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_status) {
+        *out_status = FABUSHI_SCK_UNAVAILABLE;
+    }
+    if (err_buf && err_buf_len > 0) {
+        err_buf[0] = '\0';
+    }
+    if (window_id == 0) {
+        if (out_status) *out_status = FABUSHI_SCK_NOT_FOUND;
+        if (err_buf && err_buf_len > 0) {
+            strlcpy(err_buf, "window_id 0 is not a valid CGWindowID", err_buf_len);
+        }
+        return 0;
+    }
+
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            if (out_status) *out_status = FABUSHI_SCK_PERMISSION_DENIED;
+            if (err_buf && err_buf_len > 0) {
+                strlcpy(
+                    err_buf,
+                    "Screen Recording permission not granted (CGPreflightScreenCaptureAccess=false)",
+                    err_buf_len
+                );
+            }
+            return 0;
+        }
+
+        if (@available(macOS 12.3, *)) {
+            Class scContentCls = NSClassFromString(@"SCShareableContent");
+            Class scStreamCls = NSClassFromString(@"SCStream");
+            if (!scContentCls || !scStreamCls) {
+                if (out_status) *out_status = FABUSHI_SCK_UNAVAILABLE;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "ScreenCaptureKit SCStream unavailable at runtime", err_buf_len);
+                }
+                return 0;
+            }
+
+            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 30 ? 30 : target_fps);
+            uint32_t clampedMaxDim = max_dimension == 0 ? 1280 : (max_dimension < 240 ? 240 : (max_dimension > 2560 ? 2560 : max_dimension));
+
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            __block SCShareableContent *capturedContent = nil;
+            __block NSError *contentErr = nil;
+
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                capturedContent = content;
+                contentErr = error;
+                dispatch_semaphore_signal(contentSem);
+            }];
+
+            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC))) != 0) {
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Timed out querying SCShareableContent for SCStream window session", err_buf_len);
+                }
+                return 0;
+            }
+
+            if (contentErr) {
+                if (out_status) {
+                    *out_status = fabushi_is_tcc_denied_error(contentErr)
+                        ? FABUSHI_SCK_PERMISSION_DENIED
+                        : FABUSHI_SCK_ERROR;
+                }
+                if (err_buf && err_buf_len > 0) {
+                    NSString *msg = [NSString stringWithFormat:@"SCShareableContent failed [%@ %ld]: %@",
+                                     contentErr.domain ?: @"SCStreamErrorDomain",
+                                     (long)contentErr.code,
+                                     contentErr.localizedDescription ?: @"unknown"];
+                    fabushi_copy_cstr(err_buf, err_buf_len, msg);
+                }
+                return 0;
+            }
+
+            SCWindow *targetWin = nil;
+            for (SCWindow *w in capturedContent.windows) {
+                if ((uint32_t)w.windowID == window_id) {
+                    targetWin = w;
+                    break;
+                }
+            }
+            if (!targetWin) {
+                if (out_status) *out_status = FABUSHI_SCK_NOT_FOUND;
+                if (err_buf && err_buf_len > 0) {
+                    snprintf(err_buf, err_buf_len, "Window %u not found in SCShareableContent", window_id);
+                }
+                return 0;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+            if (!filter) {
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "SCContentFilter initWithDesktopIndependentWindow returned nil", err_buf_len);
+                }
+                return 0;
+            }
+
+            CGRect rect = targetWin.frame;
+            double scale = 2.0;
+            if (@available(macOS 14.0, *)) {
+                CGRect contentRect = filter.contentRect;
+                if (isfinite(contentRect.size.width) && isfinite(contentRect.size.height) &&
+                    contentRect.size.width > 0.0 && contentRect.size.height > 0.0) {
+                    rect = contentRect;
+                }
+                double pps = (double)filter.pointPixelScale;
+                if (isfinite(pps) && pps >= 1.0) {
+                    scale = pps;
+                }
+            }
+            size_t baseW = (size_t)(rect.size.width * scale + 0.5);
+            size_t baseH = (size_t)(rect.size.height * scale + 0.5);
+            if (baseW == 0 || baseH == 0 || baseW > 16384 || baseH > 16384) {
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    snprintf(err_buf, err_buf_len, "Window %u has invalid stream pixel dimensions %zux%zu", window_id, baseW, baseH);
+                }
+                return 0;
+            }
+
+            size_t pixelW = baseW;
+            size_t pixelH = baseH;
+            fabushi_compute_clamped_dims(baseW, baseH, clampedMaxDim, &pixelW, &pixelH);
+
+            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+            config.width = pixelW;
+            config.height = pixelH;
+            config.showsCursor = NO;
+            config.scalesToFit = YES;
+            config.pixelFormat = kCVPixelFormatType_32BGRA;
+            config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+            config.queueDepth = 3;
+
+            pthread_mutex_lock(&g_window_streams_mutex);
+            if (!g_window_streams) {
+                g_window_streams = [[NSMutableDictionary alloc] init];
+            }
+            if (g_window_streams.count >= FABUSHI_MAX_WINDOW_STREAMS) {
+                pthread_mutex_unlock(&g_window_streams_mutex);
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Maximum concurrent macOS SCStream window sessions reached", err_buf_len);
+                }
+                return 0;
+            }
+            uint64_t handleId = g_window_stream_next_handle++;
+            if (handleId == 0) {
+                handleId = g_window_stream_next_handle++;
+            }
+            pthread_mutex_unlock(&g_window_streams_mutex);
+
+            FabushiSckWindowStreamSession *session =
+                [[FabushiSckWindowStreamSession alloc] initWithHandle:handleId
+                                                             windowId:window_id
+                                                            targetFps:clampedFps
+                                                         maxDimension:clampedMaxDim];
+            session.basePixelWidth = baseW;
+            session.basePixelHeight = baseH;
+            session.sampleQueue = dispatch_queue_create("com.fabushi.sck.window-stream", DISPATCH_QUEUE_SERIAL);
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:session];
+            if (!stream) {
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "SCStream initWithFilter returned nil", err_buf_len);
+                }
+                return 0;
+            }
+
+            NSError *addErr = nil;
+            BOOL added = [stream addStreamOutput:session
+                                            type:SCStreamOutputTypeScreen
+                              sampleHandlerQueue:session.sampleQueue
+                                           error:&addErr];
+            if (!added || addErr) {
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    NSString *msg = addErr
+                        ? [NSString stringWithFormat:@"SCStream addStreamOutput failed: %@", addErr.localizedDescription]
+                        : @"SCStream addStreamOutput returned NO";
+                    fabushi_copy_cstr(err_buf, err_buf_len, msg);
+                }
+                return 0;
+            }
+
+            session.stream = stream;
+
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            __block NSError *startErr = nil;
+            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable error) {
+                startErr = error;
+                dispatch_semaphore_signal(startSem);
+            }];
+
+            if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC))) != 0) {
+                [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable _ignore) { (void)_ignore; }];
+                if (out_status) *out_status = FABUSHI_SCK_ERROR;
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Timed out starting SCStream single-window capture", err_buf_len);
+                }
+                return 0;
+            }
+
+            if (startErr) {
+                if (out_status) {
+                    *out_status = fabushi_is_tcc_denied_error(startErr)
+                        ? FABUSHI_SCK_PERMISSION_DENIED
+                        : FABUSHI_SCK_ERROR;
+                }
+                if (err_buf && err_buf_len > 0) {
+                    NSString *msg = [NSString stringWithFormat:@"SCStream startCapture failed [%@ %ld]: %@",
+                                     startErr.domain ?: @"SCStreamErrorDomain",
+                                     (long)startErr.code,
+                                     startErr.localizedDescription ?: @"unknown"];
+                    fabushi_copy_cstr(err_buf, err_buf_len, msg);
+                }
+                return 0;
+            }
+
+            pthread_mutex_lock(&g_window_streams_mutex);
+            g_window_streams[@(handleId)] = session;
+            pthread_mutex_unlock(&g_window_streams_mutex);
+
+            if (out_status) *out_status = FABUSHI_SCK_OK;
+            return handleId;
+        }
+
+        if (out_status) *out_status = FABUSHI_SCK_UNAVAILABLE;
+        if (err_buf && err_buf_len > 0) {
+            strlcpy(err_buf, "ScreenCaptureKit persistent SCStream requires macOS 12.3+", err_buf_len);
+        }
+        return 0;
+    }
+}
+
+FabushiSckStreamPollResultC fabushi_sck_window_stream_poll(
+    uint64_t handle_id,
+    uint64_t last_seen_seq,
+    int32_t format,
+    uint8_t jpeg_quality
+) {
+    FabushiSckStreamPollResultC out;
+    memset(&out, 0, sizeof(out));
+    out.status = FABUSHI_SCK_UNAVAILABLE;
+
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            out.status = FABUSHI_SCK_PERMISSION_DENIED;
+            strlcpy(
+                out.error_msg,
+                "Screen Recording permission not granted (CGPreflightScreenCaptureAccess=false)",
+                sizeof(out.error_msg)
+            );
+            return out;
+        }
+
+        if (@available(macOS 12.3, *)) {
+            FabushiSckWindowStreamSession *session = nil;
+            pthread_mutex_lock(&g_window_streams_mutex);
+            if (g_window_streams) {
+                session = (FabushiSckWindowStreamSession *)g_window_streams[@(handle_id)];
+            }
+            pthread_mutex_unlock(&g_window_streams_mutex);
+
+            if (!session) {
+                out.status = FABUSHI_SCK_NOT_FOUND;
+                snprintf(out.error_msg, sizeof(out.error_msg), "SCStream session %llu not found", (unsigned long long)handle_id);
+                return out;
+            }
+
+            uint8_t *bgraCopy = NULL;
+            size_t bgraLen = 0;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint64_t seq = 0;
+            uint64_t hash = 0;
+            int64_t tsMs = 0;
+
+            pthread_mutex_lock(&session->_frameLock);
+            if (session->_stopped) {
+                out.status = session->_lastErrorStatus != FABUSHI_SCK_OK
+                    ? session->_lastErrorStatus
+                    : FABUSHI_SCK_ERROR;
+                strlcpy(
+                    out.error_msg,
+                    session->_lastErrorMsg[0] != '\0' ? session->_lastErrorMsg : "SCStream session stopped",
+                    sizeof(out.error_msg)
+                );
+                pthread_mutex_unlock(&session->_frameLock);
+                return out;
+            }
+            if (!session->_hasUnreadFrame || session->_latestSeq == 0 || session->_latestSeq == last_seen_seq || !session->_latestBgra) {
+                out.status = FABUSHI_SCK_NO_NEW_FRAME;
+                out.seq = session->_latestSeq;
+                out.frame_hash = session->_latestHash;
+                out.timestamp_ms = session->_latestTimestampMs;
+                pthread_mutex_unlock(&session->_frameLock);
+                return out;
+            }
+            bgraLen = session->_latestLen;
+            width = session->_latestWidth;
+            height = session->_latestHeight;
+            seq = session->_latestSeq;
+            hash = session->_latestHash;
+            tsMs = session->_latestTimestampMs;
+            bgraCopy = (uint8_t *)malloc(bgraLen);
+            if (bgraCopy) {
+                memcpy(bgraCopy, session->_latestBgra, bgraLen);
+                session->_hasUnreadFrame = false;
+            }
+            pthread_mutex_unlock(&session->_frameLock);
+
+            if (!bgraCopy) {
+                out.status = FABUSHI_SCK_ERROR;
+                strlcpy(out.error_msg, "Out of memory copying SCStream frame", sizeof(out.error_msg));
+                return out;
+            }
+
+            out.seq = seq;
+            out.frame_hash = hash;
+            out.timestamp_ms = tsMs;
+            out.width = width;
+            out.height = height;
+
+            if (format == FABUSHI_FMT_BGRA8) {
+                out.data = bgraCopy;
+                out.data_len = bgraLen;
+                out.status = FABUSHI_SCK_OK;
+                return out;
+            }
+
+            if (format == FABUSHI_FMT_RGBA8) {
+                for (size_t i = 0; i < bgraLen; i += 4) {
+                    uint8_t b = bgraCopy[i + 0];
+                    uint8_t g = bgraCopy[i + 1];
+                    uint8_t r = bgraCopy[i + 2];
+                    uint32_t a = bgraCopy[i + 3];
+                    if (a > 0 && a < 255) {
+                        uint32_t ur = ((uint32_t)r * 255u + (a / 2u)) / a;
+                        uint32_t ug = ((uint32_t)g * 255u + (a / 2u)) / a;
+                        uint32_t ub = ((uint32_t)b * 255u + (a / 2u)) / a;
+                        r = (uint8_t)(ur > 255u ? 255u : ur);
+                        g = (uint8_t)(ug > 255u ? 255u : ug);
+                        b = (uint8_t)(ub > 255u ? 255u : ub);
+                    }
+                    bgraCopy[i + 0] = r;
+                    bgraCopy[i + 1] = g;
+                    bgraCopy[i + 2] = b;
+                    bgraCopy[i + 3] = (uint8_t)a;
+                }
+                out.data = bgraCopy;
+                out.data_len = bgraLen;
+                out.status = FABUSHI_SCK_OK;
+                return out;
+            }
+
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, bgraCopy, bgraLen, NULL);
+            CGImageRef img = CGImageCreate(
+                (size_t)width,
+                (size_t)height,
+                8,
+                32,
+                (size_t)width * 4,
+                cs,
+                (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little),
+                provider,
+                NULL,
+                false,
+                kCGRenderingIntentDefault
+            );
+            bool ok = false;
+            if (img) {
+                ok = fabushi_encode_cgimage(
+                    img,
+                    format,
+                    jpeg_quality,
+                    &out.data,
+                    &out.data_len,
+                    &out.width,
+                    &out.height,
+                    out.error_msg,
+                    sizeof(out.error_msg)
+                );
+                CGImageRelease(img);
+            } else {
+                strlcpy(out.error_msg, "CGImageCreate failed for SCStream frame", sizeof(out.error_msg));
+            }
+            if (provider) CGDataProviderRelease(provider);
+            if (cs) CGColorSpaceRelease(cs);
+            free(bgraCopy);
+
+            out.status = ok ? FABUSHI_SCK_OK : FABUSHI_SCK_ERROR;
+            return out;
+        }
+
+        strlcpy(out.error_msg, "ScreenCaptureKit persistent SCStream requires macOS 12.3+", sizeof(out.error_msg));
+        return out;
+    }
+}
+
+bool fabushi_sck_window_stream_update_config(
+    uint64_t handle_id,
+    uint32_t target_fps,
+    uint32_t max_dimension
+) {
+    @autoreleasepool {
+        if (@available(macOS 12.3, *)) {
+            FabushiSckWindowStreamSession *session = nil;
+            pthread_mutex_lock(&g_window_streams_mutex);
+            if (g_window_streams) {
+                session = (FabushiSckWindowStreamSession *)g_window_streams[@(handle_id)];
+            }
+            pthread_mutex_unlock(&g_window_streams_mutex);
+            if (!session || !session.stream) {
+                return false;
+            }
+
+            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 30 ? 30 : target_fps);
+            uint32_t clampedMaxDim = max_dimension == 0 ? 1280 : (max_dimension < 240 ? 240 : (max_dimension > 2560 ? 2560 : max_dimension));
+
+            size_t pixelW = session.basePixelWidth > 0 ? session.basePixelWidth : 1280;
+            size_t pixelH = session.basePixelHeight > 0 ? session.basePixelHeight : 720;
+            fabushi_compute_clamped_dims(pixelW, pixelH, clampedMaxDim, &pixelW, &pixelH);
+
+            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+            config.width = pixelW;
+            config.height = pixelH;
+            config.showsCursor = NO;
+            config.scalesToFit = YES;
+            config.pixelFormat = kCVPixelFormatType_32BGRA;
+            config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+            config.queueDepth = 3;
+
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL ok = NO;
+            [session.stream updateConfiguration:config completionHandler:^(NSError * _Nullable error) {
+                ok = (error == nil);
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC))) != 0) {
+                return false;
+            }
+            if (ok) {
+                session.targetFps = clampedFps;
+                session.maxDimension = clampedMaxDim;
+            }
+            return ok ? true : false;
+        }
+        return false;
+    }
+}
+
+void fabushi_sck_window_stream_stop(uint64_t handle_id) {
+    if (handle_id == 0) {
+        return;
+    }
+    @autoreleasepool {
+        if (@available(macOS 12.3, *)) {
+            FabushiSckWindowStreamSession *session = nil;
+            pthread_mutex_lock(&g_window_streams_mutex);
+            if (g_window_streams) {
+                session = (FabushiSckWindowStreamSession *)g_window_streams[@(handle_id)];
+                [g_window_streams removeObjectForKey:@(handle_id)];
+            }
+            pthread_mutex_unlock(&g_window_streams_mutex);
+
+            if (!session) {
+                return;
+            }
+
+            pthread_mutex_lock(&session->_frameLock);
+            session->_stopped = true;
+            pthread_mutex_unlock(&session->_frameLock);
+
+            SCStream *stream = session.stream;
+            session.stream = nil;
+            if (stream) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable _error) {
+                    (void)_error;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CUA 2.0 Native Click-Through Transparent Agent Cursor Overlay (AppKit)
+// ============================================================================
+
+@interface FabushiCursorOverlayView : NSView
+@property (nonatomic, assign) uint32_t argbColor;
+@property (nonatomic, assign) int32_t styleCode; // 0=Classic, 1=Magnetic, 2=Adaptive
+@property (nonatomic, assign) BOOL showHalo;
+@property (nonatomic, assign) double rippleProgress; // 0.0 = inactive, (0..1] = expanding
+@property (nonatomic, copy) NSString *labelText;
+@end
+
+@implementation FabushiCursorOverlayView
+
+- (BOOL)isOpaque {
+    return NO;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [[NSColor clearColor] setFill];
+    NSRectFill(self.bounds);
+
+    CGFloat r = ((CGFloat)((self.argbColor >> 16) & 0xFF)) / 255.0;
+    CGFloat g = ((CGFloat)((self.argbColor >> 8) & 0xFF)) / 255.0;
+    CGFloat b = ((CGFloat)(self.argbColor & 0xFF)) / 255.0;
+    NSColor *accent = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
+
+    // Anchor pointer tip at (36, 92) in bottom-left AppKit coordinates inside 128x128 view.
+    NSPoint tip = NSMakePoint(36.0, 92.0);
+
+    // 1. Halo ring around the tip.
+    if (self.showHalo) {
+        CGFloat haloRadius = (self.styleCode == 1) ? 24.0 : ((self.styleCode == 2) ? 20.0 : 16.0);
+        NSRect haloRect = NSMakeRect(tip.x - haloRadius, tip.y - haloRadius, haloRadius * 2.0, haloRadius * 2.0);
+        NSBezierPath *haloFill = [NSBezierPath bezierPathWithOvalInRect:haloRect];
+        [[accent colorWithAlphaComponent:0.18] setFill];
+        [haloFill fill];
+        [[accent colorWithAlphaComponent:0.55] setStroke];
+        haloFill.lineWidth = (self.styleCode == 1) ? 2.2 : 1.5;
+        [haloFill stroke];
+    }
+
+    // 2. Expanding click ripple ring.
+    if (self.rippleProgress > 0.0 && self.rippleProgress < 1.0) {
+        CGFloat radius = 8.0 + (CGFloat)self.rippleProgress * 26.0;
+        CGFloat alpha = (1.0 - (CGFloat)self.rippleProgress) * 0.85;
+        NSRect rippleRect = NSMakeRect(tip.x - radius, tip.y - radius, radius * 2.0, radius * 2.0);
+        NSBezierPath *ripple = [NSBezierPath bezierPathWithOvalInRect:rippleRect];
+        [[accent colorWithAlphaComponent:alpha] setStroke];
+        ripple.lineWidth = 2.5;
+        [ripple stroke];
+    }
+
+    // 3. Vector Agent pointer arrow with crisp white outline.
+    NSBezierPath *arrow = [NSBezierPath bezierPath];
+    [arrow moveToPoint:tip];
+    [arrow lineToPoint:NSMakePoint(tip.x + 0.0, tip.y - 21.0)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 5.5, tip.y - 16.0)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 10.5, tip.y - 25.0)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 13.8, tip.y - 23.3)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 8.8, tip.y - 14.5)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 15.5, tip.y - 14.2)];
+    [arrow closePath];
+
+    [accent setFill];
+    [arrow fill];
+    [[NSColor whiteColor] setStroke];
+    arrow.lineWidth = 1.6;
+    [arrow stroke];
+
+    // 4. Compact non-intrusive label pill next to the arrow.
+    NSString *badge = self.labelText.length > 0 ? self.labelText : @"AI";
+    if (badge.length > 18) {
+        badge = [[badge substringToIndex:17] stringByAppendingString:@"…"];
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize textSize = [badge sizeWithAttributes:attrs];
+    CGFloat pillW = fmin(textSize.width + 12.0, 82.0);
+    CGFloat pillH = 18.0;
+    NSRect pillRect = NSMakeRect(tip.x + 16.0, tip.y - 34.0, pillW, pillH);
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:6.0 yRadius:6.0];
+    [[accent colorWithAlphaComponent:0.92] setFill];
+    [pill fill];
+    [[[NSColor whiteColor] colorWithAlphaComponent:0.7] setStroke];
+    pill.lineWidth = 1.0;
+    [pill stroke];
+    [badge drawInRect:NSMakeRect(pillRect.origin.x + 6.0, pillRect.origin.y + 2.0, pillW - 10.0, pillH - 3.0)
+       withAttributes:attrs];
+}
+
+@end
+
+@interface FabushiCursorOverlayController : NSObject
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) FabushiCursorOverlayView *cursorView;
+@property (nonatomic, strong) NSTimer *rippleTimer;
+@property (nonatomic, assign) NSTimeInterval rippleStartUptime;
+@end
+
+@implementation FabushiCursorOverlayController
+
++ (instancetype)shared {
+    static FabushiCursorOverlayController *inst = nil;
+    static dispatch_once_t onceToken = 0;
+    dispatch_once(&onceToken, ^{
+        inst = [[FabushiCursorOverlayController alloc] init];
+    });
+    return inst;
+}
+
+- (void)ensureWindow {
+    if (self.window) {
+        return;
+    }
+    NSRect frame = NSMakeRect(0.0, 0.0, 128.0, 128.0);
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.ignoresMouseEvents = YES;
+    win.opaque = NO;
+    win.backgroundColor = [NSColor clearColor];
+    win.hasShadow = NO;
+    win.level = NSFloatingWindowLevel;
+    win.hidesOnDeactivate = NO;
+    win.releasedWhenClosed = NO;
+    win.collectionBehavior =
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |
+        NSWindowCollectionBehaviorStationary |
+        NSWindowCollectionBehaviorIgnoresCycle;
+
+    FabushiCursorOverlayView *view = [[FabushiCursorOverlayView alloc] initWithFrame:frame];
+    win.contentView = view;
+    self.window = win;
+    self.cursorView = view;
+}
+
+- (void)tickRipple:(NSTimer *)timer {
+    (void)timer;
+    NSTimeInterval elapsed = [[NSProcessInfo processInfo] systemUptime] - self.rippleStartUptime;
+    double progress = elapsed / 0.32;
+    if (progress >= 1.0) {
+        self.cursorView.rippleProgress = 0.0;
+        [self.rippleTimer invalidate];
+        self.rippleTimer = nil;
+    } else {
+        self.cursorView.rippleProgress = progress;
+    }
+    [self.cursorView setNeedsDisplay:YES];
+}
+
+- (void)updateScreenX:(double)screenX
+              screenY:(double)screenY
+            argbColor:(uint32_t)argbColor
+            styleCode:(int32_t)styleCode
+             showHalo:(BOOL)showHalo
+        triggerRipple:(BOOL)triggerRipple
+                label:(NSString *)label {
+    [self ensureWindow];
+    if (!self.window || !self.cursorView) {
+        return;
+    }
+
+    NSScreen *primary = [[NSScreen screens] firstObject];
+    CGFloat primaryH = primary ? primary.frame.size.height : 1080.0;
+    CGFloat appkitY = primaryH - (CGFloat)screenY;
+
+    // Align pointer tip (36, 92) with Quartz (screenX, screenY).
+    NSPoint origin = NSMakePoint((CGFloat)screenX - 36.0, appkitY - 92.0);
+    [self.window setFrameOrigin:origin];
+
+    self.cursorView.argbColor = argbColor;
+    self.cursorView.styleCode = styleCode;
+    self.cursorView.showHalo = showHalo;
+    self.cursorView.labelText = label ?: @"AI";
+
+    if (triggerRipple) {
+        self.rippleStartUptime = [[NSProcessInfo processInfo] systemUptime];
+        self.cursorView.rippleProgress = 0.05;
+        if (!self.rippleTimer) {
+            self.rippleTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                                target:self
+                                                              selector:@selector(tickRipple:)
+                                                              userInfo:nil
+                                                               repeats:YES];
+        }
+    }
+
+    [self.cursorView setNeedsDisplay:YES];
+    // Non-activating orderFrontRegardless so the user's active window NEVER loses focus!
+    [self.window orderFrontRegardless];
+}
+
+- (void)hideOverlay {
+    if (self.rippleTimer) {
+        [self.rippleTimer invalidate];
+        self.rippleTimer = nil;
+    }
+    if (self.cursorView) {
+        self.cursorView.rippleProgress = 0.0;
+    }
+    if (self.window) {
+        [self.window orderOut:nil];
+    }
+}
+
+@end
+
+bool fabushi_cursor_overlay_is_available(void) {
+    return (NSApp != nil);
+}
+
+bool fabushi_cursor_overlay_update(
+    double screen_x,
+    double screen_y,
+    uint32_t argb_color,
+    int32_t style_code,
+    bool show_halo,
+    bool trigger_ripple,
+    const char *label_utf8
+) {
+    if (NSApp == nil) {
+        return false;
+    }
+    NSString *label = (label_utf8 && label_utf8[0] != '\0')
+        ? [NSString stringWithUTF8String:label_utf8]
+        : @"AI";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [[FabushiCursorOverlayController shared] updateScreenX:screen_x
+                                                           screenY:screen_y
+                                                         argbColor:argb_color
+                                                         styleCode:style_code
+                                                          showHalo:(show_halo ? YES : NO)
+                                                     triggerRipple:(trigger_ripple ? YES : NO)
+                                                             label:label];
+        }
+    });
+    return true;
+}
+
+void fabushi_cursor_overlay_hide(void) {
+    if (NSApp == nil) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [[FabushiCursorOverlayController shared] hideOverlay];
+        }
+    });
+}
+
+// ============================================================================
+// CUA 2.0 macOS Vision Framework OS-Native OCR (MIT-Clean Visual Grounding)
+// ============================================================================
+
+int32_t fabushi_vision_ocr_rgba(
+    const uint8_t *rgba_bytes,
+    size_t rgba_len,
+    uint32_t width,
+    uint32_t height,
+    uint8_t **out_json,
+    size_t *out_len,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_json) *out_json = NULL;
+    if (out_len) *out_len = 0;
+    if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+
+    if (!rgba_bytes || !out_json || !out_len || width == 0 || height == 0 || width > 16384 || height > 16384) {
+        if (err_buf && err_buf_len > 0) {
+            strlcpy(err_buf, "Invalid RGBA buffer or dimensions for Vision OCR", err_buf_len);
+        }
+        return FABUSHI_SCK_ERROR;
+    }
+    size_t expected = (size_t)width * (size_t)height * 4;
+    if (rgba_len != expected) {
+        if (err_buf && err_buf_len > 0) {
+            strlcpy(err_buf, "RGBA buffer length does not match width*height*4", err_buf_len);
+        }
+        return FABUSHI_SCK_ERROR;
+    }
+
+    @autoreleasepool {
+        if (@available(macOS 10.15, *)) {
+            Class reqCls = NSClassFromString(@"VNRecognizeTextRequest");
+            Class handlerCls = NSClassFromString(@"VNImageRequestHandler");
+            if (!reqCls || !handlerCls) {
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Vision VNRecognizeTextRequest unavailable at runtime", err_buf_len);
+                }
+                return FABUSHI_SCK_UNAVAILABLE;
+            }
+
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgba_bytes, rgba_len, NULL);
+            CGImageRef cgImg = CGImageCreate(
+                (size_t)width,
+                (size_t)height,
+                8,
+                32,
+                (size_t)width * 4,
+                cs,
+                (CGBitmapInfo)(kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big),
+                provider,
+                NULL,
+                false,
+                kCGRenderingIntentDefault
+            );
+            if (!cgImg) {
+                if (provider) CGDataProviderRelease(provider);
+                if (cs) CGColorSpaceRelease(cs);
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "CGImageCreate failed for Vision OCR input", err_buf_len);
+                }
+                return FABUSHI_SCK_ERROR;
+            }
+
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.usesLanguageCorrection = YES;
+            if (@available(macOS 13.0, *)) {
+                request.automaticallyDetectsLanguage = YES;
+            }
+
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+            NSError *visionErr = nil;
+            BOOL ok = [handler performRequests:@[request] error:&visionErr];
+
+            CGImageRelease(cgImg);
+            if (provider) CGDataProviderRelease(provider);
+            if (cs) CGColorSpaceRelease(cs);
+
+            if (!ok || visionErr) {
+                if (err_buf && err_buf_len > 0) {
+                    NSString *msg = visionErr
+                        ? [NSString stringWithFormat:@"Vision OCR failed: %@", visionErr.localizedDescription]
+                        : @"Vision OCR performRequests returned NO";
+                    fabushi_copy_cstr(err_buf, err_buf_len, msg);
+                }
+                return FABUSHI_SCK_ERROR;
+            }
+
+            NSMutableArray<NSDictionary *> *spans = [NSMutableArray array];
+            const NSUInteger kMaxSpans = 512;
+            for (VNRecognizedTextObservation *obs in request.results) {
+                if (spans.count >= kMaxSpans) {
+                    break;
+                }
+                NSArray<VNRecognizedText *> *top = [obs topCandidates:1];
+                VNRecognizedText *best = top.firstObject;
+                if (!best || best.string.length == 0) {
+                    continue;
+                }
+                CGRect box = obs.boundingBox;
+                int32_t px = (int32_t)floor(box.origin.x * (double)width);
+                int32_t py = (int32_t)floor((1.0 - (box.origin.y + box.size.height)) * (double)height);
+                int32_t pw = (int32_t)ceil(box.size.width * (double)width);
+                int32_t ph = (int32_t)ceil(box.size.height * (double)height);
+                if (px < 0) px = 0;
+                if (py < 0) py = 0;
+                if (pw < 1) pw = 1;
+                if (ph < 1) ph = 1;
+                if ((uint32_t)(px + pw) > width) pw = (int32_t)width - px;
+                if ((uint32_t)(py + ph) > height) ph = (int32_t)height - py;
+                if (pw <= 0 || ph <= 0) {
+                    continue;
+                }
+                [spans addObject:@{
+                    @"text": best.string,
+                    @"confidence": @(best.confidence),
+                    @"bounds": @[@(px), @(py), @(pw), @(ph)],
+                }];
+            }
+
+            NSError *jsonErr = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:spans options:0 error:&jsonErr];
+            if (!jsonData || jsonErr) {
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Failed to serialize Vision OCR spans to JSON", err_buf_len);
+                }
+                return FABUSHI_SCK_ERROR;
+            }
+
+            uint8_t *copy = (uint8_t *)malloc(jsonData.length);
+            if (!copy) {
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Out of memory allocating Vision OCR JSON buffer", err_buf_len);
+                }
+                return FABUSHI_SCK_ERROR;
+            }
+            memcpy(copy, jsonData.bytes, jsonData.length);
+            *out_json = copy;
+            *out_len = jsonData.length;
+            return FABUSHI_SCK_OK;
+        }
+
+        if (err_buf && err_buf_len > 0) {
+            strlcpy(err_buf, "macOS Vision OCR requires macOS 10.15+", err_buf_len);
+        }
+        return FABUSHI_SCK_UNAVAILABLE;
+    }
+}

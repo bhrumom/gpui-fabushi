@@ -36,6 +36,8 @@ pub const FORBIDDEN_COMPUTER_TRUST_KEYS: &[&str] = &[
     "dangerouslyBypassApprovals", "acknowledgedAtLaunch", "capabilityManifest", "allowedTools",
     "allowedApps", "bypassPolicy", "userControlled", "costCredits", "walletBalance",
     "activeTurnOwner", "approvalThreshold", "agentsCreditsAllowed", "overrideEpoch", "trustLevel",
+    "approved", "bypass", "token", "authToken", "guestToken", "teleportApproval",
+    "defaultSelected", "acknowledgedSensitiveIds",
 ];
 
 const BROWSER_SHADOW_PREFIXES: &[&str] = &[
@@ -57,6 +59,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "inspect_element", "find_element", "find_elements", "query_elements", "computer_verify_state",
     "verify_state", "wait_for_state", "screenshot", "computer_screenshot", "capture_screenshot",
     "capture_window", "capture_screen", "get_screen_size", "cursor_position",
+    "computer_trajectory", "computer_teleport_prepare", "computer_sandbox_list",
+    "computer_sandbox_status",
 ];
 
 const SCREENSHOT_TOOLS: &[&str] = &[

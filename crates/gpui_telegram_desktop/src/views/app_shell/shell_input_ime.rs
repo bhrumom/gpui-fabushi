@@ -63,6 +63,7 @@ pub(crate) enum ShellInputTarget {
     SidePanelBrowserAddress,
     SidePanelNewTabSearch,
     SidePanelCustomTabEditor,
+    FloatingCuaStream(String),
     Composer,
     Absorbed,
 }
@@ -138,6 +139,10 @@ impl AppShell {
             if let Some(ov) = self.active_computer_desktop_overlay(cx) {
                 return ShellInputTarget::ComputerDesktop(ov);
             }
+            return ShellInputTarget::Absorbed;
+        }
+        // Z #14.5: Consented Teleport modal
+        if self.cua_runtime.pending_teleport_modal.is_some() {
             return ShellInputTarget::Absorbed;
         }
         // Z #14: PublishReviewModal
@@ -329,6 +334,19 @@ impl AppShell {
         // Embedded MiniApp GPUI text inputs (floating in active chat or active right-sidebar tab).
         let active_chat_id = self.stage.read(cx).active_chat_id;
         if let Some(cid) = active_chat_id {
+            if let Some(ref focused_cua_wid) = self.floating_tabs.focused_cua_stream_window_id {
+                if self.floating_tabs.windows_for_chat(cid).into_iter().any(|fw| {
+                    fw.id == *focused_cua_wid
+                        && !fw.collapsed
+                        && matches!(
+                            &fw.content,
+                            crate::views::app_shell::shell_floating_tabs::FloatingTabContent::ComputerWindowStream(s)
+                                if s.is_interactive()
+                        )
+                }) {
+                    return ShellInputTarget::FloatingCuaStream(focused_cua_wid.clone());
+                }
+            }
             for fw in self.floating_tabs.windows_for_chat(cid).into_iter().rev() {
                 if fw.collapsed {
                     continue;
@@ -792,7 +810,8 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(_) | ShellInputTarget::SidePanelTerminal => {
                 ImeAnchorKey::TerminalInput
             }
-            ShellInputTarget::ComputerDesktop(_) => ImeAnchorKey::Generic,
+            ShellInputTarget::ComputerDesktop(_)
+            | ShellInputTarget::FloatingCuaStream(_) => ImeAnchorKey::Generic,
             ShellInputTarget::PublishReviewModal
             | ShellInputTarget::ContentHubInput => ImeAnchorKey::ContentHubInput,
             ShellInputTarget::ModalContainer
@@ -996,6 +1015,7 @@ impl AppShell {
             ShellInputTarget::ComputerDesktop(ov) => {
                 (String::new(), ov.read(cx).desktop_ime_preedit.clone().or_else(pre))
             }
+            ShellInputTarget::FloatingCuaStream(_) => (String::new(), pre()),
             ShellInputTarget::PublishReviewModal => self
                 .content_hub
                 .read(cx)
@@ -1168,7 +1188,8 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(ov) => {
                 ov.update(cx, |w, wcx| w.clear_terminal_input(wcx));
             }
-            ShellInputTarget::ComputerDesktop(_) => {}
+            ShellInputTarget::ComputerDesktop(_)
+            | ShellInputTarget::FloatingCuaStream(_) => {}
             ShellInputTarget::PublishReviewModal => {
                 self.content_hub.update(cx, |h, hcx| {
                     let _ = h.publish_modal.clear_active_field();
@@ -1344,6 +1365,7 @@ impl AppShell {
                 | ShellInputTarget::OpenBotInput
                 | ShellInputTarget::SidePanelTerminal
                 | ShellInputTarget::ComputerDesktop(_)
+                | ShellInputTarget::FloatingCuaStream(_)
         ) && !raw_text.is_empty();
         if clean.is_empty() && clean_multiline.is_empty() && !raw_passthrough {
             if target == ShellInputTarget::Composer
@@ -1390,6 +1412,18 @@ impl AppShell {
                         w.push_desktop_committed_text(raw_text);
                         wcx.notify();
                     });
+                }
+            }
+            ShellInputTarget::FloatingCuaStream(wid) => {
+                if !raw_text.is_empty() {
+                    self.dispatch_floating_cua_key_event(
+                        &wid,
+                        "text".to_string(),
+                        None,
+                        Some(raw_text.to_string()),
+                        Vec::new(),
+                        cx,
+                    );
                 }
             }
             ShellInputTarget::PublishReviewModal => {
@@ -1741,6 +1775,11 @@ impl AppShell {
                 }
             }
             self.hide_remote_computer(cx);
+            return true;
+        }
+        // Step 1.5 — Z #14.5: Consented Teleport modal
+        if self.cua_runtime.pending_teleport_modal.take().is_some() {
+            cx.notify();
             return true;
         }
         // Step 2 — Z #14: PublishReviewModal
@@ -2512,6 +2551,36 @@ impl AppShell {
                     w.push_desktop_key_event("press", key, mods, None);
                     wcx.notify();
                 });
+                cx.notify();
+                true
+            }
+            ShellInputTarget::FloatingCuaStream(wid) => {
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                {
+                    self.clear_all_ime_preedits(cx);
+                    cx.notify();
+                    return true;
+                }
+                if key == "enter"
+                    && (self.take_ime_preedit_commit(cx) || self.ime.take_just_committed())
+                {
+                    return true;
+                }
+                let mut mods = Vec::new();
+                if is_shift {
+                    mods.push("Shift".to_string());
+                }
+                if is_alt {
+                    mods.push("Alt".to_string());
+                }
+                self.dispatch_floating_cua_key_event(
+                    &wid,
+                    "press".to_string(),
+                    Some(crate::views::computer_workbench::normalize_remote_key_name(key)),
+                    None,
+                    mods,
+                    cx,
+                );
                 cx.notify();
                 true
             }
@@ -3822,6 +3891,11 @@ impl AppShell {
                     wcx.notify();
                 });
             }
+            ShellInputTarget::FloatingCuaStream(_) => {
+                self.ime.ime_preedit = Some(new_text.to_string());
+                self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
+            }
             ShellInputTarget::PublishReviewModal => {
                 if self.is_publish_review_modal_input_active(cx) {
                     self.ime.ime_preedit = Some(new_text.to_string());
@@ -4087,6 +4161,7 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::OrcaJumpPalette
             | ShellInputTarget::ComputerTerminal(_)
             | ShellInputTarget::ComputerDesktop(_)
+            | ShellInputTarget::FloatingCuaStream(_)
             | ShellInputTarget::PublishReviewModal
             | ShellInputTarget::ModalContainer
             | ShellInputTarget::StudioInput

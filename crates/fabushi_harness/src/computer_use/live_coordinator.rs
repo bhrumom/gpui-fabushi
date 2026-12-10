@@ -16,9 +16,17 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_telegram_proto::computer_contracts::{
+    AgentCursorPresenceDto, ComputerWindowStreamEventDto, CuaTrajectoryDto,
+    SandboxStreamAttachmentDto, TakeoverController, TeleportApprovalDto, TeleportManifestDto,
+    TeleportTransferResultDto, TrajectoryStepDto,
+};
+use gpui_telegram_proto::remote_control_contracts::{
+    StreamTargetKind, WindowStreamMode, WindowStreamTicketDto,
+};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use super::policy::{
     ComputerToolEvalRequest, ComputerUsePolicyGate, CuaToolActionClass, classify_computer_tool,
@@ -27,11 +35,14 @@ use super::router::{
     ComputerExecutionBackend, ComputerUseRouter, HostComputerCapabilities, HostOs, RouteDecision,
     RouteRefusal, RouteRequest, RouteTargetSpec,
 };
+use super::sandbox_guest::SandboxStreamOpenOptions;
 use super::sidecar_driver::{
     CuaDriverMcpAdapter, CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, SidecarAvailability,
     SidecarDriverError, probe_cua_driver_sidecar,
 };
-use super::vm_sandbox::LocalSandboxManager;
+use super::stream_events::{ComputerStreamEventBus, TrajectoryStore, TrajectoryStoreError};
+use super::teleport::{TeleportCoordinator, TeleportError, TeleportManifestProposalRequest};
+use super::vm_sandbox::{LocalSandboxManager, SandboxError};
 use super::ComputerUsePermissionMode;
 use crate::mcp::FabushiMcpHub;
 use crate::security::approval::ApprovalLedger;
@@ -49,7 +60,9 @@ struct AuthorizedSidecarTicket {
 }
 
 /// Thread-safe live coordinator unifying Computer-Use policy enforcement, capability-aware backend
-/// routing, dynamic host capability updates, and lazy `cua-driver` MCP sidecar execution.
+/// routing, dynamic host capability updates, lazy `cua-driver` MCP sidecar execution, sandbox
+/// `fabushi-guestd` stream attachment, consented Session Teleport, live UI stream event broadcasts,
+/// and bounded action trajectory recording.
 pub struct LiveComputerUseCoordinator {
     policy_gate: Arc<ComputerUsePolicyGate>,
     router: RwLock<ComputerUseRouter>,
@@ -59,6 +72,10 @@ pub struct LiveComputerUseCoordinator {
     sidecar_catalog: Mutex<FabushiToolCatalog>,
     sidecar_adapter: AsyncMutex<Option<Arc<CuaDriverMcpAdapter>>>,
     authorized_sidecar_tickets: Mutex<VecDeque<AuthorizedSidecarTicket>>,
+    sandbox_manager: Arc<LocalSandboxManager>,
+    teleport: Arc<TeleportCoordinator>,
+    stream_events: Arc<ComputerStreamEventBus>,
+    trajectories: Arc<TrajectoryStore>,
     prefer_sidecar: bool,
 }
 
@@ -82,6 +99,9 @@ impl LiveComputerUseCoordinator {
         mcp_hub: Arc<FabushiMcpHub>,
     ) -> Self {
         let router = ComputerUseRouter::new(Arc::clone(&policy_gate), host_caps.clone());
+        let teleport = Arc::new(TeleportCoordinator::new(Arc::clone(
+            policy_gate.approvals(),
+        )));
         Self {
             policy_gate,
             router: RwLock::new(router),
@@ -91,6 +111,10 @@ impl LiveComputerUseCoordinator {
             sidecar_catalog: Mutex::new(FabushiToolCatalog::new()),
             sidecar_adapter: AsyncMutex::new(None),
             authorized_sidecar_tickets: Mutex::new(VecDeque::new()),
+            sandbox_manager: Arc::new(LocalSandboxManager::new()),
+            teleport,
+            stream_events: Arc::new(ComputerStreamEventBus::default()),
+            trajectories: Arc::new(TrajectoryStore::new()),
             prefer_sidecar: false,
         }
     }
@@ -387,6 +411,267 @@ impl LiveComputerUseCoordinator {
             return "cua-driver Sidecar".to_string();
         }
         "Fabushi CUA Unavailable".to_string()
+    }
+
+    /// Returns the shared [`LocalSandboxManager`] managing local Lume/Docker/Podman sandboxes
+    /// and their loopback `fabushi-guestd` bindings.
+    pub fn sandbox_manager(&self) -> &Arc<LocalSandboxManager> {
+        &self.sandbox_manager
+    }
+
+    /// Returns the shared [`TeleportCoordinator`] enforcing consented Session Teleport.
+    pub fn teleport_coordinator(&self) -> &Arc<TeleportCoordinator> {
+        &self.teleport
+    }
+
+    /// Returns the shared live [`ComputerStreamEventBus`].
+    pub fn stream_event_bus(&self) -> &Arc<ComputerStreamEventBus> {
+        &self.stream_events
+    }
+
+    /// Returns the shared bounded [`TrajectoryStore`].
+    pub fn trajectory_store(&self) -> &Arc<TrajectoryStore> {
+        &self.trajectories
+    }
+
+    /// Subscribes to live [`ComputerWindowStreamEventDto`] broadcasts (used by Desktop UI
+    /// chat-bound floating software windows and PiP pop-outs).
+    pub fn subscribe_stream_events(&self) -> broadcast::Receiver<ComputerWindowStreamEventDto> {
+        self.stream_events.subscribe()
+    }
+
+    /// Publishes a raw [`ComputerWindowStreamEventDto`] onto the live broadcast bus.
+    pub fn publish_stream_event(&self, event: ComputerWindowStreamEventDto) -> usize {
+        self.stream_events.publish(event)
+    }
+
+    /// Emits `StreamOpened` so Desktop UI automatically opens/focuses the floating software
+    /// window in `bound_chat_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_stream_opened(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        ticket: Option<WindowStreamTicketDto>,
+        mode: WindowStreamMode,
+        runtime_kind: Option<String>,
+    ) -> usize {
+        self.stream_events.emit_stream_opened(
+            session_id,
+            bound_chat_id,
+            node_id,
+            target,
+            ticket,
+            mode,
+            runtime_kind,
+        )
+    }
+
+    /// Emits `AgentCursorMoved` whenever the Agent executes a pointer or semantic CUA action.
+    pub fn emit_agent_cursor_moved(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        cursor: AgentCursorPresenceDto,
+    ) -> usize {
+        self.stream_events
+            .emit_agent_cursor_moved(session_id, bound_chat_id, node_id, target, cursor)
+    }
+
+    /// Emits `HumanCheckpointTriggered` (login wall / CAPTCHA / payment / approval pause) so
+    /// Desktop UI surfaces the floating window for immediate human takeover.
+    pub fn emit_human_checkpoint(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> usize {
+        self.stream_events.emit_human_checkpoint(
+            session_id,
+            bound_chat_id,
+            node_id,
+            target,
+            reason,
+            message,
+        )
+    }
+
+    /// Emits `TakeoverStateChanged` when control switches between Agent and User.
+    pub fn emit_takeover_state_changed(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        controller: TakeoverController,
+    ) -> usize {
+        self.stream_events.emit_takeover_state_changed(
+            session_id,
+            bound_chat_id,
+            node_id,
+            target,
+            controller,
+        )
+    }
+
+    /// Emits `StreamClosed` when a local window or sandbox stream terminates.
+    pub fn emit_stream_closed(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        reason: impl Into<String>,
+    ) -> usize {
+        self.stream_events
+            .emit_stream_closed(session_id, bound_chat_id, node_id, target, reason)
+    }
+
+    /// Attaches a live ticketed media stream to a registered local sandbox's loopback
+    /// `fabushi-guestd` (`/api/v1/guest/media/open`) and broadcasts `StreamOpened` onto the
+    /// live UI event bus bound to `bound_chat_id`.
+    pub async fn attach_sandbox_stream(
+        &self,
+        sandbox_id: &str,
+        target: StreamTargetKind,
+        bound_chat_id: Option<u64>,
+        options: Option<SandboxStreamOpenOptions>,
+    ) -> Result<SandboxStreamAttachmentDto, SandboxError> {
+        let mut effective_opts = options.unwrap_or_default();
+        if effective_opts.bound_chat_id.is_none() {
+            effective_opts.bound_chat_id = bound_chat_id;
+        }
+        let interactive = effective_opts.interactive;
+        let attachment = self
+            .sandbox_manager
+            .attach_sandbox_stream(sandbox_id, target.clone(), Some(effective_opts))
+            .await?;
+
+        let stream_session_id = attachment
+            .media_ticket
+            .as_ref()
+            .map(|t| t.session_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("sandbox-stream-{}", sandbox_id.trim()));
+        let mode = if interactive {
+            WindowStreamMode::Interactive
+        } else {
+            WindowStreamMode::Watch
+        };
+        self.emit_stream_opened(
+            stream_session_id,
+            bound_chat_id,
+            format!("sandbox:{}", attachment.sandbox_id),
+            target,
+            attachment.media_ticket.clone(),
+            mode,
+            Some(attachment.runtime_kind.clone()),
+        );
+        Ok(attachment)
+    }
+
+    /// Prepares an inspectable Consented Session Teleport manifest where EVERY item has
+    /// `default_selected = false` and sensitive items are strictly flagged.
+    pub fn prepare_teleport_manifest(
+        &self,
+        req: TeleportManifestProposalRequest,
+    ) -> Result<TeleportManifestDto, TeleportError> {
+        self.teleport.prepare_manifest(req)
+    }
+
+    /// Host-only consent approval helper invoked by Desktop UI after explicit user confirmation.
+    pub fn mint_teleport_host_approval(
+        &self,
+        session_id: &str,
+        manifest_id: &str,
+        approved_item_ids: Vec<String>,
+        acknowledged_sensitive_ids: Vec<String>,
+        archive_bytes: &[u8],
+    ) -> Result<TeleportApprovalDto, TeleportError> {
+        self.teleport.mint_host_approval(
+            session_id,
+            manifest_id,
+            approved_item_ids,
+            acknowledged_sensitive_ids,
+            archive_bytes,
+        )
+    }
+
+    /// Executes a consented Teleport transfer after enforcing manifest validation, sensitive-item
+    /// acknowledgement, constant-time SHA-256 verification, and single-use `ApprovalLedger` consumption.
+    pub async fn execute_teleport(
+        &self,
+        session_id: &str,
+        approval: &TeleportApprovalDto,
+        archive_bytes: &[u8],
+    ) -> Result<TeleportTransferResultDto, TeleportError> {
+        self.teleport
+            .execute_teleport(session_id, approval, archive_bytes, &self.sandbox_manager)
+            .await
+    }
+
+    /// Starts a new CUA trajectory recording bound to an optional chat and node ID.
+    pub fn start_trajectory(
+        &self,
+        chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        title: impl Into<String>,
+    ) -> CuaTrajectoryDto {
+        self.trajectories.start_trajectory(chat_id, node_id, title)
+    }
+
+    /// Appends a bounded step to an existing trajectory.
+    pub fn record_trajectory_step(
+        &self,
+        trajectory_id: &str,
+        step: TrajectoryStepDto,
+    ) -> Result<TrajectoryStepDto, TrajectoryStoreError> {
+        self.trajectories.record_step(trajectory_id, step)
+    }
+
+    /// Appends a step to the latest open trajectory for `(chat_id, node_id)` (auto-starting if needed).
+    pub fn record_trajectory_step_for_scope(
+        &self,
+        chat_id: Option<u64>,
+        node_id: &str,
+        title_hint: &str,
+        step: TrajectoryStepDto,
+    ) -> (String, TrajectoryStepDto) {
+        self.trajectories
+            .record_step_for_scope(chat_id, node_id, title_hint, step)
+    }
+
+    /// Finishes an active trajectory recording.
+    pub fn finish_trajectory(
+        &self,
+        trajectory_id: &str,
+    ) -> Result<CuaTrajectoryDto, TrajectoryStoreError> {
+        self.trajectories.finish_trajectory(trajectory_id)
+    }
+
+    /// Lists trajectories bound to `chat_id` (newest first).
+    pub fn list_chat_trajectories(&self, chat_id: u64) -> Vec<CuaTrajectoryDto> {
+        self.trajectories.list_for_chat(chat_id)
+    }
+
+    /// Lists trajectories recorded for `node_id` (newest first).
+    pub fn list_node_trajectories(&self, node_id: &str) -> Vec<CuaTrajectoryDto> {
+        self.trajectories.list_for_node(node_id)
+    }
+
+    /// Exports a recorded trajectory as pretty-printed JSON.
+    pub fn export_trajectory_json(
+        &self,
+        trajectory_id: &str,
+    ) -> Result<String, TrajectoryStoreError> {
+        self.trajectories.export_json(trajectory_id)
     }
 
     fn should_prefer_sidecar(&self, req: &RouteRequest) -> bool {

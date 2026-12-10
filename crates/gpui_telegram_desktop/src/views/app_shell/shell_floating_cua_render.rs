@@ -1,0 +1,1905 @@
+//! GPUI rendering for Chat-Bound CUA 2.0 Live Software Floating Windows, Trajectory Timeline &
+//! Replay Drawer, Sandbox/Local Window Quick-Launcher, Consented Teleport Checklist Modal,
+//! and Chat-Level CUA Action Strip.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use gpui_telegram_proto::computer_contracts::{
+    TeleportItemKind, TeleportTransferStatus,
+};
+
+use crate::i18n::tr_str;
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::views::app_shell::modal_container::{
+    macos_modal_backdrop_rgba, macos_modal_card, macos_primary_pill_btn, macos_secondary_pill_btn,
+};
+use crate::views::app_shell::shell_floating_cua::{
+    FloatingComputerStreamState, FloatingCuaConnectionStatus,
+};
+use crate::views::app_shell::shell_floating_tabs::FloatingTabContent;
+use crate::views::computer_workbench::remote_viewer::cursors::{
+    decode_frame_payload_to_render_image, render_agent_cursors_overlay_layer,
+};
+use crate::views::computer_workbench::remote_viewer::geometry::{
+    ViewportFitMode, compute_rendered_image_rect,
+};
+use crate::views::computer_workbench::remote_viewer::input_codec::{
+    gpui_modifiers_to_vec, pointer_button_str,
+};
+use crate::views::computer_workbench::remote_viewer::telemetry::format_bytes;
+use crate::views::shell::AppShell;
+use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
+
+impl AppShell {
+    /// Renders the live interactive body of a [`FloatingTabContent::ComputerWindowStream`] window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_floating_cua_window_body(
+        &mut self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        _width: f32,
+        _height: f32,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let is_zh = lang.starts_with("zh");
+        let is_interactive = state.is_interactive();
+        let source_badge = state.source.badge_label(is_zh);
+        let source_color = state.source.badge_color_hex();
+        let is_sandbox = state.source.is_sandbox();
+        let win_id = window_id.to_string();
+        let display_spec = state.display_mapping();
+
+        let frame_rect = state
+            .viewport_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|b| {
+                compute_rendered_image_rect(
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                    display_spec.logical_width,
+                    display_spec.logical_height,
+                    ViewportFitMode::Fit,
+                )
+            });
+
+        // 1. Compact Control Toolbar (Source Badge + Watch/Interactive + PiP + Workbench + Timeline + Spaces)
+        let wid_mode = win_id.clone();
+        let wid_pip = win_id.clone();
+        let wid_wb = win_id.clone();
+        let wid_tl = win_id.clone();
+        let wid_launch = win_id.clone();
+        let wid_tp = win_id.clone();
+        let next_interactive = !is_interactive;
+
+        let toolbar = div()
+            .h(px(30.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.0))
+            .bg(ob.bg_surface())
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .px(px(5.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(source_color, 0.20))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(source_color, 0.55))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(source_color))
+                            .child(source_badge),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-mode-btn", idx))
+                            .cursor_pointer()
+                            .px(px(6.5))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(if is_interactive {
+                                rgb(0x16A34A)
+                            } else {
+                                rgb(pal.accent)
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_floating_cua_interactive_mode(
+                                        &wid_mode,
+                                        next_interactive,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if is_interactive {
+                                tr_str(lang, "交还助手", "Hand Back to Agent")
+                            } else {
+                                tr_str(lang, "观看中 · 接管", "Watch · Take Over")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .when(is_sandbox, |row| {
+                        row.child(
+                            div()
+                                .id(("cua-float-teleport-btn", idx))
+                                .cursor_pointer()
+                                .px(px(5.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0x8B5CF622))
+                                .hover(|s| s.bg(rgba(0x8B5CF63D)))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xC4B5FD))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let sample_paths = this
+                                            .composer
+                                            .read(cx)
+                                            .editor
+                                            .attachments
+                                            .clone();
+                                        this.open_cua_teleport_modal_for_paths(
+                                            &wid_tp,
+                                            sample_paths,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "传送", "Teleport")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("cua-float-timeline-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if state.timeline_open {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25)
+                            } else {
+                                rgba(0xFFFFFF10)
+                            })
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if state.timeline_open {
+                                ob.accent()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let active_cid = this.stage.read(cx).active_chat_id;
+                                    let coord_traj = active_cid.and_then(|cid| {
+                                        this.ensure_fabushi_harness()
+                                            .computer_use_coordinator()
+                                            .list_chat_trajectories(cid)
+                                            .into_iter()
+                                            .next()
+                                    });
+                                    let engine_traj = gpui_telegram_client::net::api_computers::shared_remote_engine()
+                                        .cua_runtime
+                                        .list_trajectories()
+                                        .into_iter()
+                                        .last();
+                                    let cached_traj = coord_traj
+                                        .or_else(|| {
+                                            active_cid.and_then(|cid| {
+                                                this.cua_runtime
+                                                    .latest_trajectory_for_chat(cid)
+                                                    .cloned()
+                                            })
+                                        })
+                                        .or(engine_traj);
+                                    if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_tl)
+                                    {
+                                        s.timeline_open = !s.timeline_open;
+                                        if s.timeline_open {
+                                            if let Some(t) = cached_traj {
+                                                s.set_trajectory(t);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "轨迹", "Timeline")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-launch-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if state.quick_launcher_open {
+                                TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.28)
+                            } else {
+                                rgba(0xFFFFFF10)
+                            })
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let open_now = this
+                                        .floating_tabs
+                                        .cua_stream_state_mut(&wid_launch)
+                                        .map(|s| {
+                                            s.quick_launcher_open = !s.quick_launcher_open;
+                                            s.quick_launcher_open
+                                        })
+                                        .unwrap_or(false);
+                                    if open_now {
+                                        this.refresh_cua_local_windows_and_sandboxes(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(tr_str(lang, "沙盒", "Spaces")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-pip-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if state.pip_open {
+                                TdesktopThemePalette::rgba_with_alpha(0x38BDF8, 0.28)
+                            } else {
+                                rgba(0xFFFFFF10)
+                            })
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if state.pip_open {
+                                rgb(0x38BDF8).into()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_cua_system_pip_for_window(&wid_pip, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "置顶PiP", "PiP")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-expand-wb-btn", idx))
+                            .cursor_pointer()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.expand_floating_cua_to_workbench(&wid_wb, cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::MaximizeDiagonal,
+                                11.0,
+                                ob.text_muted(),
+                            )),
+                    ),
+            );
+
+        // 2. Checkpoint Alert Banner (if HumanCheckpointTriggered)
+        let checkpoint_banner = state.checkpoint_banner.clone().map(|(reason, msg)| {
+            let wid_cp = win_id.clone();
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(5.0))
+                .bg(rgba(0x78350FE6))
+                .border_b_1()
+                .border_color(rgb(0xF59E0B))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFEF3C7))
+                        .child(format!("{reason}: {msg}")),
+                )
+                .child(
+                    div()
+                        .id(("cua-float-cp-takeover", idx))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0xF59E0B))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0x0B1120))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_floating_cua_interactive_mode(&wid_cp, true, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "立即接管", "Take Over")),
+                )
+        });
+
+        // 3. Live RenderImage Viewport + Multi-Cursor Overlay + Bounds Tracker
+        let vp_bounds = state.viewport_bounds.clone();
+        let bounds_canvas = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                if let Ok(mut g) = vp_bounds.lock() {
+                    *g = Some(bounds);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let media_layer: AnyElement = if let Some(ref frame) = state.latest_frame {
+            img(ImageSource::Render(Arc::clone(frame)))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            let (headline, detail, icon_col) = match &state.status {
+                FloatingCuaConnectionStatus::Connecting | FloatingCuaConnectionStatus::Live => (
+                    tr_str(lang, "正在连接实时窗口画面...", "Connecting live window stream...")
+                        .to_string(),
+                    tr_str(
+                        lang,
+                        "等待目标窗口的首帧真实画面（绝不伪造灰色占位图）",
+                        "Waiting for first live frame from target window",
+                    )
+                    .to_string(),
+                    source_color,
+                ),
+                FloatingCuaConnectionStatus::PermissionRequired(detail) => (
+                    tr_str(lang, "需要屏幕录制权限", "Screen Recording Permission Required")
+                        .to_string(),
+                    detail.clone(),
+                    0xF59E0B,
+                ),
+                FloatingCuaConnectionStatus::Unavailable(reason) => (
+                    tr_str(lang, "实时流当前不可用", "Live Stream Unavailable").to_string(),
+                    reason.clone(),
+                    0xEF4444,
+                ),
+                FloatingCuaConnectionStatus::HumanCheckpoint { reason, message } => (
+                    format!(
+                        "{}: {reason}",
+                        tr_str(lang, "等待人工接管", "Awaiting Human Takeover")
+                    ),
+                    message.clone(),
+                    0xF59E0B,
+                ),
+                FloatingCuaConnectionStatus::Closed(reason) => (
+                    tr_str(lang, "窗口流已关闭", "Stream Closed").to_string(),
+                    reason.clone(),
+                    0x64748B,
+                ),
+            };
+            div()
+                .size_full()
+                .bg(rgb(0x070B14))
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(tg_icon(IconName::ComputerDesktop, 28.0, icon_col))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF1F5F9))
+                        .child(headline),
+                )
+                .child(
+                    div()
+                        .max_w(px(320.0))
+                        .text_size(px(10.5))
+                        .text_color(rgb(0x94A3B8))
+                        .child(detail),
+                )
+                .when(is_sandbox, |box_el| {
+                    box_el.child(
+                        div()
+                            .mt(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x8B5CF620))
+                            .border_1()
+                            .border_color(rgba(0x8B5CF655))
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xC4B5FD))
+                            .child(tr_str(
+                                lang,
+                                "可将本地文件拖放至此窗口触发安全 Teleport 确认清单",
+                                "Drop files here for consented SHA-256 Teleport",
+                            )),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let cursor_layer = render_agent_cursors_overlay_layer(
+            &state.agent_cursors,
+            frame_rect,
+            pal,
+            lang,
+            "cua-float-cursor",
+            true,
+        );
+
+        let wid_down_l = win_id.clone();
+        let wid_down_r = win_id.clone();
+        let wid_move = win_id.clone();
+        let wid_scroll = win_id.clone();
+        let wid_drop = win_id.clone();
+
+        let viewport = div()
+            .id(("cua-float-viewport", idx))
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(110.0))
+            .bg(rgb(0x050811))
+            .overflow_hidden()
+            .drag_over::<gpui::ExternalPaths>(move |style, _paths: &gpui::ExternalPaths, _, _| {
+                style.border_2().border_color(rgb(0x8B5CF6))
+            })
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                move |this, paths: &gpui::ExternalPaths, _, cx| {
+                    let dropped = paths.paths().to_vec();
+                    if !dropped.is_empty() {
+                        this.open_cua_teleport_modal_for_paths(&wid_drop, dropped, cx);
+                    }
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let interactive_now = this
+                        .floating_tabs
+                        .cua_stream_state(&wid_down_l)
+                        .is_some_and(|s| s.is_interactive());
+                    if !interactive_now {
+                        this.set_floating_cua_interactive_mode(&wid_down_l, true, cx);
+                        return;
+                    }
+                    this.floating_tabs.focused_cua_stream_window_id = Some(wid_down_l.clone());
+                    if let Some(coords) = this
+                        .floating_tabs
+                        .cua_stream_state(&wid_down_l)
+                        .map(|s| s.map_pointer_coords(ev.position))
+                    {
+                        this.dispatch_floating_cua_pointer_event(
+                            &wid_down_l,
+                            "down".to_string(),
+                            Some(pointer_button_str(MouseButton::Left).to_string()),
+                            coords.nx,
+                            coords.ny,
+                            None,
+                            None,
+                            gpui_modifiers_to_vec(ev.modifiers),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let Some(coords) = this
+                        .floating_tabs
+                        .cua_stream_state(&wid_down_r)
+                        .filter(|s| s.is_interactive())
+                        .map(|s| s.map_pointer_coords(ev.position))
+                    else {
+                        return;
+                    };
+                    this.dispatch_floating_cua_pointer_event(
+                        &wid_down_r,
+                        "down".to_string(),
+                        Some(pointer_button_str(MouseButton::Right).to_string()),
+                        coords.nx,
+                        coords.ny,
+                        None,
+                        None,
+                        gpui_modifiers_to_vec(ev.modifiers),
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let coords_opt = this
+                    .floating_tabs
+                    .cua_stream_state_mut(&wid_move)
+                    .and_then(|s| {
+                        if !s.is_interactive() {
+                            return None;
+                        }
+                        let now = Instant::now();
+                        if let Some(prev) = s.last_mouse_move_at {
+                            if now.duration_since(prev) < Duration::from_millis(32) {
+                                return None;
+                            }
+                        }
+                        s.last_mouse_move_at = Some(now);
+                        Some(s.map_pointer_coords(ev.position))
+                    });
+                if let Some(coords) = coords_opt {
+                    this.dispatch_floating_cua_pointer_event(
+                        &wid_move,
+                        "move".to_string(),
+                        ev.pressed_button.map(|b| pointer_button_str(b).to_string()),
+                        coords.nx,
+                        coords.ny,
+                        None,
+                        None,
+                        gpui_modifiers_to_vec(ev.modifiers),
+                        cx,
+                    );
+                }
+            }))
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Lines(p) => (p.x * 3.0, p.y * 3.0),
+                    ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
+                };
+                if dx.abs() < 0.05 && dy.abs() < 0.05 {
+                    return;
+                }
+                let Some(coords) = this
+                    .floating_tabs
+                    .cua_stream_state(&wid_scroll)
+                    .filter(|s| s.is_interactive())
+                    .map(|s| s.map_pointer_coords(ev.position))
+                else {
+                    return;
+                };
+                this.dispatch_floating_cua_pointer_event(
+                    &wid_scroll,
+                    "scroll".to_string(),
+                    None,
+                    coords.nx,
+                    coords.ny,
+                    Some(dx),
+                    Some(dy),
+                    gpui_modifiers_to_vec(ev.modifiers),
+                    cx,
+                );
+            }))
+            .child(media_layer)
+            .child(bounds_canvas)
+            .when_some(cursor_layer, |vp, layer| vp.child(layer))
+            .when(state.quick_launcher_open, |vp| {
+                vp.child(self.render_floating_cua_quick_launcher(idx, window_id, pal, lang, cx))
+            });
+
+        // 4. Optional Trajectory Timeline & Replay Drawer
+        let timeline_drawer = if state.timeline_open {
+            Some(self.render_floating_cua_timeline_drawer(idx, window_id, state, pal, lang, cx))
+        } else {
+            None
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .when_some(checkpoint_banner, |col, b| col.child(b))
+            .child(viewport)
+            .when_some(timeline_drawer, |col, drawer| col.child(drawer))
+            .into_any_element()
+    }
+
+    fn render_floating_cua_quick_launcher(
+        &self,
+        idx: usize,
+        window_id: &str,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let wid_lume = window_id.to_string();
+        let wid_docker = window_id.to_string();
+        let wid_close = window_id.to_string();
+        let summary = self
+            .cua_runtime
+            .cached_sandbox_summary
+            .clone()
+            .unwrap_or_default();
+        let local_wins: Vec<_> = self
+            .cua_runtime
+            .cached_local_windows
+            .iter()
+            .take(6)
+            .cloned()
+            .collect();
+
+        let mut list = div().flex().flex_col().gap(px(3.0));
+        if local_wins.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x64748B))
+                    .child(tr_str(
+                        lang,
+                        "未探测到其他本地应用窗口",
+                        "No external local app windows detected",
+                    )),
+            );
+        } else {
+            for (w_idx, w) in local_wins.into_iter().enumerate() {
+                let pid = w.pid;
+                let wid_num = w.window_id;
+                let app_name = w.app_name.clone();
+                let title = w.title.clone();
+                let wid_close_row = window_id.to_string();
+                let label = if title.trim().is_empty() {
+                    format!("{app_name} (#{wid_num})")
+                } else {
+                    format!("{app_name} — {title}")
+                };
+                list = list.child(
+                    div()
+                        .id(("cua-ql-win", idx * 32 + w_idx))
+                        .cursor_pointer()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0xFFFFFF0D))
+                        .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                        .text_size(px(10.5))
+                        .text_color(rgb(0xE2E8F0))
+                        .truncate()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(s) =
+                                    this.floating_tabs.cua_stream_state_mut(&wid_close_row)
+                                {
+                                    s.quick_launcher_open = false;
+                                }
+                                if let Some(cid) = this.stage.read(cx).active_chat_id {
+                                    this.open_floating_local_window_stream_in_chat(
+                                        cid,
+                                        pid,
+                                        wid_num,
+                                        app_name.clone(),
+                                        title.clone(),
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+        }
+
+        div()
+            .id(("cua-float-quick-launcher", idx))
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .w(px(272.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(rgba(0x0B1120F6))
+            .border_1()
+            .border_color(rgba(0xFFFFFF28))
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .child(tr_str(lang, "启动沙盒或附着窗口", "Launch Sandbox / Attach Window")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-ql-close", idx))
+                            .cursor_pointer()
+                            .px(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x94A3B8))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) =
+                                        this.floating_tabs.cua_stream_state_mut(&wid_close)
+                                    {
+                                        s.quick_launcher_open = false;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+            .when(!summary.is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(0x94A3B8))
+                        .child(summary),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id(("cua-ql-lume", idx))
+                            .cursor_pointer()
+                            .flex_1()
+                            .px(px(7.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.28))
+                            .border_1()
+                            .border_color(rgb(0x8B5CF6))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) =
+                                        this.floating_tabs.cua_stream_state_mut(&wid_lume)
+                                    {
+                                        s.quick_launcher_open = false;
+                                    }
+                                    if let Some(cid) = this.stage.read(cx).active_chat_id {
+                                        this.quick_launch_local_sandbox_in_chat(cid, "lume", cx);
+                                    }
+                                }),
+                            )
+                            .child(tr_str(lang, "启动 Lume VM", "Launch Lume VM")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-ql-docker", idx))
+                            .cursor_pointer()
+                            .flex_1()
+                            .px(px(7.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x06B6D4, 0.25))
+                            .border_1()
+                            .border_color(rgb(0x06B6D4))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) =
+                                        this.floating_tabs.cua_stream_state_mut(&wid_docker)
+                                    {
+                                        s.quick_launcher_open = false;
+                                    }
+                                    if let Some(cid) = this.stage.read(cx).active_chat_id {
+                                        this.quick_launch_local_sandbox_in_chat(cid, "docker", cx);
+                                    }
+                                }),
+                            )
+                            .child(tr_str(lang, "Docker 沙盒", "Docker Sandbox")),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(rgba(0xFFFFFF16))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.accent))
+                    .child(tr_str(lang, "本地应用窗口", "Local App Windows")),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_floating_cua_timeline_drawer(
+        &self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let wid_prev = window_id.to_string();
+        let wid_next = window_id.to_string();
+        let wid_ba = window_id.to_string();
+        let wid_exp = window_id.to_string();
+
+        let Some(traj) = state.trajectory.as_ref() else {
+            return div()
+                .h(px(76.0))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(8.0))
+                .bg(ob.bg_surface())
+                .border_t_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(tr_str(lang, "操作轨迹回放", "Trajectory Replay")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(
+                            lang,
+                            "当前会话尚未记录操作步骤；助手执行 GUI 动作后将自动记录每步前后截图与校验状态",
+                            "No trajectory steps recorded yet — GUI actions will appear here with before/after frames and verify badges",
+                        )),
+                )
+                .into_any_element();
+        };
+
+        let total = traj.steps.len();
+        let sel_idx = state
+            .timeline_selected_step
+            .unwrap_or_else(|| total.saturating_sub(1))
+            .min(total.saturating_sub(1));
+        let selected_step = traj.steps.get(sel_idx);
+        let show_after = state.timeline_show_after;
+        let ffmpeg_ok = traj.ffmpeg_render_available;
+
+        let step_preview_img = selected_step.and_then(|st| {
+            let b64 = if show_after {
+                st.after_frame_b64.as_deref().or(st.before_frame_b64.as_deref())
+            } else {
+                st.before_frame_b64.as_deref().or(st.after_frame_b64.as_deref())
+            }?;
+            decode_frame_payload_to_render_image("png", b64, 0, 0)
+        });
+
+        let mut step_chips = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .overflow_hidden();
+        for (s_i, step) in traj.steps.iter().enumerate().take(24) {
+            let wid_chip = window_id.to_string();
+            let active = s_i == sel_idx;
+            let dot_col = match step.verify_passed {
+                Some(true) => 0x22C55E,
+                Some(false) => 0xEF4444,
+                None => 0x94A3B8,
+            };
+            step_chips = step_chips.child(
+                div()
+                    .id(("cua-tl-step", idx * 64 + s_i))
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if active {
+                        TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.30)
+                    } else {
+                        rgba(0xFFFFFF0D)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(pal.accent).into()
+                    } else {
+                        rgba(0xFFFFFF18)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_chip) {
+                                s.scrub_step(s_i);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(999.0)).bg(rgb(dot_col)))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(ob.text_primary())
+                            .child(format!("{}", s_i + 1)),
+                    ),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(ob.bg_surface())
+            .border_t_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(format!(
+                                "{} ({}/{})",
+                                tr_str(lang, "轨迹回放", "Replay"),
+                                if total == 0 { 0 } else { sel_idx + 1 },
+                                total
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("cua-tl-ba-toggle", idx))
+                                    .cursor_pointer()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xFFFFFF12))
+                                    .text_size(px(9.5))
+                                    .text_color(ob.text_secondary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(s) =
+                                                this.floating_tabs.cua_stream_state_mut(&wid_ba)
+                                            {
+                                                s.timeline_show_after = !s.timeline_show_after;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if show_after {
+                                        tr_str(lang, "执行后画面", "After")
+                                    } else {
+                                        tr_str(lang, "执行前画面", "Before")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("cua-tl-ffmpeg-export", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(if ffmpeg_ok {
+                                        TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25)
+                                    } else {
+                                        rgba(0xFFFFFF0A)
+                                    })
+                                    .text_size(px(9.5))
+                                    .text_color(if ffmpeg_ok {
+                                        ob.accent()
+                                    } else {
+                                        ob.text_muted()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.export_floating_cua_trajectory_video(&wid_exp, cx);
+                                        }),
+                                    )
+                                    .child(if ffmpeg_ok {
+                                        tr_str(lang, "导出视频", "Export MP4")
+                                    } else {
+                                        tr_str(lang, "无 ffmpeg", "No ffmpeg")
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id(("cua-tl-prev", idx))
+                            .cursor_pointer()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .text_size(px(10.0))
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) =
+                                        this.floating_tabs.cua_stream_state_mut(&wid_prev)
+                                    {
+                                        s.step_prev();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("◀"),
+                    )
+                    .child(step_chips)
+                    .child(
+                        div()
+                            .id(("cua-tl-next", idx))
+                            .cursor_pointer()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .text_size(px(10.0))
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(s) =
+                                        this.floating_tabs.cua_stream_state_mut(&wid_next)
+                                    {
+                                        s.step_next();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("▶"),
+                    ),
+            )
+            .when_some(selected_step, |col, step| {
+                let (verify_lbl, verify_col) = match step.verify_passed {
+                    Some(true) => (tr_str(lang, "校验通过", "Verified"), 0x22C55E),
+                    Some(false) => (tr_str(lang, "校验失败", "Failed"), 0xEF4444),
+                    None => (tr_str(lang, "未校验", "Unverified"), 0x64748B),
+                };
+                let cursor_txt = match (step.cursor_x, step.cursor_y) {
+                    (Some(x), Some(y)) => format!("@({x},{y})"),
+                    _ => String::new(),
+                };
+                col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when_some(step_preview_img, |row, (img_arc, iw, ih)| {
+                            let thumb_w = 88.0_f32;
+                            let thumb_h = 54.0_f32;
+                            let marker = step.cursor_x.zip(step.cursor_y).map(|(cx_px, cy_px)| {
+                                let nx = (cx_px as f32 / iw.max(1) as f32).clamp(0.0, 1.0);
+                                let ny = (cy_px as f32 / ih.max(1) as f32).clamp(0.0, 1.0);
+                                (nx * thumb_w, ny * thumb_h)
+                            });
+                            row.child(
+                                div()
+                                    .relative()
+                                    .w(px(thumb_w))
+                                    .h(px(thumb_h))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.0))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .bg(rgb(0x050811))
+                                    .child(
+                                        img(ImageSource::Render(img_arc))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .when_some(marker, |t, (mx, my)| {
+                                        t.child(
+                                            div()
+                                                .absolute()
+                                                .left(px((mx - 4.0).max(0.0)))
+                                                .top(px((my - 4.0).max(0.0)))
+                                                .w(px(8.0))
+                                                .h(px(8.0))
+                                                .rounded(px(999.0))
+                                                .bg(rgb(pal.accent))
+                                                .border_1()
+                                                .border_color(rgb(0xFFFFFF)),
+                                        )
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ob.text_primary())
+                                                .child(format!(
+                                                    "{} {} ({}ms)",
+                                                    step.action_name, cursor_txt, step.duration_ms
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.5))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                    verify_col, 0.22,
+                                                ))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(verify_col))
+                                                .child(verify_lbl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(9.5))
+                                        .text_color(ob.text_muted())
+                                        .child(
+                                            step.verify_summary
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or(&step.target_summary)
+                                                .to_string(),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when_some(state.ffmpeg_export_status.clone(), |col, status| {
+                col.child(
+                    div()
+                        .truncate()
+                        .text_size(px(9.5))
+                        .text_color(ob.accent())
+                        .child(status),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Renders the Consented Session Teleport checklist modal when active (`pending_teleport_modal`).
+    ///
+    /// Enforces zero default selection, explicit warning badges + separate risk acknowledgement
+    /// for sensitive items (`BrowserProfile` / `CredentialSecret`), and SHA-256 verification status.
+    pub fn render_cua_teleport_consent_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.cua_runtime.pending_teleport_modal.as_ref()?;
+        let pal = self.theme_state.palette;
+        let ob = pal.openbot_palette();
+        let lang = self.active_lang_id();
+        let is_zh = lang.starts_with("zh");
+        let can_confirm = modal.can_confirm();
+        let in_flight = modal.in_flight;
+
+        let mut list = div()
+            .id("cua-teleport-items-list")
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if modal.manifest.items.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_surface())
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(tr_str(
+                        lang,
+                        "请将本地文件或工作区拖放到沙盒悬浮窗，以生成待确认的 Teleport 清单",
+                        "Drop local files or app workspace folders onto the sandbox floating window to build a Teleport manifest",
+                    )),
+            );
+        } else {
+            for (idx, item) in modal.manifest.items.iter().enumerate() {
+                let id_toggle = item.item_id.clone();
+                let id_ack = item.item_id.clone();
+                let checked = modal.selected_item_ids.contains(&item.item_id);
+                let is_sensitive = item.is_sensitive();
+                let acked = modal.acknowledged_sensitive_ids.contains(&item.item_id);
+                let kind_lbl = match item.kind {
+                    TeleportItemKind::File => tr_str(lang, "文件", "File"),
+                    TeleportItemKind::BrowserProfile => tr_str(lang, "浏览器配置", "Browser Profile"),
+                    TeleportItemKind::AppWorkspace => tr_str(lang, "应用工作区", "Workspace"),
+                    TeleportItemKind::CredentialSecret => tr_str(lang, "敏感凭据", "Credential Secret"),
+                };
+                let size_str = format_bytes(item.size_bytes);
+
+                list = list.child(
+                    div()
+                        .id(("cua-tp-item-row", idx))
+                        .p(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(if is_sensitive {
+                            rgba(0x78350F26)
+                        } else {
+                            ob.bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_sensitive {
+                            rgba(0xF59E0B77)
+                        } else if checked {
+                            ob.accent()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id(("cua-tp-check", idx))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(m) =
+                                                    this.cua_runtime.pending_teleport_modal.as_mut()
+                                                {
+                                                    m.toggle_item(&id_toggle);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(4.0))
+                                                .flex_shrink_0()
+                                                .bg(if checked {
+                                                    rgb(pal.accent).into()
+                                                } else {
+                                                    ob.bg_control()
+                                                })
+                                                .border_1()
+                                                .border_color(if checked {
+                                                    rgb(pal.accent).into()
+                                                } else {
+                                                    ob.border_strong_hairline()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(checked, |cb| {
+                                                    cb.child(openbot_stage_icon(
+                                                        OpenBotStageIcon::Check,
+                                                        10.0,
+                                                        rgb(0xFFFFFF).into(),
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ob.text_primary())
+                                                        .child(item.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.0))
+                                                        .text_color(ob.text_muted())
+                                                        .child(format!(
+                                                            "{} · {size_str}",
+                                                            item.path_hint
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xFFFFFF12))
+                                                .text_size(px(9.5))
+                                                .text_color(ob.text_secondary())
+                                                .child(kind_lbl),
+                                        )
+                                        .when(is_sensitive, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xEF444433))
+                                                    .border_1()
+                                                    .border_color(rgb(0xEF4444))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xFCA5A5))
+                                                    .child(tr_str(lang, "敏感数据", "SENSITIVE")),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(is_sensitive && checked, |card| {
+                            card.child(
+                                div()
+                                    .id(("cua-tp-sens-ack", idx))
+                                    .cursor_pointer()
+                                    .pl(px(24.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(m) =
+                                                this.cua_runtime.pending_teleport_modal.as_mut()
+                                            {
+                                                m.toggle_sensitive_ack(&id_ack);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(3.5))
+                                            .bg(if acked {
+                                                rgb(0xF59E0B).into()
+                                            } else {
+                                                ob.bg_control()
+                                            })
+                                            .border_1()
+                                            .border_color(rgb(0xF59E0B))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(acked, |cb| {
+                                                cb.child(openbot_stage_icon(
+                                                    OpenBotStageIcon::Check,
+                                                    9.0,
+                                                    rgb(0x0B1120).into(),
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xFDE68A))
+                                            .child(tr_str(
+                                                lang,
+                                                "我已确认将该敏感项显式传送至目标沙盒（绝不静默导出）",
+                                                "I explicitly confirm transferring this sensitive item to the target sandbox",
+                                            )),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let result_banner = modal.transfer_result.as_ref().map(|res| {
+            let ok = res.status == TeleportTransferStatus::Completed && res.sha256_verified;
+            div()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(if ok {
+                    rgba(0x16A34A26)
+                } else {
+                    rgba(0xEF444426)
+                })
+                .border_1()
+                .border_color(if ok { rgb(0x22C55E) } else { rgb(0xEF4444) })
+                .text_size(px(11.0))
+                .text_color(if ok { rgb(0x86EFAC) } else { rgb(0xFCA5A5) })
+                .child(if ok {
+                    if is_zh {
+                        format!(
+                            "SHA-256 校验通过 · 已导入 {} 项 → {}",
+                            res.imported_count, res.destination_hint
+                        )
+                    } else {
+                        format!(
+                            "SHA-256 verified · Imported {} item(s) → {}",
+                            res.imported_count, res.destination_hint
+                        )
+                    }
+                } else {
+                    res.error
+                        .clone()
+                        .unwrap_or_else(|| format!("Teleport status: {}", res.status.as_str()))
+                })
+        });
+
+        Some(
+            div()
+                .id("cua-teleport-modal-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .bg(macos_modal_backdrop_rgba(pal))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.cua_runtime.pending_teleport_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    macos_modal_card("cua-teleport-modal-card", pal)
+                        .w(px(500.0))
+                        .max_w_full()
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::ShieldCheck,
+                                            16.0,
+                                            ob.accent(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(ob.text_primary())
+                                                .child(tr_str(
+                                                    lang,
+                                                    "Fabushi 沙盒安全 Teleport 确认",
+                                                    "Fabushi Consented Teleport",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgba(0x8B5CF624))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0xC4B5FD))
+                                        .child(modal.manifest.target_sandbox_id.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_secondary())
+                                .child(tr_str(
+                                    lang,
+                                    "默认全部未勾选。请显式勾选需要传送至沙盒的文件/会话项；传输前将执行 SHA-256 完整性校验。",
+                                    "Every item starts unchecked. Explicitly select items to transfer into the sandbox; payloads are SHA-256 verified before import.",
+                                )),
+                        )
+                        .child(list)
+                        .when_some(modal.error.clone(), |card, err| {
+                            card.child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xEF444422))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0xFCA5A5))
+                                    .child(err),
+                            )
+                        })
+                        .when_some(result_banner, |card, b| card.child(b))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    macos_secondary_pill_btn(
+                                        "cua-tp-cancel-btn",
+                                        tr_str(lang, "取消", "Cancel"),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cua_runtime.pending_teleport_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    macos_primary_pill_btn(
+                                        "cua-tp-confirm-btn",
+                                        if in_flight {
+                                            tr_str(lang, "正在校验传输...", "Verifying & Transferring...")
+                                        } else {
+                                            tr_str(lang, "确认并校验 SHA-256 传送", "Confirm & Transfer (SHA-256)")
+                                        },
+                                        pal,
+                                    )
+                                    .opacity(if can_confirm { 1.0 } else { 0.45 })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.confirm_cua_teleport_modal(cx);
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Renders a compact chat-level CUA action pill (when the active chat has a live/dismissed
+    /// software window or recorded action trajectory) so the user can open Trajectory Replay or
+    /// re-surface the software floating window right from the chat.
+    pub fn render_cua_chat_action_pill(
+        &self,
+        chat_id: u64,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_cua = self
+            .floating_tabs
+            .windows_for_chat(chat_id)
+            .into_iter()
+            .rev()
+            .find_map(|fw| {
+                if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    Some((
+                        fw.id.clone(),
+                        fw.collapsed,
+                        s.display_title(lang.starts_with("zh")),
+                        s.source.badge_label(lang.starts_with("zh")),
+                        s.source.badge_color_hex(),
+                        s.timeline_open,
+                        s.trajectory.as_ref().map(|t| t.steps.len()).unwrap_or(0),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let cached_traj_steps = self
+            .cua_runtime
+            .latest_trajectory_for_chat(chat_id)
+            .map(|t| t.steps.len())
+            .unwrap_or(0);
+        if active_cua.is_none() && cached_traj_steps == 0 {
+            return None;
+        }
+        let ob = pal.openbot_palette();
+        let (win_id_opt, collapsed, label, badge, badge_col, tl_open, steps) = match active_cua {
+            Some((wid, col, title, b, c, tl, st)) => {
+                (Some(wid), col, title, b, c, tl, st.max(cached_traj_steps))
+            }
+            None => (
+                None,
+                true,
+                tr_str(lang, "Fabushi 电脑操作轨迹", "Fabushi Computer Trajectory").to_string(),
+                tr_str(lang, "轨迹", "Replay"),
+                pal.accent,
+                false,
+                cached_traj_steps,
+            ),
+        };
+        let wid_focus = win_id_opt.clone();
+        let wid_tl = win_id_opt;
+
+        Some(
+            div()
+                .id("cua-chat-action-pill")
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(badge_col, 0.20))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(badge_col))
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when_some(wid_focus, |row, wid| {
+                            row.child(
+                                div()
+                                    .id("cua-chat-pill-focus")
+                                    .cursor_pointer()
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(ob.bg_control())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .text_size(px(10.5))
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(fw) = this
+                                                .floating_tabs
+                                                .windows
+                                                .iter_mut()
+                                                .find(|w| w.id == wid)
+                                            {
+                                                fw.collapsed = false;
+                                            }
+                                            this.floating_tabs.bring_to_front(&wid);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if collapsed {
+                                        tr_str(lang, "展开软件窗", "Show Window")
+                                    } else {
+                                        tr_str(lang, "前置软件窗", "Focus Window")
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("cua-chat-pill-replay")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
+                                .bg(if tl_open {
+                                    TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.26)
+                                } else {
+                                    ob.bg_control()
+                                })
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if tl_open { ob.accent() } else { ob.text_primary() })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let traj = this
+                                            .cua_runtime
+                                            .latest_trajectory_for_chat(chat_id)
+                                            .cloned();
+                                        if let Some(ref wid) = wid_tl {
+                                            if let Some(fw) = this
+                                                .floating_tabs
+                                                .windows
+                                                .iter_mut()
+                                                .find(|w| w.id == *wid)
+                                            {
+                                                fw.collapsed = false;
+                                                if let FloatingTabContent::ComputerWindowStream(
+                                                    ref mut s,
+                                                ) = fw.content
+                                                {
+                                                    s.timeline_open = !s.timeline_open;
+                                                    if s.timeline_open && s.trajectory.is_none() {
+                                                        if let Some(t) = traj {
+                                                            s.set_trajectory(t);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            this.floating_tabs.bring_to_front(wid);
+                                        } else if let Some(t) = traj {
+                                            let mut st = FloatingComputerStreamState::new_local_window(
+                                                0,
+                                                0,
+                                                t.title.clone(),
+                                                String::new(),
+                                            );
+                                            st.timeline_open = true;
+                                            st.set_trajectory(t);
+                                            this.floating_tabs
+                                                .add_cua_window_bottom_right(chat_id, st);
+                                            this.sync_floating_counts_to_sidebar(cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if steps > 0 {
+                                    format!("{} ({steps})", tr_str(lang, "轨迹回放", "Replay"))
+                                } else {
+                                    tr_str(lang, "轨迹回放", "Replay").to_string()
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}

@@ -112,6 +112,48 @@ pub fn probe_host_capabilities(daemon_version: &str) -> HostCapabilitiesDto {
             },
         },
     );
+    let stream_caps = crate::capture::window_stream::probe_window_stream_capabilities();
+    features.insert(
+        "window_stream".to_string(),
+        CapabilityEntryDto {
+            supported: stream_caps.single_window_streaming_supported,
+            backend: Some(stream_caps.backend_name),
+            limitation: stream_caps.limitation,
+        },
+    );
+    let overlay_caps = crate::cursor_overlay::probe_cursor_overlay_capabilities();
+    features.insert(
+        "cursor_overlay".to_string(),
+        CapabilityEntryDto {
+            supported: overlay_caps.supported,
+            backend: overlay_caps.backend,
+            limitation: overlay_caps.limitation,
+        },
+    );
+    let ocr_caps = crate::grounding::probe_ocr_capabilities();
+    features.insert(
+        "visual_grounding".to_string(),
+        CapabilityEntryDto {
+            supported: true,
+            backend: Some(if ocr_caps.supported {
+                format!("ax_som_{}", ocr_caps.backend_name)
+            } else {
+                "ax_som_deterministic".to_string()
+            }),
+            limitation: ocr_caps.limitation,
+        },
+    );
+    let ffmpeg_caps = crate::trajectory::probe_ffmpeg_availability();
+    features.insert(
+        "trajectory_ffmpeg".to_string(),
+        CapabilityEntryDto {
+            supported: ffmpeg_caps.available,
+            backend: ffmpeg_caps
+                .binary_path
+                .map(|p| p.to_string_lossy().into_owned()),
+            limitation: ffmpeg_caps.limitation,
+        },
+    );
 
     HostCapabilitiesDto {
         os,

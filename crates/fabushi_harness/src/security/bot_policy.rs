@@ -89,6 +89,8 @@ pub struct BotRuntimePolicy {
     pub excluded_folders: Vec<String>,
     #[serde(default = "default_busy_mode")]
     pub busy_mode: String,
+    #[serde(default = "default_true")]
+    pub allow_autonomous_moments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona_override: Option<String>,
     #[serde(default)]
@@ -106,6 +108,7 @@ impl Default for BotRuntimePolicy {
             additional_folders: Vec::new(),
             excluded_folders: Vec::new(),
             busy_mode: default_busy_mode(),
+            allow_autonomous_moments: true,
             persona_override: None,
             updated_at_ms: 0,
         }

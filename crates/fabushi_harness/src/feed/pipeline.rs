@@ -17,7 +17,7 @@ use crate::feed::generator::{
     sanitize_manual_links, sanitize_manual_preview_cards,
 };
 use crate::feed::parser::{GeneratedPostDraft, parse_llm_post_payload};
-use crate::feed::prompt::{build_generation_prompts, build_repair_user_prompt};
+use crate::feed::prompt::{build_generation_prompts_with_reco, build_repair_user_prompt};
 use crate::feed::quality::{QualityContext, evaluate_draft_quality, normalize_and_enrich_post};
 use crate::feed::signals::{
     contains_cjk, has_concrete_evidence, materialize_operational_signal_post, prefers_chinese,
@@ -158,9 +158,14 @@ pub(crate) async fn execute_generation_pipeline(
 
     let (allowed_urls, allowed_images) =
         collect_grounded_url_sets(&external, &brief.brief_text, topic_instruction);
-    let (system_prompt, user_prompt) = build_generation_prompts(
+    let reco_brief = store
+        .get_user_interest_profile()
+        .ok()
+        .map(|p| p.build_recommendation_brief(now_ms));
+    let (system_prompt, user_prompt) = build_generation_prompts_with_reco(
         brief,
         taste,
+        reco_brief.as_ref(),
         memory,
         &external,
         recent_posts,

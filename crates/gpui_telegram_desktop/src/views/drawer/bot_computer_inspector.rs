@@ -6944,6 +6944,61 @@ pub fn render_openbot_bot_settings_root(
                                 ),
                         )
                         .child(ob_switch_pill(auto_scripts, &ob)),
+                )
+                .child(
+                    div()
+                        .id("muse-perm-auto-moments-toggle")
+                        .cursor_pointer()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_allow_autonomous_moments =
+                                    !this.bot_allow_autonomous_moments;
+                                this.pending_openbot_action = Some(
+                                    OpenBotInspectorAction::SetBotAllowAutonomousMoments(
+                                        this.bot_allow_autonomous_moments,
+                                    ),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(tr_str(
+                                            lang,
+                                            "允许自主发动态",
+                                            "Allow Auto Insights",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_muted())
+                                        .child(tr_str(
+                                            lang,
+                                            "仅在产出符合你兴趣的高价值洞察时静默分享到 Fabushi 动态",
+                                            "Share rare, high-value insights aligned with your interests to Fabushi Moments",
+                                        )),
+                                ),
+                        )
+                        .child(ob_switch_pill(inspector.bot_allow_autonomous_moments, &ob)),
                 );
 
             // OpenBot Core / Brain + Folders + Advanced
@@ -8883,6 +8938,60 @@ pub fn render_openbot_bot_subpage(
                                     .child(tr_str(lang, "自动化与本地脚本", "Automation & Scripts")),
                             )
                             .child(ob_switch_pill(auto, &ob))
+                            .into_any_element(),
+                        div()
+                            .id("openbot-perm-auto-moments-toggle")
+                            .w_full()
+                            .min_h(px(44.0))
+                            .px(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.bot_allow_autonomous_moments =
+                                        !this.bot_allow_autonomous_moments;
+                                    this.pending_openbot_action = Some(
+                                        OpenBotInspectorAction::SetBotAllowAutonomousMoments(
+                                            this.bot_allow_autonomous_moments,
+                                        ),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(ob.text_primary())
+                                            .child(tr_str(
+                                                lang,
+                                                "允许自主发动态",
+                                                "Allow Auto Insights",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(ob.text_muted())
+                                            .child(tr_str(
+                                                lang,
+                                                "仅分享符合你兴趣的高价值洞察，自动过滤调试杂讯",
+                                                "Only share high-value user-relevant insights; blocks debugging noise",
+                                            )),
+                                    ),
+                            )
+                            .child(ob_switch_pill(inspector.bot_allow_autonomous_moments, &ob))
                             .into_any_element(),
                     ],
                 ))

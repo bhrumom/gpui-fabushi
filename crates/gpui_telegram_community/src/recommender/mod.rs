@@ -11,8 +11,10 @@ pub use scoring::{
     time_window_cutoff_ms, wilson_lower_bound,
 };
 pub use signals::{
-    CandidateSource, EMBEDDING_DIMS, PostCandidate, ViewerContext, blend_interest_vector,
-    cosine_similarity_64, embed_text_64, fnv1a_64, signal_affinity_delta, splitmix64_unit,
+    AFFINITY_HALF_LIFE_DAYS, CandidateSource, EMBEDDING_DIMS, PostCandidate, RecentSignalSnapshot,
+    ViewerContext, ViewerInterestSnapshot, WeightedAffinityEntry, blend_interest_vector,
+    cosine_similarity_64, decay_affinity_score, embed_text_64, fnv1a_64, signal_affinity_delta,
+    splitmix64_unit,
 };
 pub use trending::TrendingEngine;
 
@@ -1283,6 +1285,73 @@ mod tests {
         assert!(
             spammer_on_page <= 2,
             "default limit=25 page must cap spammer to <= 2 (got {spammer_on_page})"
+        );
+    }
+
+    #[test]
+    fn signed_ema_repulsion_tag_affinities_decay_and_stable_jitter() {
+        let now = 1_760_100_000_000_i64;
+        let day_ms = 86_400_000_i64;
+
+        // 1. Exponential affinity decay (14-day half-life) for both positive & negative scores
+        let half_pos = decay_affinity_score(10.0, now - 14 * day_ms, now, AFFINITY_HALF_LIFE_DAYS);
+        assert!((half_pos - 5.0).abs() < 1e-6, "got {half_pos}");
+        let quarter_neg =
+            decay_affinity_score(-8.0, now - 28 * day_ms, now, AFFINITY_HALF_LIFE_DAYS);
+        assert!((quarter_neg - (-2.0)).abs() < 1e-6, "got {quarter_neg}");
+        assert_eq!(decay_affinity_score(f64::NAN, now, now, 14.0), 0.0);
+
+        // 2. Signed EMA negative repulsion pushes interest vector away from disliked topic
+        let rust_vec = embed_text_64("rust systems compiler borrow checker");
+        let spam_vec = embed_text_64("casino crypto spam giveaway");
+        let after_pos = blend_interest_vector(&[0.0; EMBEDDING_DIMS], &rust_vec, 0.35);
+        let sim_spam_before = cosine_similarity_64(&after_pos, &spam_vec);
+        let after_neg = blend_interest_vector(&after_pos, &spam_vec, -0.35);
+        let sim_spam_after = cosine_similarity_64(&after_neg, &spam_vec);
+        assert!(
+            sim_spam_after < sim_spam_before - 0.25,
+            "negative EMA must actively repel disliked topic: before={sim_spam_before}, after={sim_spam_after}"
+        );
+        assert!(
+            cosine_similarity_64(&after_neg, &rust_vec) > 0.65,
+            "positive topic must remain strongly aligned after negative repulsion"
+        );
+
+        // 3. Positive tag affinity boosts above neutral, negative tag/author affinity penalizes BELOW neutral
+        let mut p_pos = sample_post("p_pos", "u:2", "u2", ActorKind::Human, "general", "Post A", "Content A", 20, 0, now - 60_000);
+        p_pos.tags = vec!["rust".into()];
+        let mut p_neutral = sample_post("p_neu", "u:2", "u2", ActorKind::Human, "general", "Post B", "Content B", 20, 0, now - 60_000);
+        p_neutral.tags = vec!["gardening".into()];
+        let mut p_neg = sample_post("p_neg", "u:2", "u2", ActorKind::Human, "general", "Post C", "Content C", 20, 0, now - 60_000);
+        p_neg.tags = vec!["clickbait".into()];
+
+        let mut viewer = ViewerContext {
+            actor_id: "u:viewer".into(),
+            now_ms: now,
+            ..Default::default()
+        };
+        viewer.tag_affinities.insert("rust".into(), 8.0);
+        viewer.tag_affinities.insert("clickbait".into(), -12.0);
+
+        let (s_pos, expl_pos) = score_for_you(&viewer, &PostCandidate::from_post(p_pos), &viewer.algo_prefs, now);
+        let (s_neu, _) = score_for_you(&viewer, &PostCandidate::from_post(p_neutral.clone()), &viewer.algo_prefs, now);
+        let (s_neg, expl_neg) = score_for_you(&viewer, &PostCandidate::from_post(p_neg), &viewer.algo_prefs, now);
+        assert!(s_pos > s_neu + 0.05, "positive tag affinity must boost above neutral ({s_pos} vs {s_neu})");
+        assert!(s_neg < s_neu - 0.05, "negative tag affinity must penalize below neutral ({s_neg} vs {s_neu})");
+
+        for expl in [&expl_pos, &expl_neg] {
+            let pct_sum: f64 = expl.signal_breakdown.iter().map(|s| s.contribution_pct).sum();
+            assert!((pct_sum - 100.0).abs() <= 0.6, "explanation breakdown must stay normalized: {pct_sum}");
+        }
+
+        // 4. Micro-jitter stays stable across 2-minute ticks within the same 15-minute bucket
+        let bucket_start = (now / 900_000) * 900_000 + 10_000;
+        let cand_j = PostCandidate::from_post(p_neutral);
+        let (s_t0, _) = score_for_you(&viewer, &cand_j, &viewer.algo_prefs, bucket_start);
+        let (s_t1, _) = score_for_you(&viewer, &cand_j, &viewer.algo_prefs, bucket_start + 120_000);
+        assert!(
+            (s_t0 - s_t1).abs() < 0.005,
+            "score should not jump from jitter across a 2-minute boundary ({s_t0} vs {s_t1})"
         );
     }
 }

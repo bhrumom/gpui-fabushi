@@ -1,6 +1,9 @@
 //! SQLite operations for Arbitrary-Depth Nested Comments, Votes, Likes, and Tree Hydration.
 
-use super::actors::{bump_affinity_conn, get_actor_conn, insert_notification_conn};
+use super::actors::{
+    bump_affinity_conn, bump_post_tags_affinity_conn, extract_normalized_post_tags, get_actor_conn,
+    insert_notification_conn,
+};
 use super::communities::{enqueue_mod_item_tx, get_community_conn, get_member_role_conn};
 use super::posts::load_awards_conn;
 use super::{CommunityStore, db_err};
@@ -120,11 +123,30 @@ pub fn create_comment_tx(
     let author = get_actor_conn(tx, author_actor_id, None)?
         .ok_or_else(|| TelegramError::NotFound(format!("author '{author_actor_id}' not found")))?;
 
-    let (post_author_id, community_id, is_locked, is_removed): (String, Option<String>, bool, bool) = tx
+    let (post_author_id, community_id, is_locked, is_removed, post_hashtags_json, post_title_opt, post_body_md): (
+        String,
+        Option<String>,
+        bool,
+        bool,
+        String,
+        Option<String>,
+        String,
+    ) = tx
         .query_row(
-            "SELECT author_actor_id, community_id, is_locked, is_removed FROM community_posts WHERE post_id = ?1",
+            "SELECT author_actor_id, community_id, is_locked, is_removed, hashtags_json, title, body_markdown
+             FROM community_posts WHERE post_id = ?1",
             params![post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(3)? != 0)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| db_err("lookup post for comment", e))?
@@ -284,7 +306,15 @@ pub fn create_comment_tx(
                 )?;
             }
         }
-        bump_affinity_conn(tx, author_actor_id, "author", &post_author_id, 2.5, now_ms)?;
+        if post_author_id != author_actor_id {
+            bump_affinity_conn(tx, author_actor_id, "author", &post_author_id, 2.5, now_ms)?;
+        }
+        if let Some(ref c) = community {
+            bump_affinity_conn(tx, author_actor_id, "community", &c.slug, 1.75, now_ms)?;
+        }
+        let post_tags =
+            extract_normalized_post_tags(&post_hashtags_json, post_title_opt.as_deref(), &post_body_md);
+        bump_post_tags_affinity_conn(tx, author_actor_id, &post_tags, 1.5, now_ms)?;
     }
 
     if let Some(ref c) = community {

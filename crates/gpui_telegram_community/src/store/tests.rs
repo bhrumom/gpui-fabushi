@@ -1217,3 +1217,178 @@ fn r3_regression_set_user_flair_thread_part_automod_comment_tombstone_and_signal
         .unwrap();
     assert_eq!(stored_keys, vec!["rust".to_string()]);
 }
+
+#[test]
+fn interest_vector_recency_negative_repulsion_tag_affinity_decay_and_snapshot_export() {
+    let store = CommunityStore::open_in_memory().unwrap();
+    let now = 1_765_000_000_000_i64;
+    let day_ms = 86_400_000_i64;
+    store.seed_if_empty(now - 30 * day_ms).unwrap();
+
+    // Create 3 distinct topic posts by u:900001
+    let mk_post = |title: &str, body: &str, tag: &str, ts: i64| -> String {
+        store
+            .create_post(
+                "u:900001",
+                &CreatePostRequest {
+                    community_slug: Some("rust".into()),
+                    format: PostFormat::Article,
+                    title: Some(title.into()),
+                    body: body.into(),
+                    flair: None,
+                    tags: vec![tag.into()],
+                    media: vec![],
+                    link_preview: None,
+                    poll: None,
+                    quoted_post_id: None,
+                    crosspost_of_id: None,
+                    thread_parts: vec![],
+                    is_nsfw: false,
+                    is_spoiler: false,
+                    scheduled_at_ms: None,
+                    co_author_actor_id: None,
+                    reposted_post_id: None,
+                    status: PostStatus::Published,
+                },
+                ts,
+            )
+            .unwrap()
+            .post
+            .post_id
+    };
+
+    let p_old_cooking = mk_post(
+        "Sourdough baking recipes",
+        "Artisan bread fermentation flour yeast crust oven baking #cooking",
+        "cooking",
+        now - 20 * day_ms,
+    );
+    let p_recent_quantum = mk_post(
+        "Quantum photonic qubits",
+        "Superconducting quantum photonic error correction qubits entanglement #quantum",
+        "quantum",
+        now - 2 * 3_600_000,
+    );
+    let p_spam_noise = mk_post(
+        "Operational debug retry timeout",
+        "Retry timeout staging debug log status check loop switch #opsnoise",
+        "opsnoise",
+        now - 3_600_000,
+    );
+
+    let viewer = "u:900002";
+
+    // Old positive interaction (20 days ago) on cooking via upvote
+    store
+        .vote_post(viewer, &p_old_cooking, 1, now - 20 * day_ms)
+        .unwrap();
+
+    // Recent positive interaction (1 hour ago) on quantum via bookmark + like
+    store
+        .toggle_bookmark(viewer, &p_recent_quantum, Some("Research"), None, now - 3_600_000)
+        .unwrap();
+    store
+        .toggle_like_post(viewer, &p_recent_quantum, now - 3_500_000)
+        .unwrap();
+
+    // Explicit negative interaction (30 min ago) on opsnoise via NotInterested
+    store
+        .record_signal(
+            viewer,
+            &RecordSignalRequest {
+                post_id: p_spam_noise.clone(),
+                kind: EngagementSignalKind::NotInterested,
+                dwell_ms: None,
+                reason: Some("Low value debug log".into()),
+                target_actor_id: None,
+                community_slug: None,
+            },
+            now - 1_800_000,
+        )
+        .unwrap();
+
+    // Mute a keyword so export snapshot captures it
+    store
+        .set_mute_block(
+            viewer,
+            &MuteBlockRequest {
+                target_kind: MuteBlockTargetKind::Keyword,
+                target_value: "clickbait".into(),
+                action: MuteBlockActionKind::Mute,
+                reason: None,
+            },
+            now - 1_000,
+        )
+        .unwrap();
+
+    // Export snapshot and verify all invariants
+    let snap = store
+        .export_viewer_interest_snapshot_at(viewer, now, 10)
+        .unwrap();
+    assert_eq!(snap.viewer_actor_id, viewer);
+    assert_eq!(snap.interest_embedding.len(), crate::EMBEDDING_DIMS);
+
+    // 1. Chronological recency order: recent quantum interaction must dominate over 20-day-old cooking!
+    let mut vec64 = [0.0_f32; crate::EMBEDDING_DIMS];
+    vec64.copy_from_slice(&snap.interest_embedding);
+    let sim_quantum = crate::cosine_similarity_64(
+        &vec64,
+        &crate::embed_text_64("rust Quantum photonic qubits Superconducting quantum photonic error correction qubits entanglement quantum"),
+    );
+    let sim_cooking = crate::cosine_similarity_64(
+        &vec64,
+        &crate::embed_text_64("rust Sourdough baking recipes Artisan bread fermentation flour yeast crust oven baking cooking"),
+    );
+    let sim_spam = crate::cosine_similarity_64(
+        &vec64,
+        &crate::embed_text_64("rust Operational debug retry timeout Retry timeout staging debug log status check loop switch opsnoise"),
+    );
+    assert!(
+        sim_quantum > sim_cooking,
+        "most recent interaction (quantum={sim_quantum}) must outweigh 20-day-old interaction (cooking={sim_cooking})"
+    );
+    assert!(
+        sim_spam < 0.0,
+        "NotInterested signed-EMA repulsion must drive disliked topic similarity negative (got {sim_spam})"
+    );
+
+    // 2. Tag affinities written on bookmark + like + vote + signal, and decayed by 14d half-life!
+    let quantum_tag = snap
+        .positive_tags
+        .iter()
+        .find(|t| t.key == "quantum")
+        .expect("quantum tag affinity from bookmark + like");
+    let cooking_tag = snap
+        .positive_tags
+        .iter()
+        .find(|t| t.key == "cooking")
+        .expect("cooking tag affinity from old upvote");
+    assert!(
+        quantum_tag.decayed_score > cooking_tag.decayed_score,
+        "fresh quantum tag ({}) must outweigh 20d decayed cooking tag ({})",
+        quantum_tag.decayed_score,
+        cooking_tag.decayed_score
+    );
+    assert!(
+        cooking_tag.decayed_score < cooking_tag.raw_score * 0.5,
+        "20-day-old affinity must decay below half of raw_score ({} vs {})",
+        cooking_tag.decayed_score,
+        cooking_tag.raw_score
+    );
+
+    // 3. Negative tag affinity recorded from NotInterested
+    let ops_neg_tag = snap
+        .negative_tags
+        .iter()
+        .find(|t| t.key == "opsnoise")
+        .expect("opsnoise negative tag affinity");
+    assert!(ops_neg_tag.decayed_score < 0.0);
+
+    // 4. Muted keywords & recent signals exported cleanly
+    assert!(snap.muted_keywords.contains(&"clickbait".to_string()));
+    assert!(
+        snap.recent_signals
+            .iter()
+            .any(|s| s.signal_kind == "not_interested" && s.tags.contains(&"opsnoise".to_string()))
+    );
+}

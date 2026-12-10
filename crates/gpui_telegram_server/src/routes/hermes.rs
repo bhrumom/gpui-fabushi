@@ -154,6 +154,12 @@ pub(crate) async fn resolve_hermes_for_user_and_bot(
                     .resolve_engine_for_user_and_bot(uid.0, bid)
                     .await
                 {
+                    state.harness.attach_user_feed_service_to_engine(
+                        &eng,
+                        uid,
+                        state.config.normalized_public_base_url(),
+                        &state.db,
+                    );
                     return eng;
                 }
             }

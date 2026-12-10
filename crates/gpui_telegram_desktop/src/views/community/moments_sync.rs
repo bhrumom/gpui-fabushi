@@ -8,17 +8,90 @@ use std::sync::Arc;
 use fabushi_harness::feed::{
     AddMomentCommentInput, FabushiFeedService, FeedActionKind, FeedAuthorKind, FeedMomentComment,
     FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPost, FeedPostOrigin, FeedPreviewCard,
-    FeedSourceLink, FeedTriggerKind, MomentActorIdentity,
+    FeedSourceLink, FeedTriggerKind, MomentActorIdentity, MomentFeedbackKind, MomentRankMode,
+    assess_internal_plumbing,
 };
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAddCommentRequest, FabushiMomentAuthorKindDto, FabushiMomentCommentDto,
-    FabushiMomentLikeDto, FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto,
-    FabushiMomentProfileDto, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest, FabushiMomentLikeDto,
+    FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto, FabushiMomentProfileDto,
+    FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest, FabushiMomentRankModeDto,
     FabushiMomentToggleLikeRequest,
 };
 
 use super::moments_state::guess_image_mime;
+
+pub fn rank_mode_to_dto(mode: MomentRankMode) -> FabushiMomentRankModeDto {
+    match mode {
+        MomentRankMode::Recommended => FabushiMomentRankModeDto::Recommended,
+        MomentRankMode::Latest => FabushiMomentRankModeDto::Latest,
+    }
+}
+
+pub fn feedback_request_from_kind(
+    feedback: &MomentFeedbackKind,
+    reason: Option<String>,
+) -> FabushiMomentFeedbackRequest {
+    match feedback {
+        MomentFeedbackKind::NotInterested => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::NotInterested,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::Hide => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::Hide,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::ShowMore => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::ShowMore,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::Click => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::Click,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::Dwell { dwell_ms } => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::Dwell,
+            dwell_ms: Some(*dwell_ms),
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::Impression => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::Impression,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::MuteTopic { topic } => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::MuteTopic,
+            dwell_ms: None,
+            topic: Some(topic.clone()),
+            author_id: None,
+            reason,
+        },
+        MomentFeedbackKind::MuteAuthor { author_id } => FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::MuteAuthor,
+            dwell_ms: None,
+            topic: None,
+            author_id: Some(author_id.clone()),
+            reason,
+        },
+    }
+}
 
 pub fn author_kind_to_dto(kind: FeedAuthorKind) -> FabushiMomentAuthorKindDto {
     match kind {
@@ -163,6 +236,9 @@ pub fn feed_post_from_moment_dto(dto: FabushiMomentPostDto) -> FeedPost {
         deadline_at_ms: dto.deadline_at_ms,
         is_read: dto.is_read,
         is_liked: dto.is_liked,
+        is_bookmarked: dto.is_bookmarked,
+        is_reposted: dto.is_reposted,
+        dismissed: dto.dismissed,
         like_count,
         reply_count,
         manual_rank: dto.manual_rank,
@@ -816,7 +892,9 @@ impl super::workspace::CommunityWorkspace {
     }
 
     /// Pulls latest Moments posts (other humans & Bots) and profiles from `/api/v1/fabushi/moments`
-    /// and merges them idempotently into the local `FabushiFeedService`.
+    /// using the active rank mode (`recommended` or `latest`) and merges them idempotently into
+    /// local `FabushiFeedService` while preserving hidden/dismissed state and filtering legacy
+    /// operational plumbing trivia in `Recommended` mode.
     pub fn sync_moments_from_server(&mut self, cx: &mut gpui::Context<Self>) {
         if self.state.moments.is_syncing || !can_sync_moments_remote(&self.client) {
             return;
@@ -830,11 +908,17 @@ impl super::workspace::CommunityWorkspace {
 
         let client = Arc::clone(&self.client);
         let rt_handle = self.facade.runtime_handle().clone();
+        let rank_mode = self.state.moments.rank_mode;
+        let rank_mode_dto = rank_mode_to_dto(rank_mode);
         cx.spawn(
             async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
                 let res = super::workspace::run_on_community_tokio(&rt_handle, async move {
                     client
-                        .fabushi_moments_list_with_active_token(None, Some(120))
+                        .fabushi_moments_list_ranked_with_active_token(
+                            None,
+                            Some(120),
+                            Some(rank_mode_dto),
+                        )
                         .await
                 })
                 .await;
@@ -843,11 +927,52 @@ impl super::workspace::CommunityWorkspace {
                     this.state.moments.is_syncing = false;
                     match res {
                         Ok(Ok(resp)) => {
-                            let mapped_posts: Vec<FeedPost> = resp
-                                .posts
-                                .into_iter()
-                                .map(feed_post_from_moment_dto)
-                                .collect();
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let profile_opt = svc.get_user_interest_profile().ok();
+                            let allow_devops_plumbing = profile_opt.as_ref().is_some_and(|p| {
+                                let (aff, zero_neg) = p.explicit_devops_debug_affinity(now_ms);
+                                aff >= 0.70 && zero_neg
+                            });
+
+                            let mut remote_reasons: Vec<(String, String)> = Vec::new();
+                            let mut remote_scores: Vec<(String, f32)> = Vec::new();
+                            let mut mapped_posts: Vec<FeedPost> = Vec::with_capacity(resp.posts.len());
+
+                            for dto in resp.posts {
+                                if let Some(ref reason) = dto.recommendation_reason {
+                                    let trimmed = reason.trim();
+                                    if !trimmed.is_empty() {
+                                        remote_reasons.push((dto.id.clone(), trimmed.to_string()));
+                                    }
+                                }
+                                if let Some(score) = dto.recommendation_score {
+                                    remote_scores.push((dto.id.clone(), score));
+                                }
+                                let mut post = feed_post_from_moment_dto(dto);
+                                // Preserve local hidden/dismissed state so sync never resurrects hidden posts.
+                                if let Ok(Some(local_existing)) = svc.get_post(&post.id) {
+                                    if local_existing.dismissed {
+                                        post.dismissed = true;
+                                    }
+                                }
+                                // In Recommended mode, filter legacy server-cached internal bot plumbing trivia
+                                // unless user explicitly has sustained devops/debug preference.
+                                if rank_mode == MomentRankMode::Recommended
+                                    && post.moment_origin == FeedPostOrigin::BotAutonomous
+                                    && !allow_devops_plumbing
+                                    && assess_internal_plumbing(
+                                        &post.title,
+                                        &post.body,
+                                        &post.tags,
+                                        None,
+                                    )
+                                    .is_plumbing
+                                {
+                                    continue;
+                                }
+                                mapped_posts.push(post);
+                            }
+
                             let _ = svc.upsert_remote_moments(mapped_posts);
                             for prof_dto in resp.profiles {
                                 let remote = feed_profile_from_moment_dto(prof_dto);
@@ -860,10 +985,23 @@ impl super::workspace::CommunityWorkspace {
                                     let _ = svc.upsert_moment_profile(remote);
                                 }
                             }
-                            this.state.moments.last_sync_ms =
-                                chrono::Utc::now().timestamp_millis();
+                            this.state.moments.last_sync_ms = now_ms;
                             this.state.moments.sync_error = None;
                             this.refresh_editorial_feed(cx);
+                            for (pid, reason) in remote_reasons {
+                                this.state
+                                    .moments
+                                    .recommendation_reasons
+                                    .entry(pid)
+                                    .or_insert(reason);
+                            }
+                            for (pid, score) in remote_scores {
+                                this.state
+                                    .moments
+                                    .recommendation_scores
+                                    .entry(pid)
+                                    .or_insert(score);
+                            }
                             this.prefetch_visible_moment_media(cx);
                         }
                         Ok(Err(_)) | Err(_) => {
@@ -1707,13 +1845,242 @@ impl super::workspace::CommunityWorkspace {
         );
     }
 
+    pub(super) fn set_moment_rank_mode(
+        &mut self,
+        mode: MomentRankMode,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.rank_mode == mode {
+            return;
+        }
+        self.state.moments.rank_mode = mode;
+        self.refresh_editorial_feed(cx);
+        self.sync_moments_from_server(cx);
+    }
+
+    pub(super) fn toggle_moment_reco_profile_panel(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.reco_profile_open = !self.state.moments.reco_profile_open;
+        if self.state.moments.reco_profile_open {
+            if let Some(ref svc) = self.feed_service {
+                self.state.moments.recommendation_brief = svc.get_recommendation_brief().ok();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_moment_feedback(
+        &mut self,
+        post_id: String,
+        feedback: MomentFeedbackKind,
+        reason: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.action_popover_post_id = None;
+        let lang = self.language_id.clone();
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.record_moment_feedback(&post_id, feedback.clone(), reason.as_deref());
+            self.refresh_editorial_feed(cx);
+        } else if matches!(
+            feedback,
+            MomentFeedbackKind::NotInterested | MomentFeedbackKind::Hide
+        ) {
+            self.state.moments.posts.retain(|p| p.id != post_id);
+            cx.notify();
+        }
+
+        let toast_opt = match &feedback {
+            MomentFeedbackKind::NotInterested => Some(
+                crate::i18n::tr_str(&lang, "已减少此类内容推荐", "Showing fewer posts like this")
+                    .to_string(),
+            ),
+            MomentFeedbackKind::Hide => {
+                Some(crate::i18n::tr_str(&lang, "已隐藏此动态", "Post hidden").to_string())
+            }
+            MomentFeedbackKind::MuteTopic { topic } => Some(if lang.starts_with("zh") {
+                format!("已减少「#{topic}」相关内容")
+            } else {
+                format!("Muted topic \"#{topic}\"")
+            }),
+            MomentFeedbackKind::MuteAuthor { .. } => Some(
+                crate::i18n::tr_str(
+                    &lang,
+                    "已屏蔽该作者的自动总结",
+                    "Muted auto insights from this author",
+                )
+                .to_string(),
+            ),
+            _ => None,
+        };
+        if let Some(text) = toast_opt {
+            self.emit_action(
+                super::state::CommunityWorkspaceAction::ShowToast {
+                    text,
+                    is_error: false,
+                },
+                cx,
+            );
+        }
+
+        if can_sync_moments_remote(&self.client) && !post_id.trim().is_empty() {
+            let client = Arc::clone(&self.client);
+            let req = feedback_request_from_kind(&feedback, reason);
+            self.facade.runtime_handle().spawn(async move {
+                let _ = client
+                    .fabushi_moments_submit_feedback_with_active_token(&post_id, &req)
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn unmute_moment_topic(&mut self, topic: String, cx: &mut gpui::Context<Self>) {
+        let trimmed = topic.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(svc) = self.feed_service.clone() {
+            if let Ok(mut profile) = svc.get_user_interest_profile() {
+                profile
+                    .muted_topics
+                    .retain(|m| !m.eq_ignore_ascii_case(&trimmed));
+                let _ = svc.store().save_user_interest_profile(&profile);
+                self.refresh_editorial_feed(cx);
+            }
+        }
+    }
+
+    pub(super) fn clear_avoided_moment_topic(
+        &mut self,
+        topic: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let trimmed = topic.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(svc) = self.feed_service.clone() {
+            if let Ok(mut profile) = svc.get_user_interest_profile() {
+                if let Some(entry) = profile.topics.get_mut(&trimmed) {
+                    entry.neg_weight = 0.0;
+                    entry.neg_events = 0;
+                }
+                profile
+                    .muted_topics
+                    .retain(|m| !m.eq_ignore_ascii_case(&trimmed));
+                let _ = svc.store().save_user_interest_profile(&profile);
+                self.refresh_editorial_feed(cx);
+            }
+        }
+    }
+
+    pub(super) fn unmute_moment_author(
+        &mut self,
+        author_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let trimmed = author_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(svc) = self.feed_service.clone() {
+            if let Ok(mut profile) = svc.get_user_interest_profile() {
+                profile
+                    .muted_authors
+                    .retain(|m| !m.eq_ignore_ascii_case(trimmed));
+                let _ = svc.store().save_user_interest_profile(&profile);
+                self.refresh_editorial_feed(cx);
+            }
+        }
+    }
+
+    pub(super) fn record_moment_click_and_mark_read(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.mark_editorial_post_read(post_id.clone(), cx);
+        if let Some(ref svc) = self.feed_service {
+            let _ = svc.record_moment_feedback(&post_id, MomentFeedbackKind::Click, None);
+        }
+        if can_sync_moments_remote(&self.client) && !post_id.trim().is_empty() {
+            let client = Arc::clone(&self.client);
+            let req = feedback_request_from_kind(&MomentFeedbackKind::Click, None);
+            self.facade.runtime_handle().spawn(async move {
+                let _ = client
+                    .fabushi_moments_submit_feedback_with_active_token(&post_id, &req)
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn record_visible_moment_impressions(&mut self, post_ids: Vec<String>) {
+        let Some(svc) = self.feed_service.clone() else {
+            return;
+        };
+        let mut newly_seen = Vec::new();
+        for pid in post_ids.into_iter().take(12) {
+            if !pid.trim().is_empty()
+                && self.state.moments.seen_impression_post_ids.insert(pid.clone())
+            {
+                newly_seen.push(pid);
+            }
+        }
+        if newly_seen.is_empty() {
+            return;
+        }
+        for pid in newly_seen {
+            let _ = svc.record_moment_feedback(&pid, MomentFeedbackKind::Impression, None);
+        }
+    }
+
     pub(super) fn toggle_moment_body_expanded(
         &mut self,
         post_id: String,
         cx: &mut gpui::Context<Self>,
     ) {
-        if !self.state.moments.expanded_body_post_ids.remove(&post_id) {
-            self.state.moments.expanded_body_post_ids.insert(post_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if self.state.moments.expanded_body_post_ids.remove(&post_id) {
+            // Closing an expanded post after >= 3s emits a Dwell engagement signal.
+            if let Some(opened_at) = self.state.moments.expanded_opened_at_ms.remove(&post_id) {
+                let dwell_ms = now_ms.saturating_sub(opened_at).max(0) as u64;
+                if dwell_ms >= 3_000 {
+                    let fb = MomentFeedbackKind::Dwell { dwell_ms };
+                    if let Some(ref svc) = self.feed_service {
+                        let _ = svc.record_moment_feedback(&post_id, fb.clone(), None);
+                    }
+                    if can_sync_moments_remote(&self.client) {
+                        let client = Arc::clone(&self.client);
+                        let req = feedback_request_from_kind(&fb, None);
+                        let pid = post_id.clone();
+                        self.facade.runtime_handle().spawn(async move {
+                            let _ = client
+                                .fabushi_moments_submit_feedback_with_active_token(&pid, &req)
+                                .await;
+                        });
+                    }
+                }
+            }
+        } else {
+            self.state
+                .moments
+                .expanded_body_post_ids
+                .insert(post_id.clone());
+            self.state
+                .moments
+                .expanded_opened_at_ms
+                .insert(post_id.clone(), now_ms);
+            if let Some(ref svc) = self.feed_service {
+                let _ = svc.record_moment_feedback(&post_id, MomentFeedbackKind::Click, None);
+            }
+            if can_sync_moments_remote(&self.client) && !post_id.trim().is_empty() {
+                let client = Arc::clone(&self.client);
+                let req = feedback_request_from_kind(&MomentFeedbackKind::Click, None);
+                let pid = post_id.clone();
+                self.facade.runtime_handle().spawn(async move {
+                    let _ = client
+                        .fabushi_moments_submit_feedback_with_active_token(&pid, &req)
+                        .await;
+                });
+            }
         }
         cx.notify();
     }
@@ -2894,5 +3261,102 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn moment_reco_dto_and_feedback_request_mappings_work() {
+        assert_eq!(
+            super::super::moments_state::MomentsUiState::default().rank_mode,
+            MomentRankMode::Recommended
+        );
+        assert_eq!(
+            rank_mode_to_dto(MomentRankMode::Recommended),
+            FabushiMomentRankModeDto::Recommended
+        );
+        assert_eq!(
+            rank_mode_to_dto(MomentRankMode::Latest),
+            FabushiMomentRankModeDto::Latest
+        );
+
+        let fb_not_int = feedback_request_from_kind(
+            &MomentFeedbackKind::NotInterested,
+            Some("noise".to_string()),
+        );
+        assert_eq!(fb_not_int.kind, FabushiMomentFeedbackKindDto::NotInterested);
+        assert_eq!(fb_not_int.reason.as_deref(), Some("noise"));
+
+        let fb_hide = feedback_request_from_kind(&MomentFeedbackKind::Hide, None);
+        assert_eq!(fb_hide.kind, FabushiMomentFeedbackKindDto::Hide);
+
+        let fb_more = feedback_request_from_kind(&MomentFeedbackKind::ShowMore, None);
+        assert_eq!(fb_more.kind, FabushiMomentFeedbackKindDto::ShowMore);
+
+        let fb_click = feedback_request_from_kind(&MomentFeedbackKind::Click, None);
+        assert_eq!(fb_click.kind, FabushiMomentFeedbackKindDto::Click);
+
+        let fb_imp = feedback_request_from_kind(&MomentFeedbackKind::Impression, None);
+        assert_eq!(fb_imp.kind, FabushiMomentFeedbackKindDto::Impression);
+
+        let fb_dwell = feedback_request_from_kind(&MomentFeedbackKind::Dwell { dwell_ms: 4500 }, None);
+        assert_eq!(fb_dwell.kind, FabushiMomentFeedbackKindDto::Dwell);
+        assert_eq!(fb_dwell.dwell_ms, Some(4500));
+
+        let fb_mute_topic = feedback_request_from_kind(
+            &MomentFeedbackKind::MuteTopic {
+                topic: "crypto".to_string(),
+            },
+            None,
+        );
+        assert_eq!(fb_mute_topic.kind, FabushiMomentFeedbackKindDto::MuteTopic);
+        assert_eq!(fb_mute_topic.topic.as_deref(), Some("crypto"));
+
+        let fb_mute_author = feedback_request_from_kind(
+            &MomentFeedbackKind::MuteAuthor {
+                author_id: "bot:777000".to_string(),
+            },
+            None,
+        );
+        assert_eq!(fb_mute_author.kind, FabushiMomentFeedbackKindDto::MuteAuthor);
+        assert_eq!(fb_mute_author.author_id.as_deref(), Some("bot:777000"));
+
+        // Verify Recommended-mode legacy plumbing filter blocks bot operational trivia
+        // while keeping analytical non-engineering domain insights intact.
+        assert!(
+            assess_internal_plumbing(
+                "启动超时，先查状态再重试",
+                "小应用启动等待30s超时，发送任务进度15/250，建议先查状态再重试。",
+                &["任务状态".to_string()],
+                None,
+            )
+            .is_plumbing
+        );
+        assert!(
+            !assess_internal_plumbing(
+                "高估值不代表高回报：2026 财报观察",
+                "梳理今年 30 家科技龙头财报与自由现金流收益率，资本开支周期往往压低高估值标的的超额回报。",
+                &["财报".to_string(), "估值".to_string()],
+                None,
+            )
+            .is_plumbing
+        );
+
+        let dto = FabushiMomentPostDto {
+            id: "fpost_reco_1".to_string(),
+            author_id: Some("bot:777000".to_string()),
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_name: "Fabushi".to_string(),
+            title: "Rust async runtime insights".to_string(),
+            body: "Deep architectural breakdown.".to_string(),
+            is_bookmarked: true,
+            is_reposted: true,
+            dismissed: false,
+            recommendation_score: Some(0.88),
+            recommendation_reason: Some("与你近期关注的「rust」高度相关".to_string()),
+            ..Default::default()
+        };
+        let post = feed_post_from_moment_dto(dto);
+        assert!(post.is_bookmarked);
+        assert!(post.is_reposted);
+        assert!(!post.dismissed);
     }
 }

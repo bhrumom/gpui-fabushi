@@ -1483,6 +1483,11 @@ pub struct HermesToolContext {
     pub computer_use_enabled: bool,
     /// Real per-bot Local Scripts & Automation toggle from `BotRuntimePolicy`.
     pub allow_local_scripts: bool,
+    /// Real per-bot Autonomous Moments publishing toggle from `BotRuntimePolicy`.
+    pub allow_autonomous_moments: bool,
+    /// Host-verified flag set strictly from the user's actual turn prompt when the user
+    /// explicitly asked the bot to publish a Moment (NEVER writable from untrusted LLM tool args).
+    pub host_authorized_moment_publish: bool,
     /// Active 3-tier access level (`Workspace` / `Ask` / `Full`) from `BotRuntimePolicy`.
     pub bot_access_level: Option<fabushi_harness::security::BotAccessLevel>,
 }
@@ -1571,6 +1576,8 @@ impl HermesToolContext {
             event_tx: None,
             computer_use_enabled: true,
             allow_local_scripts: true,
+            allow_autonomous_moments: true,
+            host_authorized_moment_publish: false,
             bot_access_level: None,
         }
     }
@@ -1688,6 +1695,16 @@ impl HermesToolContext {
         callback: Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>,
     ) -> Self {
         self.moment_published_callback = Some(callback);
+        self
+    }
+
+    pub fn with_allow_autonomous_moments(mut self, allow: bool) -> Self {
+        self.allow_autonomous_moments = allow;
+        self
+    }
+
+    pub fn with_host_authorized_moment_publish(mut self, authorized: bool) -> Self {
+        self.host_authorized_moment_publish = authorized;
         self
     }
 
@@ -4214,7 +4231,6 @@ pub const PROGRESSIVE_DIRECT_CORE_TOOLS: &[&str] = &[
     "think",
     "web_search",
     "web_extract",
-    "fabushi_moment_publish",
 ];
 
 pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
@@ -4301,6 +4317,7 @@ const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
     "fabushi_feed_delete",
     "fabushi_feed_reorder",
     "fabushi_feed_brief",
+    "fabushi_moment_publish",
     "fabushi_moment_list",
     "fabushi_moment_comment",
     "fabushi_moment_like",

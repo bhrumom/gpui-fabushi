@@ -189,6 +189,60 @@ pub(crate) fn bump_affinity_conn(
     Ok(())
 }
 
+/// Extracts deduplicated, lowercased, `#`-stripped tags (max 12) from a post's stored JSON tags
+/// plus any inline `#hashtags` in title/body.
+pub(crate) fn extract_normalized_post_tags(
+    hashtags_json: &str,
+    title: Option<&str>,
+    body: &str,
+) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let push_unique = |out: &mut Vec<String>, raw: &str| {
+        if out.len() >= 12 {
+            return;
+        }
+        let clean = raw.trim().trim_start_matches('#').to_lowercase();
+        if !clean.is_empty() && !out.iter().any(|t| t == &clean) {
+            out.push(clean);
+        }
+    };
+    if let Ok(parsed) = serde_json::from_str::<Vec<String>>(hashtags_json) {
+        for tag in parsed {
+            push_unique(&mut tags, &tag);
+        }
+    }
+    if tags.len() < 12 {
+        let combined = match title {
+            Some(t) if !t.trim().is_empty() => format!("{t} {body}"),
+            _ => body.to_string(),
+        };
+        for tag in crate::model::extract_entities(&combined).hashtags {
+            push_unique(&mut tags, &tag);
+        }
+    }
+    tags
+}
+
+/// Bumps `target_kind = 'tag'` rolling affinity entries for all normalized tags of a post.
+pub(crate) fn bump_post_tags_affinity_conn(
+    conn: &Connection,
+    viewer_actor_id: &str,
+    tags: &[String],
+    delta: f64,
+    now_ms: i64,
+) -> Result<()> {
+    if tags.is_empty() || !delta.is_finite() || delta.abs() < 1e-9 {
+        return Ok(());
+    }
+    for tag in tags.iter().take(12) {
+        let clean = tag.trim().trim_start_matches('#').to_lowercase();
+        if !clean.is_empty() {
+            bump_affinity_conn(conn, viewer_actor_id, "tag", &clean, delta, now_ms)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn upsert_actor_conn(conn: &Connection, actor: &CommunityActorDto, now_ms: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO community_actors (

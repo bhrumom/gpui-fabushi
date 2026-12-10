@@ -46,9 +46,10 @@ pub mod ops {
         vote_post_tx,
     };
     pub use super::social::{
-        check_and_record_bot_cooldown_tx, create_list_tx, delete_list_tx, get_algo_prefs_conn,
-        get_feed_conn, get_trending_conn, list_lists_conn, list_notifications_conn,
-        mark_notifications_read_tx, put_algo_prefs_tx, record_signal_tx, update_list_tx,
+        check_and_record_bot_cooldown_tx, create_list_tx, delete_list_tx,
+        export_viewer_interest_snapshot_conn, get_algo_prefs_conn, get_feed_conn,
+        get_trending_conn, list_lists_conn, list_notifications_conn, mark_notifications_read_tx,
+        put_algo_prefs_tx, record_signal_tx, update_list_tx,
     };
     pub use super::{
         apply_migrations_conn, apply_pragmas_conn, purge_starter_seed_data_tx, seed_if_empty_tx,

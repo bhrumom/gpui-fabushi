@@ -46,11 +46,12 @@ pub use moderation::{
     AutoModDecision, AutoModEngine, ModPermissionValidator, trigram_jaccard_similarity,
 };
 pub use recommender::{
-    CandidateSource, CommunityRecommender, DiversityConfig, EMBEDDING_DIMS, PostCandidate,
-    ScoredCandidate, TrendingEngine, ViewerContext, blend_interest_vector, cosine_similarity_64,
-    default_prefs_for_preset, embed_text_64, fnv1a_64, reddit_controversial, reddit_hot,
-    reddit_rising, rerank_with_mmr, score_for_you, signal_affinity_delta, splitmix64_unit,
-    time_window_cutoff_ms, wilson_lower_bound,
+    AFFINITY_HALF_LIFE_DAYS, CandidateSource, CommunityRecommender, DiversityConfig,
+    EMBEDDING_DIMS, PostCandidate, RecentSignalSnapshot, ScoredCandidate, TrendingEngine,
+    ViewerContext, ViewerInterestSnapshot, WeightedAffinityEntry, blend_interest_vector,
+    cosine_similarity_64, decay_affinity_score, default_prefs_for_preset, embed_text_64, fnv1a_64,
+    reddit_controversial, reddit_hot, reddit_rising, rerank_with_mmr, score_for_you,
+    signal_affinity_delta, splitmix64_unit, time_window_cutoff_ms, wilson_lower_bound,
 };
 pub use seed::{SeedDataset, SeedMembership, SeedPollVote, build_starter_dataset};
 pub use thread::{

@@ -31,7 +31,7 @@ use crate::auth::{FeedGenAuthRegistry, FeedGenKeyResolver, SessionValidator};
 use crate::config::FeedGenConfig;
 use crate::error::{FeedGenError, FeedGenResult};
 use crate::math::{blend_interest_vector, embed_text_64, interaction_affinity_delta};
-use crate::store::{FeedGenStore, IndexedPost};
+use crate::store::{FeedGenStore, IndexedPost, ViewerProfileSnapshot};
 
 /// Pluggable callback verifying that an `app.fabushi.creation.item` AT-URI carries a valid
 /// cryptographically signed Ozone `"creation-approved"` label before surfacing in FeedGen.
@@ -271,6 +271,8 @@ impl FeedGenService {
                     } else {
                         format!("{} {}", rec.text, tags.join(" "))
                     };
+                    let reply_target_for_interest = reply_parent_uri.clone();
+                    let quote_target_for_interest = quote_uri.clone();
                     let post = IndexedPost {
                         uri: uri_str,
                         cid: cid_str,
@@ -292,36 +294,64 @@ impl FeedGenService {
                         embedding: embed_text_64(&embed_input),
                     };
                     self.inner.store.upsert_post(&post)?;
+                    if let Some(ref target_uri) = reply_target_for_interest {
+                        self.update_viewer_interest_for_post(&event.did, target_uri, 2.0, event_ms)?;
+                    }
+                    if let Some(ref target_uri) = quote_target_for_interest {
+                        self.update_viewer_interest_for_post(&event.did, target_uri, 2.2, event_ms)?;
+                    }
                 }
             }
             LikeRecord::COLLECTION => {
                 if is_delete {
-                    self.inner.store.delete_like(&uri_str)?;
+                    if let Some(subject_uri) =
+                        self.inner.store.delete_like_returning_subject(&uri_str)?
+                    {
+                        self.update_viewer_interest_for_post(
+                            &event.did,
+                            &subject_uri,
+                            -0.5,
+                            event_ms,
+                        )?;
+                    }
                 } else if let Some(val) = &commit.record
                     && let Ok(rec) = serde_json::from_value::<LikeRecord>(val.clone())
                 {
                     let ts = rec.created_at.to_utc_chrono().timestamp_millis();
+                    let subject_uri = rec.subject.uri.as_str();
                     self.inner.store.upsert_like(
                         &uri_str,
                         event.did.as_str(),
-                        rec.subject.uri.as_str(),
+                        subject_uri,
                         ts,
                     )?;
+                    self.update_viewer_interest_for_post(&event.did, subject_uri, 1.0, ts)?;
                 }
             }
             RepostRecord::COLLECTION => {
                 if is_delete {
-                    self.inner.store.delete_repost(&uri_str)?;
+                    if let Some(subject_uri) =
+                        self.inner.store.delete_repost_returning_subject(&uri_str)?
+                    {
+                        self.update_viewer_interest_for_post(
+                            &event.did,
+                            &subject_uri,
+                            -1.0,
+                            event_ms,
+                        )?;
+                    }
                 } else if let Some(val) = &commit.record
                     && let Ok(rec) = serde_json::from_value::<RepostRecord>(val.clone())
                 {
                     let ts = rec.created_at.to_utc_chrono().timestamp_millis();
+                    let subject_uri = rec.subject.uri.as_str();
                     self.inner.store.upsert_repost(
                         &uri_str,
                         event.did.as_str(),
-                        rec.subject.uri.as_str(),
+                        subject_uri,
                         ts,
                     )?;
+                    self.update_viewer_interest_for_post(&event.did, subject_uri, 2.5, ts)?;
                 }
             }
             FollowRecord::COLLECTION => {
@@ -574,6 +604,45 @@ impl FeedGenService {
                 .save_viewer_interest_vector(viewer, &interest_vec, now_ms)?;
         }
         Ok(())
+    }
+
+    fn update_viewer_interest_for_post(
+        &self,
+        viewer: &Did,
+        subject_uri: &str,
+        delta: f64,
+        now_ms: i64,
+    ) -> FeedGenResult<()> {
+        if !delta.is_finite() || delta.abs() <= f64::EPSILON {
+            return Ok(());
+        }
+        let Some(post_emb) = self.inner.store.get_post_embedding(subject_uri)? else {
+            return Ok(());
+        };
+        let current = self.inner.store.get_viewer_interest_vector(viewer)?;
+        let alpha = (delta * 0.08).clamp(-0.35, 0.35);
+        let updated = blend_interest_vector(&current, &post_emb, alpha);
+        self.inner
+            .store
+            .save_viewer_interest_vector(viewer, &updated, now_ms)
+    }
+
+    /// Returns a viewer's aggregated ATProto/FeedGen profile snapshot (up to 32 items/tags/authors)
+    /// for bridging FeedGen signals into `fabushi_harness`.
+    pub fn get_viewer_profile_snapshot(&self, viewer: &Did) -> FeedGenResult<ViewerProfileSnapshot> {
+        self.get_viewer_profile_snapshot_with_limit(viewer, Utc::now().timestamp_millis(), 32)
+    }
+
+    /// Returns a viewer's aggregated ATProto/FeedGen profile snapshot at explicit `now_ms` and `limit`.
+    pub fn get_viewer_profile_snapshot_with_limit(
+        &self,
+        viewer: &Did,
+        now_ms: i64,
+        limit: usize,
+    ) -> FeedGenResult<ViewerProfileSnapshot> {
+        self.inner
+            .store
+            .get_viewer_profile_snapshot(viewer, now_ms, limit)
     }
 }
 

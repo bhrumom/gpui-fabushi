@@ -326,9 +326,9 @@ mod tests {
             let mut conn = Connection::open(&db_path).expect("open raw");
             crate::storage_pool::init_v7_schema_for_test(&mut conn).expect("init v7");
         }
-        let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade to v9"));
-        assert_eq!(db.schema_version().expect("version"), 9);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+        let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade to v10"));
+        assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 10);
 
         let (has_table, has_index): (i64, i64) = db
             .with_reader(|conn| {

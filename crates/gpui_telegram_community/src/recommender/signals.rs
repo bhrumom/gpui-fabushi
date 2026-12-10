@@ -140,22 +140,55 @@ pub fn cosine_similarity_64(a: &[f32; EMBEDDING_DIMS], b: &[f32; EMBEDDING_DIMS]
     (dot / denom).clamp(-1.0, 1.0)
 }
 
-/// Exponential moving average update of a viewer's 64-dim interest vector with L2 re-normalization.
+/// Default half-life (in days) for exponential decay of historical affinity scores.
+pub const AFFINITY_HALF_LIFE_DAYS: f64 = 14.0;
+
+/// Applies exponential time decay to a historical affinity score using `half_life_days`.
+///
+/// Negative scores decay toward `0.0` at the same rate as positive scores; non-finite
+/// inputs fail safe to `0.0`.
+pub fn decay_affinity_score(
+    score: f64,
+    last_interacted_ms: i64,
+    now_ms: i64,
+    half_life_days: f64,
+) -> f64 {
+    if !score.is_finite() || score.abs() < 1e-12 {
+        return 0.0;
+    }
+    if !half_life_days.is_finite() || half_life_days <= 0.0 {
+        return score;
+    }
+    let age_ms = now_ms.saturating_sub(last_interacted_ms).max(0) as f64;
+    if age_ms <= 0.0 {
+        return score;
+    }
+    let age_days = age_ms / 86_400_000.0;
+    let factor = (-std::f64::consts::LN_2 * age_days / half_life_days).exp();
+    let decayed = score * factor;
+    if decayed.is_finite() { decayed } else { 0.0 }
+}
+
+/// Signed exponential moving average update of a viewer's 64-dim interest vector with L2 re-normalization.
+///
+/// Positive `alpha` in `(0, 1]` pulls `base` toward `item`; negative `alpha` in `[-1, 0)` pushes
+/// `base` away from `item` via `(1 - |alpha|) * base + alpha * item`.
 pub fn blend_interest_vector(
     base: &[f32; EMBEDDING_DIMS],
     item: &[f32; EMBEDDING_DIMS],
     alpha: f32,
 ) -> [f32; EMBEDDING_DIMS] {
     let a = if alpha.is_finite() {
-        alpha.clamp(0.0, 1.0)
+        alpha.clamp(-1.0, 1.0)
     } else {
         0.0
     };
+    let keep = 1.0 - a.abs();
     let mut out = [0.0_f32; EMBEDDING_DIMS];
     for i in 0..EMBEDDING_DIMS {
         let bv = if base[i].is_finite() { base[i] } else { 0.0 };
         let iv = if item[i].is_finite() { item[i] } else { 0.0 };
-        let blended = (1.0 - a) * bv + a * iv;
+        let blended = keep * bv + a * iv;
         out[i] = if blended.is_finite() { blended } else { 0.0 };
     }
     let norm = out
@@ -211,6 +244,63 @@ pub enum CandidateSource {
     ColdStartQuality,
 }
 
+/// Time-decayed affinity entry exported for cross-surface preference bridging.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WeightedAffinityEntry {
+    pub key: String,
+    pub decayed_score: f64,
+    pub raw_score: f64,
+    pub interaction_count: i64,
+    pub last_interacted_ms: i64,
+}
+
+/// Compact recent engagement signal exported for cross-surface preference bridging.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecentSignalSnapshot {
+    pub signal_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_slug: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_snippet: Option<String>,
+    pub value: f64,
+    pub created_at_ms: i64,
+}
+
+/// Exportable summary of a viewer's decayed Community affinities, mutes, and recent signals.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ViewerInterestSnapshot {
+    pub viewer_actor_id: String,
+    pub generated_at_ms: i64,
+    #[serde(default)]
+    pub positive_tags: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub negative_tags: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub positive_authors: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub negative_authors: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub positive_communities: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub negative_communities: Vec<WeightedAffinityEntry>,
+    #[serde(default)]
+    pub muted_keywords: Vec<String>,
+    #[serde(default)]
+    pub muted_or_blocked_authors: Vec<String>,
+    #[serde(default)]
+    pub muted_communities: Vec<String>,
+    #[serde(default)]
+    pub recent_signals: Vec<RecentSignalSnapshot>,
+    #[serde(default)]
+    pub interest_embedding: Vec<f32>,
+}
+
 /// Complete viewer state consumed by `CommunityRecommender::rank_feed`.
 #[derive(Debug, Clone)]
 pub struct ViewerContext {
@@ -224,6 +314,7 @@ pub struct ViewerContext {
     pub saved_post_ids: HashSet<String>,
     pub author_affinities: HashMap<String, f64>,
     pub community_affinities: HashMap<String, f64>,
+    pub tag_affinities: HashMap<String, f64>,
     pub interest_embedding: [f32; EMBEDDING_DIMS],
     pub muted_actor_ids: HashSet<String>,
     pub blocked_actor_ids: HashSet<String>,
@@ -248,6 +339,7 @@ impl Default for ViewerContext {
             saved_post_ids: HashSet::new(),
             author_affinities: HashMap::new(),
             community_affinities: HashMap::new(),
+            tag_affinities: HashMap::new(),
             interest_embedding: [0.0; EMBEDDING_DIMS],
             muted_actor_ids: HashSet::new(),
             blocked_actor_ids: HashSet::new(),

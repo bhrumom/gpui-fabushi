@@ -11,6 +11,9 @@
 use std::cmp::Ordering;
 
 use crate::feed::cards::{FeedSeverity, FeedSignalKind};
+use crate::feed::reco_embed::{cosine_128, embed_text_128, extract_interest_topics};
+use crate::feed::reco_plumbing::assess_internal_plumbing;
+use crate::feed::reco_profile::UserInterestProfile;
 use crate::feed::types::{FeedActionKind, FeedPost, FeedRankedItem, RECENT_WINDOW_MS};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -90,6 +93,45 @@ pub fn compute_usefulness_score(post: &FeedPost, now_ms: i64) -> f64 {
     score
 }
 
+/// Computes an additive personalization adjustment in `[-55.0, +35.0]` from `profile`.
+pub fn compute_profile_adjustment(
+    post: &FeedPost,
+    profile: &UserInterestProfile,
+    now_ms: i64,
+) -> f64 {
+    let combined = format!("{} {} {}", post.title, post.tags.join(" "), post.body);
+    let vec = embed_text_128(&combined);
+    let short_cos = cosine_128(&profile.short_term_array(), &vec).max(0.0);
+    let long_cos = cosine_128(&profile.long_term_array(), &vec).max(0.0);
+    let neg_cos = cosine_128(&profile.negative_array(), &vec).max(0.0);
+
+    let topics = extract_interest_topics(&format!("{} {}", post.title, post.body), &post.tags, 8);
+    let topic_pos = topics
+        .iter()
+        .map(|t| profile.effective_topic_pos_score(t, now_ms))
+        .fold(0.0f32, f32::max);
+    let topic_neg = topics
+        .iter()
+        .chain(post.tags.iter())
+        .map(|t| profile.effective_topic_neg_score(t, now_ms))
+        .fold(0.0f32, f32::max);
+
+    let author_key = post.author_id.as_deref().unwrap_or("");
+    let author_aff = profile.effective_author_score(author_key, now_ms);
+    let plumbing = assess_internal_plumbing(&post.title, &post.body, &post.tags, None);
+    let plumbing_pen = if plumbing.is_plumbing {
+        plumbing.score * 32.0
+    } else {
+        0.0
+    };
+
+    let boost = (0.55 * short_cos + 0.45 * long_cos) * 18.0
+        + topic_pos * 14.0
+        + author_aff.max(0.0) * 6.0;
+    let penalty = neg_cos * 20.0 + topic_neg * 22.0 + (-author_aff).max(0.0) * 10.0 + plumbing_pen;
+    (boost - penalty).clamp(-55.0, 35.0) as f64
+}
+
 /// Returns `true` when `post` falls inside the recent 72-hour usefulness-ranked bucket.
 pub fn is_in_recent_bucket(post: &FeedPost, now_ms: i64) -> bool {
     now_ms.saturating_sub(post.created_at_ms) <= RECENT_WINDOW_MS
@@ -98,6 +140,16 @@ pub fn is_in_recent_bucket(post: &FeedPost, now_ms: i64) -> bool {
 /// Ranks visible active feed posts into the recent (`<= 72h`) usefulness bucket followed by
 /// the older (`> 72h`) strictly reverse-chronological archive bucket.
 pub fn rank_posts(posts: Vec<FeedPost>, now_ms: i64) -> Vec<FeedRankedItem> {
+    rank_posts_with_profile(posts, None, now_ms)
+}
+
+/// Ranks visible active feed posts incorporating [`UserInterestProfile`] boosts, negative
+/// penalties, and muted-topic/author filtering when `profile` is provided.
+pub fn rank_posts_with_profile(
+    posts: Vec<FeedPost>,
+    profile: Option<&UserInterestProfile>,
+    now_ms: i64,
+) -> Vec<FeedRankedItem> {
     let mut recent = Vec::new();
     let mut older = Vec::new();
 
@@ -105,7 +157,18 @@ pub fn rank_posts(posts: Vec<FeedPost>, now_ms: i64) -> Vec<FeedRankedItem> {
         if post.deleted_at_ms.is_some() || post.dismissed {
             continue;
         }
-        let score = compute_usefulness_score(&post, now_ms);
+        if let Some(prof) = profile {
+            let author_key = post.author_id.as_deref().unwrap_or("");
+            if prof.is_author_muted(author_key)
+                || post.tags.iter().any(|t| prof.is_topic_muted(t))
+            {
+                continue;
+            }
+        }
+        let mut score = compute_usefulness_score(&post, now_ms);
+        if let Some(prof) = profile {
+            score += compute_profile_adjustment(&post, prof, now_ms);
+        }
         if is_in_recent_bucket(&post, now_ms) {
             recent.push(FeedRankedItem {
                 post,

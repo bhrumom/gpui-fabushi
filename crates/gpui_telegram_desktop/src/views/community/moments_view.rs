@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use fabushi_harness::feed::{
     FeedActionKind, FeedAttachmentCard, FeedAuthorKind, FeedMomentMedia, FeedPost, FeedPostOrigin,
-    FeedSignalKind,
+    FeedSignalKind, MomentFeedbackKind, MomentRankMode,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -40,9 +40,9 @@ use super::moments_books_tab::render_moments_books_tab;
 use super::moments_composer::render_moments_composer;
 use super::moments_games_tab::render_moments_games_tab;
 use super::moments_header::{
-    XUnderlineTabItem, render_moment_actor_avatar, render_x_identity_switcher_if_open,
-    render_x_profile_header, render_x_sticky_top_bar, render_x_underline_tabs_bar,
-    resolve_moment_image_source,
+    XUnderlineTabItem, render_moment_actor_avatar, render_moments_reco_profile_panel,
+    render_x_identity_switcher_if_open, render_x_profile_header, render_x_sticky_top_bar,
+    render_x_underline_tabs_bar, resolve_moment_image_source,
 };
 use super::moments_music_tab::render_moments_music_tab;
 use super::moments_shop_tab::render_moments_shop_tab;
@@ -248,6 +248,10 @@ pub fn render_moments_surface(
 
                 // Inline X "有什么新鲜事？" Composer for post-stream tabs
                 feed_col = feed_col.child(render_moments_composer(ws, mode, true, cx));
+
+                if moments.reco_profile_open {
+                    feed_col = feed_col.child(render_moments_reco_profile_panel(ws, mode, cx));
+                }
 
                 // Collapsible Editorial Brief / Controls / Status / Sync Error banners
                 let banner_pad = if docked { 12.0 } else { 16.0 };
@@ -657,7 +661,7 @@ pub(super) fn render_moment_feed_card(
             if let Some(url) = urls.get(range_ix).cloned() {
                 let pid = pid_read.clone();
                 let _ = weak.update(app_cx, |this, view_cx| {
-                    this.mark_editorial_post_read(pid, view_cx);
+                    this.record_moment_click_and_mark_read(pid, view_cx);
                     this.open_editorial_link(url, view_cx);
                 });
             }
@@ -691,8 +695,31 @@ pub(super) fn render_moment_feed_card(
     let post_id_discuss_menu = post.id.clone();
     let post_id_start_menu = post.id.clone();
     let post_id_start_bar = post.id.clone();
+    let author_id_mute = author_id.clone();
+    let post_id_not_interested = post.id.clone();
+    let post_id_hide_menu = post.id.clone();
+    let post_id_mute_topic = post.id.clone();
+    let post_id_mute_author = post.id.clone();
+    let primary_tag_for_mute = post
+        .tags
+        .first()
+        .map(|t| t.trim().trim_start_matches('#').to_string())
+        .filter(|t| !t.is_empty());
+    let is_bot_autonomous = post.moment_origin == FeedPostOrigin::BotAutonomous;
     let is_start_now =
         post.action_kind == FeedActionKind::StartNow || post.action_prompt.is_some();
+    let reco_reason_text = if moments.rank_mode == MomentRankMode::Recommended {
+        moments
+            .recommendation_reasons
+            .get(&post.id)
+            .cloned()
+            .or_else(|| {
+                let w = post.why_shown.trim();
+                (!w.is_empty()).then(|| w.to_string())
+            })
+    } else {
+        None
+    };
 
     // 1. Single-line X Author Header: Bold Name + BOT badge + @handle + · rel_time | unread dot + ···
     let author_header = div()
@@ -826,7 +853,28 @@ pub(super) fn render_moment_feed_card(
         .gap(px(5.0))
         .child(author_header);
 
-    // Subtle inline X overflow menu when `···` is toggled (View Profile / Discuss / Start / Delete)
+    if let Some(reason_label) = reco_reason_text {
+        let prefix = tr_str(lang, "推荐", "For You");
+        right_col = right_col.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(ob.text_dim())
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::Sparkles,
+                    10.5,
+                    ob.text_dim(),
+                ))
+                .child(div().truncate().child(format!("{prefix} · {reason_label}"))),
+        );
+    }
+
+    // Subtle inline X overflow menu when `···` is toggled (View Profile / Discuss / Start / Feedback / Delete)
     if is_menu_open {
         right_col = right_col.child(
             div()
@@ -917,6 +965,131 @@ pub(super) fn render_moment_feed_card(
                                 }),
                             )
                             .child(tr_str(lang, "✨ 立即开始", "✨ Start now")),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-menu-not-interested-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.submit_moment_feedback(
+                                    post_id_not_interested.clone(),
+                                    MomentFeedbackKind::NotInterested,
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(lang, "不感兴趣", "Not Interested")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-menu-hide-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.submit_moment_feedback(
+                                    post_id_hide_menu.clone(),
+                                    MomentFeedbackKind::Hide,
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(lang, "隐藏此动态", "Hide Post")),
+                )
+                .when_some(primary_tag_for_mute, |row, tag_to_mute| {
+                    let tag_label = if is_zh {
+                        format!("少看「#{tag_to_mute}」")
+                    } else {
+                        format!("Mute #{tag_to_mute}")
+                    };
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "moment-menu-mute-topic-{id_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_moment_feedback(
+                                        post_id_mute_topic.clone(),
+                                        MomentFeedbackKind::MuteTopic {
+                                            topic: tag_to_mute.clone(),
+                                        },
+                                        None,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tag_label),
+                    )
+                })
+                .when(is_bot_autonomous, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "moment-menu-mute-author-{id_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_moment_feedback(
+                                        post_id_mute_author.clone(),
+                                        MomentFeedbackKind::MuteAuthor {
+                                            author_id: author_id_mute.clone(),
+                                        },
+                                        None,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(
+                                lang,
+                                "屏蔽该作者自动总结",
+                                "Mute Bot Auto Insights",
+                            )),
                     )
                 })
                 .when(can_delete, |row| {

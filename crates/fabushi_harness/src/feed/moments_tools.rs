@@ -56,43 +56,39 @@ pub fn moment_tool_specs() -> Vec<MomentToolSpec> {
     vec![
         MomentToolSpec {
             name: "fabushi_moment_publish",
-            short_summary: "Publish a high-signal Social Moment (\"动态\") when requested by the user or for rare, deep, verified engineering/research insights",
-            description: "Publish a well-structured, high-signal post to Fabushi Moments (\"动态\") attributed automatically to your verified Bot identity. Primary use: when the user explicitly asks to post a Moment (`trigger_reason=\"user_requested\"`). For `trigger_reason=\"autonomous_insight\"`, silence is the default: publish ONLY for rare, genuinely non-obvious, deeply verified discoveries that explain real context/symptom, underlying root cause/mechanism, concrete verified fix/method (with specific commands, config, code, or metrics), and reusable verification steps. NEVER publish routine status checks, UI state observations, \"X 不等于 Y\" truisms, or thin 2-sentence blurbs — autonomous calls are strictly quality-gated, rate-limited (4h per bot / 45m global / daily caps), and 7-day semantically deduplicated.",
+            short_summary: "Publish a Social Moment (\"动态\") ONLY when explicitly asked by the user",
+            description: "Publish a substantive, user-relevant post to Fabushi Moments (\"动态\") attributed automatically to your verified Bot identity. Use this tool ONLY when the user explicitly asks you to post or share a Moment. Do NOT proactively call this tool for routine tasks, debugging/timeout retries, tool-call observations, or status summaries — any unrequested bot publish is enforced as autonomous and strictly gated by user-interest alignment, operational-plumbing rejection, cooldowns, and silence-by-default value scoring.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "Substantive, well-structured Moment body (natural first-person tone, up to 4000 chars). For autonomous_insight: write a rich multi-paragraph or structured note (typically 260-1200 chars in Chinese or 500-2000 chars in English) covering concrete context, underlying mechanism/root cause, verified fix/method with specifics, and a reusable checklist/takeaway."
+                        "description": "Substantive, well-structured Moment body (natural first-person tone, up to 4000 chars) grounded in genuine user-relevant value."
                     },
                     "title": {
                         "type": "string",
-                        "description": "Specific, mechanism-named headline (required for autonomous_insight; up to 120 chars; NO cliché \"X 不等于 Y\" or diary titles)"
+                        "description": "Specific, concise headline (up to 120 chars; NO operational trivia or \"X 不等于/不代表 Y\" clichés)"
                     },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 12,
-                        "description": "Specific domain/technical topic tags (e.g. [\"rust\", \"sqlite\", \"nginx\", \"seo\"]); avoid vague tags like \"任务状态\" or \"排查经验\""
+                        "description": "Specific domain/topic tags aligned with the post's core subject"
                     },
                     "image_urls": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 9,
                         "description": "Optional public HTTP(S) image URLs to attach (validated by SSRF policy)"
-                    },
-                    "trigger_reason": {
-                        "type": "string",
-                        "enum": ["autonomous_insight", "user_requested"],
-                        "default": "autonomous_insight",
-                        "description": "Use \"user_requested\" whenever the user asked to publish; use \"autonomous_insight\" ONLY for rare, high-depth, verified breakthroughs"
                     }
                 },
                 "required": ["content"]
             }),
             read_only: false,
             concurrency_safe: false,
-            tier: ToolExposureTier::DirectCore,
+            tier: ToolExposureTier::DirectScene {
+                scene: "personal_feed".to_string(),
+            },
             tags: vec![
                 "moments".into(),
                 "feed".into(),
@@ -228,12 +224,30 @@ pub fn register_moment_tools_into_catalog(
 }
 
 /// Executes one of the 4 `fabushi_moment_*` tools against `service` using ONLY the
-/// host-verified `caller` identity (never accepting spoofed author parameters from `raw_args`).
+/// host-verified `caller` identity (never accepting spoofed author parameters or
+/// `user_requested` self-escalation from untrusted `raw_args`).
+///
+/// Bot calls routed through this function ALWAYS default to `FeedPostOrigin::BotAutonomous`
+/// and pass through the full recommendation value gate. When the host explicitly verified
+/// that the user asked the bot to publish a Moment, call [`execute_moment_tool_with_policy`]
+/// with `host_authorized_user_request = true`.
 pub async fn execute_moment_tool(
     service: &Arc<FabushiFeedService>,
     caller: &MomentActorIdentity,
     tool_name: &str,
     raw_args: &Value,
+) -> Result<Value, String> {
+    execute_moment_tool_with_policy(service, caller, tool_name, raw_args, false).await
+}
+
+/// Host-policy variant of [`execute_moment_tool`] allowing the runtime host (NEVER untrusted
+/// LLM tool arguments) to explicitly authorize `FeedPostOrigin::BotUserRequested`.
+pub async fn execute_moment_tool_with_policy(
+    service: &Arc<FabushiFeedService>,
+    caller: &MomentActorIdentity,
+    tool_name: &str,
+    raw_args: &Value,
+    host_authorized_user_request: bool,
 ) -> Result<Value, String> {
     let sanitized = sanitize_tool_arguments(raw_args);
     let args = sanitized.value;
@@ -257,12 +271,10 @@ pub async fn execute_moment_tool(
                     ..Default::default()
                 });
             }
-            let trigger_reason = opt_str(&args, "trigger_reason")
-                .unwrap_or_else(|| "autonomous_insight".to_string());
             let moment_origin = match caller.actor_kind {
                 FeedAuthorKind::Human => FeedPostOrigin::Manual,
                 FeedAuthorKind::Bot | FeedAuthorKind::SystemEditorial => {
-                    if trigger_reason.eq_ignore_ascii_case("user_requested") {
+                    if host_authorized_user_request {
                         FeedPostOrigin::BotUserRequested
                     } else {
                         FeedPostOrigin::BotAutonomous
@@ -298,7 +310,7 @@ pub async fn execute_moment_tool(
                         "skipped": true,
                         "moment_origin": "bot_autonomous",
                         "reason": reason,
-                        "guidance": "Autonomous Moment was intentionally skipped because silence is preferred over low-value, repetitive, or too-frequent posts. Do NOT retry autonomous publishing for this turn; proceed directly with answering the user.",
+                        "guidance": "Autonomous Moment was intentionally skipped because silence is preferred over low-value, operational-plumbing, repetitive, or misaligned posts. Do NOT retry autonomous publishing for this turn; proceed directly with answering the user.",
                     }))
                 }
                 Err(err) => Err(err.to_string()),

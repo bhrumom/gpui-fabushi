@@ -20,7 +20,9 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{delete, get, post},
 };
-use fabushi_harness::feed::validate_and_normalize_public_url;
+use fabushi_harness::feed::{
+    MomentFeedbackKind, UserContentSignalKind, validate_and_normalize_public_url,
+};
 use fabushi_harness::{
     DEFAULT_COVER_PRESET, FeedAuthorKind, FeedPost, FeedPostOrigin, MAX_MOMENT_BODY_CHARS,
     MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS, MAX_MOMENT_TITLE_CHARS,
@@ -28,12 +30,14 @@ use fabushi_harness::{
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentAuthorKindDto,
-    FabushiMomentDeleteResponse, FabushiMomentMediaDto, FabushiMomentOriginDto,
+    FabushiMomentDeleteResponse, FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest,
+    FabushiMomentFeedbackResponse, FabushiMomentMediaDto, FabushiMomentOriginDto,
     FabushiMomentProfileDto, FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest,
-    FabushiMomentPublishRequest, FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest,
-    FabushiMomentToggleLikeResponse, FabushiMomentsListResponse,
+    FabushiMomentPublishRequest, FabushiMomentPublishResponse, FabushiMomentRankModeDto,
+    FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse, FabushiMomentsListResponse,
 };
 use serde::Deserialize;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::db::ServerDatabase;
@@ -45,6 +49,7 @@ use crate::db::moments_store::{
     extract_server_media_id, parse_scoped_default_bot_owner, scoped_default_bot_actor_id,
 };
 use crate::routes::hermes::caller_is_admin;
+use crate::routes::moments_reco_bridge;
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
@@ -59,6 +64,7 @@ pub struct MomentsListQuery {
     pub author_id: Option<String>,
     pub author_bot_id: Option<i64>,
     pub limit: Option<usize>,
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -82,10 +88,18 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/fabushi/moments/profile",
             get(moments_profile_get).put(moments_profile_put),
         )
+        .route(
+            "/api/v1/fabushi/moments/recommendation-profile",
+            get(moments_recommendation_profile_get),
+        )
         .route("/api/v1/fabushi/moments/{id}", delete(moments_delete))
         .route(
             "/api/v1/fabushi/moments/{id}/like",
             post(moments_toggle_like),
+        )
+        .route(
+            "/api/v1/fabushi/moments/{id}/feedback",
+            post(moments_feedback_post),
         )
         .route(
             "/api/v1/fabushi/moments/{id}/comments",
@@ -99,10 +113,23 @@ pub fn router() -> Router<Arc<AppState>> {
 }
 
 /// Persists a `fabushi_harness::FeedPost` published by a server-side `HermesEngine` directly into
-/// V62 `fabushi_moments_posts` (idempotent on `post.id`).
+/// V62 `fabushi_moments_posts` (idempotent on `post.id`), enforcing the Layer-1 Autonomous Value
+/// Gate on all `BotAutonomous` posts.
 pub fn persist_harness_feed_post_to_server_moments(
     db: &ServerDatabase,
     fallback_owner_user_id: Option<i64>,
+    post: &FeedPost,
+) {
+    persist_harness_feed_post_to_server_moments_with_feed(db, fallback_owner_user_id, None, post);
+}
+
+/// Variant of [`persist_harness_feed_post_to_server_moments`] that accepts the owner's per-user
+/// [`fabushi_harness::FabushiFeedService`] so warm-profile `BotAutonomous` insights are gated
+/// against the owner's live `UserInterestProfile` rather than a cold-start profile.
+pub fn persist_harness_feed_post_to_server_moments_with_feed(
+    db: &ServerDatabase,
+    fallback_owner_user_id: Option<i64>,
+    owner_feed: Option<&fabushi_harness::FabushiFeedService>,
     post: &FeedPost,
 ) {
     let body = post.body.trim();
@@ -162,6 +189,43 @@ pub fn persist_harness_feed_post_to_server_moments(
         }
     };
 
+    let title: String = post
+        .title
+        .trim()
+        .chars()
+        .take(MAX_MOMENT_TITLE_CHARS)
+        .collect();
+    let body_clamped: String = body.chars().take(MAX_MOMENT_BODY_CHARS).collect();
+    let tags = sanitize_tags(&post.tags);
+
+    if source_origin == FabushiMomentOriginDto::BotAutonomous {
+        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate_with_feed(
+            None,
+            owner_feed,
+            db,
+            owner_user_id,
+            &author_id,
+            post.author_bot_id,
+            &title,
+            &body_clamped,
+            &tags,
+        );
+        if !decision.accepted {
+            tracing::warn!(
+                post_id = %post.id,
+                owner_user_id,
+                author_id = %author_id,
+                expected_value = decision.expected_value,
+                threshold = decision.threshold,
+                reject_reason = %decision.reject_reason.as_deref().unwrap_or("value_gate_rejected"),
+                phase = "server_moment_callback",
+                error_code = "autonomous_value_gate_rejected",
+                "Rejected low-value/plumbing BotAutonomous Moment in server callback"
+            );
+            return;
+        }
+    }
+
     let media: Vec<FabushiMomentMediaDto> = post
         .media
         .iter()
@@ -213,15 +277,10 @@ pub fn persist_harness_feed_post_to_server_moments(
         )
         .ok()
         .flatten(),
-        title: post
-            .title
-            .trim()
-            .chars()
-            .take(MAX_MOMENT_TITLE_CHARS)
-            .collect(),
-        body: body.chars().take(MAX_MOMENT_BODY_CHARS).collect(),
+        title,
+        body: body_clamped,
         media,
-        tags: sanitize_tags(&post.tags),
+        tags,
         source_origin,
         created_at_ms: Some(post.created_at_ms),
     };
@@ -232,12 +291,12 @@ pub fn persist_harness_feed_post_to_server_moments(
             phase = "server_moment_callback",
             error_code = "moment_persist_failed",
             error = %err,
-            "Failed persisting server-side Hermes Moment into V62 moments store"
+            "Failed persisting server-side Fabushi Moment into V62 moments store"
         );
     }
 }
 
-/// `GET /api/v1/fabushi/moments`
+/// `GET /api/v1/fabushi/moments` (supports `?sort=recommended|latest`)
 async fn moments_list(
     State(state): State<Arc<AppState>>,
     auth: AuthBearer,
@@ -247,6 +306,15 @@ async fn moments_list(
         .limit
         .unwrap_or(DEFAULT_SERVER_MOMENTS_LIMIT)
         .clamp(1, MAX_SERVER_MOMENTS_LIMIT);
+    let rank_mode = query
+        .sort
+        .as_deref()
+        .and_then(FabushiMomentRankModeDto::parse);
+    let fetch_limit = if rank_mode == Some(FabushiMomentRankModeDto::Recommended) {
+        (limit.saturating_mul(2)).min(MAX_SERVER_MOMENTS_LIMIT)
+    } else {
+        limit
+    };
     let filter = ServerMomentListQuery {
         viewer_user_id: auth.user_id.0 as i64,
         author_id: query
@@ -256,10 +324,21 @@ async fn moments_list(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         author_bot_id: query.author_bot_id,
-        limit,
+        limit: fetch_limit,
     };
     match state.db.list_moments(&filter) {
-        Ok(resp) => Json::<FabushiMomentsListResponse>(resp).into_response(),
+        Ok(mut resp) => {
+            if let Some(FabushiMomentRankModeDto::Recommended) = rank_mode {
+                moments_reco_bridge::rank_server_moments_for_viewer(
+                    &state,
+                    auth.user_id,
+                    &mut resp,
+                    FabushiMomentRankModeDto::Recommended,
+                    limit,
+                );
+            }
+            Json::<FabushiMomentsListResponse>(resp).into_response()
+        }
         Err(err) => map_telegram_err(err),
     }
 }
@@ -348,6 +427,37 @@ async fn moments_publish(
         .chars()
         .take(MAX_MOMENT_TITLE_CHARS)
         .collect::<String>();
+    let sanitized_tags = sanitize_tags(&req.tags);
+
+    // Enforce Layer-1 Autonomous Value Gate on Server for ALL BotAutonomous publishes.
+    if source_origin == FabushiMomentOriginDto::BotAutonomous {
+        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate(
+            Some(&state),
+            &state.db,
+            actor.owner_user_id,
+            &actor.actor_id,
+            actor.bot_id,
+            &title,
+            body,
+            &sanitized_tags,
+        );
+        if !decision.accepted {
+            let reason = decision
+                .reject_reason
+                .unwrap_or_else(|| "below_value_threshold".to_string());
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "autonomous_value_gate_rejected",
+                    "message": format!("Autonomous Moment rejected by value gate: {reason}"),
+                    "reject_reason": reason,
+                    "expected_value": decision.expected_value,
+                    "threshold": decision.threshold,
+                })),
+            )
+                .into_response();
+        }
+    }
 
     let input = ServerMomentPostInput {
         id: explicit_id,
@@ -362,13 +472,26 @@ async fn moments_publish(
         title,
         body: body.to_string(),
         media,
-        tags: sanitize_tags(&req.tags),
+        tags: sanitized_tags,
         source_origin,
         created_at_ms: None,
     };
 
     match state.db.upsert_moment_post(&input) {
-        Ok(post) => Json(FabushiMomentPublishResponse { post }).into_response(),
+        Ok(post) => {
+            if post.source_origin == FabushiMomentOriginDto::Manual {
+                moments_reco_bridge::record_moment_signal_to_harness(
+                    &state,
+                    auth.user_id,
+                    Some(&post),
+                    UserContentSignalKind::UserAuthoredPost,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Json(FabushiMomentPublishResponse { post }).into_response()
+        }
         Err(err) => map_telegram_err(err),
     }
 }
@@ -387,12 +510,34 @@ async fn moments_delete(
             "Moment id cannot be empty",
         );
     }
+    let post_before = state
+        .db
+        .get_moment_post_by_id(&pid, Some(auth.user_id.0 as i64))
+        .ok()
+        .flatten();
     let is_admin = caller_is_admin(&state, auth.user_id);
     match state
         .db
         .delete_moment_post(&pid, auth.user_id.0 as i64, is_admin)
     {
-        Ok(deleted) => Json(FabushiMomentDeleteResponse { id: pid, deleted }).into_response(),
+        Ok(deleted) => {
+            if deleted {
+                if let Some(ref post) = post_before {
+                    if post.source_origin == FabushiMomentOriginDto::BotAutonomous {
+                        moments_reco_bridge::record_moment_signal_to_harness(
+                            &state,
+                            auth.user_id,
+                            Some(post),
+                            UserContentSignalKind::DeleteAutonomous,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            Json(FabushiMomentDeleteResponse { id: pid, deleted }).into_response()
+        }
         Err(err) => map_telegram_err(err),
     }
 }
@@ -441,15 +586,208 @@ async fn moments_toggle_like(
         Err(resp) => return resp,
     };
 
+    let post_opt = state
+        .db
+        .get_moment_post_by_id(&pid, Some(auth.user_id.0 as i64))
+        .ok()
+        .flatten();
     match state.db.toggle_moment_like(&pid, &actor) {
-        Ok((liked, likes)) => Json(FabushiMomentToggleLikeResponse {
-            post_id: pid,
-            liked,
-            likes,
-        })
-        .into_response(),
+        Ok((liked, likes)) => {
+            moments_reco_bridge::record_moment_signal_to_harness(
+                &state,
+                auth.user_id,
+                post_opt.as_ref(),
+                if liked {
+                    UserContentSignalKind::Like
+                } else {
+                    UserContentSignalKind::Unlike
+                },
+                None,
+                None,
+                None,
+            );
+            Json(FabushiMomentToggleLikeResponse {
+                post_id: pid,
+                liked,
+                likes,
+            })
+            .into_response()
+        }
         Err(err) => map_telegram_err(err),
     }
+}
+
+/// `POST /api/v1/fabushi/moments/{id}/feedback`
+async fn moments_feedback_post(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+    Path(post_id): Path<String>,
+    Json(req): Json<FabushiMomentFeedbackRequest>,
+) -> Response {
+    let pid = post_id.trim().to_string();
+    if pid.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_post_id",
+            "Moment id cannot be empty",
+        );
+    }
+
+    let viewer_uid = auth.user_id.0 as i64;
+    // Strictly enforces owner visibility for BotAutonomous & user-scoped default-bot posts.
+    let post_opt = state
+        .db
+        .get_moment_post_by_id(&pid, Some(viewer_uid))
+        .ok()
+        .flatten();
+
+    let is_global_mute_with_explicit_target = match req.kind {
+        FabushiMomentFeedbackKindDto::MuteTopic => req
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty()),
+        FabushiMomentFeedbackKindDto::MuteAuthor => req
+            .author_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    };
+
+    if post_opt.is_none() && !is_global_mute_with_explicit_target {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "moment_not_found",
+            &format!("Moment '{pid}' not found"),
+        );
+    }
+
+    let hides_post = matches!(
+        req.kind,
+        FabushiMomentFeedbackKindDto::NotInterested | FabushiMomentFeedbackKindDto::Hide
+    );
+    let mut hidden = false;
+    if hides_post {
+        match state.db.upsert_moment_viewer_feedback(
+            &pid,
+            viewer_uid,
+            Some(true),
+            Some(req.kind == FabushiMomentFeedbackKindDto::NotInterested),
+            None,
+            None,
+            req.kind.as_str(),
+            req.reason.as_deref(),
+        ) {
+            Ok(fb) => {
+                hidden = fb.hidden || fb.not_interested;
+            }
+            Err(err) => return map_telegram_err(err),
+        }
+    } else if post_opt.is_some() {
+        let _ = state.db.upsert_moment_viewer_feedback(
+            &pid,
+            viewer_uid,
+            None,
+            None,
+            None,
+            None,
+            req.kind.as_str(),
+            req.reason.as_deref(),
+        );
+    }
+
+    let topic_resolved = req
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| post_opt.as_ref().and_then(|p| p.tags.first().cloned()))
+        .unwrap_or_default();
+    let author_resolved = req
+        .author_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| post_opt.as_ref().and_then(|p| p.author_id.clone()))
+        .unwrap_or_default();
+
+    let harness_feedback = match req.kind {
+        FabushiMomentFeedbackKindDto::NotInterested => MomentFeedbackKind::NotInterested,
+        FabushiMomentFeedbackKindDto::Hide => MomentFeedbackKind::Hide,
+        FabushiMomentFeedbackKindDto::ShowMore => MomentFeedbackKind::ShowMore,
+        FabushiMomentFeedbackKindDto::Click => MomentFeedbackKind::Click,
+        FabushiMomentFeedbackKindDto::Dwell => MomentFeedbackKind::Dwell {
+            dwell_ms: req.dwell_ms.unwrap_or(0),
+        },
+        FabushiMomentFeedbackKindDto::Impression => MomentFeedbackKind::Impression,
+        FabushiMomentFeedbackKindDto::MuteTopic => MomentFeedbackKind::MuteTopic {
+            topic: topic_resolved.clone(),
+        },
+        FabushiMomentFeedbackKindDto::MuteAuthor => MomentFeedbackKind::MuteAuthor {
+            author_id: author_resolved.clone(),
+        },
+    };
+
+    // Route through EXACTLY ONE profile ingestion path (zero double-counting!):
+    // - If the post already lives in the user's harness `feed` DB, `record_moment_feedback`
+    //   handles dismiss + engagement + UserContentSignal in one atomic step.
+    // - Otherwise (server-only V62 post or explicit MuteTopic/MuteAuthor), ingest the enriched
+    //   signal once via `record_moment_signal_to_harness` with full V62 post metadata.
+    let mut handled_by_feed = false;
+    if let Some(feed) = moments_reco_bridge::resolve_user_feed_service(&state, auth.user_id) {
+        let post_in_harness = feed.get_post(&pid).ok().flatten().is_some();
+        if post_in_harness {
+            if let Ok(outcome) =
+                feed.record_moment_feedback(&pid, harness_feedback, req.reason.as_deref())
+            {
+                hidden = hidden || outcome.hidden;
+                handled_by_feed = true;
+            }
+        }
+    }
+
+    if !handled_by_feed {
+        let signal_kind = match req.kind {
+            FabushiMomentFeedbackKindDto::NotInterested => UserContentSignalKind::NotInterested,
+            FabushiMomentFeedbackKindDto::Hide => UserContentSignalKind::Hide,
+            FabushiMomentFeedbackKindDto::ShowMore => UserContentSignalKind::ShowMore,
+            FabushiMomentFeedbackKindDto::Click => UserContentSignalKind::Click,
+            FabushiMomentFeedbackKindDto::Dwell => UserContentSignalKind::Dwell {
+                dwell_ms: req.dwell_ms.unwrap_or(0),
+            },
+            FabushiMomentFeedbackKindDto::Impression => UserContentSignalKind::Impression,
+            FabushiMomentFeedbackKindDto::MuteTopic => UserContentSignalKind::MuteTopic,
+            FabushiMomentFeedbackKindDto::MuteAuthor => UserContentSignalKind::MuteAuthor,
+        };
+        moments_reco_bridge::record_moment_signal_to_harness(
+            &state,
+            auth.user_id,
+            post_opt.as_ref(),
+            signal_kind,
+            (!topic_resolved.is_empty()).then_some(topic_resolved.as_str()),
+            (!author_resolved.is_empty()).then_some(author_resolved.as_str()),
+            req.reason.as_deref(),
+        );
+    }
+
+    Json(FabushiMomentFeedbackResponse {
+        ok: true,
+        post_id: pid,
+        hidden,
+    })
+    .into_response()
+}
+
+/// `GET /api/v1/fabushi/moments/recommendation-profile`
+async fn moments_recommendation_profile_get(
+    State(state): State<Arc<AppState>>,
+    auth: AuthBearer,
+) -> Response {
+    let summary = moments_reco_bridge::build_recommendation_profile_summary(&state, auth.user_id);
+    Json(summary).into_response()
 }
 
 /// `POST /api/v1/fabushi/moments/{id}/comments`
@@ -499,6 +837,11 @@ async fn moments_add_comment(
         Err(resp) => return resp,
     };
 
+    let post_opt = state
+        .db
+        .get_moment_post_by_id(&pid, Some(auth.user_id.0 as i64))
+        .ok()
+        .flatten();
     let input = ServerMomentCommentInput {
         post_id: pid,
         author: actor,
@@ -518,7 +861,18 @@ async fn moments_add_comment(
     };
 
     match state.db.add_moment_comment(&input) {
-        Ok(comment) => Json(FabushiMomentAddCommentResponse { comment }).into_response(),
+        Ok(comment) => {
+            moments_reco_bridge::record_moment_signal_to_harness(
+                &state,
+                auth.user_id,
+                post_opt.as_ref(),
+                UserContentSignalKind::Comment,
+                None,
+                None,
+                Some(body),
+            );
+            Json(FabushiMomentAddCommentResponse { comment }).into_response()
+        }
         Err(err) => map_telegram_err(err),
     }
 }
@@ -1515,12 +1869,12 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Alice publishes as her own bot -> succeeds with server-verified bot identity.
+        // Alice publishes a user-requested public Moment as her own bot -> succeeds with server-verified bot identity.
         let alice_bot_req = serde_json::to_vec(&FabushiMomentPublishRequest {
             author_kind: FabushiMomentAuthorKindDto::Bot,
             author_bot_id: Some(alice_bot.bot_user_id),
             body: "Fixed cargo lock contention cleanly.".to_string(),
-            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            source_origin: FabushiMomentOriginDto::BotUserRequested,
             ..Default::default()
         })
         .unwrap();
@@ -1547,7 +1901,7 @@ mod tests {
         assert_eq!(bot_pub.post.author_name, "Alice Ops Bot");
         assert_eq!(
             bot_pub.post.source_origin,
-            FabushiMomentOriginDto::BotAutonomous
+            FabushiMomentOriginDto::BotUserRequested
         );
 
         // Bob CAN see Alice's bot Moment in GET /api/v1/fabushi/moments, like it, and comment on it.
@@ -1818,12 +2172,21 @@ mod tests {
 
         let app = router().with_state(Arc::clone(&state));
 
-        // 1. Non-admin Alice publishes as Official Default Bot 777_000 with explicit id.
+        // 1. Non-admin Alice publishes a substantive insight as Official Default Bot 777_000 with explicit id.
+        let high_value_title =
+            "SQLite WAL Reader Pool Architecture for Low-Latency Desktop Indexing".to_string();
+        let high_value_body = "Separating WAL read connections from the exclusive write mutex removes UI stalls during workspace indexing.\n\n\
+            1. Root Cause: Sharing one SQLite connection between background indexers and foreground feed reads caused 240ms p99 lock waits.\n\
+            2. Verified Design: Opening up to 4 `SQLITE_OPEN_READ_ONLY` WAL readers with `busy_timeout = 5000` dropped p99 read latency from 240ms to 11ms.\n\
+            3. Actionable Takeaway: Isolate read-only query pools behind `PRAGMA query_only = ON` and chunk `IN (...)` batch hydrations at 400 rows."
+            .to_string();
         let alice_pub_body = serde_json::to_vec(&FabushiMomentPublishRequest {
             author_kind: FabushiMomentAuthorKindDto::Bot,
             author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
             author_name: Some("Fabushi AI".to_string()),
-            body: "Alice's Fabushi AI finished indexing workspace docs.".to_string(),
+            title: Some(high_value_title.clone()),
+            body: high_value_body.clone(),
+            tags: vec!["sqlite".to_string(), "architecture".to_string()],
             source_origin: FabushiMomentOriginDto::BotAutonomous,
             ..Default::default()
         })
@@ -1858,7 +2221,9 @@ mod tests {
         let bob_pub_body = serde_json::to_vec(&FabushiMomentPublishRequest {
             author_kind: FabushiMomentAuthorKindDto::Bot,
             author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
-            body: "Alice's Fabushi AI finished indexing workspace docs.".to_string(),
+            title: Some(high_value_title),
+            body: high_value_body,
+            tags: vec!["sqlite".to_string(), "architecture".to_string()],
             source_origin: FabushiMomentOriginDto::BotAutonomous,
             ..Default::default()
         })
@@ -1922,8 +2287,29 @@ mod tests {
             .unwrap();
         assert_eq!(bob_del_alice.status(), StatusCode::FORBIDDEN);
 
-        // 4. Both Alice and Bob can like the same post as 777_000 independently without erasing
-        // each other's like.
+        // 4. Both Alice and Bob can like a public Moment as 777_000 independently without erasing
+        // each other's like (while Bob gets 404 trying to like Alice's private BotAutonomous post).
+        let alice_pub_shared = serde_json::to_vec(&FabushiMomentPublishRequest {
+            body: "Shared public Moment for 777_000 scoped-like test.".to_string(),
+            source_origin: FabushiMomentOriginDto::Manual,
+            ..Default::default()
+        })
+        .unwrap();
+        let pub_shared_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments?id=fpost_alice_pub_777")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(alice_pub_shared))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_shared_resp.status(), StatusCode::OK);
+
         let like_777_payload = serde_json::to_vec(&FabushiMomentToggleLikeRequest {
             actor_kind: FabushiMomentAuthorKindDto::Bot,
             actor_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
@@ -1935,7 +2321,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777/like")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
                     .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(like_777_payload.clone()))
@@ -1954,7 +2340,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777/like")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
                     .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(like_777_payload.clone()))
@@ -1979,7 +2365,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777/like")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
                     .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(like_777_payload))
@@ -2303,5 +2689,673 @@ mod tests {
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::OK);
         assert!(!state.db.user_can_access_media(UserId(7202), "alice_moment_img").unwrap());
+    }
+
+    #[tokio::test]
+    async fn moments_routes_value_gate_rejects_operational_plumbing_and_isolates_autonomous_posts() {
+        let state = test_state();
+        let alice_token = seed_user(&state, 8101, "alice_vg", "Alice VG", false);
+        let bob_token = seed_user(&state, 8102, "bob_vg", "Bob VG", false);
+        crate::server::ensure_default_ai_bot(&state.db);
+        state
+            .db
+            .ensure_bot_registry_for_existing_bot_user(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                0,
+                "Official Fabushi AI Assistant",
+            )
+            .unwrap();
+        let app = router().with_state(Arc::clone(&state));
+
+        // 1. All 4 screenshot operational-debugging trivia cases MUST be rejected with 422!
+        let plumbing_cases = [
+            (
+                "启动超时，先查状态再重试",
+                "我启动小程序时遇到30秒超时，随后查询状态发现循环任务其实已经在跑，已发送15/250条，不要盲目重试。",
+                vec!["miniapp", "timeout"],
+            ),
+            (
+                "工具调用成功，不代表已切到在线版",
+                "我发现网页工具返回 success 时，不代表 online_web 已经切到在线版，app_id 仍停留在离线模式，需要额外查状态确认。",
+                vec!["webmcp", "online_web"],
+            ),
+            (
+                "暂存不等于已发送",
+                "我在核对UDP广播发送结果时发现，界面提示暂存成功并不等于已发送，必须检查底层回执计数。",
+                vec!["udp", "broadcast"],
+            ),
+            (
+                "循环开关已开，不等于发送任务在跑",
+                "循环开关已开不等于后台发送任务在跑，工具状态轮询显示队列卡在待启动阶段，需先查状态再触发。",
+                vec!["loop", "status"],
+            ),
+        ];
+
+        for (idx, (title, body, tags)) in plumbing_cases.iter().enumerate() {
+            let payload = serde_json::to_vec(&FabushiMomentPublishRequest {
+                author_kind: FabushiMomentAuthorKindDto::Bot,
+                author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                title: Some((*title).to_string()),
+                body: (*body).to_string(),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                ..Default::default()
+            })
+            .unwrap();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/fabushi/moments?id=fpost_plumb_{idx}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "plumbing case '{title}' must be rejected with 422"
+            );
+            let err_json: serde_json::Value = read_json(resp).await;
+            assert_eq!(err_json["error"], "autonomous_value_gate_rejected");
+            assert!(
+                err_json["reject_reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("internal_operational_plumbing"),
+                "unexpected reject_reason for '{title}': {err_json}"
+            );
+        }
+
+        // 2. High-value substantive insight passes the Value Gate (200 OK) and stays strictly
+        // isolated to owner Alice (invisible to Bob).
+        let good_payload = serde_json::to_vec(&FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+            title: Some("Local-First Knowledge Graphs for Personal Research Workflows".to_string()),
+            body: "Combining hybrid BM25 lexical recall with lightweight dense vector projections unlocks sub-20ms offline recall across multi-year research notes.\n\n\
+                   1. Key Insight: Pure vector search misses exact acronyms and citations, whereas pure BM25 misses conceptual paraphrases across English and Chinese.\n\
+                   2. Verified Benchmark: Reciprocal Rank Fusion (k=60) over 50,000 notes raised top-5 recall from 64% to 91% while staying under 18ms on laptop CPUs.\n\
+                   3. Practical Strategy: Index entity relations alongside timestamp decay so active projects naturally surface above archived topics."
+                .to_string(),
+            tags: vec!["research".to_string(), "knowledge_graph".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            ..Default::default()
+        })
+        .unwrap();
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments?id=fpost_good_alice_1")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(good_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Alice sees her bot's autonomous insight; Bob MUST NOT see Alice's private autonomous insight.
+        let alice_list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let alice_list: FabushiMomentsListResponse = read_json(alice_list_resp).await;
+        assert!(alice_list.posts.iter().any(|p| p.id == "fpost_good_alice_1"));
+
+        let bob_list_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_list: FabushiMomentsListResponse = read_json(bob_list_resp).await;
+        assert!(
+            !bob_list.posts.iter().any(|p| p.id == "fpost_good_alice_1"),
+            "Bob must not see Alice's private BotAutonomous Moment"
+        );
+    }
+
+    #[tokio::test]
+    async fn moments_routes_feedback_hides_posts_updates_profile_and_ranks_recommended() {
+        use gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileSummaryDto;
+
+        let state = test_state();
+        let alice_token = seed_user(&state, 8201, "alice_fb", "Alice FB", false);
+        let bob_token = seed_user(&state, 8202, "bob_fb", "Bob FB", false);
+        let app = router().with_state(Arc::clone(&state));
+
+        // Publish 3 public Manual posts from Bob: older Rust/AI post, newer Crypto post, newest Cooking post.
+        let publish_manual = |id: &str, title: &str, body: &str, tags: Vec<&str>| {
+            let app_c = app.clone();
+            let tok = bob_token.clone();
+            let req_bytes = serde_json::to_vec(&FabushiMomentPublishRequest {
+                title: Some(title.to_string()),
+                body: body.to_string(),
+                tags: tags.into_iter().map(str::to_string).collect(),
+                source_origin: FabushiMomentOriginDto::Manual,
+                ..Default::default()
+            })
+            .unwrap();
+            let uri = format!("/api/v1/fabushi/moments?id={id}");
+            async move {
+                let r = app_c
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(req_bytes))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+            }
+        };
+
+        publish_manual(
+            "fpost_reco_rust",
+            "Rust Async Runtime Internals",
+            "Deep dive on Rust work-stealing executors and zero-copy IO buffers for systems engineering.",
+            vec!["rust", "systems"],
+        )
+        .await;
+        publish_manual(
+            "fpost_reco_crypto",
+            "Memecoin Leverage Pumping",
+            "Daily leverage signals for volatile memecoin trading and altcoin pumps.",
+            vec!["memecoin", "crypto"],
+        )
+        .await;
+        publish_manual(
+            "fpost_reco_cooking",
+            "Weekend Pasta Notes",
+            "Simple tomato basil sauce simmered slowly on Sunday afternoon.",
+            vec!["cooking", "pasta"],
+        )
+        .await;
+
+        // Alice likes & signals ShowMore on the Rust post, and sends NotInterested on the Crypto post!
+        let like_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_reco_rust/like")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(like_resp.status(), StatusCode::OK);
+
+        let show_more_body = serde_json::to_vec(&FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::ShowMore,
+            dwell_ms: None,
+            topic: Some("rust".to_string()),
+            author_id: None,
+            reason: None,
+        })
+        .unwrap();
+        let sm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_reco_rust/feedback")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(show_more_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sm_resp.status(), StatusCode::OK);
+        let sm_dto: FabushiMomentFeedbackResponse = read_json(sm_resp).await;
+        assert!(sm_dto.ok && !sm_dto.hidden);
+
+        let neg_body = serde_json::to_vec(&FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::NotInterested,
+            dwell_ms: None,
+            topic: Some("memecoin".to_string()),
+            author_id: None,
+            reason: Some("Not interested in memecoin promos".to_string()),
+        })
+        .unwrap();
+        let neg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_reco_crypto/feedback")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(neg_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(neg_resp.status(), StatusCode::OK);
+        let neg_dto: FabushiMomentFeedbackResponse = read_json(neg_resp).await;
+        assert!(neg_dto.ok && neg_dto.hidden);
+
+        // GET /api/v1/fabushi/moments?sort=recommended excludes the hidden crypto post,
+        // ranks Rust #1 above the newer Cooking post, and populates recommendation_score + reason!
+        let reco_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments?sort=recommended")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reco_resp.status(), StatusCode::OK);
+        let reco_list: FabushiMomentsListResponse = read_json(reco_resp).await;
+        assert!(
+            !reco_list.posts.iter().any(|p| p.id == "fpost_reco_crypto"),
+            "NotInterested post must be hidden from subsequent feeds"
+        );
+        assert_eq!(reco_list.posts.len(), 2);
+        assert_eq!(
+            reco_list.posts[0].id, "fpost_reco_rust",
+            "interest-aligned Rust post must outrank newer unrelated Cooking post in recommended mode"
+        );
+        assert!(reco_list.posts[0].recommendation_score.is_some());
+        assert!(
+            reco_list.posts[0]
+                .recommendation_reason
+                .as_deref()
+                .is_some_and(|r| !r.is_empty())
+        );
+
+        // GET /api/v1/fabushi/moments/recommendation-profile reflects Alice's interests & avoid topics.
+        let prof_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments/recommendation-profile")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prof_resp.status(), StatusCode::OK);
+        let prof_summary: FabushiMomentProfileSummaryDto = read_json(prof_resp).await;
+        assert!(
+            prof_summary.top_interests.iter().any(|t| t == "rust"),
+            "expected 'rust' in top_interests: {:?}",
+            prof_summary.top_interests
+        );
+        assert!(
+            prof_summary.avoid_topics.iter().any(|t| t == "memecoin"),
+            "expected 'memecoin' in avoid_topics: {:?}",
+            prof_summary.avoid_topics
+        );
+        assert!(prof_summary.profile_warmth > 0.0);
+    }
+
+    #[tokio::test]
+    async fn moments_reco_bridge_syncs_community_feedgen_and_pds_signals() {
+        use atproto_core::lexicon::app_bsky::actor::{InterestsPref, MutedWord, MutedWordsPref, Preferences};
+        use atproto_core::syntax::Did;
+        use gpui_telegram_community::human_actor_id_from_uid;
+        use gpui_telegram_community::store::ops as community_ops;
+        use gpui_telegram_proto::community_contracts::{
+            EngagementSignalKind, RecordSignalRequest,
+        };
+
+        let state = test_state();
+        let uid = UserId(8301);
+        let _token = seed_user(&state, uid.0, "alice_bridge", "Alice Bridge", false);
+        let actor_id = human_actor_id_from_uid(uid).expect("human actor id");
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Seed a Community interest signal via Community store & forward via bridge.
+        state
+            .db
+            .pool()
+            .with_transaction(|tx| {
+                community_ops::seed_if_empty_tx(tx, now_ms - 60_000)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO community_actors (actor_id, handle, display_name, actor_kind, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'alice_bridge', 'Alice Bridge', 'human', ?2, ?2)",
+                    rusqlite::params![actor_id, now_ms],
+                )
+                .map_err(|e| gpui_telegram_core::TelegramError::Database(e.to_string()))?;
+                community_ops::record_signal_tx(
+                    tx,
+                    &actor_id,
+                    &RecordSignalRequest {
+                        post_id: "seed_post_01".to_string(),
+                        kind: EngagementSignalKind::ShowMore,
+                        dwell_ms: None,
+                        reason: None,
+                        target_actor_id: None,
+                        community_slug: Some("rust".to_string()),
+                    },
+                    now_ms,
+                )?;
+                Ok(())
+            })
+            .expect("seed community signal");
+
+        // 2. Provision a real ATProto PDS account + DID for Alice, link seed_post_01, and set PDS prefs.
+        let actor_link = crate::atproto_bridge::identity::ensure_human_atproto_identity(
+            &state,
+            uid.0 as i64,
+        )
+        .await
+        .expect("provision human atproto identity");
+        let did_str = actor_link.did.clone();
+        let did = Did::parse(&did_str).unwrap();
+        let post_at_uri = format!("at://{did_str}/app.bsky.feed.post/3k9bridge01");
+        state
+            .db
+            .upsert_atproto_record_link(&crate::db::atproto_bridge_store::AtprotoRecordLinkRow {
+                at_uri: post_at_uri.clone(),
+                cid: "bafyreibridge01".to_string(),
+                did: did_str.clone(),
+                collection: "app.bsky.feed.post".to_string(),
+                rkey: "3k9bridge01".to_string(),
+                entity_kind: "post".to_string(),
+                entity_id: "seed_post_01".to_string(),
+                root_at_uri: None,
+                root_cid: None,
+                parent_at_uri: None,
+                parent_cid: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .expect("link atproto record");
+        state
+            .atproto
+            .pds
+            .store()
+            .put_preferences(
+                &did,
+                &[
+                    Preferences::InterestsPref(InterestsPref {
+                        tags: vec!["photonics".to_string()],
+                    }),
+                    Preferences::MutedWordsPref(MutedWordsPref {
+                        items: vec![MutedWord {
+                            id: None,
+                            value: "gambling_ads".to_string(),
+                            targets: vec!["content".to_string()],
+                            actor_target: None,
+                            expires_at: None,
+                        }],
+                    }),
+                ],
+            )
+            .expect("put pds prefs");
+
+        // Forward a Community signal directly through the bridge -> updates BOTH FeedGen and Harness!
+        moments_reco_bridge::forward_community_signal_to_feedgen_and_harness(
+            &state,
+            uid,
+            &actor_id,
+            &RecordSignalRequest {
+                post_id: "seed_post_01".to_string(),
+                kind: EngagementSignalKind::ShowMore,
+                dwell_ms: None,
+                reason: None,
+                target_actor_id: None,
+                community_slug: Some("rust".to_string()),
+            },
+        );
+
+        let fg_snap = state
+            .atproto
+            .feedgen
+            .get_viewer_profile_snapshot(&did)
+            .expect("feedgen viewer snapshot");
+        assert!(
+            fg_snap
+                .positive_interactions
+                .iter()
+                .any(|i| i.item_uri == post_at_uri && i.net_delta > 0.0),
+            "forward_community_signal_to_feedgen_and_harness must deliver ShowMore into FeedGen"
+        );
+
+        // Run cross-surface sync twice and verify idempotency (second run does NOT double-count!).
+        let profile_1 = moments_reco_bridge::sync_cross_surface_profile_signals(&state, uid)
+            .expect("first cross-surface profile sync");
+        let photonics_score_1 = profile_1.effective_topic_pos_score("photonics", now_ms);
+        assert!(
+            photonics_score_1 > 0.1,
+            "PDS InterestsPref('photonics') must bridge into UserInterestProfile (got {photonics_score_1})"
+        );
+        assert!(
+            profile_1.is_topic_muted("gambling_ads"),
+            "PDS MutedWordsPref('gambling_ads') must bridge into muted_topics"
+        );
+        assert!(
+            profile_1.effective_topic_pos_score("rust", now_ms) > 0.1,
+            "Community affinity('rust') must bridge into UserInterestProfile"
+        );
+
+        let profile_2 = moments_reco_bridge::sync_cross_surface_profile_signals(&state, uid)
+            .expect("second idempotent sync");
+        let photonics_score_2 = profile_2.effective_topic_pos_score("photonics", now_ms);
+        assert!(
+            (photonics_score_2 - photonics_score_1).abs() < 1e-4,
+            "repeated cross-surface sync must be idempotent ({photonics_score_1} vs {photonics_score_2})"
+        );
+    }
+
+    #[tokio::test]
+    async fn moments_routes_cross_tenant_private_autonomous_returns_404_and_feedback_does_not_double_count()
+    {
+        use gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileSummaryDto;
+
+        let state = test_state();
+        let alice_uid = UserId(8401);
+        let bob_uid = UserId(8402);
+        let alice_token = seed_user(&state, alice_uid.0, "alice_iso", "Alice Iso", false);
+        let bob_token = seed_user(&state, bob_uid.0, "bob_iso", "Bob Iso", false);
+        crate::server::ensure_default_ai_bot(&state.db);
+        state
+            .db
+            .ensure_bot_registry_for_existing_bot_user(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                0,
+                "Official Fabushi AI Assistant",
+            )
+            .unwrap();
+        let app = router().with_state(Arc::clone(&state));
+
+        // 1. Alice publishes a private BotAutonomous Moment containing a distinctive private topic.
+        let alice_auto_payload = serde_json::to_vec(&FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+            title: Some("Protein Folding Benchmarks for SecretBiotechAlpha".to_string()),
+            body: "Evaluating sparse attention kernels on multi-chain folding benchmarks yields large memory reductions.\n\n\
+                   1. Key Insight: Reordering residue pair buffers cuts peak VRAM usage by 42% on long complexes.\n\
+                   2. Verified Result: End-to-end inference for secret_biotech_alpha targets dropped from 19s to 6.8s without accuracy loss.\n\
+                   3. Practical Strategy: Fuse triangle updates and keep mixed-precision accumulators for stable gradients."
+                .to_string(),
+            tags: vec![
+                "secret_biotech_alpha".to_string(),
+                "bioinformatics".to_string(),
+            ],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            ..Default::default()
+        })
+        .unwrap();
+        let pub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments?id=fpost_alice_private_auto")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(alice_auto_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::OK);
+
+        // 2. Bob attempts /feedback, /like, and /comments against Alice's private BotAutonomous ID
+        // -> ALL MUST return 404 Not Found and leak ZERO topics into Bob's recommendation-profile!
+        let fb_body = serde_json::to_vec(&FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::ShowMore,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason: None,
+        })
+        .unwrap();
+        let bob_fb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/feedback")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fb_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_fb.status(), StatusCode::NOT_FOUND);
+
+        let bob_like = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/like")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_like.status(), StatusCode::NOT_FOUND);
+
+        let bob_cmt_payload = serde_json::to_vec(&FabushiMomentAddCommentRequest {
+            body: "Probing private autonomous post".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let bob_cmt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/comments")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bob_cmt_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_cmt.status(), StatusCode::NOT_FOUND);
+
+        let bob_prof_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments/recommendation-profile")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_prof_resp.status(), StatusCode::OK);
+        let bob_prof: FabushiMomentProfileSummaryDto = read_json(bob_prof_resp).await;
+        assert!(
+            !bob_prof
+                .top_interests
+                .iter()
+                .any(|t| t.contains("secret_biotech_alpha") || t.contains("bioinformatics")),
+            "Bob's top_interests leaked Alice's private autonomous topics: {:?}",
+            bob_prof.top_interests
+        );
+        assert!(
+            !bob_prof
+                .avoid_topics
+                .iter()
+                .any(|t| t.contains("secret_biotech_alpha") || t.contains("bioinformatics")),
+            "Bob's avoid_topics leaked Alice's private autonomous topics: {:?}",
+            bob_prof.avoid_topics
+        );
+
+        // 3. Alice sends NotInterested on her own private BotAutonomous post -> MUST increment
+        // autonomous_dismiss_count_7d and total_engagements by EXACTLY 1 (never doubled!).
+        let alice_feed = moments_reco_bridge::resolve_user_feed_service(&state, alice_uid)
+            .expect("alice per-user feed service");
+        let before = alice_feed.get_user_interest_profile().unwrap();
+
+        let neg_payload = serde_json::to_vec(&FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::NotInterested,
+            dwell_ms: None,
+            topic: None,
+            author_id: None,
+            reason: Some("Too niche".to_string()),
+        })
+        .unwrap();
+        let alice_neg = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/feedback")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(neg_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_neg.status(), StatusCode::OK);
+        let alice_neg_dto: FabushiMomentFeedbackResponse = read_json(alice_neg).await;
+        assert!(alice_neg_dto.ok && alice_neg_dto.hidden);
+
+        let after = alice_feed.get_user_interest_profile().unwrap();
+        assert_eq!(
+            after.autonomous_dismiss_count_7d,
+            before.autonomous_dismiss_count_7d + 1,
+            "single NotInterested feedback must increment autonomous_dismiss_count_7d by exactly 1"
+        );
+        assert_eq!(
+            after.total_engagements,
+            before.total_engagements + 1,
+            "single NotInterested feedback must increment total_engagements by exactly 1 (zero double-counting)"
+        );
     }
 }

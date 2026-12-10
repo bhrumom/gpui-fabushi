@@ -66,6 +66,7 @@ pub struct FabushiUserWorkspace {
     pub user_id: UserId,
     pub data_dir: PathBuf,
     pub webhook_base_url: String,
+    pub memory: Arc<FabushiMemoryService>,
     pub ops: Arc<FabushiServerOps>,
     pub feed: Arc<FabushiFeedService>,
     pub im_links: Arc<RwLock<HashMap<String, i64>>>,
@@ -636,15 +637,11 @@ impl FabushiHarnessService {
         engine.set_computer_provider(computers);
         let moment_cb_db = (*db).clone();
         engine.set_agentic_backend(db);
-        engine.set_moment_published_callback(Some(build_server_moment_published_callback(
-            moment_cb_db,
-            Some(user_id.0 as i64),
-        )));
         engine.set_workflow_service(Arc::clone(&self.workflow_service));
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
         self.sync_host_bridges_to_user_agent(&engine);
-        if let Some(ws) = self.user_workspaces.read().get(&user_id.0).cloned() {
+        let owner_feed_opt = if let Ok(ws) = self.try_workspace_for_user(user_id, "", None) {
             engine.set_feed_service(Arc::clone(&ws.feed));
             if !ws.feed.has_driver() {
                 ws.feed.set_driver(
@@ -655,7 +652,15 @@ impl FabushiHarnessService {
                         .into_arc(),
                 );
             }
-        }
+            Some(Arc::clone(&ws.feed))
+        } else {
+            None
+        };
+        engine.set_moment_published_callback(Some(build_server_moment_published_callback_with_feed(
+            moment_cb_db,
+            Some(user_id.0 as i64),
+            owner_feed_opt,
+        )));
 
         let mut guard = self.user_agents.write();
         if let Some(existing) = guard.get(&user_id.0) {
@@ -673,6 +678,42 @@ impl FabushiHarnessService {
         }
         guard.insert(user_id.0, Arc::clone(&engine));
         Ok(engine)
+    }
+
+    /// Ensures a resolved per-`(user_id, bot_id)` server [`HermesEngine`] is wired to the
+    /// owner user's isolated per-user [`FabushiFeedService`] and user-scoped moment callback,
+    /// rather than falling back to the shared global feed service.
+    pub fn attach_user_feed_service_to_engine(
+        &self,
+        engine: &Arc<gpui_telegram_agent::hermes::HermesEngine>,
+        user_id: UserId,
+        public_base_url: &str,
+        db: &crate::db::ServerDatabase,
+    ) {
+        if user_id.0 == 0 {
+            return;
+        }
+        let owner_feed_opt =
+            if let Ok(ws) = self.try_workspace_for_user(user_id, public_base_url, None) {
+                engine.set_feed_service(Arc::clone(&ws.feed));
+                if !ws.feed.has_driver() {
+                    ws.feed.set_driver(
+                        gpui_telegram_agent::FabushiFeedDriverImpl::new(Arc::clone(engine))
+                            .with_user_id(user_id.0.to_string())
+                            .with_workflow_service(Arc::clone(&self.workflow_service))
+                            .with_scheduler(Arc::clone(self.workflow_service.scheduler()))
+                            .into_arc(),
+                    );
+                }
+                Some(Arc::clone(&ws.feed))
+            } else {
+                None
+            };
+        engine.set_moment_published_callback(Some(build_server_moment_published_callback_with_feed(
+            db.clone(),
+            Some(user_id.0 as i64),
+            owner_feed_opt,
+        )));
     }
 
     /// Returns a strictly account-isolated [`FabushiUserWorkspace`] backed by one per-user
@@ -723,13 +764,14 @@ impl FabushiHarnessService {
         }
         let ops = Arc::new(FabushiServerOps::new(
             state_db,
-            memory,
+            Arc::clone(&memory),
             user_root.join("worktrees"),
         ));
         let ws = Arc::new(FabushiUserWorkspace {
             user_id,
             data_dir: user_root,
             webhook_base_url: public_base_url.to_string(),
+            memory,
             ops,
             feed,
             im_links: Arc::new(RwLock::new(HashMap::new())),
@@ -982,10 +1024,21 @@ pub fn build_server_moment_published_callback(
     db: crate::db::ServerDatabase,
     fallback_owner_user_id: Option<i64>,
 ) -> Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync> {
+    build_server_moment_published_callback_with_feed(db, fallback_owner_user_id, None)
+}
+
+/// Variant of [`build_server_moment_published_callback`] that passes the owner user's
+/// [`FabushiFeedService`] so server callback gating evaluates against the owner's warm profile.
+pub fn build_server_moment_published_callback_with_feed(
+    db: crate::db::ServerDatabase,
+    fallback_owner_user_id: Option<i64>,
+    owner_feed: Option<Arc<FabushiFeedService>>,
+) -> Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync> {
     Arc::new(move |post: fabushi_harness::FeedPost| {
-        crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments(
+        crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments_with_feed(
             &db,
             fallback_owner_user_id,
+            owner_feed.as_deref(),
             &post,
         );
     })
@@ -1182,30 +1235,116 @@ mod tests {
         assert_ne!(u1.data_dir, u2.data_dir);
         assert_eq!(svc.health_dto().active_user_workspaces, 2);
 
-        // Verify server moment callback mirrors harness FeedPost into V62 moments store.
+        // Verify server moment callback rejects low-value operational plumbing trivia via Value Gate
+        // and mirrors high-value BotAutonomous FeedPost into V62 moments store with tenant isolation.
         let cb = build_server_moment_published_callback(db.clone(), Some(1001));
         cb(fabushi_harness::FeedPost {
-            id: "fpost_srv_cb_1".to_string(),
-            title: "Server Bot Insight".to_string(),
-            body: "Batch SQLite hydration avoids N+1 latency.".to_string(),
+            id: "fpost_srv_cb_plumbing".to_string(),
+            title: "启动超时，先查状态再重试".to_string(),
+            body: "我启动小程序时遇到30s超时，先查状态发现循环已发送15/250，不要盲目重试。"
+                .to_string(),
             author_id: Some("bot:600042".to_string()),
             author_name: "OpsBot".to_string(),
             author_kind: fabushi_harness::FeedAuthorKind::Bot,
             author_bot_id: Some(600_042),
+            tags: vec!["timeout".to_string(), "miniapp".to_string()],
+            moment_origin: fabushi_harness::FeedPostOrigin::BotAutonomous,
+            created_at_ms: 1_700_000_005_000,
+            updated_at_ms: 1_700_000_005_000,
+            ..Default::default()
+        });
+        assert!(
+            db.get_moment_post_by_id("fpost_srv_cb_plumbing", Some(1001))
+                .unwrap()
+                .is_none(),
+            "operational plumbing BotAutonomous moment must be rejected by server callback gate"
+        );
+
+        cb(fabushi_harness::FeedPost {
+            id: "fpost_srv_cb_1".to_string(),
+            title: "SQLite WAL Batch Hydration Architecture for Low-Latency Desktop Feeds"
+                .to_string(),
+            body: "Batching SQLite WAL queries eliminates N+1 roundtrips across local and server timelines.\n\n\
+                   1. Root Cause: Issuing per-row secondary queries under a shared mutex stalls concurrent readers by 180ms at p99.\n\
+                   2. Verified Design: Grouping 400 IDs per `WHERE id IN (...)` batch reduced p99 hydration latency from 210ms to 14ms in benchmarks.\n\
+                   3. Actionable Takeaway: Prefer indexed `IN` chunking + explicit column projections whenever hydrating multi-actor social timelines."
+                .to_string(),
+            author_id: Some("bot:600042".to_string()),
+            author_name: "OpsBot".to_string(),
+            author_kind: fabushi_harness::FeedAuthorKind::Bot,
+            author_bot_id: Some(600_042),
+            tags: vec!["sqlite".to_string(), "architecture".to_string()],
             moment_origin: fabushi_harness::FeedPostOrigin::BotAutonomous,
             created_at_ms: 1_700_000_010_000,
             updated_at_ms: 1_700_000_010_000,
             ..Default::default()
         });
-        let listed = db
+        // Owner user 1001 sees their bot's autonomous insight; unrelated user 1002 does NOT.
+        let listed_owner = db
+            .list_moments(&crate::db::moments_store::ServerMomentListQuery {
+                viewer_user_id: 1001,
+                author_id: None,
+                author_bot_id: Some(600_042),
+                limit: 10,
+            })
+            .expect("list persisted bot moment for owner");
+        assert_eq!(listed_owner.posts.len(), 1);
+        assert_eq!(listed_owner.posts[0].id, "fpost_srv_cb_1");
+
+        let listed_other = db
             .list_moments(&crate::db::moments_store::ServerMomentListQuery {
                 viewer_user_id: 1002,
                 author_id: None,
                 author_bot_id: Some(600_042),
                 limit: 10,
             })
-            .expect("list persisted bot moment");
-        assert_eq!(listed.posts.len(), 1);
-        assert_eq!(listed.posts[0].id, "fpost_srv_cb_1");
+            .expect("list persisted bot moment for unrelated viewer");
+        assert!(
+            listed_other.posts.is_empty(),
+            "unrelated user 1002 must not see user 1001's private BotAutonomous insight"
+        );
+
+        // Verify warm-profile callback evaluates against owner's live UserInterestProfile
+        // (e.g. muted topic in u1.feed blocks server persistence via callback!).
+        let _ = u1.feed.ingest_profile_signals(&[fabushi_harness::UserContentSignal {
+            kind: fabushi_harness::UserContentSignalKind::MuteTopic,
+            post_id: None,
+            author_id: None,
+            archetype: None,
+            text: "muted_quantum_promo".to_string(),
+            topics: vec!["muted_quantum_promo".to_string()],
+            weight_override: None,
+            is_autonomous_post: false,
+            occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+        }]);
+        let warm_cb = build_server_moment_published_callback_with_feed(
+            db.clone(),
+            Some(1001),
+            Some(Arc::clone(&u1.feed)),
+        );
+        warm_cb(fabushi_harness::FeedPost {
+            id: "fpost_srv_cb_muted".to_string(),
+            title: "Deep Architecture Note on Muted Quantum Promo Pipelines".to_string(),
+            body: "Detailed architectural review covering muted_quantum_promo throughput benchmarks.\n\n\
+                   1. Root Cause: High fanout across muted_quantum_promo workers saturated queues.\n\
+                   2. Verified Design: Sharding partitions reduced p99 latency from 190ms to 15ms.\n\
+                   3. Actionable Takeaway: Apply bounded backpressure per partition."
+                .to_string(),
+            author_id: Some("bot:600042".to_string()),
+            author_name: "OpsBot".to_string(),
+            author_kind: fabushi_harness::FeedAuthorKind::Bot,
+            author_bot_id: Some(600_042),
+            tags: vec!["muted_quantum_promo".to_string(), "architecture".to_string()],
+            moment_origin: fabushi_harness::FeedPostOrigin::BotAutonomous,
+            created_at_ms: 1_700_000_020_000,
+            updated_at_ms: 1_700_000_020_000,
+            ..Default::default()
+        });
+        assert!(
+            db.get_moment_post_by_id("fpost_srv_cb_muted", Some(1001))
+                .unwrap()
+                .is_none(),
+            "warm-profile callback must honor owner's muted_topics in u1.feed"
+        );
     }
 }

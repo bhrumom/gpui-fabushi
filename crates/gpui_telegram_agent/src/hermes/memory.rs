@@ -2,7 +2,7 @@ use crate::hermes::state_db::{HermesStateStore, now_ms};
 use crate::sync_lock::RwLock;
 use gpui_telegram_core::error::{Result, TelegramError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -985,10 +985,92 @@ impl SoulProfile {
 // Honcho Local Dialectic User Modeling
 // =============================================================================
 
+/// Canonical fallback user identifier when no explicit user ID is bound.
+pub const DEFAULT_HONCHO_USER_ID: &str = "default_user";
+
+const MAX_HONCHO_OBSERVATIONS: usize = 128;
+const MAX_HONCHO_ITEMS_PER_CATEGORY: usize = 32;
+const MAX_HONCHO_ITEM_CHARS: usize = 240;
+const MAX_HONCHO_SUMMARY_ITEMS_PER_SECTION: usize = 10;
+
+/// Normalizes heterogeneous user/chat identifiers (`"default"`, `"default_user"`, `"42"`,
+/// `"user:42"`, `"user_42"`, `"chat:123"`, `"chat_123"`) into a single canonical Honcho key
+/// so producers (`HermesEngine`) and consumers (`feed_tools`, `moments_reflection`) never split
+/// a user's dialectic profile across mismatched keys.
+pub fn normalize_honcho_user_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_HONCHO_USER_ID.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "default" | "default_user" | "local" | "local_user"
+    ) {
+        return DEFAULT_HONCHO_USER_ID.to_string();
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return format!("user_{trimmed}");
+    }
+    for prefix in ["user:", "user_", "u:", "u_"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return format!("user_{rest}");
+            }
+        }
+    }
+    for prefix in ["chat:", "chat_"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.strip_prefix('-').unwrap_or(rest);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return format!("chat_{rest}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Ordered candidate lookup keys for reading legacy persisted Honcho profiles without losing
+/// historical data stored before `normalize_honcho_user_id` unification.
+fn honcho_legacy_lookup_keys(raw: &str, canonical: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: String| {
+        if !candidate.is_empty() && !list.iter().any(|k| k == &candidate) {
+            list.push(candidate);
+        }
+    };
+
+    push_unique(&mut keys, canonical.to_string());
+    let raw_trimmed = raw.trim();
+    if !raw_trimmed.is_empty() {
+        push_unique(&mut keys, raw_trimmed.to_string());
+    }
+
+    if canonical == DEFAULT_HONCHO_USER_ID {
+        for alias in ["default", "local", "local_user"] {
+            push_unique(&mut keys, alias.to_string());
+        }
+    } else if let Some(digits) = canonical.strip_prefix("user_") {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            push_unique(&mut keys, digits.to_string());
+            push_unique(&mut keys, format!("user:{digits}"));
+            push_unique(&mut keys, format!("u:{digits}"));
+            push_unique(&mut keys, format!("u_{digits}"));
+        }
+    } else if let Some(rest) = canonical.strip_prefix("chat_") {
+        if !rest.is_empty() {
+            push_unique(&mut keys, format!("chat:{rest}"));
+        }
+    }
+
+    keys
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationCategory {
     Preference,
+    Dislike,
     Goal,
     CommunicationStyle,
     Fact,
@@ -999,6 +1081,7 @@ impl ObservationCategory {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Preference => "preference",
+            Self::Dislike => "dislike",
             Self::Goal => "goal",
             Self::CommunicationStyle => "communication_style",
             Self::Fact => "fact",
@@ -1008,7 +1091,8 @@ impl ObservationCategory {
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "preference" | "pref" => Self::Preference,
+            "preference" | "pref" | "interest" => Self::Preference,
+            "dislike" | "avoid" | "negative" | "negative_preference" | "mute" => Self::Dislike,
             "goal" | "objective" => Self::Goal,
             "communication_style" | "style" | "tone" => Self::CommunicationStyle,
             "skill" | "expertise" => Self::Skill,
@@ -1032,12 +1116,61 @@ pub struct DialecticProfile {
     pub user_id: String,
     pub summary: String,
     pub preferences: Vec<String>,
+    #[serde(default)]
+    pub dislikes: Vec<String>,
     pub recurring_goals: Vec<String>,
     pub communication_style: Vec<String>,
     pub facts: Vec<String>,
     pub skills: Vec<String>,
     pub observations: Vec<UserObservation>,
     pub updated_at_ms: i64,
+}
+
+/// Read-only projection of a user's Honcho dialectic profile for feeding downstream
+/// recommendation, profiling, and reflection pipelines (`FabushiFeedService` / `moments_reflection`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DialecticProfileSnapshot {
+    pub user_id: String,
+    pub summary: String,
+    pub preferences: Vec<String>,
+    #[serde(default)]
+    pub dislikes: Vec<String>,
+    pub recurring_goals: Vec<String>,
+    pub communication_style: Vec<String>,
+    pub facts: Vec<String>,
+    pub skills: Vec<String>,
+    pub observations: Vec<UserObservation>,
+    pub updated_at_ms: i64,
+}
+
+impl DialecticProfileSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.summary.trim().is_empty()
+            && self.preferences.is_empty()
+            && self.dislikes.is_empty()
+            && self.recurring_goals.is_empty()
+            && self.communication_style.is_empty()
+            && self.facts.is_empty()
+            && self.skills.is_empty()
+            && self.observations.is_empty()
+    }
+}
+
+impl From<DialecticProfile> for DialecticProfileSnapshot {
+    fn from(profile: DialecticProfile) -> Self {
+        Self {
+            user_id: profile.user_id,
+            summary: profile.summary,
+            preferences: profile.preferences,
+            dislikes: profile.dislikes,
+            recurring_goals: profile.recurring_goals,
+            communication_style: profile.communication_style,
+            facts: profile.facts,
+            skills: profile.skills,
+            observations: profile.observations,
+            updated_at_ms: profile.updated_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1049,7 +1182,7 @@ pub struct DialecticQueryResult {
 }
 
 /// Pure-Rust local dialectic user modeling inspired by Honcho.
-/// Extracts user preferences, recurring goals, communication style, and facts across sessions.
+/// Extracts user preferences, dislikes, recurring goals, communication style, and facts across sessions.
 #[derive(Clone)]
 pub struct HonchoDialectics {
     store: Option<HermesStateStore>,
@@ -1085,29 +1218,151 @@ impl HonchoDialectics {
         }
     }
 
-    fn load_or_default(&self, user_id: &str) -> Result<DialecticProfile> {
-        if let Some(p) = self.profiles.read().get(user_id).cloned() {
-            return Ok(p);
-        }
-        if let Some(store) = &self.store {
-            if let Some(json) = store.kv_get("honcho_profile", user_id)? {
-                if let Ok(p) = serde_json::from_str::<DialecticProfile>(&json) {
-                    self.profiles.write().insert(user_id.to_string(), p.clone());
-                    return Ok(p);
-                }
-            }
-        }
-        Ok(DialecticProfile {
-            user_id: user_id.to_string(),
+    fn empty_profile(canonical_user_id: String) -> DialecticProfile {
+        DialecticProfile {
+            user_id: canonical_user_id,
             summary: String::new(),
             preferences: Vec::new(),
+            dislikes: Vec::new(),
             recurring_goals: Vec::new(),
             communication_style: Vec::new(),
             facts: Vec::new(),
             skills: Vec::new(),
             observations: Vec::new(),
             updated_at_ms: now_ms(),
-        })
+        }
+    }
+
+    fn profile_has_content(profile: &DialecticProfile) -> bool {
+        !profile.summary.trim().is_empty()
+            || !profile.preferences.is_empty()
+            || !profile.dislikes.is_empty()
+            || !profile.recurring_goals.is_empty()
+            || !profile.communication_style.is_empty()
+            || !profile.facts.is_empty()
+            || !profile.skills.is_empty()
+            || !profile.observations.is_empty()
+    }
+
+    fn merge_into_profile(target: &mut DialecticProfile, incoming: DialecticProfile) {
+        merge_unique_bounded(
+            &mut target.preferences,
+            &incoming.preferences,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        merge_unique_bounded(
+            &mut target.dislikes,
+            &incoming.dislikes,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        merge_unique_bounded(
+            &mut target.recurring_goals,
+            &incoming.recurring_goals,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        merge_unique_bounded(
+            &mut target.communication_style,
+            &incoming.communication_style,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        merge_unique_bounded(
+            &mut target.facts,
+            &incoming.facts,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        merge_unique_bounded(
+            &mut target.skills,
+            &incoming.skills,
+            MAX_HONCHO_ITEMS_PER_CATEGORY,
+        );
+        for obs in incoming.observations {
+            let obs_key = normalize_observation_key(&obs.content);
+            if let Some(existing) = target.observations.iter_mut().find(|o| {
+                o.category == obs.category && normalize_observation_key(&o.content) == obs_key
+            }) {
+                existing.confidence = existing.confidence.max(obs.confidence);
+                existing.observed_at_ms = existing.observed_at_ms.max(obs.observed_at_ms);
+                if existing.session_id.is_none() {
+                    existing.session_id = obs.session_id;
+                }
+            } else {
+                target.observations.push(obs);
+            }
+        }
+        target.updated_at_ms = target.updated_at_ms.max(incoming.updated_at_ms);
+        Self::enforce_profile_bounds(target);
+        Self::rebuild_summary(target);
+    }
+
+    fn load_or_default(&self, user_id: &str) -> Result<DialecticProfile> {
+        let canonical = normalize_honcho_user_id(user_id);
+        let lookup_keys = honcho_legacy_lookup_keys(user_id, &canonical);
+
+        // 1. Check in-memory cache across canonical + legacy alias keys.
+        {
+            let cache = self.profiles.read();
+            for key in &lookup_keys {
+                if let Some(mut p) = cache.get(key).cloned() {
+                    if Self::profile_has_content(&p) || key == &canonical {
+                        p.user_id = canonical.clone();
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+
+        // 2. Check durable SQLite store across canonical + legacy alias keys (merging any split aliases).
+        if let Some(store) = &self.store {
+            let mut merged: Option<DialecticProfile> = None;
+            for key in &lookup_keys {
+                if let Some(json) = store.kv_get("honcho_profile", key)? {
+                    if let Ok(mut parsed) = serde_json::from_str::<DialecticProfile>(&json) {
+                        parsed.user_id = canonical.clone();
+                        if let Some(ref mut acc) = merged {
+                            Self::merge_into_profile(acc, parsed);
+                        } else {
+                            merged = Some(parsed);
+                        }
+                    }
+                }
+            }
+            // Legacy Desktop single-user recovery: when explicitly querying the default fallback
+            // identity and no `default_user`/`default` record exists, recover legacy `chat_*`
+            // observations written before canonicalization without cross-leaking explicit tenant IDs.
+            if merged.is_none() && canonical == DEFAULT_HONCHO_USER_ID {
+                let mut chat_entries: Vec<(String, DialecticProfile)> = store
+                    .kv_list("honcho_profile")?
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("chat_") || k.starts_with("chat:"))
+                    .filter_map(|(k, v)| {
+                        serde_json::from_str::<DialecticProfile>(&v)
+                            .ok()
+                            .filter(Self::profile_has_content)
+                            .map(|p| (k, p))
+                    })
+                    .collect();
+                chat_entries.sort_by_key(|(_, p)| p.updated_at_ms);
+                for (_, mut parsed) in chat_entries {
+                    parsed.user_id = canonical.clone();
+                    if let Some(ref mut acc) = merged {
+                        Self::merge_into_profile(acc, parsed);
+                    } else {
+                        merged = Some(parsed);
+                    }
+                }
+            }
+
+            if let Some(mut loaded) = merged {
+                Self::enforce_profile_bounds(&mut loaded);
+                Self::rebuild_summary(&mut loaded);
+                self.profiles
+                    .write()
+                    .insert(canonical.clone(), loaded.clone());
+                return Ok(loaded);
+            }
+        }
+
+        Ok(Self::empty_profile(canonical))
     }
 
     fn save_profile(&self, profile: &DialecticProfile) -> Result<()> {
@@ -1129,7 +1384,7 @@ impl HonchoDialectics {
         confidence: f32,
         session_id: Option<&str>,
     ) -> Result<UserObservation> {
-        let cleaned = content.trim();
+        let cleaned = truncate_honcho_chars(content.trim(), MAX_HONCHO_ITEM_CHARS);
         if cleaned.is_empty() {
             return Err(TelegramError::Validation(
                 "Observation content cannot be empty".into(),
@@ -1139,18 +1394,19 @@ impl HonchoDialectics {
         let mut profile = self.load_or_default(user_id)?;
         let now = now_ms();
         let clamped_conf = confidence.clamp(0.0, 1.0);
+        let norm_key = normalize_observation_key(&cleaned);
 
-        if let Some(existing) = profile
-            .observations
-            .iter_mut()
-            .find(|o| o.category == category && o.content.eq_ignore_ascii_case(cleaned))
-        {
+        if let Some(existing) = profile.observations.iter_mut().find(|o| {
+            o.category == category && normalize_observation_key(&o.content) == norm_key
+        }) {
             existing.confidence = existing.confidence.max(clamped_conf);
             existing.observed_at_ms = now;
             if session_id.is_some() {
                 existing.session_id = session_id.map(ToString::to_string);
             }
             let cloned = existing.clone();
+            Self::push_category_item(&mut profile, category, &cloned.content);
+            Self::enforce_profile_bounds(&mut profile);
             Self::rebuild_summary(&mut profile);
             profile.updated_at_ms = now;
             self.save_profile(&profile)?;
@@ -1160,34 +1416,76 @@ impl HonchoDialectics {
         let obs = UserObservation {
             id: format!("obs_{}", uuid::Uuid::new_v4().simple()),
             category,
-            content: cleaned.to_string(),
+            content: cleaned.clone(),
             confidence: clamped_conf,
             session_id: session_id.map(ToString::to_string),
             observed_at_ms: now,
         };
         profile.observations.push(obs.clone());
 
-        let target_vec = match category {
-            ObservationCategory::Preference => &mut profile.preferences,
-            ObservationCategory::Goal => &mut profile.recurring_goals,
-            ObservationCategory::CommunicationStyle => &mut profile.communication_style,
-            ObservationCategory::Fact => &mut profile.facts,
-            ObservationCategory::Skill => &mut profile.skills,
-        };
-        if !target_vec
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(cleaned))
-        {
-            target_vec.push(cleaned.to_string());
-        }
-
+        Self::push_category_item(&mut profile, category, &cleaned);
+        Self::enforce_profile_bounds(&mut profile);
         Self::rebuild_summary(&mut profile);
         profile.updated_at_ms = now;
         self.save_profile(&profile)?;
         Ok(obs)
     }
 
-    /// Deterministically extracts user modeling signals from a natural user message.
+    fn push_category_item(
+        profile: &mut DialecticProfile,
+        category: ObservationCategory,
+        cleaned: &str,
+    ) {
+        let target_vec = match category {
+            ObservationCategory::Preference => &mut profile.preferences,
+            ObservationCategory::Dislike => &mut profile.dislikes,
+            ObservationCategory::Goal => &mut profile.recurring_goals,
+            ObservationCategory::CommunicationStyle => &mut profile.communication_style,
+            ObservationCategory::Fact => &mut profile.facts,
+            ObservationCategory::Skill => &mut profile.skills,
+        };
+        let norm_key = normalize_observation_key(cleaned);
+        target_vec.retain(|item| normalize_observation_key(item) != norm_key);
+        target_vec.push(cleaned.to_string());
+        if target_vec.len() > MAX_HONCHO_ITEMS_PER_CATEGORY {
+            let overflow = target_vec.len() - MAX_HONCHO_ITEMS_PER_CATEGORY;
+            target_vec.drain(0..overflow);
+        }
+    }
+
+    /// Prunes stale observations and enforces bounded category caps so profiles remain compact
+    /// and never accumulate unbounded historical noise.
+    fn enforce_profile_bounds(profile: &mut DialecticProfile) {
+        for list in [
+            &mut profile.preferences,
+            &mut profile.dislikes,
+            &mut profile.recurring_goals,
+            &mut profile.communication_style,
+            &mut profile.facts,
+            &mut profile.skills,
+        ] {
+            dedup_tail_bounded(list, MAX_HONCHO_ITEMS_PER_CATEGORY);
+        }
+
+        if profile.observations.len() > MAX_HONCHO_OBSERVATIONS {
+            // Keep the most recent observations (breaking ties by higher confidence), then restore
+            // chronological order so newer entries stay at the tail.
+            profile.observations.sort_by(|a, b| {
+                b.observed_at_ms
+                    .cmp(&a.observed_at_ms)
+                    .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            profile.observations.truncate(MAX_HONCHO_OBSERVATIONS);
+            profile
+                .observations
+                .sort_by(|a, b| a.observed_at_ms.cmp(&b.observed_at_ms));
+        }
+    }
+
+    /// Deterministically extracts user modeling signals from a natural user message, capturing
+    /// communication style, explicit negative preferences/dislikes, recurring interest domains,
+    /// goals, facts, and skills.
     pub fn ingest_user_message(
         &self,
         user_id: &str,
@@ -1226,24 +1524,116 @@ impl HonchoDialectics {
             }
         }
 
-        // Preference cues
-        let pref_prefixes = [
+        // Explicit negative preferences / dislikes (checked BEFORE positive cues so phrases like
+        // "not interested in X" or "我不喜欢X" are never misclassified as positive preferences).
+        let dislike_cues = [
+            "不想看",
+            "别给我发",
+            "不要给我发",
+            "不感兴趣",
+            "不要推送",
+            "别推送",
+            "别再推",
+            "少推",
+            "少给我推",
+            "不要再发",
+            "别再发",
+            "不喜欢",
+            "不关注",
+            "讨厌看",
+            "屏蔽",
+            "stop showing",
+            "not interested in",
+            "not interested",
+            "don't show",
+            "do not show",
+            "stop sending",
+            "don't send me",
+            "do not send me",
+            "don't want to see",
+            "do not want to see",
+            "never show",
+            "hide posts about",
+            "avoid ",
+            "dislike ",
+        ];
+
+        // Positive preferences & recurring interest / domain cues
+        let pref_and_interest_cues = [
             "i prefer ",
             "always use ",
             "please always ",
             "don't use ",
             "never use ",
+            "interested in ",
+            "exploring ",
+            "deep dive into ",
+            "diving into ",
+            "learning about ",
+            "curious about ",
+            "researching ",
+            "following ",
             "我喜欢",
             "我偏好",
             "以后请",
+            "最近在研究",
+            "最近在关注",
+            "最近在看",
+            "最近在学",
+            "想了解",
+            "感兴趣",
+            "关注",
+            "深入研究",
         ];
-        for sentence in trimmed.split(['.', '\n', '。', '!', ';']) {
+
+        let goal_cues = [
+            "working on ",
+            "building ",
+            "my goal is ",
+            "planning to ",
+            "i want to ship",
+            "正在做",
+            "正在开发",
+            "正在构建",
+            "目标是",
+            "计划做",
+            "打算做",
+        ];
+
+        let skill_cues = [
+            "i specialize in ",
+            "experienced in ",
+            "proficient in ",
+            "我擅长",
+            "我熟悉",
+        ];
+
+        let fact_cues = [
+            "i work with ",
+            "i use rust",
+            "i am a ",
+            "my name is ",
+            "我是",
+            "我是一名",
+        ];
+
+        for sentence in trimmed.split(['.', '\n', '。', '!', '！', ';', '；']) {
             let s = sentence.trim();
             let sl = s.to_lowercase();
             if s.chars().count() < 6 {
                 continue;
             }
-            if pref_prefixes.iter().any(|p| sl.contains(p)) {
+            if dislike_cues.iter().any(|cue| sl.contains(cue)) {
+                recorded.push(self.record_observation(
+                    user_id,
+                    ObservationCategory::Dislike,
+                    s,
+                    0.90,
+                    session_id,
+                )?);
+                continue;
+            }
+            if pref_and_interest_cues.iter().any(|cue| sl.contains(cue)) {
                 recorded.push(self.record_observation(
                     user_id,
                     ObservationCategory::Preference,
@@ -1251,12 +1641,8 @@ impl HonchoDialectics {
                     0.85,
                     session_id,
                 )?);
-            } else if sl.contains("working on ")
-                || sl.contains("building ")
-                || sl.contains("my goal is ")
-                || sl.contains("正在做")
-                || sl.contains("目标是")
-            {
+            }
+            if goal_cues.iter().any(|cue| sl.contains(cue)) {
                 recorded.push(self.record_observation(
                     user_id,
                     ObservationCategory::Goal,
@@ -1264,12 +1650,17 @@ impl HonchoDialectics {
                     0.78,
                     session_id,
                 )?);
-            } else if sl.contains("i work with ")
-                || sl.contains("i use rust")
-                || sl.contains("i am a ")
-                || sl.contains("my name is ")
-                || sl.contains("我是")
-            {
+            }
+            if skill_cues.iter().any(|cue| sl.contains(cue)) {
+                recorded.push(self.record_observation(
+                    user_id,
+                    ObservationCategory::Skill,
+                    s,
+                    0.82,
+                    session_id,
+                )?);
+            }
+            if fact_cues.iter().any(|cue| sl.contains(cue)) {
                 recorded.push(self.record_observation(
                     user_id,
                     ObservationCategory::Fact,
@@ -1287,8 +1678,55 @@ impl HonchoDialectics {
         self.load_or_default(user_id)
     }
 
+    /// Exports a clean, read-only [`DialecticProfileSnapshot`] for `user_id` (using canonical
+    /// key normalization + legacy read fallback) suitable for feeding `FabushiFeedService`
+    /// user profiling and autonomous reflection pipelines.
+    pub fn export_user_profile_signals(&self, user_id: &str) -> DialecticProfileSnapshot {
+        let canonical = normalize_honcho_user_id(user_id);
+        match self.load_or_default(&canonical) {
+            Ok(profile) => DialecticProfileSnapshot::from(profile),
+            Err(_) => DialecticProfileSnapshot {
+                user_id: canonical,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Exports and merges profile signals across an ordered list of candidate keys belonging to
+    /// the same user/session context (e.g. `["user_42", "chat_100", "default_user"]`).
+    pub fn export_merged_profile_signals(&self, candidate_keys: &[&str]) -> DialecticProfileSnapshot {
+        let primary = candidate_keys
+            .first()
+            .map(|k| normalize_honcho_user_id(k))
+            .unwrap_or_else(|| DEFAULT_HONCHO_USER_ID.to_string());
+        let mut acc = Self::empty_profile(primary.clone());
+        let mut seen = HashSet::new();
+        let mut found_any = false;
+
+        for raw in candidate_keys {
+            let norm = normalize_honcho_user_id(raw);
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Ok(profile) = self.load_or_default(&norm) {
+                if Self::profile_has_content(&profile) {
+                    if !found_any {
+                        acc = profile;
+                        acc.user_id = primary.clone();
+                        found_any = true;
+                    } else {
+                        Self::merge_into_profile(&mut acc, profile);
+                    }
+                }
+            }
+        }
+
+        DialecticProfileSnapshot::from(acc)
+    }
+
     pub fn query(&self, user_id: &str, question: &str) -> Result<DialecticQueryResult> {
-        let profile = self.load_or_default(user_id)?;
+        let canonical = normalize_honcho_user_id(user_id);
+        let profile = self.load_or_default(&canonical)?;
         let q_lower = question.trim().to_lowercase();
         let terms: Vec<&str> = q_lower
             .split(|c: char| !c.is_alphanumeric() && !is_cjk_char(c))
@@ -1327,7 +1765,7 @@ impl HonchoDialectics {
 
         let answer = if matched_observations.is_empty() {
             if profile.summary.is_empty() {
-                format!("No recorded dialectic observations yet for user '{user_id}'.")
+                format!("No recorded dialectic observations yet for user '{canonical}'.")
             } else {
                 format!(
                     "No exact match for '{question}', current profile summary: {}",
@@ -1347,11 +1785,11 @@ impl HonchoDialectics {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            format!("Dialectic insights for '{user_id}': {bullets}")
+            format!("Dialectic insights for '{canonical}': {bullets}")
         };
 
         Ok(DialecticQueryResult {
-            user_id: user_id.to_string(),
+            user_id: canonical,
             query: question.to_string(),
             answer,
             matched_observations,
@@ -1365,23 +1803,83 @@ impl HonchoDialectics {
 
     fn rebuild_summary(profile: &mut DialecticProfile) {
         let mut parts = Vec::new();
+        let tail_slice = |items: &[String]| -> String {
+            let start = items
+                .len()
+                .saturating_sub(MAX_HONCHO_SUMMARY_ITEMS_PER_SECTION);
+            items[start..].join("; ")
+        };
         if !profile.communication_style.is_empty() {
-            parts.push(format!("Style: {}", profile.communication_style.join("; ")));
+            parts.push(format!("Style: {}", tail_slice(&profile.communication_style)));
         }
         if !profile.preferences.is_empty() {
-            parts.push(format!("Preferences: {}", profile.preferences.join("; ")));
+            parts.push(format!("Preferences: {}", tail_slice(&profile.preferences)));
+        }
+        if !profile.dislikes.is_empty() {
+            parts.push(format!("Avoid/Dislikes: {}", tail_slice(&profile.dislikes)));
         }
         if !profile.recurring_goals.is_empty() {
-            parts.push(format!("Goals: {}", profile.recurring_goals.join("; ")));
+            parts.push(format!("Goals: {}", tail_slice(&profile.recurring_goals)));
         }
         if !profile.facts.is_empty() {
-            parts.push(format!("Facts: {}", profile.facts.join("; ")));
+            parts.push(format!("Facts: {}", tail_slice(&profile.facts)));
         }
         if !profile.skills.is_empty() {
-            parts.push(format!("Skills: {}", profile.skills.join("; ")));
+            parts.push(format!("Skills: {}", tail_slice(&profile.skills)));
         }
         profile.summary = parts.join("\n");
     }
+}
+
+fn normalize_observation_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn truncate_honcho_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn dedup_tail_bounded(items: &mut Vec<String>, cap: usize) {
+    let mut seen = HashSet::new();
+    let mut kept_rev = Vec::with_capacity(items.len().min(cap));
+    for item in items.iter().rev() {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_observation_key(trimmed);
+        if seen.insert(key) {
+            kept_rev.push(trimmed.to_string());
+            if kept_rev.len() >= cap {
+                break;
+            }
+        }
+    }
+    kept_rev.reverse();
+    *items = kept_rev;
+}
+
+fn merge_unique_bounded(target: &mut Vec<String>, incoming: &[String], cap: usize) {
+    for item in incoming {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_observation_key(trimmed);
+        if !target.iter().any(|e| normalize_observation_key(e) == key) {
+            target.push(trimmed.to_string());
+        }
+    }
+    dedup_tail_bounded(target, cap);
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -1759,6 +2257,231 @@ mod tests {
         assert!(
             speedup >= 100.0,
             "expected >=100x algorithmic speedup from SQLite FTS5 index over full-table kv_list RAM scan, got {speedup:.1}x (naive={naive_us}us, opt={opt_us}us)"
+        );
+    }
+
+    #[test]
+    fn test_honcho_user_id_normalization_and_legacy_fallback_isolation() {
+        assert_eq!(normalize_honcho_user_id(""), "default_user");
+        assert_eq!(normalize_honcho_user_id("default"), "default_user");
+        assert_eq!(normalize_honcho_user_id("DEFAULT_USER"), "default_user");
+        assert_eq!(normalize_honcho_user_id("local"), "default_user");
+        assert_eq!(normalize_honcho_user_id("42"), "user_42");
+        assert_eq!(normalize_honcho_user_id("user:42"), "user_42");
+        assert_eq!(normalize_honcho_user_id("u:42"), "user_42");
+        assert_eq!(normalize_honcho_user_id("user_42"), "user_42");
+        assert_eq!(normalize_honcho_user_id("chat:9001"), "chat_9001");
+        assert_eq!(normalize_honcho_user_id("chat_-1005"), "chat_-1005");
+        assert_eq!(normalize_honcho_user_id("alice"), "alice");
+
+        let store = HermesStateStore::open_in_memory().expect("in-memory store");
+
+        // Legacy persisted JSON BEFORE the `dislikes` field existed, stored under `"default"`
+        // and `"42"` and `"chat_777"`.
+        let legacy_default_json = r#"{
+            "user_id": "default",
+            "summary": "Preferences: Rust systems",
+            "preferences": ["Rust systems"],
+            "recurring_goals": ["Ship v2.38"],
+            "communication_style": [],
+            "facts": [],
+            "skills": [],
+            "observations": [],
+            "updated_at_ms": 1700000001000
+        }"#;
+        store
+            .kv_set("honcho_profile", "default", legacy_default_json)
+            .unwrap();
+
+        let legacy_numeric_json = r#"{
+            "user_id": "42",
+            "summary": "Facts: Staff engineer",
+            "preferences": ["AI alignment research"],
+            "recurring_goals": [],
+            "communication_style": [],
+            "facts": ["Staff engineer"],
+            "skills": ["Rust"],
+            "observations": [],
+            "updated_at_ms": 1700000002000
+        }"#;
+        store
+            .kv_set("honcho_profile", "42", legacy_numeric_json)
+            .unwrap();
+
+        let honcho = HonchoDialectics::with_store(store.clone());
+
+        // Reading via `"default_user"` recovers legacy `"default"` profile with empty dislikes.
+        let def_prof = honcho.profile("default_user").unwrap();
+        assert_eq!(def_prof.user_id, "default_user");
+        assert_eq!(def_prof.preferences, vec!["Rust systems"]);
+        assert!(def_prof.dislikes.is_empty());
+
+        // Reading via `"user:42"` or `"user_42"` recovers legacy `"42"` profile cleanly.
+        let u42_snap = honcho.export_user_profile_signals("user:42");
+        assert_eq!(u42_snap.user_id, "user_42");
+        assert_eq!(u42_snap.preferences, vec!["AI alignment research"]);
+        assert_eq!(u42_snap.facts, vec!["Staff engineer"]);
+        assert_eq!(u42_snap.skills, vec!["Rust"]);
+
+        // Multi-tenant isolation: `"user_99"` MUST NOT inherit `"default"` or `"42"` data.
+        let u99_snap = honcho.export_user_profile_signals("user_99");
+        assert_eq!(u99_snap.user_id, "user_99");
+        assert!(u99_snap.is_empty());
+
+        // Legacy single-user Desktop `chat_*` fallback when `"default_user"` has no direct row.
+        let chat_only_store = HermesStateStore::open_in_memory().expect("chat-only store");
+        let legacy_chat_json = r#"{
+            "user_id": "chat_888",
+            "summary": "Preferences: 量子计算进展",
+            "preferences": ["量子计算进展"],
+            "recurring_goals": [],
+            "communication_style": [],
+            "facts": [],
+            "skills": [],
+            "observations": [],
+            "updated_at_ms": 1700000003000
+        }"#;
+        chat_only_store
+            .kv_set("honcho_profile", "chat_888", legacy_chat_json)
+            .unwrap();
+        let chat_honcho = HonchoDialectics::with_store(chat_only_store);
+        let recovered = chat_honcho.export_user_profile_signals("default");
+        assert_eq!(recovered.user_id, "default_user");
+        assert_eq!(recovered.preferences, vec!["量子计算进展"]);
+        // Explicit tenant ID on the same store still stays completely isolated.
+        assert!(chat_honcho.export_user_profile_signals("user_101").is_empty());
+    }
+
+    #[test]
+    fn test_honcho_ingest_interests_dislikes_and_export_snapshot() {
+        let store = HermesStateStore::open_in_memory().expect("in-memory store");
+        let honcho = HonchoDialectics::with_store(store);
+
+        let zh_msg = "最近在研究推荐系统多目标排序。想了解端侧量化推理架构！不要给我发小程序启动超时和状态轮询日志；我对八卦新闻不感兴趣。我擅长分布式存储，正在做 Fabushi 推荐引擎。";
+        honcho
+            .ingest_user_message("user:77", Some("sess_zh"), zh_msg)
+            .unwrap();
+
+        let en_msg = "I'm exploring speculative decoding for local LLMs. Deep dive into ranking calibration. Stop showing operational retry logs! Not interested in crypto hype. Avoid generic productivity tips.";
+        honcho
+            .ingest_user_message("77", Some("sess_en"), en_msg)
+            .unwrap();
+
+        let snap = honcho.export_user_profile_signals("user_77");
+        assert_eq!(snap.user_id, "user_77");
+        assert!(!snap.is_empty());
+
+        // Recurring interest cues land in `preferences`
+        assert!(snap.preferences.iter().any(|p| p.contains("推荐系统多目标排序")));
+        assert!(snap.preferences.iter().any(|p| p.contains("端侧量化推理架构")));
+        assert!(snap.preferences.iter().any(|p| p.contains("speculative decoding")));
+        assert!(snap.preferences.iter().any(|p| p.contains("ranking calibration")));
+
+        // Explicit negative cues land strictly in `dislikes`, NEVER misclassified into `preferences`
+        assert!(snap.dislikes.iter().any(|d| d.contains("小程序启动超时")));
+        assert!(snap.dislikes.iter().any(|d| d.contains("八卦新闻不感兴趣")));
+        assert!(snap.dislikes.iter().any(|d| d.contains("operational retry logs")));
+        assert!(snap.dislikes.iter().any(|d| d.contains("crypto hype")));
+        assert!(snap.dislikes.iter().any(|d| d.contains("generic productivity tips")));
+        assert!(
+            !snap
+                .preferences
+                .iter()
+                .any(|p| p.contains("crypto hype") || p.contains("八卦新闻")),
+            "negative cues must never leak into preferences"
+        );
+
+        // Goals, skills, and summary are populated cleanly
+        assert!(snap.recurring_goals.iter().any(|g| g.contains("Fabushi 推荐引擎")));
+        assert!(snap.skills.iter().any(|s| s.contains("分布式存储")));
+        assert!(snap.summary.contains("Avoid/Dislikes:"));
+        assert!(!snap.observations.is_empty());
+
+        // Merged export combines primary user + chat fallback cleanly
+        honcho
+            .record_observation(
+                "chat_555",
+                ObservationCategory::Fact,
+                "Based in Singapore",
+                0.9,
+                None,
+            )
+            .unwrap();
+        let merged = honcho.export_merged_profile_signals(&["user_77", "chat_555"]);
+        assert_eq!(merged.user_id, "user_77");
+        assert!(merged.facts.iter().any(|f| f.contains("Singapore")));
+        assert!(merged.preferences.iter().any(|p| p.contains("推荐系统多目标排序")));
+    }
+
+    #[test]
+    fn test_honcho_bounded_caps_dedup_and_recency_pruning() {
+        let honcho = HonchoDialectics::in_memory();
+
+        // Insert more than MAX_HONCHO_ITEMS_PER_CATEGORY preferences and MAX_HONCHO_OBSERVATIONS total.
+        for i in 0..50usize {
+            honcho
+                .record_observation(
+                    "default",
+                    ObservationCategory::Preference,
+                    &format!("Pref topic #{i:02}"),
+                    0.8,
+                    Some("s1"),
+                )
+                .unwrap();
+            honcho
+                .record_observation(
+                    "default_user",
+                    ObservationCategory::Dislike,
+                    &format!("Dislike topic #{i:02}"),
+                    0.9,
+                    Some("s1"),
+                )
+                .unwrap();
+            honcho
+                .record_observation(
+                    "default_user",
+                    ObservationCategory::Goal,
+                    &format!("Goal item #{i:02}"),
+                    0.75,
+                    Some("s1"),
+                )
+                .unwrap();
+        }
+
+        // Duplicate with different whitespace/case refreshes instead of duplicating
+        honcho
+            .record_observation(
+                "default_user",
+                ObservationCategory::Preference,
+                "  pref   topic   #49  ",
+                0.95,
+                Some("s2"),
+            )
+            .unwrap();
+
+        let snap = honcho.export_user_profile_signals("default_user");
+        assert_eq!(snap.preferences.len(), MAX_HONCHO_ITEMS_PER_CATEGORY);
+        assert_eq!(snap.dislikes.len(), MAX_HONCHO_ITEMS_PER_CATEGORY);
+        assert_eq!(snap.recurring_goals.len(), MAX_HONCHO_ITEMS_PER_CATEGORY);
+        assert!(snap.observations.len() <= MAX_HONCHO_OBSERVATIONS);
+
+        // Oldest items were evicted while newest items remain at the tail
+        assert!(
+            !snap.preferences.iter().any(|p| p == "Pref topic #00"),
+            "oldest preferences beyond cap must be pruned"
+        );
+        assert_eq!(
+            snap.preferences.last().map(String::as_str),
+            Some("Pref topic #49")
+        );
+        assert_eq!(
+            snap
+                .preferences
+                .iter()
+                .filter(|p| p.eq_ignore_ascii_case("Pref topic #49"))
+                .count(),
+            1,
+            "normalized duplicate must not create second entry"
         );
     }
 }

@@ -383,6 +383,309 @@ impl FeedGenStore {
         )?;
         Ok(())
     }
+
+    /// Exports a viewer's ATProto/FeedGen profile snapshot (recent positive/negative interactions,
+    /// decayed tag/author weights, followed DIDs, and interest-vector status) for cross-surface bridging.
+    pub fn get_viewer_profile_snapshot(
+        &self,
+        viewer_did: &Did,
+        now_ms: i64,
+        limit: usize,
+    ) -> FeedGenResult<ViewerProfileSnapshot> {
+        let cap = limit.clamp(1, 100);
+        let did_str = viewer_did.as_str();
+        self.with_reader(|conn| {
+            let vec_row: Option<(Vec<u8>, i64)> = conn
+                .query_row(
+                    "SELECT vector, updated_at_ms FROM viewer_interest_vectors WHERE viewer_did = ?1",
+                    params![did_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (has_interest_vector, interest_vector_updated_at_ms) = match vec_row {
+                Some((bytes, updated_at)) => {
+                    let decoded = decode_embedding_bytes(&bytes);
+                    let non_zero = decoded.iter().any(|v| v.is_finite() && v.abs() > 1e-6);
+                    (non_zero, Some(updated_at))
+                }
+                None => (false, None),
+            };
+
+            let mut agg: HashMap<String, ViewerInteractionSummary> = HashMap::new();
+            let mut total_interactions: u64 = 0;
+
+            let decay_weight = |raw: f64, ts_ms: i64| -> f64 {
+                if !raw.is_finite() {
+                    return 0.0;
+                }
+                let age_days = (now_ms.saturating_sub(ts_ms).max(0) as f64) / 86_400_000.0;
+                raw * (-std::f64::consts::LN_2 * age_days / 14.0).exp()
+            };
+
+            // 1. Explicit sendInteractions rows
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT vi.item_uri, vi.event, vi.delta, vi.created_at_ms,
+                            p.author_did, p.tags_json, p.text
+                     FROM viewer_interactions vi
+                     LEFT JOIN indexed_posts p ON p.uri = vi.item_uri
+                     WHERE vi.viewer_did = ?1
+                     ORDER BY vi.created_at_ms DESC, vi.id DESC
+                     LIMIT 500",
+                )?;
+                let rows = stmt.query_map(params![did_str], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (uri, event, delta, ts_ms, author_did, tags_json, text_opt) = row?;
+                    total_interactions = total_interactions.saturating_add(1);
+                    let tags: Vec<String> = tags_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                        .unwrap_or_default();
+                    let snippet = text_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect::<String>());
+                    let entry = agg.entry(uri.clone()).or_insert_with(|| {
+                        ViewerInteractionSummary {
+                            item_uri: uri,
+                            author_did: author_did.clone(),
+                            tags: tags.clone(),
+                            text_snippet: snippet.clone(),
+                            net_delta: 0.0,
+                            seen_count: 0,
+                            negative_count: 0,
+                            last_event_ms: ts_ms,
+                        }
+                    });
+                    if entry.author_did.is_none() {
+                        entry.author_did = author_did;
+                    }
+                    if entry.tags.is_empty() && !tags.is_empty() {
+                        entry.tags = tags;
+                    }
+                    if entry.text_snippet.is_none() {
+                        entry.text_snippet = snippet;
+                    }
+                    entry.net_delta += decay_weight(delta, ts_ms);
+                    if event.ends_with("#interactionSeen") || event == "interactionSeen" {
+                        entry.seen_count = entry.seen_count.saturating_add(1);
+                    }
+                    if delta < 0.0 {
+                        entry.negative_count = entry.negative_count.saturating_add(1);
+                    }
+                    entry.last_event_ms = entry.last_event_ms.max(ts_ms);
+                }
+            }
+
+            // 2. Jetstream likes & reposts authored by viewer_did
+            for (sql, weight) in [
+                (
+                    "SELECT pl.subject_uri, pl.created_at_ms, p.author_did, p.tags_json, p.text
+                     FROM post_likes pl
+                     LEFT JOIN indexed_posts p ON p.uri = pl.subject_uri
+                     WHERE pl.actor_did = ?1
+                     ORDER BY pl.created_at_ms DESC
+                     LIMIT 200",
+                    1.0_f64,
+                ),
+                (
+                    "SELECT pr.subject_uri, pr.created_at_ms, p.author_did, p.tags_json, p.text
+                     FROM post_reposts pr
+                     LEFT JOIN indexed_posts p ON p.uri = pr.subject_uri
+                     WHERE pr.actor_did = ?1
+                     ORDER BY pr.created_at_ms DESC
+                     LIMIT 200",
+                    2.5_f64,
+                ),
+            ] {
+                let mut stmt = conn.prepare_cached(sql)?;
+                let rows = stmt.query_map(params![did_str], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (uri, ts_ms, author_did, tags_json, text_opt) = row?;
+                    total_interactions = total_interactions.saturating_add(1);
+                    let tags: Vec<String> = tags_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                        .unwrap_or_default();
+                    let snippet = text_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect::<String>());
+                    let entry = agg.entry(uri.clone()).or_insert_with(|| {
+                        ViewerInteractionSummary {
+                            item_uri: uri,
+                            author_did: author_did.clone(),
+                            tags: tags.clone(),
+                            text_snippet: snippet.clone(),
+                            net_delta: 0.0,
+                            seen_count: 0,
+                            negative_count: 0,
+                            last_event_ms: ts_ms,
+                        }
+                    });
+                    if entry.author_did.is_none() {
+                        entry.author_did = author_did;
+                    }
+                    if entry.tags.is_empty() && !tags.is_empty() {
+                        entry.tags = tags;
+                    }
+                    if entry.text_snippet.is_none() {
+                        entry.text_snippet = snippet;
+                    }
+                    entry.net_delta += decay_weight(weight, ts_ms);
+                    entry.last_event_ms = entry.last_event_ms.max(ts_ms);
+                }
+            }
+
+            let mut positive_interactions = Vec::new();
+            let mut negative_interactions = Vec::new();
+            let mut tag_weights: HashMap<String, f64> = HashMap::new();
+            let mut author_weights: HashMap<String, f64> = HashMap::new();
+
+            for item in agg.into_values() {
+                if item.net_delta.abs() > 1e-6 {
+                    if let Some(ref author) = item.author_did {
+                        if author != did_str {
+                            *author_weights.entry(author.clone()).or_insert(0.0) += item.net_delta;
+                        }
+                    }
+                    for tag in &item.tags {
+                        let norm = tag.trim().trim_start_matches('#').to_ascii_lowercase();
+                        if !norm.is_empty() {
+                            *tag_weights.entry(norm).or_insert(0.0) += item.net_delta;
+                        }
+                    }
+                }
+                if item.net_delta > 1e-6 {
+                    positive_interactions.push(item);
+                } else if item.net_delta < -1e-6 {
+                    negative_interactions.push(item);
+                }
+            }
+
+            positive_interactions.sort_by(|a, b| {
+                b.net_delta
+                    .total_cmp(&a.net_delta)
+                    .then_with(|| b.last_event_ms.cmp(&a.last_event_ms))
+                    .then_with(|| a.item_uri.cmp(&b.item_uri))
+            });
+            positive_interactions.truncate(cap);
+
+            negative_interactions.sort_by(|a, b| {
+                a.net_delta
+                    .total_cmp(&b.net_delta)
+                    .then_with(|| b.last_event_ms.cmp(&a.last_event_ms))
+                    .then_with(|| a.item_uri.cmp(&b.item_uri))
+            });
+            negative_interactions.truncate(cap);
+
+            let split_weights = |map: HashMap<String, f64>| -> (Vec<(String, f64)>, Vec<(String, f64)>) {
+                let mut pos = Vec::new();
+                let mut neg = Vec::new();
+                for (k, w) in map {
+                    if w > 1e-6 {
+                        pos.push((k, w));
+                    } else if w < -1e-6 {
+                        neg.push((k, w));
+                    }
+                }
+                pos.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                neg.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                pos.truncate(cap);
+                neg.truncate(cap);
+                (pos, neg)
+            };
+
+            let (positive_tags, negative_tags) = split_weights(tag_weights);
+            let (positive_authors, negative_authors) = split_weights(author_weights);
+
+            let mut followed_dids: Vec<String> = Vec::new();
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT subject_did FROM actor_follows WHERE follower_did = ?1
+                     ORDER BY created_at_ms DESC LIMIT 200",
+                )?;
+                let rows = stmt.query_map(params![did_str], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    followed_dids.push(row?);
+                }
+            }
+
+            Ok(ViewerProfileSnapshot {
+                viewer_did: did_str.to_owned(),
+                has_interest_vector,
+                interest_vector_updated_at_ms,
+                positive_interactions,
+                negative_interactions,
+                positive_tags,
+                negative_tags,
+                positive_authors,
+                negative_authors,
+                followed_dids,
+                total_interactions,
+            })
+        })
+    }
+}
+
+/// Aggregated per-item interaction evidence exported by [`FeedGenStore::get_viewer_profile_snapshot`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ViewerInteractionSummary {
+    pub item_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_did: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_snippet: Option<String>,
+    pub net_delta: f64,
+    pub seen_count: u64,
+    pub negative_count: i64,
+    pub last_event_ms: i64,
+}
+
+/// Exportable summary of a viewer's ATProto/FeedGen interests and negative feedback.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ViewerProfileSnapshot {
+    pub viewer_did: String,
+    pub has_interest_vector: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interest_vector_updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub positive_interactions: Vec<ViewerInteractionSummary>,
+    #[serde(default)]
+    pub negative_interactions: Vec<ViewerInteractionSummary>,
+    #[serde(default)]
+    pub positive_tags: Vec<(String, f64)>,
+    #[serde(default)]
+    pub negative_tags: Vec<(String, f64)>,
+    #[serde(default)]
+    pub positive_authors: Vec<(String, f64)>,
+    #[serde(default)]
+    pub negative_authors: Vec<(String, f64)>,
+    #[serde(default)]
+    pub followed_dids: Vec<String>,
+    pub total_interactions: u64,
 }
 
 fn decode_custom_feed_row(

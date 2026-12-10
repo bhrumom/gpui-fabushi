@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.42.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.42.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出「推荐驱动内容引擎与多周期用户兴趣画像」：在 Fabushi 本地与云端内核中统一构建短期（24 小时）/ 中期（14 天）/ 长期（90 天）三层指数衰减兴趣向量与主题亲和度画像，仅融合个人 1 对 1 记忆与显隐式互动反馈（严格不抓取群聊与端到端加密聊天），并以 SQLite v10 持久化实时同步推荐摘要。",
+            "上线「多目标自主内容价值闸门与内部杂讯过滤」：助手自主思考与发动态前统一经由兴趣契合度、信息新颖度、表达质量与反疲劳节律综合评估，自动拦截工具日志、报错堆栈、测试调试碎片与 7 天语义重复内容；支持按助手粒度开关「允许自主发动态」，让每一条自主动态都稀缺且值得阅读。",
+            "全面升级「个性化 Fabushi 动态（Moments）」体验与全链路反馈闭环：桌面端与服务端同步支持「推荐 / 最新」排序切换、透明查看当前兴趣「画像」、展示每条动态的推荐理由，并提供「收藏」「不感兴趣」「减少此类」「隐藏」四项即时反馈操作，由服务端 V66 视图反馈存储与推荐重排管线实时联动。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "加固自主发动态宿主级权限与隐私安全边界：统一由宿主侧严格校验显式发帖意图（拦截否定/疑问语境、提示词注入与子代理越权发帖），过滤记忆中的排斥项以防止误学为正向兴趣，并对所有动态详情、点赞、评论与反馈接口落实跨租户可见性隔离与单调状态合并。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the unified Recommendation-Driven Content Engine and Multi-Horizon User Interest Profiling: builds 24h short-term, 14d medium-term, and 90d long-term exponential-decay interest vectors and topic affinities across Fabushi local and server runtimes using only personal 1:1 memory and explicit/implicit feed signals (never scraping group or E2EE chats), persisted in SQLite v10.",
+            "Shipped the Multi-Objective Autonomous Value Gate and Internal-Plumbing Filter: every autonomous Moment candidate is scored for user relevance, novelty, clarity, and anti-fatigue pacing while automatically blocking internal tool traces, debugging noise, error logs, and 7-day semantic duplicates; added a per-assistant \"Allow Auto Insights\" toggle so autonomous posts stay rare and high-value.",
+            "Upgraded Fabushi Moments with personalized ranking and closed-loop feedback controls across Server, Client, Community/FeedGen, and Desktop: switch between \"For You\" and \"Latest\" feeds, inspect your live interest \"Profile\", view concise recommendation reasons, and steer future ranking with Bookmark, Not Interested, Less Like This, and Hide actions backed by SQLite V66 viewer-feedback state."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened host-level Moment publishing authorization and privacy boundaries: strictly verifies explicit user publish requests on the host (blocking negated/question phrasing, prompt injection, and subagent publishing), strips negative/avoid memory lines from positive interest extraction, and enforces cross-tenant viewer visibility and monotonic feedback merging across all Moments endpoints."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.41.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.41.0",

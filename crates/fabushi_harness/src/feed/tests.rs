@@ -96,7 +96,7 @@ fn schema_v7_migration_seeds_defaults_and_persists_across_reopen() {
     {
         let db = Arc::new(FabushiStateDb::open(&path).expect("open"));
         assert_eq!(db.schema_version().expect("ver"), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 10);
         let svc = Arc::new(FabushiFeedService::new(db, None));
         let brief = svc.get_brief().expect("default brief");
         assert_eq!(brief.brief_text, DEFAULT_FEED_BRIEF);

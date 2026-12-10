@@ -8,8 +8,10 @@
 //! - **L3 Cross-Session Transcript Search**: full-text CJK/ASCII search across prior sessions.
 
 mod fts;
+pub mod profile_export;
 pub mod service;
 
+pub use profile_export::MemoryFactSummary;
 pub use service::{
     DEFAULT_L1_MEMORY_MAX_BYTES, DEFAULT_L1_MEMORY_MAX_LINES, DEFAULT_L1_USER_MAX_BYTES,
     DEFAULT_L1_USER_MAX_LINES, FabushiMemoryService, FrozenWorkingMemory, L1MemoryLimits,

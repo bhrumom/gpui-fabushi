@@ -124,11 +124,20 @@ impl FeedStore {
             let mut total_changed = 0usize;
 
             for post in posts {
-                let existing: Option<(i64, Option<i64>, i64)> = tx
+                let existing: Option<(i64, Option<i64>, i64, i64, i64, i64)> = tx
                     .query_row(
-                        "SELECT updated_at_ms, deleted_at_ms, is_liked FROM feed_posts WHERE id = ?1",
+                        "SELECT updated_at_ms, deleted_at_ms, is_liked, dismissed, is_bookmarked, is_reposted FROM feed_posts WHERE id = ?1",
                         params![post.id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
                     )
                     .optional()?;
 
@@ -137,10 +146,23 @@ impl FeedStore {
                         insert_post_on_conn(&tx, post)?;
                         total_changed += 1;
                     }
-                    Some((local_updated, local_deleted, local_is_liked)) => {
+                    Some((
+                        local_updated,
+                        local_deleted,
+                        local_is_liked,
+                        local_dismissed,
+                        local_is_bookmarked,
+                        local_is_reposted,
+                    )) => {
                         let newly_deleted =
                             local_deleted.is_none() && post.deleted_at_ms.is_some();
-                        let liked_flag_changed = (local_is_liked != 0) != post.is_liked;
+                        let merged_dismissed = (local_dismissed != 0) || post.dismissed;
+                        let merged_bookmarked = (local_is_bookmarked != 0) || post.is_bookmarked;
+                        let merged_reposted = (local_is_reposted != 0) || post.is_reposted;
+                        let flags_changed = (local_is_liked != 0) != post.is_liked
+                            || (local_dismissed != 0) != merged_dismissed
+                            || (local_is_bookmarked != 0) != merged_bookmarked
+                            || (local_is_reposted != 0) != merged_reposted;
                         if post.updated_at_ms > local_updated || newly_deleted {
                             let links_json = serde_json::to_string(&post.source_links)?;
                             let cards_json = serde_json::to_string(&post.preview_cards)?;
@@ -157,7 +179,8 @@ impl FeedStore {
                                     author_avatar_shape = ?15,
                                     author_avatar_color = ?16, author_avatar_url = ?17,
                                     media_json = ?18, tags_json = ?19, moment_origin = ?20,
-                                    is_liked = ?21, updated_at_ms = ?22, deleted_at_ms = ?23
+                                    is_liked = ?21, is_bookmarked = ?22, is_reposted = ?23,
+                                    dismissed = ?24, updated_at_ms = ?25, deleted_at_ms = ?26
                                  WHERE id = ?1",
                                 params![
                                     post.id,
@@ -181,15 +204,26 @@ impl FeedStore {
                                     tags_json,
                                     post.moment_origin.as_str(),
                                     i64::from(post.is_liked),
+                                    i64::from(merged_bookmarked),
+                                    i64::from(merged_reposted),
+                                    i64::from(merged_dismissed),
                                     post.updated_at_ms,
                                     post.deleted_at_ms.or(local_deleted),
                                 ],
                             )?;
                             total_changed += 1;
-                        } else if liked_flag_changed {
+                        } else if flags_changed {
                             tx.execute(
-                                "UPDATE feed_posts SET is_liked = ?2 WHERE id = ?1",
-                                params![post.id, i64::from(post.is_liked)],
+                                "UPDATE feed_posts
+                                 SET is_liked = ?2, is_bookmarked = ?3, is_reposted = ?4, dismissed = ?5
+                                 WHERE id = ?1",
+                                params![
+                                    post.id,
+                                    i64::from(post.is_liked),
+                                    i64::from(merged_bookmarked),
+                                    i64::from(merged_reposted),
+                                    i64::from(merged_dismissed),
+                                ],
                             )?;
                             total_changed += 1;
                         }

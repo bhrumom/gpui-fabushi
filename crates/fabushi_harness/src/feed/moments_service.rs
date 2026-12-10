@@ -12,8 +12,7 @@ use crate::feed::generator::{
     sanitize_manual_links, sanitize_manual_preview_cards, validate_and_normalize_public_url,
 };
 use crate::feed::moments_quality::{
-    AutonomousRateLimitBlock, evaluate_autonomous_moment_quality, evaluate_autonomous_pacing,
-    find_semantic_duplicate,
+    AutonomousRateLimitBlock, evaluate_autonomous_pacing, find_semantic_duplicate,
 };
 use crate::feed::moments_store::normalize_dedup;
 use crate::feed::moments_types::{
@@ -23,13 +22,27 @@ use crate::feed::moments_types::{
     MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
     MAX_MOMENT_TITLE_CHARS, MomentActorIdentity, MomentsListFilter, PublishMomentInput,
 };
-use crate::feed::types::{FeedError, FeedPost, FeedTriggerKind};
+use crate::feed::reco_engine::{
+    AutonomousCandidateHints, AutonomousPostCandidate, evaluate_autonomous_baseline_hygiene,
+};
+use crate::feed::reco_profile::UserContentSignalKind;
+use crate::feed::types::{FeedEngagementKind, FeedError, FeedPost, FeedTriggerKind};
 
 impl FabushiFeedService {
     /// Publishes a Human or Bot Moment post with strict validation, SSRF URL sanitization,
-    /// deterministic `BotAutonomous` quality gating, pacing/daily caps, 7-day semantic dedup,
-    /// and `FeedEvent::PostsChanged` emission.
+    /// domain-agnostic safety/substance hygiene, recommendation value gating, pacing/daily caps,
+    /// 7-day semantic dedup, audit logging, and `FeedEvent::PostsChanged` emission.
     pub fn publish_moment(&self, input: PublishMomentInput) -> Result<FeedPost, FeedError> {
+        self.publish_moment_with_hints(input, None)
+    }
+
+    /// Variant of [`Self::publish_moment`] accepting optional Stage-1 [`AutonomousCandidateHints`]
+    /// so reflection Stage-2 evaluation and persistence enforce identical scoring without drift.
+    pub fn publish_moment_with_hints(
+        &self,
+        input: PublishMomentInput,
+        hints: Option<&AutonomousCandidateHints>,
+    ) -> Result<FeedPost, FeedError> {
         let body = input.body.trim();
         if body.is_empty() {
             return Err(FeedError::InvalidArgument(
@@ -55,6 +68,7 @@ impl FabushiFeedService {
         let media = sanitize_moment_media_list(input.media)?;
         let mut tags = sanitize_moment_tags(input.tags);
         let now_ms = Utc::now().timestamp_millis();
+        let mut value_why_shown: Option<String> = None;
 
         if input.moment_origin == FeedPostOrigin::BotAutonomous {
             // 1. Idempotent retry of an already-accepted identical autonomous post within 10m.
@@ -68,12 +82,25 @@ impl FabushiFeedService {
                 return Ok(existing);
             }
 
-            // 2. Deterministic quality gate (rejects clichés, shallow status chatter, unbacked fluff).
-            let verdict = evaluate_autonomous_moment_quality(&title, body, &tags);
-            if !verdict.passed {
-                return Err(FeedError::QualityRejected(verdict.reasons.join("; ")));
+            // 2. Domain-agnostic safety & substance baseline (secret redaction, length, structure, anti-padding).
+            //    Operational plumbing vs user value is governed by Step 5 (`evaluate_autonomous_value_gate`).
+            match evaluate_autonomous_baseline_hygiene(&title, body, &tags) {
+                Ok((_, cleaned_tags)) => {
+                    tags = cleaned_tags;
+                }
+                Err(reason) => {
+                    self.record_autonomous_gate_reject_audit(
+                        &author.actor_id,
+                        author.bot_id,
+                        &title,
+                        body,
+                        &tags,
+                        reason.clone(),
+                        now_ms,
+                    );
+                    return Err(FeedError::QualityRejected(reason));
+                }
             }
-            tags = verdict.cleaned_tags;
 
             // 3. Per-bot 4h cooldown, per-bot 2/24h cap, global 45m pacing, global 5/24h cap.
             if let Err(block) = self.check_autonomous_moment_budget_at(
@@ -81,7 +108,17 @@ impl FabushiFeedService {
                 author.bot_id,
                 now_ms,
             )? {
-                return Err(FeedError::RateLimited(block.describe()));
+                let reason = block.describe();
+                self.record_autonomous_gate_reject_audit(
+                    &author.actor_id,
+                    author.bot_id,
+                    &title,
+                    body,
+                    &tags,
+                    reason.clone(),
+                    now_ms,
+                );
+                return Err(FeedError::RateLimited(reason));
             }
 
             // 4. 7-day semantic/topic similarity dedup across recent autonomous posts.
@@ -97,7 +134,44 @@ impl FabushiFeedService {
                 &recent_autonomous,
                 now_ms,
             ) {
+                self.record_autonomous_gate_reject_audit(
+                    &author.actor_id,
+                    author.bot_id,
+                    &title,
+                    body,
+                    &tags,
+                    dup.reason.clone(),
+                    now_ms,
+                );
                 return Err(FeedError::RateLimited(dup.reason));
+            }
+
+            // 5. Recommendation-driven Multi-Objective Value Gate (Silent-by-Default + Audit).
+            let recent_14d = self.store().list_recent_autonomous_moments_since(
+                now_ms.saturating_sub(14 * 24 * 60 * 60 * 1_000),
+                80,
+            )?;
+            let candidate = AutonomousPostCandidate {
+                author_id: author.actor_id.clone(),
+                bot_id: author.bot_id,
+                title: title.clone(),
+                body: body.to_string(),
+                tags: tags.clone(),
+                archetype_hint: hints.and_then(|h| h.archetype_hint.clone()),
+                llm_value_score: hints.and_then(|h| h.llm_value_score),
+                llm_info_gain: hints.and_then(|h| h.llm_info_gain),
+                llm_user_relevance: hints.and_then(|h| h.llm_user_relevance),
+            };
+            let decision =
+                self.evaluate_and_audit_autonomous_post(&candidate, &recent_14d, now_ms)?;
+            if !decision.accepted {
+                let reason = decision
+                    .reject_reason
+                    .unwrap_or_else(|| "below_value_threshold".to_string());
+                return Err(FeedError::QualityRejected(reason));
+            }
+            if !decision.recommendation_reason.trim().is_empty() {
+                value_why_shown = Some(decision.recommendation_reason);
             }
         }
 
@@ -139,6 +213,14 @@ impl FabushiFeedService {
             }
             FeedPostOrigin::EditorialCurated => FeedTriggerKind::OnDemand,
         };
+        let why_shown = input
+            .why_shown
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(value_why_shown)
+            .unwrap_or_default();
 
         let post = FeedPost {
             id: format!("fpost_{}", Uuid::new_v4().simple()),
@@ -146,12 +228,7 @@ impl FabushiFeedService {
             body: body.to_string(),
             icon,
             category,
-            why_shown: input
-                .why_shown
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_string(),
+            why_shown,
             source_links: sanitize_manual_links(input.source_links),
             preview_cards: sanitize_manual_preview_cards(input.preview_cards),
             action_kind: input.action_kind,
@@ -180,6 +257,15 @@ impl FabushiFeedService {
         };
 
         self.store().insert_post(&post)?;
+        if post.moment_origin == FeedPostOrigin::Manual && post.author_kind == FeedAuthorKind::Human
+        {
+            self.record_post_signal_best_effort(
+                &post,
+                UserContentSignalKind::UserAuthoredPost,
+                None,
+                now_ms,
+            );
+        }
         self.emit_posts_changed("moment_published", Some(post.id.clone()));
         Ok(post)
     }
@@ -189,7 +275,8 @@ impl FabushiFeedService {
         self.store().list_moments(&filter)
     }
 
-    /// Toggles a multi-actor like on a Moment post, syncing `is_liked` for Human actors.
+    /// Toggles a multi-actor like on a Moment post, syncing `is_liked` and updating
+    /// `UserInterestProfile` + `feed_engagements` for Human actors.
     pub fn toggle_moment_like(
         &self,
         post_id: &str,
@@ -206,11 +293,24 @@ impl FabushiFeedService {
         let (liked, likes) = self
             .store()
             .toggle_moment_like(post_id, &clean_actor, now_ms)?;
+        if clean_actor.actor_kind == FeedAuthorKind::Human {
+            if let Ok(Some(post)) = self.store().get_post(post_id) {
+                let (eng_kind, sig_kind) = if liked {
+                    (FeedEngagementKind::Like, UserContentSignalKind::Like)
+                } else {
+                    (FeedEngagementKind::Unlike, UserContentSignalKind::Unlike)
+                };
+                let _ = self.store().record_engagement(post_id, eng_kind, None, now_ms);
+                let _ = self.update_taste_from_engagement(&post, eng_kind, None, now_ms);
+                self.record_post_signal_best_effort(&post, sig_kind, None, now_ms);
+            }
+        }
         self.emit_posts_changed("moment_liked", Some(post_id.to_string()));
         Ok((liked, likes))
     }
 
-    /// Adds a validated inline comment or reply to a Moment post (1..=1500 chars).
+    /// Adds a validated inline comment or reply to a Moment post (1..=1500 chars) and
+    /// feeds Human comments into `UserInterestProfile` + `feed_engagements`.
     pub fn add_moment_comment(
         &self,
         input: AddMomentCommentInput,
@@ -233,6 +333,7 @@ impl FabushiFeedService {
             )));
         }
         let author = sanitize_actor_identity(input.author)?;
+        let is_human = author.actor_kind == FeedAuthorKind::Human;
         let clean_input = AddMomentCommentInput {
             post_id: post_id.to_string(),
             author,
@@ -242,6 +343,28 @@ impl FabushiFeedService {
         };
         let now_ms = Utc::now().timestamp_millis();
         let comment = self.store().add_moment_comment(&clean_input, now_ms)?;
+        if is_human {
+            if let Ok(Some(post)) = self.store().get_post(post_id) {
+                let _ = self.store().record_engagement(
+                    post_id,
+                    FeedEngagementKind::Discuss,
+                    Some(body),
+                    now_ms,
+                );
+                let _ = self.update_taste_from_engagement(
+                    &post,
+                    FeedEngagementKind::Discuss,
+                    Some(body),
+                    now_ms,
+                );
+                self.record_post_signal_best_effort(
+                    &post,
+                    UserContentSignalKind::Comment,
+                    Some(body),
+                    now_ms,
+                );
+            }
+        }
         self.emit_posts_changed("moment_commented", Some(post_id.to_string()));
         Ok(comment)
     }
@@ -269,7 +392,9 @@ impl FabushiFeedService {
         Ok(true)
     }
 
-    /// Soft-deletes a Moment post without polluting Editorial Feed negative taste signals.
+    /// Soft-deletes a Moment post. Deleting a `BotAutonomous` post records a strong
+    /// `DeleteAutonomous` negative signal in `UserInterestProfile` & `feed_engagements`;
+    /// deleting a human `Manual` post stays neutral.
     pub fn delete_moment_post(&self, post_id: &str) -> Result<bool, FeedError> {
         let pid = post_id.trim();
         if pid.is_empty() {
@@ -278,9 +403,26 @@ impl FabushiFeedService {
             ));
         }
         let now_ms = Utc::now().timestamp_millis();
-        let Some(_) = self.store().soft_delete_post(pid, now_ms)? else {
+        let Some(deleted_post) = self.store().soft_delete_post(pid, now_ms)? else {
             return Ok(false);
         };
+        if deleted_post.moment_origin == FeedPostOrigin::BotAutonomous {
+            let _ = self
+                .store()
+                .record_engagement(pid, FeedEngagementKind::Delete, Some("delete_autonomous"), now_ms);
+            let _ = self.update_taste_from_engagement(
+                &deleted_post,
+                FeedEngagementKind::Delete,
+                None,
+                now_ms,
+            );
+            self.record_post_signal_best_effort(
+                &deleted_post,
+                UserContentSignalKind::DeleteAutonomous,
+                None,
+                now_ms,
+            );
+        }
         self.emit_posts_changed("moment_deleted", Some(pid.to_string()));
         Ok(true)
     }

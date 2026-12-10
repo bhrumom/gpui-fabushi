@@ -1,6 +1,8 @@
 //! SQLite operations for Lists, Signals/Affinities, Algo Prefs, Notifications, Trending, Feed Execution, and Bot Cooldowns.
 
-use super::actors::{bump_affinity_conn, get_actor_conn};
+use super::actors::{
+    bump_affinity_conn, bump_post_tags_affinity_conn, extract_normalized_post_tags, get_actor_conn,
+};
 use super::communities::enqueue_mod_item_tx;
 use super::posts::hydrate_post_rows_conn;
 use super::{CommunityStore, db_err};
@@ -8,7 +10,9 @@ use crate::identity::ActorGraph;
 use crate::model::{extract_entities, parse_search_operators};
 use crate::recommender::scoring::default_prefs_for_preset;
 use crate::recommender::signals::{
-    PostCandidate, ViewerContext, blend_interest_vector, embed_text_64, signal_affinity_delta,
+    AFFINITY_HALF_LIFE_DAYS, EMBEDDING_DIMS, PostCandidate, RecentSignalSnapshot, ViewerContext,
+    ViewerInterestSnapshot, WeightedAffinityEntry, blend_interest_vector, decay_affinity_score,
+    embed_text_64, signal_affinity_delta,
 };
 use crate::recommender::{CommunityRecommender, TrendingEngine};
 use gpui_telegram_core::{Result, TelegramError};
@@ -205,14 +209,23 @@ pub fn record_signal_tx(
     req: &RecordSignalRequest,
     now_ms: i64,
 ) -> Result<RecordSignalResponse> {
-    let post_meta: Option<(String, Option<String>, Option<String>)> = tx
-        .query_row(
-            "SELECT p.author_actor_id, p.community_id, c.slug
+    let post_meta: Option<(String, Option<String>, Option<String>, String, Option<String>, String)> =
+        tx.query_row(
+            "SELECT p.author_actor_id, p.community_id, c.slug, p.hashtags_json, p.title, p.body_markdown
              FROM community_posts p
              LEFT JOIN communities c ON c.community_id = p.community_id
              WHERE p.post_id = ?1",
             params![req.post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| db_err("lookup post for signal", e))?;
@@ -220,7 +233,7 @@ pub fn record_signal_tx(
     let target_actor_id = req
         .target_actor_id
         .clone()
-        .or_else(|| post_meta.as_ref().map(|(a, _, _)| a.clone()));
+        .or_else(|| post_meta.as_ref().map(|(a, _, _, _, _, _)| a.clone()));
     let community_slug = req
         .community_slug
         .as_deref()
@@ -229,10 +242,10 @@ pub fn record_signal_tx(
         .or_else(|| {
             post_meta
                 .as_ref()
-                .and_then(|(_, _, slug)| slug.as_deref().map(normalize_slug_key))
+                .and_then(|(_, _, slug, _, _, _)| slug.as_deref().map(normalize_slug_key))
                 .filter(|s| !s.is_empty())
         });
-    let community_id = match post_meta.as_ref().and_then(|(_, cid, _)| cid.clone()) {
+    let community_id = match post_meta.as_ref().and_then(|(_, cid, _, _, _, _)| cid.clone()) {
         Some(cid) => Some(cid),
         None => match community_slug.as_deref() {
             Some(slug) => tx
@@ -281,6 +294,10 @@ pub fn record_signal_tx(
         }
         if let Some(ref slug) = community_slug {
             bump_affinity_conn(tx, actor_id, "community", slug, delta * 0.75, now_ms)?;
+        }
+        if let Some((_, _, _, ref hashtags_json, ref title_opt, ref body_md)) = post_meta {
+            let tags = extract_normalized_post_tags(hashtags_json, title_opt.as_deref(), body_md);
+            bump_post_tags_affinity_conn(tx, actor_id, &tags, delta * 0.65, now_ms)?;
         }
     }
 
@@ -633,24 +650,45 @@ pub fn get_feed_conn(
         }
     }
 
-    // Affinities
+    // Affinities (14-day exponential half-life decay across author, community, and tag targets)
     {
         let mut stmt = conn
-            .prepare("SELECT target_kind, target_key, score FROM community_actor_affinities WHERE viewer_actor_id = ?1")
+            .prepare(
+                "SELECT target_kind, target_key, score, last_interacted_ms
+                 FROM community_actor_affinities WHERE viewer_actor_id = ?1",
+            )
             .map_err(|e| db_err("load affinities", e))?;
         let rows = stmt
             .query_map(params![viewer_actor_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
             })
             .map_err(|e| db_err("query affinities", e))?;
         for r in rows {
-            let (tk, key, score) = r.map_err(|e| db_err("read affinity", e))?;
+            let (tk, key, raw_score, last_ms) = r.map_err(|e| db_err("read affinity", e))?;
+            let score =
+                decay_affinity_score(raw_score, last_ms, effective_now, AFFINITY_HALF_LIFE_DAYS);
+            if score.abs() < 1e-9 {
+                continue;
+            }
             match tk.as_str() {
-                "author" => { viewer.author_affinities.insert(key, score); }
+                "author" => {
+                    viewer.author_affinities.insert(key, score);
+                }
                 "community" => {
                     let norm = normalize_slug_key(&key);
                     if !norm.is_empty() {
                         *viewer.community_affinities.entry(norm).or_insert(0.0) += score;
+                    }
+                }
+                "tag" => {
+                    let norm = key.trim().trim_start_matches('#').to_lowercase();
+                    if !norm.is_empty() {
+                        *viewer.tag_affinities.entry(norm).or_insert(0.0) += score;
                     }
                 }
                 _ => {}
@@ -710,31 +748,10 @@ pub fn get_feed_conn(
         }
     }
 
-    // Build viewer interest embedding from recent upvoted / liked / bookmarked posts
-    let mut interest_vec = [0.0_f32; 64];
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT COALESCE(p.title, '') || ' ' || p.body_markdown
-                 FROM community_posts p
-                 WHERE p.post_id IN (
-                     SELECT target_id FROM community_votes WHERE target_kind = 'post' AND actor_id = ?1 AND direction = 1
-                     UNION
-                     SELECT post_id FROM community_bookmarks WHERE actor_id = ?1
-                 )
-                 ORDER BY p.created_at_ms DESC LIMIT 12",
-            )
-            .map_err(|e| db_err("prepare interest texts", e))?;
-        let rows = stmt
-            .query_map(params![viewer_actor_id], |r| r.get::<_, String>(0))
-            .map_err(|e| db_err("query interest texts", e))?;
-        for r in rows {
-            let txt = r.map_err(|e| db_err("read interest text", e))?;
-            let emb = embed_text_64(&txt);
-            interest_vec = blend_interest_vector(&interest_vec, &emb, 0.25);
-        }
-    }
-    viewer.interest_embedding = interest_vec;
+    // Build viewer interest embedding oldest -> newest across votes, likes, reposts,
+    // bookmarks, comments, and explicit signals (with signed-EMA negative repulsion).
+    viewer.interest_embedding =
+        build_viewer_interest_embedding_conn(conn, viewer_actor_id, effective_now)?;
 
     // Fetch participant kinds per post so ActorFilter::HumanBotDebates is 100% accurate
     let mut participants: HashMap<String, (bool, bool)> = HashMap::new();
@@ -873,6 +890,398 @@ pub fn get_feed_conn(
     Ok(CommunityRecommender::rank_feed(&viewer, candidates, &req_with_now))
 }
 
+/// Builds a viewer's 64-dim interest embedding by replaying up to 32 recent positive and negative
+/// post interactions strictly oldest -> newest with signed-EMA repulsion.
+pub(crate) fn build_viewer_interest_embedding_conn(
+    conn: &Connection,
+    viewer_actor_id: &str,
+    now_ms: i64,
+) -> Result<[f32; EMBEDDING_DIMS]> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ev.post_id, ev.event_ts, ev.alpha,
+                    COALESCE(c.slug, '') || ' ' || COALESCE(p.title, '') || ' ' || p.body_markdown || ' ' || p.hashtags_json
+             FROM (
+                 SELECT target_id AS post_id,
+                        updated_at_ms AS event_ts,
+                        CASE WHEN direction > 0 THEN 0.22 ELSE -0.26 END AS alpha
+                 FROM community_votes
+                 WHERE target_kind = 'post' AND actor_id = ?1 AND direction != 0
+                 UNION ALL
+                 SELECT target_id AS post_id, created_at_ms AS event_ts, 0.18 AS alpha
+                 FROM community_likes
+                 WHERE target_kind = 'post' AND actor_id = ?1
+                 UNION ALL
+                 SELECT original_post_id AS post_id, created_at_ms AS event_ts, 0.28 AS alpha
+                 FROM community_reposts
+                 WHERE actor_id = ?1
+                 UNION ALL
+                 SELECT post_id, created_at_ms AS event_ts, 0.26 AS alpha
+                 FROM community_bookmarks
+                 WHERE actor_id = ?1
+                 UNION ALL
+                 SELECT post_id, created_at_ms AS event_ts, 0.24 AS alpha
+                 FROM community_comments
+                 WHERE author_actor_id = ?1 AND is_removed = 0 AND is_deleted = 0
+                 UNION ALL
+                 SELECT post_id,
+                        created_at_ms AS event_ts,
+                        CASE signal_kind
+                            WHEN 'show_more' THEN 0.30
+                            WHEN 'share' THEN 0.20
+                            WHEN 'bookmark' THEN 0.24
+                            WHEN 'repost' THEN 0.26
+                            WHEN 'quote' THEN 0.26
+                            WHEN 'reply' THEN 0.24
+                            WHEN 'upvote' THEN 0.22
+                            WHEN 'like' THEN 0.18
+                            WHEN 'click' THEN 0.08
+                            WHEN 'dwell' THEN CASE WHEN value >= 8000.0 THEN 0.14 ELSE 0.05 END
+                            WHEN 'downvote' THEN -0.26
+                            WHEN 'not_interested' THEN -0.32
+                            WHEN 'hide_post' THEN -0.35
+                            WHEN 'report' THEN -0.35
+                            ELSE 0.0
+                        END AS alpha
+                 FROM community_user_signals
+                 WHERE actor_id = ?1 AND post_id IS NOT NULL
+                   AND signal_kind IN (
+                       'show_more', 'share', 'bookmark', 'repost', 'quote', 'reply',
+                       'upvote', 'like', 'click', 'dwell', 'downvote',
+                       'not_interested', 'hide_post', 'report'
+                   )
+             ) ev
+             JOIN community_posts p ON p.post_id = ev.post_id
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE ABS(ev.alpha) > 1e-6
+             ORDER BY ev.event_ts DESC, ev.post_id ASC
+             LIMIT 32",
+        )
+        .map_err(|e| db_err("prepare viewer interest embedding query", e))?;
+
+    let rows = stmt
+        .query_map(params![viewer_actor_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| db_err("query viewer interest embedding events", e))?;
+
+    let mut events: Vec<(String, i64, f64, String)> = Vec::new();
+    for r in rows {
+        events.push(r.map_err(|e| db_err("read viewer interest embedding event", e))?);
+    }
+    // Replay strictly oldest -> newest so the most recent interactions carry the highest EMA weight.
+    events.reverse();
+
+    let mut interest_vec = [0.0_f32; EMBEDDING_DIMS];
+    for (_post_id, event_ts, base_alpha, text) in events {
+        let emb = embed_text_64(&text);
+        let decayed =
+            decay_affinity_score(base_alpha, event_ts, now_ms, AFFINITY_HALF_LIFE_DAYS);
+        // Preserve a bounded floor so older interactions still contribute while recent ones dominate.
+        let eff_alpha = if base_alpha > 0.0 {
+            decayed.max(base_alpha * 0.15)
+        } else {
+            decayed.min(base_alpha * 0.15)
+        };
+        interest_vec = blend_interest_vector(&interest_vec, &emb, eff_alpha as f32);
+    }
+    Ok(interest_vec)
+}
+
+/// Exports a time-decayed summary of a viewer's Community interests, negative preferences,
+/// mutes/blocks, recent signals, and signed-EMA interest vector for cross-surface bridging.
+pub fn export_viewer_interest_snapshot_conn(
+    conn: &Connection,
+    viewer_actor_id: &str,
+    now_ms: i64,
+    limit: usize,
+) -> Result<ViewerInterestSnapshot> {
+    let cap = limit.clamp(1, 100);
+    let mut pos_tags: Vec<WeightedAffinityEntry> = Vec::new();
+    let mut neg_tags: Vec<WeightedAffinityEntry> = Vec::new();
+    let mut pos_authors: Vec<WeightedAffinityEntry> = Vec::new();
+    let mut neg_authors: Vec<WeightedAffinityEntry> = Vec::new();
+    let mut pos_comms: Vec<WeightedAffinityEntry> = Vec::new();
+    let mut neg_comms: Vec<WeightedAffinityEntry> = Vec::new();
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_kind, target_key, score, interaction_count, last_interacted_ms
+                 FROM community_actor_affinities
+                 WHERE viewer_actor_id = ?1",
+            )
+            .map_err(|e| db_err("prepare export viewer affinities", e))?;
+        let rows = stmt
+            .query_map(params![viewer_actor_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| db_err("query export viewer affinities", e))?;
+
+        let mut merged_comms: HashMap<String, WeightedAffinityEntry> = HashMap::new();
+        let mut merged_tags: HashMap<String, WeightedAffinityEntry> = HashMap::new();
+        for r in rows {
+            let (kind, key, raw_score, interaction_count, last_interacted_ms) =
+                r.map_err(|e| db_err("read export viewer affinity", e))?;
+            let decayed =
+                decay_affinity_score(raw_score, last_interacted_ms, now_ms, AFFINITY_HALF_LIFE_DAYS);
+            if decayed.abs() < 1e-6 {
+                continue;
+            }
+            match kind.as_str() {
+                "author" => {
+                    let entry = WeightedAffinityEntry {
+                        key,
+                        decayed_score: decayed,
+                        raw_score,
+                        interaction_count,
+                        last_interacted_ms,
+                    };
+                    if decayed > 0.0 {
+                        pos_authors.push(entry);
+                    } else {
+                        neg_authors.push(entry);
+                    }
+                }
+                "community" => {
+                    let norm = normalize_slug_key(&key);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    merged_comms
+                        .entry(norm.clone())
+                        .and_modify(|e| {
+                            e.decayed_score += decayed;
+                            e.raw_score += raw_score;
+                            e.interaction_count =
+                                e.interaction_count.saturating_add(interaction_count);
+                            e.last_interacted_ms = e.last_interacted_ms.max(last_interacted_ms);
+                        })
+                        .or_insert(WeightedAffinityEntry {
+                            key: norm,
+                            decayed_score: decayed,
+                            raw_score,
+                            interaction_count,
+                            last_interacted_ms,
+                        });
+                }
+                "tag" => {
+                    let norm = key.trim().trim_start_matches('#').to_lowercase();
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    merged_tags
+                        .entry(norm.clone())
+                        .and_modify(|e| {
+                            e.decayed_score += decayed;
+                            e.raw_score += raw_score;
+                            e.interaction_count =
+                                e.interaction_count.saturating_add(interaction_count);
+                            e.last_interacted_ms = e.last_interacted_ms.max(last_interacted_ms);
+                        })
+                        .or_insert(WeightedAffinityEntry {
+                            key: norm,
+                            decayed_score: decayed,
+                            raw_score,
+                            interaction_count,
+                            last_interacted_ms,
+                        });
+                }
+                _ => {}
+            }
+        }
+        for entry in merged_comms.into_values() {
+            if entry.decayed_score > 1e-6 {
+                pos_comms.push(entry);
+            } else if entry.decayed_score < -1e-6 {
+                neg_comms.push(entry);
+            }
+        }
+        for entry in merged_tags.into_values() {
+            if entry.decayed_score > 1e-6 {
+                pos_tags.push(entry);
+            } else if entry.decayed_score < -1e-6 {
+                neg_tags.push(entry);
+            }
+        }
+    }
+
+    let sort_pos = |list: &mut Vec<WeightedAffinityEntry>| {
+        list.sort_by(|a, b| {
+            b.decayed_score
+                .total_cmp(&a.decayed_score)
+                .then_with(|| b.last_interacted_ms.cmp(&a.last_interacted_ms))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        list.truncate(cap);
+    };
+    let sort_neg = |list: &mut Vec<WeightedAffinityEntry>| {
+        list.sort_by(|a, b| {
+            a.decayed_score
+                .total_cmp(&b.decayed_score)
+                .then_with(|| b.last_interacted_ms.cmp(&a.last_interacted_ms))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        list.truncate(cap);
+    };
+
+    sort_pos(&mut pos_tags);
+    sort_neg(&mut neg_tags);
+    sort_pos(&mut pos_authors);
+    sort_neg(&mut neg_authors);
+    sort_pos(&mut pos_comms);
+    sort_neg(&mut neg_comms);
+
+    let mut muted_keywords: Vec<String> = Vec::new();
+    let mut muted_or_blocked_authors: Vec<String> = Vec::new();
+    let mut muted_communities: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_kind, target_value
+                 FROM community_mutes_blocks
+                 WHERE owner_actor_id = ?1
+                 ORDER BY created_at_ms DESC",
+            )
+            .map_err(|e| db_err("prepare export mutes/blocks", e))?;
+        let rows = stmt
+            .query_map(params![viewer_actor_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| db_err("query export mutes/blocks", e))?;
+        for r in rows {
+            let (tk, val) = r.map_err(|e| db_err("read export mute/block", e))?;
+            match tk.as_str() {
+                "keyword" => {
+                    let clean = val.trim().to_lowercase();
+                    if !clean.is_empty() && !muted_keywords.contains(&clean) {
+                        muted_keywords.push(clean);
+                    }
+                }
+                "actor" => {
+                    let clean = val.trim().to_string();
+                    if !clean.is_empty() && !muted_or_blocked_authors.contains(&clean) {
+                        muted_or_blocked_authors.push(clean);
+                    }
+                }
+                "community" => {
+                    let clean = normalize_slug_key(&val);
+                    if !clean.is_empty() && !muted_communities.contains(&clean) {
+                        muted_communities.push(clean);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut recent_signals: Vec<RecentSignalSnapshot> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.signal_kind, s.post_id, s.target_actor_id, c.slug,
+                        p.hashtags_json, p.title, p.body_markdown, s.value, s.created_at_ms
+                 FROM community_user_signals s
+                 LEFT JOIN community_posts p ON p.post_id = s.post_id
+                 LEFT JOIN communities c ON c.community_id = COALESCE(s.community_id, p.community_id)
+                 WHERE s.actor_id = ?1
+                 ORDER BY s.created_at_ms DESC, s.signal_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| db_err("prepare export recent signals", e))?;
+        let rows = stmt
+            .query_map(params![viewer_actor_id, cap as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(|e| db_err("query export recent signals", e))?;
+        for r in rows {
+            let (
+                signal_kind,
+                post_id,
+                target_actor_id,
+                comm_slug,
+                hashtags_opt,
+                title_opt,
+                body_opt,
+                value,
+                created_at_ms,
+            ) = r.map_err(|e| db_err("read export recent signal", e))?;
+            let tags = match (&hashtags_opt, &body_opt) {
+                (Some(hj), Some(body)) => {
+                    extract_normalized_post_tags(hj, title_opt.as_deref(), body)
+                }
+                _ => Vec::new(),
+            };
+            let title_snippet = title_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| body_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| s.chars().take(120).collect::<String>());
+            recent_signals.push(RecentSignalSnapshot {
+                signal_kind,
+                post_id,
+                target_actor_id,
+                community_slug: comm_slug
+                    .as_deref()
+                    .map(normalize_slug_key)
+                    .filter(|s| !s.is_empty()),
+                tags,
+                title_snippet,
+                value,
+                created_at_ms,
+            });
+        }
+    }
+
+    let interest_embedding =
+        build_viewer_interest_embedding_conn(conn, viewer_actor_id, now_ms)?.to_vec();
+
+    Ok(ViewerInterestSnapshot {
+        viewer_actor_id: viewer_actor_id.to_string(),
+        generated_at_ms: now_ms,
+        positive_tags: pos_tags,
+        negative_tags: neg_tags,
+        positive_authors: pos_authors,
+        negative_authors: neg_authors,
+        positive_communities: pos_comms,
+        negative_communities: neg_comms,
+        muted_keywords,
+        muted_or_blocked_authors,
+        muted_communities,
+        recent_signals,
+        interest_embedding,
+    })
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 impl CommunityStore {
     pub fn list_lists(&self, owner_actor_id: &str) -> Result<Vec<CommunityListDto>> {
         self.with_conn(|conn| list_lists_conn(conn, owner_actor_id))
@@ -906,6 +1315,12 @@ impl CommunityStore {
     }
     pub fn get_feed(&self, viewer_actor_id: &str, req: &FeedRequestDto, now_ms: i64) -> Result<FeedResponseDto> {
         self.with_conn(|conn| get_feed_conn(conn, viewer_actor_id, req, now_ms))
+    }
+    pub fn export_viewer_interest_snapshot(&self, viewer_actor_id: &str, limit: usize) -> Result<ViewerInterestSnapshot> {
+        self.export_viewer_interest_snapshot_at(viewer_actor_id, current_epoch_ms(), limit)
+    }
+    pub fn export_viewer_interest_snapshot_at(&self, viewer_actor_id: &str, now_ms: i64, limit: usize) -> Result<ViewerInterestSnapshot> {
+        self.with_conn(|conn| export_viewer_interest_snapshot_conn(conn, viewer_actor_id, now_ms, limit))
     }
     pub fn check_and_record_bot_cooldown(&self, bot_actor_id: &str, scope_key: &str, min_cooldown_ms: i64, max_per_hour: i64, now_ms: i64) -> Result<bool> {
         self.with_transaction(|tx| check_and_record_bot_cooldown_tx(tx, bot_actor_id, scope_key, min_cooldown_ms, max_per_hour, now_ms))

@@ -222,6 +222,7 @@ impl AppShell {
         let harness = self.ensure_fabushi_harness();
         if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
             harness.bind_desktop_feed_driver(driver);
+            let _ = driver.sync_multi_bot_and_memory_profile_signals();
         }
         let feed_service = Arc::clone(harness.feed_service());
         let mut rx = feed_service.subscribe_events();

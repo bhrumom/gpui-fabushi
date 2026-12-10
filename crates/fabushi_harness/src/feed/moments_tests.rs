@@ -82,9 +82,9 @@ fn v7_database_migrates_cleanly_and_idempotently_to_v8_preserving_v7_posts() {
         .expect("insert legacy v7 post");
     }
 
-    let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade v7 -> v9"));
+    let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade v7 -> v10"));
     assert_eq!(db.schema_version().expect("schema_version"), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
 
     // Calling migrate_v8 a second time must be strictly idempotent.
     db.with_conn_mut(|conn| {
@@ -529,7 +529,7 @@ async fn moment_tools_enforce_host_verified_identity_tiers_and_tir_safe_schemas(
         .iter()
         .map(|s| s.name.as_str())
         .collect();
-    assert!(core_names.contains("fabushi_moment_publish"));
+    assert!(!core_names.contains("fabushi_moment_publish"));
     assert!(!core_names.contains("fabushi_moment_list"));
 
     let scene_payload = catalog.build_prompt_payload(&["personal_feed"], &HashSet::new());
@@ -538,6 +538,7 @@ async fn moment_tools_enforce_host_verified_identity_tiers_and_tir_safe_schemas(
         .iter()
         .map(|s| s.name.as_str())
         .collect();
+    assert!(scene_names.contains("fabushi_moment_publish"));
     assert!(scene_names.contains("fabushi_moment_list"));
     assert!(scene_names.contains("fabushi_moment_comment"));
     assert!(scene_names.contains("fabushi_moment_like"));
@@ -565,7 +566,7 @@ async fn moment_tools_enforce_host_verified_identity_tiers_and_tir_safe_schemas(
     .collect();
     for spec in moment_tool_specs() {
         if spec.name == "fabushi_moment_publish" {
-            assert_eq!(spec.tier, ToolExposureTier::DirectCore);
+            assert_eq!(spec.tier, ToolExposureTier::DirectScene { scene: "personal_feed".into() });
         }
         if let Some(props) = spec
             .parameters_schema

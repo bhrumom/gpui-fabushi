@@ -134,8 +134,12 @@ impl Default for FabushiMomentProfileDto {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Canonical wire representation of a Moments post (backward-compatible with Editorial posts).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FabushiMomentPostDto {
     pub id: String,
     #[serde(default)]
@@ -163,6 +167,16 @@ pub struct FabushiMomentPostDto {
     pub is_read: bool,
     #[serde(default)]
     pub is_liked: bool,
+    #[serde(default)]
+    pub is_bookmarked: bool,
+    #[serde(default)]
+    pub is_reposted: bool,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,7 +212,7 @@ pub struct FabushiMomentPostDto {
 }
 
 /// Response payload for `GET /api/v1/fabushi/moments`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FabushiMomentsListResponse {
     #[serde(default)]
     pub posts: Vec<FabushiMomentPostDto>,
@@ -235,7 +249,7 @@ pub struct FabushiMomentPublishRequest {
 }
 
 /// Response payload for `POST /api/v1/fabushi/moments`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FabushiMomentPublishResponse {
     pub post: FabushiMomentPostDto,
 }
@@ -330,6 +344,133 @@ pub struct FabushiMomentProfileResponse {
     pub profile: FabushiMomentProfileDto,
 }
 
+/// Ordering mode for `GET /api/v1/fabushi/moments?sort=recommended|latest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabushiMomentRankModeDto {
+    #[default]
+    Recommended,
+    Latest,
+}
+
+impl FabushiMomentRankModeDto {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recommended => "recommended",
+            Self::Latest => "latest",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "recommended" | "for_you" | "algo" => Some(Self::Recommended),
+            "latest" | "chronological" | "new" => Some(Self::Latest),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit or implicit user engagement/feedback kind for `POST /api/v1/fabushi/moments/{id}/feedback`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabushiMomentFeedbackKindDto {
+    #[default]
+    NotInterested,
+    Hide,
+    ShowMore,
+    Click,
+    Dwell,
+    Impression,
+    MuteTopic,
+    MuteAuthor,
+}
+
+impl FabushiMomentFeedbackKindDto {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInterested => "not_interested",
+            Self::Hide => "hide",
+            Self::ShowMore => "show_more",
+            Self::Click => "click",
+            Self::Dwell => "dwell",
+            Self::Impression => "impression",
+            Self::MuteTopic => "mute_topic",
+            Self::MuteAuthor => "mute_author",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "not_interested" | "less" => Some(Self::NotInterested),
+            "hide" | "dismiss" => Some(Self::Hide),
+            "show_more" | "more" => Some(Self::ShowMore),
+            "click" => Some(Self::Click),
+            "dwell" => Some(Self::Dwell),
+            "impression" => Some(Self::Impression),
+            "mute_topic" => Some(Self::MuteTopic),
+            "mute_author" => Some(Self::MuteAuthor),
+            _ => None,
+        }
+    }
+}
+
+/// Request payload for `POST /api/v1/fabushi/moments/{id}/feedback`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiMomentFeedbackRequest {
+    #[serde(default)]
+    pub kind: FabushiMomentFeedbackKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwell_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/fabushi/moments/{id}/feedback`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiMomentFeedbackResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub post_id: String,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// Transparent user recommendation profile summary returned by
+/// `GET /api/v1/fabushi/moments/recommendation-profile`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiMomentProfileSummaryDto {
+    #[serde(default)]
+    pub top_interests: Vec<String>,
+    #[serde(default)]
+    pub avoid_topics: Vec<String>,
+    #[serde(default)]
+    pub muted_topics: Vec<String>,
+    #[serde(default = "default_true")]
+    pub autonomous_enabled: bool,
+    #[serde(default)]
+    pub profile_warmth: f32,
+    #[serde(default)]
+    pub recent_reject_count: u32,
+}
+
+impl Default for FabushiMomentProfileSummaryDto {
+    fn default() -> Self {
+        Self {
+            top_interests: Vec::new(),
+            avoid_topics: Vec::new(),
+            muted_topics: Vec::new(),
+            autonomous_enabled: true,
+            profile_warmth: 0.0,
+            recent_reject_count: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +481,11 @@ mod tests {
             id: "fpost_1".into(),
             title: "Rust SQLite WAL Lesson".into(),
             body: "Always clear generating flags before broadcasting terminal events.".into(),
+            is_bookmarked: true,
+            is_reposted: false,
+            dismissed: false,
+            recommendation_score: Some(0.87),
+            recommendation_reason: Some("Matches your interest in Rust storage".into()),
             author_id: Some("bot:42".into()),
             author_name: "BuildBot".into(),
             author_kind: FabushiMomentAuthorKindDto::Bot,
@@ -396,5 +542,65 @@ mod tests {
             serde_json::from_str(&raw).expect("deserialize moments list");
         assert_eq!(parsed, list);
         assert_eq!(parsed.profiles[0].cover_preset, "cosmic_nebula");
+        assert!(parsed.posts[0].is_bookmarked);
+        assert_eq!(parsed.posts[0].recommendation_score, Some(0.87));
+    }
+
+    #[test]
+    fn moments_feedback_and_profile_summary_contracts_backward_compatible() {
+        // Legacy minimal JSON missing new fields deserializes cleanly to defaults
+        let legacy_post: FabushiMomentPostDto =
+            serde_json::from_str(r#"{"id":"fpost_legacy","body":"Hello"}"#).expect("legacy post");
+        assert!(!legacy_post.is_bookmarked);
+        assert!(!legacy_post.is_reposted);
+        assert!(!legacy_post.dismissed);
+        assert_eq!(legacy_post.recommendation_score, None);
+        assert_eq!(legacy_post.recommendation_reason, None);
+
+        // Feedback request/response roundtrip
+        let fb_req = FabushiMomentFeedbackRequest {
+            kind: FabushiMomentFeedbackKindDto::Dwell,
+            dwell_ms: Some(12_500),
+            topic: Some("rust".into()),
+            author_id: Some("bot:777000".into()),
+            reason: None,
+        };
+        let fb_raw = serde_json::to_string(&fb_req).expect("serialize feedback req");
+        assert!(fb_raw.contains(r#""kind":"dwell""#));
+        let fb_parsed: FabushiMomentFeedbackRequest =
+            serde_json::from_str(&fb_raw).expect("deserialize feedback req");
+        assert_eq!(fb_parsed, fb_req);
+
+        let fb_resp = FabushiMomentFeedbackResponse {
+            ok: true,
+            post_id: "fpost_1".into(),
+            hidden: true,
+        };
+        let resp_parsed: FabushiMomentFeedbackResponse =
+            serde_json::from_str(&serde_json::to_string(&fb_resp).unwrap()).unwrap();
+        assert_eq!(resp_parsed, fb_resp);
+
+        // Recommendation profile summary roundtrip + defaults
+        let summary_default: FabushiMomentProfileSummaryDto =
+            serde_json::from_str("{}").expect("empty summary");
+        assert!(summary_default.autonomous_enabled);
+        assert_eq!(summary_default.profile_warmth, 0.0);
+
+        let summary = FabushiMomentProfileSummaryDto {
+            top_interests: vec!["rust".into(), "ai".into()],
+            avoid_topics: vec!["debug_logs".into()],
+            muted_topics: vec!["crypto".into()],
+            autonomous_enabled: true,
+            profile_warmth: 0.72,
+            recent_reject_count: 3,
+        };
+        let summary_parsed: FabushiMomentProfileSummaryDto =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert_eq!(summary_parsed, summary);
+
+        assert_eq!(FabushiMomentRankModeDto::parse("recommended"), Some(FabushiMomentRankModeDto::Recommended));
+        assert_eq!(FabushiMomentRankModeDto::parse("latest"), Some(FabushiMomentRankModeDto::Latest));
+        assert_eq!(FabushiMomentFeedbackKindDto::parse("not_interested"), Some(FabushiMomentFeedbackKindDto::NotInterested));
+        assert_eq!(FabushiMomentFeedbackKindDto::parse("mute_author"), Some(FabushiMomentFeedbackKindDto::MuteAuthor));
     }
 }

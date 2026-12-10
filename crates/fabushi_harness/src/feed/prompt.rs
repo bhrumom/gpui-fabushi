@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use chrono::{Local, Utc};
 
+use crate::feed::reco_profile::UserRecommendationBrief;
 use crate::feed::signals::prefers_chinese;
 use crate::feed::taste::sanitize_taste_profile;
 use crate::feed::types::{
@@ -28,6 +29,32 @@ const MAX_SNIPPET_CHARS: usize = 600;
 pub fn build_generation_prompts(
     brief: &FeedBrief,
     taste: &FeedTasteProfile,
+    memory: Option<&FabushiMemoryService>,
+    external: &FeedExternalContext,
+    recent_posts: &[FeedPost],
+    topic_instruction: Option<&str>,
+    trigger: FeedTriggerKind,
+    allowed_urls: &HashSet<String>,
+) -> (String, String) {
+    build_generation_prompts_with_reco(
+        brief,
+        taste,
+        None,
+        memory,
+        external,
+        recent_posts,
+        topic_instruction,
+        trigger,
+        allowed_urls,
+    )
+}
+
+/// Variant of [`build_generation_prompts`] injecting the multi-horizon [`UserRecommendationBrief`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_generation_prompts_with_reco(
+    brief: &FeedBrief,
+    taste: &FeedTasteProfile,
+    reco_brief: Option<&UserRecommendationBrief>,
     memory: Option<&FabushiMemoryService>,
     external: &FeedExternalContext,
     recent_posts: &[FeedPost],
@@ -111,6 +138,16 @@ Hard quality & honesty rules:
             "## Distilled Taste Profile\n{}",
             clean_taste.summary_text
         ));
+    }
+
+    if let Some(reco) = reco_brief {
+        if !reco.prompt_summary.trim().is_empty() {
+            let fenced =
+                wrap_untrusted_data("user_recommendation_brief", reco.prompt_summary.trim());
+            sections.push(format!(
+                "## User Interest & Avoidance Profile (Multi-Horizon)\n{fenced}"
+            ));
+        }
     }
 
     if !external.active_entities.is_empty() {

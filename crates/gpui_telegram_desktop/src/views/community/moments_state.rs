@@ -6,7 +6,7 @@ use std::path::Path;
 
 use fabushi_harness::feed::{
     DEFAULT_COVER_PRESET, FeedAuthorKind, FeedMomentComment, FeedMomentProfile, FeedPost,
-    MAX_MOMENT_TAGS, MomentActorIdentity,
+    MAX_MOMENT_TAGS, MomentActorIdentity, MomentRankMode, UserRecommendationBrief,
 };
 use gpui_telegram_proto::fabushi_shop_contracts::{
     DEFAULT_SHOP_GOODS_CATEGORY, FabushiShopGoodsDto, FabushiShopGoodsStatus,
@@ -563,6 +563,15 @@ pub struct MomentsUiState {
     pub shop_loading: bool,
     pub shop_error: Option<String>,
     pub viewer_user_id: Option<i64>,
+    // Recommendation-driven ranking, explainability, profile drawer & lightweight telemetry
+    pub rank_mode: MomentRankMode,
+    pub recommendation_reasons: HashMap<String, String>,
+    pub recommendation_scores: HashMap<String, f32>,
+    pub recommendation_brief: Option<UserRecommendationBrief>,
+    pub reco_profile_open: bool,
+    pub seen_impression_post_ids: HashSet<String>,
+    pub expanded_opened_at_ms: HashMap<String, i64>,
+    pub last_community_snapshot_fp: Option<u64>,
 }
 
 impl MomentsUiState {

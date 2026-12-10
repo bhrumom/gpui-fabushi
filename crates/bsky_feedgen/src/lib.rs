@@ -28,4 +28,6 @@ pub use math::{
     is_cjk_char, rerank_with_mmr, splitmix64_unit, wilson_lower_bound,
 };
 pub use service::{CreationApprovalVerifier, FeedGenService};
-pub use store::{FeedGenStore, IndexedPost, ViewerItemFeedback};
+pub use store::{
+    FeedGenStore, IndexedPost, ViewerInteractionSummary, ViewerItemFeedback, ViewerProfileSnapshot,
+};

@@ -11302,6 +11302,42 @@ impl AppShell {
                     );
                 }
             }
+            OpenBotInspectorAction::SetBotAllowAutonomousMoments(allowed) => {
+                let target_bot_id = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid);
+                    policy.allow_autonomous_moments = allowed;
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid as u64, policy)
+                    {
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                    }
+                }
+                if let Some(cid) = active_chat {
+                    let msg = if allowed {
+                        tr_str(
+                            &lang,
+                            "已允许该助手分享高价值自主动态",
+                            "Auto Insights enabled for this assistant",
+                        )
+                    } else {
+                        tr_str(
+                            &lang,
+                            "已关闭该助手的自主发动态",
+                            "Auto Insights disabled for this assistant",
+                        )
+                    };
+                    self.show_chat_toast(cid, msg.to_string(), 1800, cx);
+                }
+            }
             OpenBotInspectorAction::SetBotPermissions {
                 access,
                 computer_use,

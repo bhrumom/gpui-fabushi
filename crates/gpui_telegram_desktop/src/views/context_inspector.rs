@@ -278,6 +278,7 @@ pub struct ContextInspector {
     pub bot_access_level: String,
     pub bot_computer_use: bool,
     pub bot_allow_automation: bool,
+    pub bot_allow_autonomous_moments: bool,
     pub bot_additional_folders: Vec<String>,
     pub bot_excluded_folders: Vec<String>,
     pub bot_folder_draft: String,
@@ -422,6 +423,7 @@ impl ContextInspector {
             bot_access_level: "ask".to_string(),
             bot_computer_use: true,
             bot_allow_automation: true,
+            bot_allow_autonomous_moments: true,
             bot_additional_folders: Vec::new(),
             bot_excluded_folders: Vec::new(),
             bot_folder_draft: String::new(),
@@ -725,6 +727,7 @@ impl ContextInspector {
         self.bot_access_level = "ask".to_string();
         self.bot_computer_use = true;
         self.bot_allow_automation = true;
+        self.bot_allow_autonomous_moments = true;
         self.bot_additional_folders.clear();
         self.bot_excluded_folders.clear();
         self.bot_folder_draft.clear();
@@ -1299,6 +1302,7 @@ impl ContextInspector {
         self.bot_access_level = policy.access_level.as_ui_code().to_string();
         self.bot_computer_use = policy.computer_use;
         self.bot_allow_automation = policy.allow_local_scripts;
+        self.bot_allow_autonomous_moments = policy.allow_autonomous_moments;
         self.bot_backup_models_auto = policy.backup_models_auto;
         self.bot_backup_models = policy.backup_models.clone();
         self.bot_additional_folders = policy.additional_folders.clone();

@@ -577,6 +577,7 @@ pub enum OpenBotInspectorAction {
     },
     SetChatBubbleColor(Option<String>),
     SetBotBusyMode(String),
+    SetBotAllowAutonomousMoments(bool),
     SetBotPermissions {
         access: String,
         computer_use: bool,

@@ -2,7 +2,7 @@
 //! Right-Aligned Pill Action Bar, Identity Block (`Name + BOT + @handle + Bio + Stats`),
 //! X Underline Tabs, Identity Switcher (`切换身份 ▾`), Cover/Bio Picker, and Circular Actor Avatar.
 
-use fabushi_harness::feed::FeedAuthorKind;
+use fabushi_harness::feed::{FeedAuthorKind, MomentRankMode};
 use fabushi_ui_specs::contracts::avatar::AvatarMood;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -507,12 +507,163 @@ pub(super) fn render_x_sticky_top_bar(
                 .into_any_element()
         });
 
-    // Right controls: sleek X-style `切换身份 ▾` pill (Global mode), Refresh, Sliders
+    let rank_mode = moments.rank_mode;
+    let reco_profile_open = moments.reco_profile_open;
+    let show_rank_toggle = !in_profile;
+
+    // Right controls: For You / Latest segmented toggle, Profile pill, `切换身份 ▾`, Refresh, Sliders
     let right_controls = div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(4.0))
+        .when(show_rank_toggle, |row| {
+            let is_reco = rank_mode == MomentRankMode::Recommended;
+            row.child(
+                div()
+                    .id(if docked {
+                        "moments-rank-toggle-docked"
+                    } else {
+                        "moments-rank-toggle-standalone"
+                    })
+                    .h(px(26.0))
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .id(if docked {
+                                "moments-rank-reco-docked"
+                            } else {
+                                "moments-rank-reco-standalone"
+                            })
+                            .cursor_pointer()
+                            .h(px(20.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(if is_reco {
+                                ob.accent_soft()
+                            } else {
+                                Rgba::default()
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(if is_reco {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_reco {
+                                ob.accent_text()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_moment_rank_mode(MomentRankMode::Recommended, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "推荐", "For You")),
+                    )
+                    .child(
+                        div()
+                            .id(if docked {
+                                "moments-rank-latest-docked"
+                            } else {
+                                "moments-rank-latest-standalone"
+                            })
+                            .cursor_pointer()
+                            .h(px(20.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(if !is_reco {
+                                ob.accent_soft()
+                            } else {
+                                Rgba::default()
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(if !is_reco {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if !is_reco {
+                                ob.accent_text()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_moment_rank_mode(MomentRankMode::Latest, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "最新", "Latest")),
+                    ),
+            )
+            .child(
+                div()
+                    .id(if docked {
+                        "moments-reco-profile-btn-docked"
+                    } else {
+                        "moments-reco-profile-btn-standalone"
+                    })
+                    .cursor_pointer()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(if reco_profile_open {
+                        ob.accent_soft()
+                    } else {
+                        ob.bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if reco_profile_open {
+                        ob.accent()
+                    } else {
+                        ob.border_hairline()
+                    })
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if reco_profile_open {
+                        ob.accent_text()
+                    } else {
+                        ob.text_secondary()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_moment_reco_profile_panel(cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Sparkles,
+                        11.5,
+                        if reco_profile_open {
+                            ob.accent_text()
+                        } else {
+                            ob.text_muted()
+                        },
+                    ))
+                    .child(tr_str(lang, "画像", "Profile")),
+            )
+        })
         .when(show_identity_switcher, |row| {
             let sw_avatar = render_moment_actor_avatar(
                 &active_identity.actor_id,
@@ -2284,4 +2435,329 @@ pub(super) fn render_moments_cover_box(
         .when(!has_src, |el| {
             el.child(div().text_size(px(emoji_px)).child(glyph.to_string()))
         })
+}
+
+/// Compact collapsible "推荐画像" / "For You Profile" panel surfacing top short/long-term
+/// interests, avoided/muted topics with quick-unmute chips, and profile warmth.
+pub(super) fn render_moments_reco_profile_panel(
+    ws: &CommunityWorkspace,
+    mode: EditorialFeedDisplayMode,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let ob = pal.openbot_palette();
+    let lang = ws.language_id.as_str();
+    let is_zh = lang.starts_with("zh");
+    let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
+    let pad = if docked { 12.0 } else { 16.0 };
+    let brief_opt = ws.state.moments.recommendation_brief.as_ref();
+
+    let warmth_pct = brief_opt
+        .map(|b| (b.profile_warmth * 100.0).round().clamp(0.0, 100.0) as u32)
+        .unwrap_or(0);
+    let short_topics: Vec<String> = brief_opt
+        .map(|b| b.short_term_focuses.iter().take(6).map(|(t, _)| t.clone()).collect())
+        .unwrap_or_default();
+    let long_topics: Vec<String> = brief_opt
+        .map(|b| b.long_term_interests.iter().take(8).map(|(t, _)| t.clone()).collect())
+        .unwrap_or_default();
+    let avoid_topics: Vec<String> = brief_opt
+        .map(|b| b.avoid_topics.iter().take(6).map(|(t, _)| t.clone()).collect())
+        .unwrap_or_default();
+    let muted_topics: Vec<String> = brief_opt
+        .map(|b| b.muted_topics.clone())
+        .unwrap_or_default();
+    let muted_authors: Vec<String> = brief_opt
+        .map(|b| b.muted_authors.clone())
+        .unwrap_or_default();
+
+    let mut card = div()
+        .id("moments-reco-profile-panel")
+        .w_full()
+        .px(px(pad))
+        .py(px(10.0))
+        .bg(ob.bg_surface())
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Sparkles,
+                            13.0,
+                            ob.accent_text(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(lang, "Fabushi 推荐画像", "Fabushi For You Profile")),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(ob.accent_soft())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.accent_text())
+                                .child(if is_zh {
+                                    format!("画像成熟度 {warmth_pct}%")
+                                } else {
+                                    format!("Warmth {warmth_pct}%")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("moments-reco-profile-close")
+                        .cursor_pointer()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(12.0))
+                        .text_color(ob.text_muted())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_moment_reco_profile_panel(cx);
+                            }),
+                        )
+                        .child("×"),
+                ),
+        );
+
+    if short_topics.is_empty()
+        && long_topics.is_empty()
+        && avoid_topics.is_empty()
+        && muted_topics.is_empty()
+        && muted_authors.is_empty()
+    {
+        card = card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(ob.text_muted())
+                .child(tr_str(
+                    lang,
+                    "仍在学习你的兴趣偏好。点赞、收藏、评论、发动态或使用「不感兴趣」后，Fabushi 会实时优化推荐与自主洞察。",
+                    "Learning your preferences. Likes, bookmarks, comments, posts, and Not Interested feedback continuously tune Fabushi recommendations.",
+                )),
+        );
+        return card.into_any_element();
+    }
+
+    if !short_topics.is_empty() || !long_topics.is_empty() {
+        let mut combined = short_topics;
+        for t in long_topics {
+            if !combined.iter().any(|x| x.eq_ignore_ascii_case(&t)) && combined.len() < 10 {
+                combined.push(t);
+            }
+        }
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+        for (idx, topic) in combined.into_iter().enumerate() {
+            let mute_topic = topic.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("moments-quick-mute-topic-{idx}")))
+                    .cursor_pointer()
+                    .px(px(7.5))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(ob.accent_soft())
+                    .hover(|s| s.opacity(0.85))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.accent_text())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.submit_moment_feedback(
+                                String::new(),
+                                fabushi_harness::feed::MomentFeedbackKind::MuteTopic {
+                                    topic: mute_topic.clone(),
+                                },
+                                None,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(format!("#{topic}"))
+                    .child(div().text_size(px(10.0)).opacity(0.75).child("×")),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(
+                            lang,
+                            "近期与长期兴趣（点击 × 少看）",
+                            "Active Interests (click × to mute)",
+                        )),
+                )
+                .child(chips),
+        );
+    }
+
+    if !avoid_topics.is_empty() || !muted_topics.is_empty() {
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+        for (idx, topic) in muted_topics.iter().enumerate() {
+            let unmute_topic = topic.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("moments-unmute-topic-{idx}")))
+                    .cursor_pointer()
+                    .px(px(7.5))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(ob.text_secondary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.unmute_moment_topic(unmute_topic.clone(), cx);
+                        }),
+                    )
+                    .child(format!("#{topic}"))
+                    .child(div().text_color(ob.text_dim()).child("×")),
+            );
+        }
+        for (idx, topic) in avoid_topics.into_iter().enumerate() {
+            if muted_topics.iter().any(|m| m.eq_ignore_ascii_case(&topic)) {
+                continue;
+            }
+            let clear_topic = topic.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("moments-clear-avoid-topic-{idx}")))
+                    .cursor_pointer()
+                    .px(px(7.5))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(ob.text_muted())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_avoided_moment_topic(clear_topic.clone(), cx);
+                        }),
+                    )
+                    .child(format!("- {topic}"))
+                    .child(div().text_color(ob.text_dim()).child("×")),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(
+                            lang,
+                            "少看与屏蔽话题（点击 × 恢复）",
+                            "Avoided & Muted Topics (click × to restore)",
+                        )),
+                )
+                .child(chips),
+        );
+    }
+
+    if !muted_authors.is_empty() {
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+        for (idx, author_id) in muted_authors.into_iter().enumerate() {
+            let label = ws
+                .state
+                .moments
+                .resolve_actor(&author_id, is_zh)
+                .display_name;
+            let unmute_author = author_id.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("moments-unmute-author-{idx}")))
+                    .cursor_pointer()
+                    .px(px(7.5))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(ob.text_secondary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.unmute_moment_author(unmute_author.clone(), cx);
+                        }),
+                    )
+                    .child(label)
+                    .child(div().text_color(ob.text_dim()).child("×")),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(
+                            lang,
+                            "已屏蔽自动总结的作者（点击 × 恢复）",
+                            "Muted Auto-Insight Authors (click × to restore)",
+                        )),
+                )
+                .child(chips),
+        );
+    }
+
+    card.into_any_element()
 }

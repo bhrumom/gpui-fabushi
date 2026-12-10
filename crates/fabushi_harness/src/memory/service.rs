@@ -186,6 +186,10 @@ impl FabushiMemoryService {
         self.l1_dir.join(USER_FILENAME)
     }
 
+    pub(crate) fn state_db(&self) -> &Arc<FabushiStateDb> {
+        &self.state_db
+    }
+
     /// Atomically updates L1 `MEMORY.md` after enforcing line & byte caps.
     pub fn write_l1_memory(&self, content: &str) -> Result<(), MemoryError> {
         validate_l1_budget(

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use fabushi_harness::feed::{
     CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedDriverError, FeedEvent,
     FeedGenerationOutcome, FeedGenerationStage, FeedPreviewCard, FeedRankedItem, FeedSnapshot,
-    FeedSourceLink, FeedTriggerKind, MomentsListFilter, UpdateFeedPostPatch,
+    FeedSourceLink, FeedTriggerKind, MomentsListFilter, UpdateFeedPostPatch, UserContentSignal,
+    UserContentSignalKind, extract_interest_topics,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -1617,6 +1618,12 @@ impl CommunityWorkspace {
     }
 
     pub fn open_post_detail(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.mirror_community_post_signal(
+            &post_id,
+            UserContentSignalKind::Click,
+            None,
+            None,
+        );
         self.navigate_to(CommunityRoute::PostDetail(post_id), cx);
     }
 
@@ -2584,6 +2591,16 @@ impl CommunityWorkspace {
             .post_like_pending_liked
             .insert(post_id.clone(), next_liked);
         let _ = self.state.apply_optimistic_like_target(&post_id, next_liked);
+        self.mirror_community_post_signal(
+            &post_id,
+            if next_liked {
+                UserContentSignalKind::Like
+            } else {
+                UserContentSignalKind::Unlike
+            },
+            None,
+            None,
+        );
         cx.notify();
         if self.state.post_like_in_flight.contains_key(&post_id) {
             if !self.state.post_like_pending_toggle.remove(&post_id) {
@@ -2891,8 +2908,20 @@ impl CommunityWorkspace {
                     .is_some_and(|p| p.viewer_bookmarked)
             });
         if already {
+            self.mirror_community_post_signal(
+                &post_id,
+                UserContentSignalKind::Unbookmark,
+                None,
+                None,
+            );
             self.enqueue_bookmark_mutation(post_id, false, None, cx);
         } else {
+            self.mirror_community_post_signal(
+                &post_id,
+                UserContentSignalKind::Bookmark,
+                None,
+                None,
+            );
             self.enqueue_bookmark_mutation(post_id, true, Some("All".to_string()), cx);
         }
     }
@@ -3159,6 +3188,30 @@ impl CommunityWorkspace {
             },
             cx,
         );
+        let mapped_sig = match kind {
+            EngagementSignalKind::ShowMore => Some(UserContentSignalKind::ShowMore),
+            EngagementSignalKind::NotInterested => Some(UserContentSignalKind::NotInterested),
+            EngagementSignalKind::HidePost | EngagementSignalKind::Report => {
+                Some(UserContentSignalKind::Hide)
+            }
+            EngagementSignalKind::Click => Some(UserContentSignalKind::Click),
+            EngagementSignalKind::Like | EngagementSignalKind::Upvote => {
+                Some(UserContentSignalKind::Like)
+            }
+            EngagementSignalKind::Bookmark => Some(UserContentSignalKind::Bookmark),
+            EngagementSignalKind::Share | EngagementSignalKind::Repost => {
+                Some(UserContentSignalKind::Share)
+            }
+            _ => None,
+        };
+        if let Some(sig_kind) = mapped_sig {
+            self.mirror_community_post_signal(
+                &post_id,
+                sig_kind,
+                target_actor_id.as_deref(),
+                community_slug.as_deref(),
+            );
+        }
         let req = RecordSignalRequest {
             post_id,
             kind,
@@ -4993,7 +5046,13 @@ impl CommunityWorkspace {
                                     this.state.bsky_muted_threads.insert(pid_act.clone());
                                 }
                                 "hide-me" => {
-                                    this.state.hidden_post_ids.insert(pid_act.clone());
+                                    this.record_signal(
+                                        pid_act.clone(),
+                                        EngagementSignalKind::HidePost,
+                                        author_act.clone(),
+                                        comm_act.clone(),
+                                        cx,
+                                    );
                                 }
                                 "hide-reply" => {
                                     this.state.bsky_thread_hidden_reply_ids.insert(pid_act.clone());
@@ -5525,6 +5584,7 @@ impl CommunityWorkspace {
         let rt_handle = self.facade.runtime_handle().clone();
         service.set_runtime_handle(rt_handle.clone());
         self.feed_service = Some(Arc::clone(&service));
+        self.sync_community_snapshot_into_feed_service();
         self.refresh_editorial_feed(cx);
 
         let mut rx = service.subscribe_events();
@@ -5624,24 +5684,58 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Reloads the ranked editorial feed, brief, taste profile, local schedule, and chronological
-    /// Social Moments posts & actor profiles from `FabushiFeedService`.
+    /// Reloads the ranked editorial feed, brief, taste profile, local schedule, and personalized
+    /// (or chronological) Social Moments posts, recommendation reasons, brief & actor profiles
+    /// from `FabushiFeedService`.
     pub fn refresh_editorial_feed(&mut self, cx: &mut Context<Self>) {
         let Some(svc) = self.feed_service.clone() else {
             return;
         };
+        let is_zh = self.language_id.starts_with("zh");
+        let rank_mode = self.state.moments.rank_mode;
         let mut changed = false;
         if let Ok(snap) = svc.snapshot(120) {
             self.apply_feed_snapshot(snap);
             changed = true;
         }
-        if let Ok(moments_posts) = svc.list_moments(MomentsListFilter {
-            author_id: None,
-            author_bot_id: None,
-            include_editorial: true,
-            limit: 150,
-        }) {
-            self.state.moments.posts = moments_posts;
+        if let Ok(ranked_moments) = svc.list_moments_ranked(
+            MomentsListFilter {
+                author_id: None,
+                author_bot_id: None,
+                include_editorial: true,
+                limit: 150,
+            },
+            rank_mode,
+        ) {
+            let mut posts = Vec::with_capacity(ranked_moments.len());
+            let mut reasons = std::collections::HashMap::with_capacity(ranked_moments.len());
+            let mut scores = std::collections::HashMap::with_capacity(ranked_moments.len());
+            let mut visible_ids = Vec::with_capacity(12);
+            for item in ranked_moments {
+                let reason_text = if is_zh {
+                    item.reason.label_zh
+                } else {
+                    item.reason.label_en
+                };
+                if !reason_text.trim().is_empty() {
+                    reasons.insert(item.post.id.clone(), reason_text);
+                }
+                scores.insert(item.post.id.clone(), item.score);
+                if visible_ids.len() < 12 {
+                    visible_ids.push(item.post.id.clone());
+                }
+                posts.push(item.post);
+            }
+            self.state.moments.posts = posts;
+            self.state.moments.recommendation_reasons = reasons;
+            self.state.moments.recommendation_scores = scores;
+            if !self.state.editorial.legacy_community_mode {
+                self.record_visible_moment_impressions(visible_ids);
+            }
+            changed = true;
+        }
+        if let Ok(brief) = svc.get_recommendation_brief() {
+            self.state.moments.recommendation_brief = Some(brief);
             changed = true;
         }
         if let Ok(profiles) = svc.list_moment_profiles() {
@@ -5654,6 +5748,172 @@ impl CommunityWorkspace {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Pulls local `CommunityStore::export_viewer_interest_snapshot` into `FabushiFeedService`
+    /// so offline/local bots immediately reflect Community likes, tags, mutes, and signals.
+    /// Fingerprinted on semantic snapshot fields so repeated calls never double-count affinities.
+    fn sync_community_snapshot_into_feed_service(&mut self) {
+        let Some(ref svc) = self.feed_service else {
+            return;
+        };
+        let viewer_id = self
+            .facade
+            .active_actor_id()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let s = self.state.active_actor_id.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            });
+        let Some(viewer_actor_id) = viewer_id else {
+            return;
+        };
+        let Ok(snap) = self
+            .facade
+            .local_runtime()
+            .store()
+            .export_viewer_interest_snapshot(&viewer_actor_id, 24)
+        else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut signals = Vec::new();
+        for tag in snap.positive_tags.into_iter().take(12) {
+            if tag.decayed_score > 0.1 {
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::CommunityAffinity,
+                    post_id: None,
+                    author_id: None,
+                    archetype: None,
+                    text: tag.key.clone(),
+                    topics: vec![tag.key],
+                    weight_override: Some((tag.decayed_score as f32 / 3.0).clamp(0.4, 1.8)),
+                    is_autonomous_post: false,
+                    occurred_at_ms: tag.last_interacted_ms.max(now_ms - 86_400_000),
+                });
+            }
+        }
+        for tag in snap.negative_tags.into_iter().take(10) {
+            if tag.decayed_score < -0.1 {
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::NotInterested,
+                    post_id: None,
+                    author_id: None,
+                    archetype: None,
+                    text: tag.key.clone(),
+                    topics: vec![tag.key],
+                    weight_override: Some((tag.decayed_score.abs() as f32 / 3.0).clamp(0.4, 1.8)),
+                    is_autonomous_post: false,
+                    occurred_at_ms: tag.last_interacted_ms.max(now_ms - 86_400_000),
+                });
+            }
+        }
+        for kw in snap.muted_keywords.into_iter().take(12) {
+            signals.push(UserContentSignal {
+                kind: UserContentSignalKind::MuteTopic,
+                post_id: None,
+                author_id: None,
+                archetype: None,
+                text: kw.clone(),
+                topics: vec![kw],
+                weight_override: None,
+                is_autonomous_post: false,
+                occurred_at_ms: now_ms,
+            });
+        }
+        for author in snap.muted_or_blocked_authors.into_iter().take(12) {
+            signals.push(UserContentSignal {
+                kind: UserContentSignalKind::MuteAuthor,
+                post_id: None,
+                author_id: Some(author),
+                archetype: None,
+                text: String::new(),
+                topics: Vec::new(),
+                weight_override: None,
+                is_autonomous_post: false,
+                occurred_at_ms: now_ms,
+            });
+        }
+        if signals.is_empty() {
+            return;
+        }
+        let fp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            viewer_actor_id.hash(&mut h);
+            for sig in &signals {
+                std::mem::discriminant(&sig.kind).hash(&mut h);
+                sig.author_id.hash(&mut h);
+                sig.text.hash(&mut h);
+                sig.topics.hash(&mut h);
+                sig.weight_override
+                    .map(|w| (w * 100.0).round() as i32)
+                    .hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.state.moments.last_community_snapshot_fp == Some(fp) {
+            return;
+        }
+        self.state.moments.last_community_snapshot_fp = Some(fp);
+        let _ = svc.ingest_profile_signals(&signals);
+    }
+
+    /// Mirrors an interactive Community action into local `FabushiFeedService::UserInterestProfile`.
+    fn mirror_community_post_signal(
+        &self,
+        post_id: &str,
+        kind: UserContentSignalKind,
+        author_fallback: Option<&str>,
+        community_fallback: Option<&str>,
+    ) {
+        let Some(ref svc) = self.feed_service else {
+            return;
+        };
+        let post_opt = self.state.find_post(post_id);
+        let mut text = String::new();
+        let mut topics = Vec::new();
+        let mut author_id = author_fallback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(p) = post_opt {
+            if let Some(ref title) = p.title {
+                text.push_str(title.trim());
+                text.push(' ');
+            }
+            text.push_str(p.body.trim());
+            topics.extend(p.tags.iter().cloned());
+            if let Some(ref slug) = p.community_slug {
+                if !slug.trim().is_empty() {
+                    topics.push(slug.clone());
+                }
+            }
+            if author_id.is_none() && !p.author_actor_id.trim().is_empty() {
+                author_id = Some(p.author_actor_id.clone());
+            }
+        } else if let Some(slug) = community_fallback.map(str::trim).filter(|s| !s.is_empty()) {
+            topics.push(slug.to_string());
+            text.push_str(slug);
+        }
+
+        let extracted = extract_interest_topics(&text, &topics, 6);
+        if extracted.is_empty() && author_id.is_none() {
+            return;
+        }
+        let sig = UserContentSignal {
+            kind,
+            post_id: Some(post_id.to_string()),
+            author_id,
+            archetype: None,
+            text,
+            topics: extracted,
+            weight_override: None,
+            is_autonomous_post: false,
+            occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let _ = svc.ingest_profile_signals(&[sig]);
     }
 
     fn apply_feed_snapshot(&mut self, snap: FeedSnapshot) {

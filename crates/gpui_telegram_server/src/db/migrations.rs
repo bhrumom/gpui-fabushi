@@ -136,6 +136,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             65,
             crate::db::scenes_store::MIGRATION_V65_FABUSHI_CODE_SCENES,
         ),
+        (
+            66,
+            crate::db::moments_store::MIGRATION_V66_MOMENTS_VIEWER_FEEDBACK,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

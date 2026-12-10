@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fabushi_harness::feed::{
-    FeedActionKind, FeedAttachmentCard, FeedAuthorIdentity, FeedCardTone, FeedChecklistItem,
-    FeedContextGatherRequest, FeedDriverError, FeedExternalContext, FeedGenerationDriver,
-    FeedIconKind, FeedPost, FeedPreviewCard, FeedSeverity, FeedSignalKind, FeedSourceLink,
-    FeedTriggerKind,
+    FabushiFeedService, FeedActionKind, FeedAttachmentCard, FeedAuthorIdentity, FeedCardTone,
+    FeedChecklistItem, FeedContextGatherRequest, FeedDriverError, FeedExternalContext,
+    FeedGenerationDriver, FeedIconKind, FeedPost, FeedPreviewCard, FeedSeverity, FeedSignalKind,
+    FeedSourceLink, FeedTriggerKind, UserContentSignal, UserContentSignalKind,
+    extract_interest_topics,
 };
+use fabushi_harness::memory::FabushiMemoryService;
 use fabushi_harness::scheduler::FabushiScheduler;
 use fabushi_harness::workflows::FabushiWorkflowService;
 use gpui_telegram_agent::FabushiFeedDriverImpl;
@@ -27,13 +29,17 @@ use parking_lot::RwLock;
 
 /// Live Desktop feed driver installed on `FabushiLocalHarness::feed_service()`.
 ///
-/// Dynamically observes `shared_local_fabushi`, `workflow_service`, `scheduler`, `user_id`,
-/// `language_id`, and `author_identity` so late-booted local hosts, account switches, bot renames,
-/// and locale changes take effect immediately without stale handles.
+/// Dynamically observes `shared_local_fabushi`, `workflow_service`, `scheduler`, `feed_service`,
+/// `memory_service`, `user_id`, `language_id`, and `author_identity` so late-booted local hosts,
+/// account switches, bot renames, multi-bot user memories, and locale changes take effect
+/// immediately without stale handles.
 pub struct DesktopCompositeFeedDriver {
     shared_local_fabushi: Arc<RwLock<Option<Arc<FabushiBotHost>>>>,
     workflow_service: Arc<RwLock<Option<Arc<FabushiWorkflowService>>>>,
     scheduler: Arc<RwLock<Option<Arc<FabushiScheduler>>>>,
+    feed_service: Arc<RwLock<Option<Arc<FabushiFeedService>>>>,
+    memory_service: Arc<RwLock<Option<Arc<FabushiMemoryService>>>>,
+    last_profile_sync_fingerprint: Arc<RwLock<Option<u64>>>,
     client: Arc<TelegramClient>,
     user_id: Arc<RwLock<Option<String>>>,
     language_id: Arc<RwLock<String>>,
@@ -46,6 +52,8 @@ impl std::fmt::Debug for DesktopCompositeFeedDriver {
             .field("has_local_host", &self.shared_local_fabushi.read().is_some())
             .field("has_workflow_service", &self.workflow_service.read().is_some())
             .field("has_scheduler", &self.scheduler.read().is_some())
+            .field("has_feed_service", &self.feed_service.read().is_some())
+            .field("has_memory_service", &self.memory_service.read().is_some())
             .field("user_id", &self.user_id.read().as_deref())
             .field("language_id", &self.language_id.read().as_str())
             .field(
@@ -67,6 +75,9 @@ impl DesktopCompositeFeedDriver {
             shared_local_fabushi,
             workflow_service: Arc::new(RwLock::new(None)),
             scheduler: Arc::new(RwLock::new(None)),
+            feed_service: Arc::new(RwLock::new(None)),
+            memory_service: Arc::new(RwLock::new(None)),
+            last_profile_sync_fingerprint: Arc::new(RwLock::new(None)),
             client,
             user_id: Arc::new(RwLock::new(
                 user_id
@@ -89,10 +100,23 @@ impl DesktopCompositeFeedDriver {
         *self.scheduler.write() = Some(scheduler);
     }
 
+    /// Attaches local [`FabushiFeedService`] and [`FabushiMemoryService`] handles so multi-bot
+    /// user memories and Layer-1 L1/L2 memory facts continuously enrich `UserInterestProfile`.
+    pub fn attach_profile_services(
+        &self,
+        feed_service: Arc<FabushiFeedService>,
+        memory_service: Option<Arc<FabushiMemoryService>>,
+    ) {
+        *self.feed_service.write() = Some(feed_service);
+        *self.memory_service.write() = memory_service;
+        *self.last_profile_sync_fingerprint.write() = None;
+    }
+
     pub fn set_user_id(&self, user_id: Option<String>) {
         *self.user_id.write() = user_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        *self.last_profile_sync_fingerprint.write() = None;
     }
 
     pub fn set_language_id(&self, language_id: impl Into<String>) {
@@ -108,6 +132,158 @@ impl DesktopCompositeFeedDriver {
 
     fn resolve_author_identity(&self) -> Option<FeedAuthorIdentity> {
         self.author_identity.read().clone()
+    }
+
+    /// Aggregates `HonchoDialectics` (preferences, dislikes, recurring goals, facts, skills),
+    /// `USER.md`, and `MEMORY.md` across ALL user-owned bot engines on `FabushiBotHost`
+    /// (excluding group rooms & E2EE chats) plus Layer-1 `FabushiMemoryService` facts into
+    /// `FabushiFeedService::ingest_profile_signals`.
+    ///
+    /// Fingerprinted on canonical signal contents so repeated calls without profile changes
+    /// are strictly idempotent and never inflate EMA weights.
+    pub fn sync_multi_bot_and_memory_profile_signals(&self) -> usize {
+        let Some(feed_svc) = self.feed_service.read().clone() else {
+            return 0;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut signals: Vec<UserContentSignal> = Vec::new();
+
+        if let Some(mem_svc) = self.memory_service.read().clone() {
+            if let Ok(mem_sigs) = mem_svc.export_profile_signals(40, now_ms) {
+                signals.extend(mem_sigs);
+            }
+        }
+
+        if let Some(host) = self.shared_local_fabushi.read().clone() {
+            let uid_raw = self
+                .user_id
+                .read()
+                .clone()
+                .unwrap_or_else(|| "default_user".to_string());
+            let mut engines: Vec<(Option<i64>, Arc<gpui_telegram_agent::hermes::HermesEngine>)> =
+                if let Ok(uid_num) = uid_raw.trim().parse::<u64>() {
+                    host.user_engines_for_user(uid_num, None)
+                        .into_iter()
+                        .map(|(bid, engine)| (Some(bid), engine))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            // Desktop local bots also reside in `host.all_engines()`; merge pointer-uniquely
+            // so multi-bot aggregation covers every user-owned bot without duplicates.
+            for (bid_opt, eng) in host.all_engines() {
+                if !engines.iter().any(|(_, existing)| Arc::ptr_eq(existing, &eng)) {
+                    engines.push((bid_opt, eng));
+                }
+            }
+
+            let mut seen_texts = std::collections::HashSet::new();
+            for (bot_opt, engine) in engines.into_iter().take(16) {
+                let author_hint = bot_opt.map(|bid| format!("bot:{bid}"));
+                let honcho_snap = engine.honcho().export_user_profile_signals(&uid_raw);
+                for item in honcho_snap
+                    .preferences
+                    .iter()
+                    .chain(honcho_snap.recurring_goals.iter())
+                    .chain(honcho_snap.facts.iter())
+                    .chain(honcho_snap.skills.iter())
+                {
+                    let cleaned = item.trim();
+                    if cleaned.chars().count() < 4 || !seen_texts.insert(cleaned.to_string()) {
+                        continue;
+                    }
+                    let topics = extract_interest_topics(cleaned, &[], 5);
+                    if !topics.is_empty() {
+                        signals.push(UserContentSignal {
+                            kind: UserContentSignalKind::MemoryFact,
+                            post_id: None,
+                            author_id: author_hint.clone(),
+                            archetype: None,
+                            text: cleaned.to_string(),
+                            topics,
+                            weight_override: Some(1.1),
+                            is_autonomous_post: false,
+                            occurred_at_ms: now_ms,
+                        });
+                    }
+                }
+                for dislike in &honcho_snap.dislikes {
+                    let cleaned = dislike.trim();
+                    if cleaned.chars().count() < 2
+                        || !seen_texts.insert(format!("dislike:{cleaned}"))
+                    {
+                        continue;
+                    }
+                    let topics = extract_interest_topics(cleaned, &[], 4);
+                    if !topics.is_empty() {
+                        signals.push(UserContentSignal {
+                            kind: UserContentSignalKind::NotInterested,
+                            post_id: None,
+                            author_id: author_hint.clone(),
+                            archetype: None,
+                            text: cleaned.to_string(),
+                            topics,
+                            weight_override: Some(0.9),
+                            is_autonomous_post: false,
+                            occurred_at_ms: now_ms,
+                        });
+                    }
+                }
+
+                // Read per-bot USER.md & MEMORY.md frozen snapshot (personal 1:1 memory only; never group/E2EE)
+                if let Ok(snap) = engine.memory().capture_session_snapshot("desktop_profile_sync") {
+                    for (weight, raw_doc) in [(1.15f32, snap.user_raw), (0.85f32, snap.memory_raw)]
+                    {
+                        for line in raw_doc.lines().take(24) {
+                            let cleaned = line
+                                .trim()
+                                .trim_start_matches(|c| matches!(c, '-' | '*' | '#' | '§' | ' '))
+                                .trim();
+                            if cleaned.chars().count() < 6
+                                || !seen_texts.insert(cleaned.to_string())
+                            {
+                                continue;
+                            }
+                            let is_avoid_line = is_explicit_memory_avoid_line(cleaned);
+                            let topics = extract_interest_topics(cleaned, &[], 5);
+                            if !topics.is_empty() {
+                                signals.push(UserContentSignal {
+                                    kind: if is_avoid_line {
+                                        UserContentSignalKind::NotInterested
+                                    } else {
+                                        UserContentSignalKind::MemoryFact
+                                    },
+                                    post_id: None,
+                                    author_id: author_hint.clone(),
+                                    archetype: None,
+                                    text: cleaned.to_string(),
+                                    topics,
+                                    weight_override: Some(if is_avoid_line { 0.9 } else { weight }),
+                                    is_autonomous_post: false,
+                                    occurred_at_ms: now_ms,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if signals.is_empty() {
+            return 0;
+        }
+        signals.truncate(80);
+        let fp = compute_profile_signals_fingerprint(&signals);
+        {
+            let mut last = self.last_profile_sync_fingerprint.write();
+            if *last == Some(fp) {
+                return 0;
+            }
+            *last = Some(fp);
+        }
+        let count = signals.len();
+        let _ = feed_svc.ingest_profile_signals(&signals);
+        count
     }
 
     fn build_local_driver(&self) -> Option<FabushiFeedDriverImpl> {
@@ -178,6 +354,7 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
         &self,
         req: &FeedContextGatherRequest,
     ) -> Result<FeedExternalContext, FeedDriverError> {
+        let _ = self.sync_multi_bot_and_memory_profile_signals();
         let Some(driver) = self.build_local_driver() else {
             return Err(self.no_provider_error());
         };
@@ -410,6 +587,35 @@ pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
     }
 }
 
+fn is_explicit_memory_avoid_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("avoid")
+        || lower.starts_with("dislike")
+        || lower.contains("avoid/dislike")
+        || lower.contains("not interested")
+        || lower.starts_with("不喜欢")
+        || lower.starts_with("少看")
+        || lower.starts_with("屏蔽")
+        || lower.starts_with("别推")
+        || lower.contains("不喜欢:")
+        || lower.contains("不喜欢：")
+        || lower.contains("屏蔽话题")
+}
+
+fn compute_profile_signals_fingerprint(signals: &[UserContentSignal]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for sig in signals {
+        std::mem::discriminant(&sig.kind).hash(&mut hasher);
+        sig.author_id.hash(&mut hasher);
+        sig.text.hash(&mut hasher);
+        sig.topics.hash(&mut hasher);
+        let q_weight = sig.weight_override.map(|w| (w * 100.0).round() as i32);
+        q_weight.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +712,65 @@ mod tests {
             !driver.is_provider_ready(),
             "driver must fail closed (false) when neither local host nor server auth token is present"
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn sync_multi_bot_and_memory_profile_signals_enriches_feed_profile() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            TelegramClient::open_with_dir(ClientConfig::default(), tmp.path())
+                .expect("open isolated TelegramClient"),
+        );
+        let db = Arc::new(
+            fabushi_harness::storage::FabushiStateDb::open(tmp.path().join("state.db"))
+                .expect("open state db"),
+        );
+        let mem = Arc::new(
+            FabushiMemoryService::open(
+                tmp.path().join("mem_l1"),
+                Arc::clone(&db),
+                tmp.path().join("search_cache.db"),
+                fabushi_harness::memory::L1MemoryLimits::default(),
+            )
+            .expect("open memory service"),
+        );
+        mem.write_l1_user("- 关注 人工智能 与 经济学 前沿趋势")
+            .expect("write USER.md");
+        mem.add_memory_fact(
+            "workspace",
+            "深入研究 Rust 编译器优化 与 独立音乐制作",
+            vec!["rust".into(), "独立音乐".into()],
+            true,
+        )
+        .expect("add fact");
+
+        let feed_svc = Arc::new(FabushiFeedService::new(Arc::clone(&db), Some(Arc::clone(&mem))));
+        let shared_host = Arc::new(RwLock::new(None));
+        let driver = DesktopCompositeFeedDriver::new(shared_host, client, Some("42".into()), "zh-CN");
+        driver.attach_profile_services(Arc::clone(&feed_svc), Some(mem));
+
+        let synced = driver.sync_multi_bot_and_memory_profile_signals();
+        assert!(synced >= 2, "expected >=2 memory profile signals, got {synced}");
+        let profile = feed_svc
+            .get_user_interest_profile()
+            .expect("read user interest profile");
+        assert!(
+            profile.topics.contains_key("rust") || profile.topics.contains_key("独立音乐"),
+            "expected synced memory topics in UserInterestProfile: {:?}",
+            profile.topics.keys().collect::<Vec<_>>()
+        );
+        let engagements_after_first = profile.total_engagements;
+
+        // Second sync with unchanged memory must be strictly idempotent (no EMA inflation).
+        let synced_again = driver.sync_multi_bot_and_memory_profile_signals();
+        assert_eq!(synced_again, 0, "unchanged profile signals must skip duplicate ingestion");
+        let profile_after_second = feed_svc
+            .get_user_interest_profile()
+            .expect("read user interest profile after second sync");
+        assert_eq!(profile_after_second.total_engagements, engagements_after_first);
+
+        assert!(is_explicit_memory_avoid_line("Avoid/Dislikes: crypto meme coins"));
+        assert!(is_explicit_memory_avoid_line("不喜欢：八卦新闻和短视频"));
+        assert!(!is_explicit_memory_avoid_line("关注 人工智能 与 经济学 前沿趋势"));
     }
 }

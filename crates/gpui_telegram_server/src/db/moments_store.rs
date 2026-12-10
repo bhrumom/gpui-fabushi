@@ -310,6 +310,40 @@ CREATE INDEX IF NOT EXISTS idx_fabushi_moments_profiles_bot
     ON fabushi_moments_profiles(bot_id);
 "#;
 
+/// Additive SQLite migration V66 creating per-viewer feedback, hide, bookmark, and repost state
+/// for Fabushi Social Moments.
+pub const MIGRATION_V66_MOMENTS_VIEWER_FEEDBACK: &str = r#"
+CREATE TABLE IF NOT EXISTS fabushi_moments_viewer_feedback (
+    post_id TEXT NOT NULL,
+    viewer_user_id INTEGER NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    not_interested INTEGER NOT NULL DEFAULT 0,
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    reposted INTEGER NOT NULL DEFAULT 0,
+    last_feedback_kind TEXT,
+    reason TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (post_id, viewer_user_id),
+    FOREIGN KEY (post_id) REFERENCES fabushi_moments_posts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_fabushi_moments_feedback_viewer
+    ON fabushi_moments_viewer_feedback(viewer_user_id, hidden, not_interested);
+"#;
+
+/// Persisted per-viewer feedback state for a server Moment post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerMomentViewerFeedback {
+    pub post_id: String,
+    pub viewer_user_id: i64,
+    pub hidden: bool,
+    pub not_interested: bool,
+    pub bookmarked: bool,
+    pub reposted: bool,
+    pub last_feedback_kind: Option<String>,
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 /// Host-verified actor record used by Moment likes, comments, and profile mutations.
 #[derive(Debug, Clone)]
 pub struct ServerMomentActor {
@@ -479,6 +513,11 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
         deadline_at_ms: None,
         is_read: true,
         is_liked: false,
+        is_bookmarked: false,
+        is_reposted: false,
+        dismissed: false,
+        recommendation_score: None,
+        recommendation_reason: None,
         manual_rank: None,
         author_id: Some(author_id),
         author_name,
@@ -603,6 +642,7 @@ fn hydrate_posts_social_conn(
     let post_ids: Vec<String> = posts.iter().map(|p| p.id.clone()).collect();
     let mut likes_by_post: HashMap<String, Vec<FabushiMomentLikeDto>> = HashMap::new();
     let mut comments_by_post: HashMap<String, Vec<FabushiMomentCommentDto>> = HashMap::new();
+    let mut feedback_by_post: HashMap<String, (bool, bool, bool)> = HashMap::new();
 
     for chunk in post_ids.chunks(400) {
         let placeholders = build_placeholders(chunk.len());
@@ -648,6 +688,32 @@ fn hydrate_posts_social_conn(
                 .or_default()
                 .push(comment);
         }
+
+        if let Some(vuid) = viewer_user_id {
+            let mut fb_bound = bound.clone();
+            fb_bound.push(SqlValue::Integer(vuid));
+            let vuid_idx = fb_bound.len();
+            let fb_sql = format!(
+                "SELECT post_id, bookmarked, reposted, hidden, not_interested
+                 FROM fabushi_moments_viewer_feedback
+                 WHERE post_id IN ({placeholders}) AND viewer_user_id = ?{vuid_idx}"
+            );
+            let mut fb_stmt = conn.prepare(&fb_sql).map_db()?;
+            let fb_rows = fb_stmt
+                .query_map(params_from_iter(fb_bound.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? != 0 || r.get::<_, i64>(4)? != 0,
+                    ))
+                })
+                .map_db()?;
+            for fb_res in fb_rows {
+                let (pid, bookmarked, reposted, dismissed) = fb_res.map_db()?;
+                feedback_by_post.insert(pid, (bookmarked, reposted, dismissed));
+            }
+        }
     }
 
     for post in posts.iter_mut() {
@@ -655,6 +721,11 @@ fn hydrate_posts_social_conn(
         post.comments = comments_by_post.remove(&post.id).unwrap_or_default();
         if let Some(viewer) = viewer_actor_id {
             post.is_liked = post.likes.iter().any(|l| l.actor_id == viewer);
+        }
+        if let Some((bookmarked, reposted, dismissed)) = feedback_by_post.remove(&post.id) {
+            post.is_bookmarked = bookmarked;
+            post.is_reposted = reposted;
+            post.dismissed = dismissed;
         }
     }
     Ok(())
@@ -689,6 +760,8 @@ fn fetch_profiles_batch_conn(
     Ok(out)
 }
 
+const VIEWER_VISIBLE_MOMENT_SQL: &str = "(source_origin != 'bot_autonomous' OR owner_user_id = ?2 OR owner_user_id <= 0) AND (author_id NOT LIKE 'bot:777000:u:%' OR owner_user_id = ?2)";
+
 fn fetch_single_post_conn(
     conn: &Connection,
     post_id: &str,
@@ -707,6 +780,62 @@ fn fetch_single_post_conn(
         hydrate_posts_social_conn(conn, std::slice::from_mut(post), viewer_actor_id)?;
     }
     Ok(post_opt)
+}
+
+fn fetch_single_post_visible_conn(
+    conn: &Connection,
+    post_id: &str,
+    viewer_user_id: Option<i64>,
+) -> Result<Option<FabushiMomentPostDto>> {
+    let viewer_uid = viewer_user_id.filter(|&uid| uid > 0);
+    let viewer_actor_id = viewer_uid.map(|uid| format!("user:{uid}"));
+    let mut post_opt = if let Some(uid) = viewer_uid {
+        let sql = format!(
+            "SELECT {POST_SELECT_COLS}
+             FROM fabushi_moments_posts
+             WHERE id = ?1 AND deleted_at_ms IS NULL AND {VIEWER_VISIBLE_MOMENT_SQL}"
+        );
+        conn.query_row(&sql, params![post_id, uid], row_to_post_dto)
+            .optional()
+            .map_db()?
+    } else {
+        let sql = format!(
+            "SELECT {POST_SELECT_COLS}
+             FROM fabushi_moments_posts
+             WHERE id = ?1 AND deleted_at_ms IS NULL"
+        );
+        conn.query_row(&sql, params![post_id], row_to_post_dto)
+            .optional()
+            .map_db()?
+    };
+    if let Some(ref mut post) = post_opt {
+        hydrate_posts_social_conn(conn, std::slice::from_mut(post), viewer_actor_id.as_deref())?;
+    }
+    Ok(post_opt)
+}
+
+fn is_post_visible_to_viewer_conn(
+    conn: &Connection,
+    post_id: &str,
+    viewer_user_id: i64,
+) -> Result<bool> {
+    if viewer_user_id > 0 {
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM fabushi_moments_posts
+                WHERE id = ?1 AND deleted_at_ms IS NULL AND {VIEWER_VISIBLE_MOMENT_SQL}
+            )"
+        );
+        conn.query_row(&sql, params![post_id, viewer_user_id], |r| r.get(0))
+            .map_db()
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fabushi_moments_posts WHERE id = ?1 AND deleted_at_ms IS NULL)",
+            params![post_id],
+            |r| r.get(0),
+        )
+        .map_db()
+    }
 }
 
 impl ServerDatabase {
@@ -739,6 +868,26 @@ impl ServerDatabase {
         if let Some(bot_id) = query.author_bot_id {
             filter_bound.push(SqlValue::Integer(bot_id));
             clauses.push(format!("author_bot_id = ?{}", filter_bound.len()));
+        }
+        if query.viewer_user_id > 0 {
+            filter_bound.push(SqlValue::Integer(query.viewer_user_id));
+            let vuid_idx = filter_bound.len();
+            // Multi-tenant isolation: per-user BotAutonomous insights and user-scoped official
+            // default-bot rows are strictly private to their owner_user_id.
+            clauses.push(format!(
+                "(source_origin != 'bot_autonomous' OR owner_user_id = ?{vuid_idx} OR owner_user_id <= 0)"
+            ));
+            clauses.push(format!(
+                "(author_id NOT LIKE 'bot:777000:u:%' OR owner_user_id = ?{vuid_idx})"
+            ));
+            clauses.push(format!(
+                "NOT EXISTS (
+                    SELECT 1 FROM fabushi_moments_viewer_feedback vf
+                    WHERE vf.post_id = fabushi_moments_posts.id
+                      AND vf.viewer_user_id = ?{vuid_idx}
+                      AND (vf.hidden = 1 OR vf.not_interested = 1)
+                )"
+            ));
         }
 
         let where_clause = clauses.join(" AND ");
@@ -818,8 +967,174 @@ impl ServerDatabase {
         })
     }
 
+    /// Loads a single active (non-deleted) server Moment post by `post_id`, strictly enforcing
+    /// cross-tenant owner visibility when `viewer_user_id` is `Some(uid)` with `uid > 0`.
+    pub fn get_moment_post_by_id(
+        &self,
+        post_id: &str,
+        viewer_user_id: Option<i64>,
+    ) -> Result<Option<FabushiMomentPostDto>> {
+        let pid = post_id.trim();
+        if pid.is_empty() {
+            return Ok(None);
+        }
+        self.pool
+            .with_reader(|conn| fetch_single_post_visible_conn(conn, pid, viewer_user_id))
+    }
+
+    /// Lists recent active `BotAutonomous` moments owned by `owner_user_id` since `since_ms` as
+    /// `fabushi_harness::FeedPost` items for Layer-1 novelty & freshness-fatigue gating.
+    pub fn list_recent_owner_autonomous_moments(
+        &self,
+        owner_user_id: i64,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<fabushi_harness::FeedPost>> {
+        let cap = i64::try_from(limit.clamp(1, 200)).unwrap_or(80);
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, author_id, author_name, author_bot_id, title, body, tags_json, created_at_ms, updated_at_ms
+                     FROM fabushi_moments_posts
+                     WHERE owner_user_id = ?1
+                       AND source_origin = 'bot_autonomous'
+                       AND deleted_at_ms IS NULL
+                       AND created_at_ms >= ?2
+                     ORDER BY created_at_ms DESC
+                     LIMIT ?3",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![owner_user_id, since_ms, cap], |r| {
+                    let tags_raw: String = r.get(6)?;
+                    Ok(fabushi_harness::FeedPost {
+                        id: r.get(0)?,
+                        author_id: Some(r.get::<_, String>(1)?),
+                        author_name: r.get(2)?,
+                        author_bot_id: r.get(3)?,
+                        author_kind: fabushi_harness::FeedAuthorKind::Bot,
+                        moment_origin: fabushi_harness::FeedPostOrigin::BotAutonomous,
+                        title: r.get(4)?,
+                        body: r.get(5)?,
+                        tags: serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
+                        created_at_ms: r.get(7)?,
+                        updated_at_ms: r.get(8)?,
+                        ..Default::default()
+                    })
+                })
+                .map_db()?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_db()?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Persists per-viewer hide / not-interested / bookmark / repost feedback on a server Moment
+    /// after verifying the post is visible to `viewer_user_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_moment_viewer_feedback(
+        &self,
+        post_id: &str,
+        viewer_user_id: i64,
+        hidden: Option<bool>,
+        not_interested: Option<bool>,
+        bookmarked: Option<bool>,
+        reposted: Option<bool>,
+        last_feedback_kind: &str,
+        reason: Option<&str>,
+    ) -> Result<ServerMomentViewerFeedback> {
+        let pid = post_id.trim();
+        if pid.is_empty() {
+            return Err(TelegramError::Validation(
+                "Moment post_id cannot be empty".to_string(),
+            ));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let trimmed_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
+        let kind_clean = last_feedback_kind.trim().to_string();
+
+        self.pool.with_transaction(|tx| {
+            let visible = is_post_visible_to_viewer_conn(tx, pid, viewer_user_id)?;
+            if !visible {
+                return Err(TelegramError::NotFound(format!("Moment '{pid}' not found")));
+            }
+
+            let prior: Option<(bool, bool, bool, bool, Option<String>)> = tx
+                .query_row(
+                    "SELECT hidden, not_interested, bookmarked, reposted, reason
+                     FROM fabushi_moments_viewer_feedback
+                     WHERE post_id = ?1 AND viewer_user_id = ?2",
+                    params![pid, viewer_user_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? != 0,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get::<_, i64>(3)? != 0,
+                            r.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_db()?;
+
+            let (prev_h, prev_ni, prev_bm, prev_rp, prev_reason) =
+                prior.unwrap_or((false, false, false, false, None));
+            let next_hidden = hidden.unwrap_or(prev_h);
+            let next_ni = not_interested.unwrap_or(prev_ni);
+            let next_bm = bookmarked.unwrap_or(prev_bm);
+            let next_rp = reposted.unwrap_or(prev_rp);
+            let next_reason = trimmed_reason.or(prev_reason);
+
+            tx.execute(
+                "INSERT INTO fabushi_moments_viewer_feedback (
+                    post_id, viewer_user_id, hidden, not_interested, bookmarked, reposted,
+                    last_feedback_kind, reason, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(post_id, viewer_user_id) DO UPDATE SET
+                    hidden = excluded.hidden,
+                    not_interested = excluded.not_interested,
+                    bookmarked = excluded.bookmarked,
+                    reposted = excluded.reposted,
+                    last_feedback_kind = excluded.last_feedback_kind,
+                    reason = excluded.reason,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    pid,
+                    viewer_user_id,
+                    i64::from(next_hidden),
+                    i64::from(next_ni),
+                    i64::from(next_bm),
+                    i64::from(next_rp),
+                    kind_clean,
+                    next_reason,
+                    now_ms,
+                ],
+            )
+            .map_db()?;
+
+            Ok(ServerMomentViewerFeedback {
+                post_id: pid.to_string(),
+                viewer_user_id,
+                hidden: next_hidden,
+                not_interested: next_ni,
+                bookmarked: next_bm,
+                reposted: next_rp,
+                last_feedback_kind: Some(kind_clean),
+                reason: next_reason,
+                updated_at_ms: now_ms,
+            })
+        })
+    }
+
     /// Creates a new Moment post or idempotently upserts an existing caller-owned Moment when
-    /// `input.id` is provided. Also deduplicates identical `BotAutonomous` posts within 10 minutes.
+    /// `input.id` already exists. Brand-new `BotAutonomous` posts ALWAYS run 7-day exact and
+    /// semantic dedup even when an explicit `?id=` is supplied.
     pub fn upsert_moment_post(
         &self,
         input: &ServerMomentPostInput,
@@ -891,7 +1206,10 @@ impl ServerDatabase {
                         || TelegramError::Database("Failed to reload upserted Moment".to_string()),
                     );
                 }
-            } else if input.source_origin == FabushiMomentOriginDto::BotAutonomous {
+            }
+
+            // NEVER skip 7-day BotAutonomous dedup when a brand-new explicit `?id=` is supplied!
+            if input.source_origin == FabushiMomentOriginDto::BotAutonomous {
                 let since_ms = now_ms.saturating_sub(BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS);
                 let norm_title = normalize_dedup_text(&input.title);
                 let norm_body = normalize_dedup_text(&input.body);
@@ -1068,14 +1386,8 @@ impl ServerDatabase {
         let viewer_uid = (actor.owner_user_id > 0).then_some(actor.owner_user_id);
 
         self.pool.with_transaction(|tx| {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM fabushi_moments_posts WHERE id = ?1 AND deleted_at_ms IS NULL)",
-                    params![pid],
-                    |r| r.get(0),
-                )
-                .map_db()?;
-            if !exists {
+            let visible = is_post_visible_to_viewer_conn(tx, pid, actor.owner_user_id)?;
+            if !visible {
                 return Err(TelegramError::NotFound(format!("Moment '{pid}' not found")));
             }
 
@@ -1172,7 +1484,7 @@ impl ServerDatabase {
         })
     }
 
-    /// Adds a validated inline comment or reply onto an active Moment post.
+    /// Adds a validated inline comment or reply onto an active Moment post visible to the author.
     pub fn add_moment_comment(
         &self,
         input: &ServerMomentCommentInput,
@@ -1182,14 +1494,8 @@ impl ServerDatabase {
         let comment_id = format!("fcmt_{}", Uuid::new_v4().simple());
 
         self.pool.with_transaction(|tx| {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM fabushi_moments_posts WHERE id = ?1 AND deleted_at_ms IS NULL)",
-                    params![pid],
-                    |r| r.get(0),
-                )
-                .map_db()?;
-            if !exists {
+            let visible = is_post_visible_to_viewer_conn(tx, pid, input.author.owner_user_id)?;
+            if !visible {
                 return Err(TelegramError::NotFound(format!("Moment '{pid}' not found")));
             }
 
@@ -1580,7 +1886,7 @@ mod tests {
                 body: "Keep transactions short on SQLite WAL.".to_string(),
                 media: Vec::new(),
                 tags: vec!["sqlite".to_string()],
-                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                source_origin: FabushiMomentOriginDto::BotUserRequested,
                 created_at_ms: Some(1_700_000_002_000),
             })
             .expect("insert bob bot post");
@@ -1755,10 +2061,29 @@ mod tests {
         let second = db.upsert_moment_post(&bot_input).expect("dedup bot post");
         assert_eq!(first.id, second.id);
 
-        // User 202 comments on User 101's bot post.
-        let cmt = db
+        // User 202 cannot comment on User 101's private BotAutonomous post -> NotFound.
+        let private_err = db
             .add_moment_comment(&ServerMomentCommentInput {
                 post_id: first.id.clone(),
+                author: human_actor(202, "Bob"),
+                body: "Should be blocked".to_string(),
+                reply_to_comment_id: None,
+                reply_to_author_name: None,
+            })
+            .expect_err("unrelated viewer cannot comment on private BotAutonomous post");
+        assert!(matches!(private_err, TelegramError::NotFound(_)));
+
+        // Publish a public BotUserRequested post from User 101 so User 202 can comment and User 101 moderates.
+        let public_bot_post = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                source_origin: FabushiMomentOriginDto::BotUserRequested,
+                ..bot_input
+            })
+            .expect("public bot post");
+
+        let cmt = db
+            .add_moment_comment(&ServerMomentCommentInput {
+                post_id: public_bot_post.id.clone(),
                 author: human_actor(202, "Bob"),
                 body: "Nice catch".to_string(),
                 reply_to_comment_id: None,
@@ -1768,13 +2093,13 @@ mod tests {
 
         // User 303 cannot delete User 202's comment on User 101's post.
         let err = db
-            .delete_moment_comment(&first.id, &cmt.id, 303, false)
+            .delete_moment_comment(&public_bot_post.id, &cmt.id, 303, false)
             .expect_err("third party cannot delete comment");
         assert!(matches!(err, TelegramError::PermissionDenied(_)));
 
         // Post owner (User 101) CAN moderate/delete User 202's comment.
         assert!(
-            db.delete_moment_comment(&first.id, &cmt.id, 101, false)
+            db.delete_moment_comment(&public_bot_post.id, &cmt.id, 101, false)
                 .unwrap()
         );
     }
@@ -1813,7 +2138,7 @@ mod tests {
                 body: "Daily brief".to_string(),
                 media: Vec::new(),
                 tags: Vec::new(),
-                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                source_origin: FabushiMomentOriginDto::BotUserRequested,
                 created_at_ms: Some(1_700_000_010_000),
             })
             .expect("insert 777 post");
@@ -1902,5 +2227,143 @@ mod tests {
             .expect("viewer 202 default bot profile");
         assert_eq!(prof_202.bio, "Bio 202");
         assert_eq!(prof_202.cover_preset, "midnight_aurora");
+    }
+
+    #[test]
+    fn v66_moments_explicit_id_dedup_viewer_feedback_and_tenant_isolation() {
+        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
+
+        let mk_auto = |id: &str, owner: i64, title: &str, body: &str| ServerMomentPostInput {
+            id: Some(id.to_string()),
+            owner_user_id: owner,
+            author_id: "bot:600019".to_string(),
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_name: "ResearchBot".to_string(),
+            author_bot_id: Some(600_019),
+            author_avatar_shape: None,
+            author_avatar_color: None,
+            author_avatar_url: None,
+            title: title.to_string(),
+            body: body.to_string(),
+            media: Vec::new(),
+            tags: vec!["sqlite".to_string(), "rust".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            created_at_ms: None,
+        };
+
+        // 1. Brand-new explicit `?id=` MUST NOT bypass 7-day BotAutonomous dedup!
+        let p1 = db
+            .upsert_moment_post(&mk_auto(
+                "fpost_auto_explicit_1",
+                101,
+                "SQLite WAL Checkpoint Tuning",
+                "Switching to passive checkpoints prevented write stalls across concurrent readers.",
+            ))
+            .expect("first autonomous post");
+        assert_eq!(p1.id, "fpost_auto_explicit_1");
+
+        let dup_with_new_id = db
+            .upsert_moment_post(&mk_auto(
+                "fpost_auto_explicit_2",
+                101,
+                "SQLite WAL Checkpoint Tuning",
+                "Switching to passive checkpoints prevented write stalls across concurrent readers.",
+            ))
+            .expect("dup with new explicit id must dedup");
+        assert_eq!(
+            dup_with_new_id.id, p1.id,
+            "brand-new explicit_id must not bypass BotAutonomous 7-day dedup"
+        );
+
+        // Same explicit_id still performs an idempotent update cleanly.
+        let updated = db
+            .upsert_moment_post(&mk_auto(
+                "fpost_auto_explicit_1",
+                101,
+                "SQLite WAL Checkpoint Tuning (v2)",
+                "Updated benchmark numbers after passive checkpoint tuning.",
+            ))
+            .expect("idempotent update on existing id");
+        assert_eq!(updated.id, "fpost_auto_explicit_1");
+        assert_eq!(updated.title, "SQLite WAL Checkpoint Tuning (v2)");
+
+        // 2. Multi-tenant isolation: User 101 sees their BotAutonomous post; User 202 does NOT.
+        let list_101 = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 101,
+                author_id: None,
+                author_bot_id: None,
+                limit: 20,
+            })
+            .unwrap();
+        assert!(list_101.posts.iter().any(|p| p.id == p1.id));
+
+        let list_202 = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 202,
+                author_id: None,
+                author_bot_id: None,
+                limit: 20,
+            })
+            .unwrap();
+        assert!(
+            !list_202.posts.iter().any(|p| p.id == p1.id),
+            "User 202 must never see User 101's private BotAutonomous insight"
+        );
+
+        // 3. Per-viewer feedback hides public Manual post ONLY for the viewer who dismissed it.
+        let pub_post = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                id: Some("fpost_pub_1".to_string()),
+                owner_user_id: 101,
+                author_id: "user:101".to_string(),
+                author_kind: FabushiMomentAuthorKindDto::Human,
+                author_name: "Alice".to_string(),
+                author_bot_id: None,
+                author_avatar_shape: None,
+                author_avatar_color: None,
+                author_avatar_url: None,
+                title: "Public Launch".to_string(),
+                body: "Just shipped our new release!".to_string(),
+                media: Vec::new(),
+                tags: vec!["release".to_string()],
+                source_origin: FabushiMomentOriginDto::Manual,
+                created_at_ms: None,
+            })
+            .unwrap();
+
+        let fb = db
+            .upsert_moment_viewer_feedback(
+                &pub_post.id,
+                202,
+                Some(true),
+                Some(true),
+                None,
+                None,
+                "not_interested",
+                Some("Not relevant to me"),
+            )
+            .unwrap();
+        assert!(fb.hidden && fb.not_interested);
+
+        let after_202 = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 202,
+                author_id: None,
+                author_bot_id: None,
+                limit: 20,
+            })
+            .unwrap();
+        assert!(!after_202.posts.iter().any(|p| p.id == pub_post.id));
+
+        let after_101 = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 101,
+                author_id: None,
+                author_bot_id: None,
+                limit: 20,
+            })
+            .unwrap();
+        assert!(after_101.posts.iter().any(|p| p.id == pub_post.id));
     }
 }

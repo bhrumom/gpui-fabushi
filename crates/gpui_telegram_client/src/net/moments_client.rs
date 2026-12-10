@@ -2,9 +2,10 @@
 
 use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentDeleteResponse,
-    FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
-    FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
-    FabushiMomentsListResponse,
+    FabushiMomentFeedbackRequest, FabushiMomentFeedbackResponse, FabushiMomentProfileResponse,
+    FabushiMomentProfileSummaryDto, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentPublishResponse, FabushiMomentRankModeDto, FabushiMomentToggleLikeRequest,
+    FabushiMomentToggleLikeResponse, FabushiMomentsListResponse,
 };
 use reqwest::Method;
 
@@ -32,6 +33,50 @@ impl MomentsClient {
         let path = build_moments_list_path(author_id, author_bot_id, limit);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Lists Moments with optional ranking mode (`?limit=N&sort=recommended|latest`).
+    pub async fn list_moments_ranked(
+        &self,
+        token: &str,
+        author_id: Option<&str>,
+        author_bot_id: Option<i64>,
+        limit: Option<usize>,
+        mode: Option<FabushiMomentRankModeDto>,
+    ) -> Result<FabushiMomentsListResponse, HttpClientError> {
+        let path = build_moments_list_path_with_sort(author_id, author_bot_id, limit, mode);
+        self.http
+            .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Submits explicit or implicit engagement feedback (`POST /api/v1/fabushi/moments/{id}/feedback`).
+    pub async fn submit_moment_feedback(
+        &self,
+        token: &str,
+        post_id: &str,
+        req: &FabushiMomentFeedbackRequest,
+    ) -> Result<FabushiMomentFeedbackResponse, HttpClientError> {
+        let path = build_moment_feedback_path(post_id);
+        self.http
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    /// Fetches the user's transparent recommendation profile summary
+    /// (`GET /api/v1/fabushi/moments/recommendation-profile`).
+    pub async fn get_moment_recommendation_profile(
+        &self,
+        token: &str,
+    ) -> Result<FabushiMomentProfileSummaryDto, HttpClientError> {
+        self.http
+            .request_json(
+                Method::GET,
+                "/api/v1/fabushi/moments/recommendation-profile",
+                Some(token),
+                None::<&()>,
+            )
             .await
     }
 
@@ -171,6 +216,15 @@ pub(crate) fn build_moments_list_path(
     author_bot_id: Option<i64>,
     limit: Option<usize>,
 ) -> String {
+    build_moments_list_path_with_sort(author_id, author_bot_id, limit, None)
+}
+
+pub(crate) fn build_moments_list_path_with_sort(
+    author_id: Option<&str>,
+    author_bot_id: Option<i64>,
+    limit: Option<usize>,
+    mode: Option<FabushiMomentRankModeDto>,
+) -> String {
     let mut query_parts = Vec::new();
     if let Some(aid) = author_id.map(str::trim).filter(|s| !s.is_empty()) {
         query_parts.push(format!("author_id={}", percent_encode_rfc3986(aid)));
@@ -181,11 +235,21 @@ pub(crate) fn build_moments_list_path(
     if let Some(lim) = limit {
         query_parts.push(format!("limit={lim}"));
     }
+    if let Some(sort_mode) = mode {
+        query_parts.push(format!("sort={}", sort_mode.as_str()));
+    }
     if query_parts.is_empty() {
         "/api/v1/fabushi/moments".to_string()
     } else {
         format!("/api/v1/fabushi/moments?{}", query_parts.join("&"))
     }
+}
+
+pub(crate) fn build_moment_feedback_path(post_id: &str) -> String {
+    format!(
+        "/api/v1/fabushi/moments/{}/feedback",
+        percent_encode_rfc3986(post_id.trim())
+    )
 }
 
 pub(crate) fn build_moment_item_path(post_id: &str) -> String {
@@ -233,11 +297,13 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use axum::extract::Query;
+    use axum::extract::{Path, Query};
     use axum::http::{HeaderMap, header};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
-    use gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPostDto;
+    use gpui_telegram_proto::fabushi_moments_contracts::{
+        FabushiMomentFeedbackKindDto, FabushiMomentPostDto,
+    };
     use parking_lot::Mutex;
     use tokio::net::TcpListener;
 
@@ -263,6 +329,28 @@ mod tests {
         assert_eq!(
             build_moments_list_path(Some("bot:600001"), None, Some(50)),
             "/api/v1/fabushi/moments?author_id=bot%3A600001&limit=50"
+        );
+        assert_eq!(
+            build_moments_list_path_with_sort(
+                None,
+                None,
+                Some(30),
+                Some(FabushiMomentRankModeDto::Recommended)
+            ),
+            "/api/v1/fabushi/moments?limit=30&sort=recommended"
+        );
+        assert_eq!(
+            build_moments_list_path_with_sort(
+                Some("user:7"),
+                None,
+                Some(20),
+                Some(FabushiMomentRankModeDto::Latest)
+            ),
+            "/api/v1/fabushi/moments?author_id=user%3A7&limit=20&sort=latest"
+        );
+        assert_eq!(
+            build_moment_feedback_path("fpost:1/2"),
+            "/api/v1/fabushi/moments/fpost%3A1%2F2/feedback"
         );
         assert_eq!(
             build_moment_profile_path(Some("user:42")),
@@ -364,6 +452,114 @@ mod tests {
         assert_eq!(log[1].query_id, None);
         assert_eq!(log[1].header_id, None);
         assert_eq!(log[1].auth.as_deref(), Some("Bearer tok_abc"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn moments_client_ranked_list_feedback_and_recommendation_profile() {
+        let seen_sort = Arc::new(Mutex::new(Option::<String>::None));
+        let seen_sort_srv = Arc::clone(&seen_sort);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/fabushi/moments",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let seen_inner = Arc::clone(&seen_sort_srv);
+                    async move {
+                        *seen_inner.lock() = q.get("sort").cloned();
+                        Json(FabushiMomentsListResponse {
+                            posts: vec![FabushiMomentPostDto {
+                                id: "fpost_reco_1".into(),
+                                body: "Ranked insight".into(),
+                                recommendation_score: Some(0.91),
+                                recommendation_reason: Some("High relevance".into()),
+                                ..Default::default()
+                            }],
+                            profiles: vec![],
+                            total: 1,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/moments/{id}/feedback",
+                post(
+                    |Path(id): Path<String>, Json(req): Json<FabushiMomentFeedbackRequest>| async move {
+                        let hidden = matches!(
+                            req.kind,
+                            FabushiMomentFeedbackKindDto::NotInterested
+                                | FabushiMomentFeedbackKindDto::Hide
+                        );
+                        Json(FabushiMomentFeedbackResponse {
+                            ok: true,
+                            post_id: id,
+                            hidden,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/moments/recommendation-profile",
+                get(|| async {
+                    Json(FabushiMomentProfileSummaryDto {
+                        top_interests: vec!["rust".into(), "systems".into()],
+                        avoid_topics: vec!["ops_debug".into()],
+                        muted_topics: vec![],
+                        autonomous_enabled: true,
+                        profile_warmth: 0.68,
+                        recent_reject_count: 2,
+                    })
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = MomentsClient::new(HttpClient::new(format!("http://{addr}")));
+
+        let ranked = client
+            .list_moments_ranked(
+                "tok_xyz",
+                None,
+                None,
+                Some(25),
+                Some(FabushiMomentRankModeDto::Recommended),
+            )
+            .await
+            .expect("list_moments_ranked");
+        assert_eq!(seen_sort.lock().as_deref(), Some("recommended"));
+        assert_eq!(ranked.posts.len(), 1);
+        assert_eq!(ranked.posts[0].recommendation_score, Some(0.91));
+
+        let fb = client
+            .submit_moment_feedback(
+                "tok_xyz",
+                "fpost_reco_1",
+                &FabushiMomentFeedbackRequest {
+                    kind: FabushiMomentFeedbackKindDto::NotInterested,
+                    dwell_ms: None,
+                    topic: Some("ops_debug".into()),
+                    author_id: Some("bot:777000".into()),
+                    reason: Some("Low value".into()),
+                },
+            )
+            .await
+            .expect("submit_moment_feedback");
+        assert!(fb.ok);
+        assert_eq!(fb.post_id, "fpost_reco_1");
+        assert!(fb.hidden);
+
+        let profile = client
+            .get_moment_recommendation_profile("tok_xyz")
+            .await
+            .expect("get_moment_recommendation_profile");
+        assert_eq!(profile.top_interests, vec!["rust", "systems"]);
+        assert_eq!(profile.avoid_topics, vec!["ops_debug"]);
+        assert!(profile.autonomous_enabled);
 
         srv.abort();
     }

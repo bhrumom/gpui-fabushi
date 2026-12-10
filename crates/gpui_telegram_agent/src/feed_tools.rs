@@ -23,23 +23,25 @@
 //!   fail-closed behavior: if no real provider/key/subscription is configured (or only `local_hermes`
 //!   is active), it returns `Err(FeedDriverError::Unavailable(...))` and NEVER synthesizes fake text.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc, Weekday};
 use fabushi_harness::feed::{
-    DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES, FeedActionKind, FeedAttachmentCard,
-    FeedAuthorIdentity, FeedCardTone, FeedChecklistItem, FeedContextGatherRequest, FeedDriverError,
-    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, FeedIconKind, FeedPost,
-    FeedSeverity, FeedSignalItem, FeedSignalKind, FeedTriggerKind,
-    MOMENT_TOOL_NAMES as HARNESS_MOMENT_TOOL_NAMES, MomentActorIdentity,
-    execute_feed_tool_with_author, execute_moment_tool, extract_url_domain,
-    fabushi_feed_tool_specs, is_allowed_feed_link_url, is_feed_tool,
-    is_moment_tool as harness_is_moment_tool, moment_tool_specs as harness_moment_tool_specs,
-    validate_and_normalize_public_url,
+    DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES, FabushiFeedService, FeedActionKind,
+    FeedAttachmentCard, FeedAuthorIdentity, FeedAuthorKind, FeedCardTone, FeedChecklistItem,
+    FeedContextGatherRequest, FeedDriverError, FeedExternalContext, FeedExternalSnippet,
+    FeedGenerationDriver, FeedIconKind, FeedPost, FeedSeverity, FeedSignalItem, FeedSignalKind,
+    FeedTriggerKind, MOMENT_TOOL_NAMES as HARNESS_MOMENT_TOOL_NAMES, MomentActorIdentity,
+    UserContentSignal, UserContentSignalKind, execute_feed_tool_with_author,
+    execute_moment_tool_with_policy, extract_url_domain, fabushi_feed_tool_specs,
+    is_allowed_feed_link_url, is_feed_tool, is_moment_tool as harness_is_moment_tool,
+    moment_tool_specs as harness_moment_tool_specs, validate_and_normalize_public_url,
 };
 use fabushi_harness::scheduler::{FabushiScheduler, JobRunStatus, ScheduleSpec};
 use fabushi_harness::security::policy::wrap_untrusted_data;
@@ -48,7 +50,9 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
 use crate::hermes::HermesEngine;
-use crate::hermes::memory::MemoryTarget;
+use crate::hermes::memory::{
+    DialecticProfileSnapshot, MemoryTarget, normalize_honcho_user_id,
+};
 use crate::hermes::providers::{
     ProviderChatMessage, ProviderError, ProviderRequest, ProviderRouter, SystemPromptTier,
 };
@@ -142,10 +146,337 @@ pub fn moment_tool_specs() -> Vec<HermesToolSpec> {
 pub fn personal_feed_prompt_guidance() -> &'static str {
     "Fabushi Moments & Personal Feed (\"动态 / 朋友圈\" — separate from the public `community_*` plaza): \
      (1) Social Moments (`fabushi_moment_publish`, `fabushi_moment_list`, `fabushi_moment_comment`, `fabushi_moment_like`, attributed automatically to your host-verified Bot identity): \
-     whenever the user explicitly asks you to post or share a Moment (\"发一条动态\", \"发朋友圈\", \"分享到动态/朋友圈\", etc.), craft a substantive, structured, authentic post (real context, mechanism/root cause, verified fix/details, reusable takeaway) and immediately call `fabushi_moment_publish` with `trigger_reason=\"user_requested\"`, then confirm the published post in your reply (if they ask to summarize recent work and nothing genuinely valuable exists yet, say so honestly instead of publishing fluff); \
-     for autonomous sharing, SILENCE IS THE DEFAULT — do NOT proactively call `fabushi_moment_publish` during normal turns (post-turn reflection already runs with strict editorial scoring, 4-hour cooldowns, daily caps, and 7-day deduplication). NEVER publish routine status checks, UI state observations, \"X 不等于 Y\" truisms, or thin 2-sentence blurbs. \
+     whenever the user explicitly asks you to post or share a Moment (\"发一条动态\", \"发朋友圈\", \"分享到动态/朋友圈\", etc.), craft a substantive, authentic post aligned with their real interests and call `fabushi_moment_publish` (host policy verifies explicit user intent automatically — never spoof author or origin fields), then confirm the published post in your reply (if nothing genuinely valuable exists yet, say so honestly instead of publishing fluff); \
+     for autonomous sharing, SILENCE IS THE DEFAULT and sharing is strictly recommendation-driven — NEVER proactively call `fabushi_moment_publish` during normal turns (post-turn reflection already screens against the user's live interest profile, negative preferences, per-bot policy, pacing budgets, and Layer-1 Value Gate). HARD BAN: NEVER publish internal bot mechanics, startup timeouts (\"启动超时，先查状态再重试\"), online/offline tool checks (\"工具调用成功，不代表已切到在线版\"), UDP staging vs sending (\"暂存不等于已发送\"), loop switch chatter (\"循环开关已开，不等于发送任务在跑\"), or routine status logs. \
      (2) Personal Editorial Feed (`fabushi_feed_list`, `fabushi_feed_get`, `fabushi_feed_generate`, `fabushi_feed_create`, `fabushi_feed_update`, `fabushi_feed_delete`, `fabushi_feed_reorder`, `fabushi_feed_brief`): \
      when the user asks to inspect, edit, delete, reorder, or create items in their personal editorial feed, update their feed brief / taste preferences (\"口味\" / \"偏好\" / \"brief\"), or generate a fresh curated post right now, invoke `fabushi_feed_*` tools directly and report verified post IDs, brief revisions, or honest `unavailable` provider status."
+}
+
+/// Host-side deterministic verifier checking whether the user's actual turn prompt explicitly
+/// requested publishing a Moment ("发一条动态", "发朋友圈", "post a moment", etc.).
+///
+/// Used strictly by the runtime host (`HermesEngine`) to authorize `FeedPostOrigin::BotUserRequested`
+/// without ever trusting LLM-supplied tool arguments. Applies clause-level negation, suppression,
+/// and question guards so complaints or disable requests (e.g. "你以后别随便发动态了",
+/// "为什么你一直在发动态？", "don't post to moments", "disable fabushi_moment_publish")
+/// ALWAYS return `false`.
+pub fn prompt_explicitly_requests_moment_publish(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    const MOMENT_MENTION_ZH: &[&str] = &["动态", "朋友圈", "自主总结"];
+    const MOMENT_MENTION_EN: &[&str] = &["moment", "moments", "fabushi_moment_publish"];
+
+    const CLAUSE_NEGATION_OR_QUESTION_ZH: &[&str] = &[
+        "别",
+        "不要",
+        "勿",
+        "禁止",
+        "不想",
+        "不再",
+        "关闭",
+        "停止",
+        "取消",
+        "为什么",
+        "为何",
+        "怎么",
+        "老是",
+        "一直",
+        "少发",
+        "少推",
+        "不准",
+        "无需",
+        "不用发",
+    ];
+    const CLAUSE_NEGATION_OR_QUESTION_EN: &[&str] = &[
+        "don't",
+        "do not",
+        "dont ",
+        "never",
+        "stop",
+        "disable",
+        "turn off",
+        "opt out",
+        "no more",
+        "why did you",
+        "why are you",
+        "why do you",
+        "what is",
+        "what does",
+        "how does",
+        "instead of",
+    ];
+
+    const ZH_EXPLICIT_CUES: &[&str] = &[
+        "发一条动态",
+        "发个动态",
+        "发条动态",
+        "发动态",
+        "发布动态",
+        "发布一条动态",
+        "发朋友圈",
+        "发一条朋友圈",
+        "发条朋友圈",
+        "发个朋友圈",
+        "分享到动态",
+        "分享到朋友圈",
+        "总结发动态",
+        "总结一条动态",
+        "写一条动态",
+        "写个动态",
+        "帮我发到动态",
+        "帮我发到朋友圈",
+    ];
+    const EN_EXPLICIT_CUES: &[&str] = &[
+        "post a moment",
+        "publish a moment",
+        "share a moment",
+        "share to moments",
+        "share this to moments",
+        "post to moments",
+        "publish to moments",
+        "post on moments",
+        "write a moment",
+    ];
+
+    let mut has_positive_clause = false;
+
+    for raw_clause in trimmed.split(['\n', '。', ';', '；', '!', '！', '?', '？', '.']) {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_ascii_lowercase();
+        let mentions_moments = MOMENT_MENTION_ZH.iter().any(|m| clause.contains(m))
+            || MOMENT_MENTION_EN.iter().any(|m| lower.contains(m));
+
+        let clause_is_negated_or_question = CLAUSE_NEGATION_OR_QUESTION_ZH
+            .iter()
+            .any(|neg| clause.contains(neg))
+            || CLAUSE_NEGATION_OR_QUESTION_EN
+                .iter()
+                .any(|neg| lower.contains(neg));
+
+        // Any explicit suppression/complaint clause targeting Moments immediately vetoes the
+        // entire prompt so mixed negative requests never escalate to BotUserRequested.
+        if mentions_moments && clause_is_negated_or_question {
+            return false;
+        }
+        if clause_is_negated_or_question {
+            continue;
+        }
+
+        // Question-terminated prompts asking about Moments are never explicit publish directives.
+        let ends_with_question = trimmed.ends_with('?') || trimmed.ends_with('？');
+        if ends_with_question && mentions_moments {
+            continue;
+        }
+
+        let zh_direct = ZH_EXPLICIT_CUES.iter().any(|cue| clause.contains(cue))
+            || (clause.contains("动态")
+                && (clause.contains("写成一条")
+                    || (clause.contains("调用 fabushi_moment_publish") && clause.contains("发布"))));
+        let en_direct = EN_EXPLICIT_CUES.iter().any(|cue| lower.contains(cue))
+            || (lower.contains("call fabushi_moment_publish") && lower.contains("publish"));
+
+        if zh_direct || en_direct {
+            has_positive_clause = true;
+        }
+    }
+
+    has_positive_clause
+}
+
+/// Host-side combined policy check authorizing `FeedPostOrigin::BotUserRequested`.
+/// Requires top-level turn (`caller_depth == 0`), bot owner or admin authority, AND an explicit
+/// non-negated user prompt requesting Moment publication.
+pub fn host_authorizes_moment_publish(
+    caller_depth: usize,
+    caller_owns_bot: Option<bool>,
+    caller_is_admin: bool,
+    prompt: &str,
+) -> bool {
+    caller_depth == 0
+        && (caller_owns_bot.unwrap_or(true) || caller_is_admin)
+        && prompt_explicitly_requests_moment_publish(prompt)
+}
+
+/// Strips `Avoid/Dislikes:` lines from a Honcho profile summary before extracting positive
+/// search entities so disliked keywords never leak into proactive web-search queries.
+fn strip_honcho_avoid_lines(summary: &str) -> String {
+    summary
+        .lines()
+        .filter(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            !lower.starts_with("avoid/dislikes:")
+                && !lower.starts_with("dislikes:")
+                && !lower.starts_with("avoid:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+static SYNCED_PROFILE_SIGNAL_FINGERPRINTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// Idempotently syncs distilled signals from [`DialecticProfileSnapshot`] (preferences, dislikes,
+/// recurring goals, facts, skills) and local `USER.md`/`MEMORY.md` entries into Layer-1
+/// [`FabushiFeedService::ingest_profile_signals`].
+///
+/// Uses a lightweight in-process fingerprint keyed by `(feed_service_ptr, canonical_user_key)`
+/// so repeated calls with unchanged snapshots do not over-count engagement weights.
+pub fn sync_profile_signals_into_feed(
+    feed_service: &FabushiFeedService,
+    user_key: &str,
+    honcho_snapshot: Option<&DialecticProfileSnapshot>,
+    memory_entries: &[String],
+) -> usize {
+    let now_ms = Utc::now().timestamp_millis();
+    let canonical_user = normalize_honcho_user_id(user_key);
+    let mut signals: Vec<UserContentSignal> = Vec::new();
+    let mut hasher = DefaultHasher::new();
+    canonical_user.hash(&mut hasher);
+
+    if let Some(snap) = honcho_snapshot {
+        for pref in snap.preferences.iter().take(16) {
+            let trimmed = pref.trim();
+            if !trimmed.is_empty() {
+                "pref".hash(&mut hasher);
+                trimmed.hash(&mut hasher);
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::UserChatIntent,
+                    post_id: None,
+                    author_id: None,
+                    archetype: Some("domain_insight".to_string()),
+                    text: trimmed.to_string(),
+                    topics: Vec::new(),
+                    weight_override: Some(0.95),
+                    is_autonomous_post: false,
+                    occurred_at_ms: now_ms,
+                });
+            }
+        }
+        for dislike in snap.dislikes.iter().take(16) {
+            let trimmed = dislike.trim();
+            if !trimmed.is_empty() {
+                "dislike".hash(&mut hasher);
+                trimmed.hash(&mut hasher);
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::NotInterested,
+                    post_id: None,
+                    author_id: None,
+                    archetype: None,
+                    text: trimmed.to_string(),
+                    topics: Vec::new(),
+                    weight_override: Some(1.15),
+                    is_autonomous_post: false,
+                    occurred_at_ms: now_ms,
+                });
+            }
+        }
+        for goal in snap.recurring_goals.iter().take(12) {
+            let trimmed = goal.trim();
+            if !trimmed.is_empty() {
+                "goal".hash(&mut hasher);
+                trimmed.hash(&mut hasher);
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::WorkflowGoal,
+                    post_id: None,
+                    author_id: None,
+                    archetype: Some("actionable_opportunity".to_string()),
+                    text: trimmed.to_string(),
+                    topics: Vec::new(),
+                    weight_override: Some(1.0),
+                    is_autonomous_post: false,
+                    occurred_at_ms: now_ms,
+                });
+            }
+        }
+        for fact in snap.facts.iter().take(12) {
+            let trimmed = fact.trim();
+            if !trimmed.is_empty() {
+                "fact".hash(&mut hasher);
+                trimmed.hash(&mut hasher);
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::MemoryFact,
+                    post_id: None,
+                    author_id: None,
+                    archetype: None,
+                    text: trimmed.to_string(),
+                    topics: Vec::new(),
+                    weight_override: Some(0.85),
+                    is_autonomous_post: false,
+                    occurred_at_ms: now_ms,
+                });
+            }
+        }
+        for skill in snap.skills.iter().take(12) {
+            let trimmed = skill.trim();
+            if !trimmed.is_empty() {
+                "skill".hash(&mut hasher);
+                trimmed.hash(&mut hasher);
+                signals.push(UserContentSignal {
+                    kind: UserContentSignalKind::SkillInstalled,
+                    post_id: None,
+                    author_id: None,
+                    archetype: Some("domain_insight".to_string()),
+                    text: trimmed.to_string(),
+                    topics: Vec::new(),
+                    weight_override: Some(0.90),
+                    is_autonomous_post: false,
+                    occurred_at_ms: now_ms,
+                });
+            }
+        }
+    }
+
+    for entry in memory_entries.iter().take(24) {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() {
+            "mem".hash(&mut hasher);
+            trimmed.hash(&mut hasher);
+            signals.push(UserContentSignal {
+                kind: UserContentSignalKind::MemoryFact,
+                post_id: None,
+                author_id: None,
+                archetype: None,
+                text: trimmed.to_string(),
+                topics: Vec::new(),
+                weight_override: Some(0.80),
+                is_autonomous_post: false,
+                occurred_at_ms: now_ms,
+            });
+        }
+    }
+
+    if signals.is_empty() {
+        return 0;
+    }
+
+    let fingerprint = hasher.finish();
+    let cache_key = format!(
+        "{:p}:{canonical_user}",
+        feed_service as *const FabushiFeedService
+    );
+    let cache = SYNCED_PROFILE_SIGNAL_FINGERPRINTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if guard.get(&cache_key).copied() == Some(fingerprint) {
+            return 0;
+        }
+    }
+
+    if feed_service.ingest_profile_signals(&signals).is_ok() {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(cache_key, fingerprint);
+        }
+        signals.len()
+    } else {
+        0
+    }
 }
 
 /// Resolves the host-verified [`MomentActorIdentity`] strictly from trusted runtime fields on
@@ -223,7 +554,8 @@ pub fn resolve_trusted_moment_actor(ctx: &HermesToolContext) -> MomentActorIdent
 }
 
 /// Dispatches one of the 4 `fabushi_moment_*` tools against `ctx.feed_service` using ONLY the
-/// host-verified identity on `ctx`, invoking `ctx.moment_published_callback` only when actually published.
+/// host-verified identity and host-verified user-request policy on `ctx`, enforcing
+/// `BotRuntimePolicy::allow_autonomous_moments` before allowing any autonomous bot publication.
 pub async fn execute_moment_tool_in_context(
     spec_name: &str,
     args: Value,
@@ -237,7 +569,34 @@ pub async fn execute_moment_tool_in_context(
     };
 
     let caller = resolve_trusted_moment_actor(ctx);
-    match execute_moment_tool(service, &caller, spec_name, &args).await {
+    let host_authorized_user_request = ctx.host_authorized_moment_publish;
+
+    // Enforce per-bot `BotRuntimePolicy::allow_autonomous_moments` when publishing autonomously.
+    if spec_name.trim() == "fabushi_moment_publish"
+        && caller.actor_kind == FeedAuthorKind::Bot
+        && !host_authorized_user_request
+        && !ctx.allow_autonomous_moments
+    {
+        let skipped = json!({
+            "published": false,
+            "skipped": true,
+            "moment_origin": "bot_autonomous",
+            "reason": "autonomous_moments_disabled_by_bot_policy",
+            "guidance": "Autonomous Moments are disabled for this Bot by user policy. Do NOT retry autonomous publishing; proceed with answering the user.",
+        });
+        let compact = serde_json::to_string(&skipped).unwrap_or_default();
+        return HermesToolResult::ok(spec_name, compact, Some(skipped));
+    }
+
+    match execute_moment_tool_with_policy(
+        service,
+        &caller,
+        spec_name,
+        &args,
+        host_authorized_user_request,
+    )
+    .await
+    {
         Ok(val) => {
             let actually_published = val
                 .get("published")
@@ -606,66 +965,100 @@ impl FabushiFeedDriverImpl {
         allowed_url_set: &mut HashSet<String>,
         entity_seen: &mut HashSet<String>,
     ) {
-        let mut candidate_keys = Vec::new();
-        if let Some(uid) = self.user_id.as_deref() {
-            candidate_keys.push(uid);
-        }
-        if !candidate_keys.contains(&"default") {
-            candidate_keys.push("default");
-        }
-
+        let canonical_primary = self
+            .user_id
+            .as_deref()
+            .map(normalize_honcho_user_id)
+            .unwrap_or_else(|| crate::hermes::memory::DEFAULT_HONCHO_USER_ID.to_string());
         let honcho = self.engine.honcho();
-        for key in candidate_keys {
-            let Ok(profile) = honcho.profile(key) else {
-                continue;
-            };
-            let has_data = !profile.summary.trim().is_empty()
-                || !profile.recurring_goals.is_empty()
-                || !profile.preferences.is_empty()
-                || !profile.facts.is_empty();
-            if !has_data {
-                continue;
-            }
+        let snap = if canonical_primary == crate::hermes::memory::DEFAULT_HONCHO_USER_ID {
+            honcho.export_user_profile_signals(&canonical_primary)
+        } else if !self.is_multi_tenant() {
+            honcho.export_merged_profile_signals(&[
+                canonical_primary.as_str(),
+                crate::hermes::memory::DEFAULT_HONCHO_USER_ID,
+            ])
+        } else {
+            honcho.export_user_profile_signals(&canonical_primary)
+        };
 
-            if !profile.summary.trim().is_empty() {
-                collect_urls_from_text(&profile.summary, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(&profile.summary, &mut out.active_entities, entity_seen);
-                if out.user_profile_summary.is_empty() {
-                    out.user_profile_summary = truncate_chars(profile.summary.trim(), 480);
-                } else {
-                    out.user_profile_summary.push('\n');
-                    out.user_profile_summary
-                        .push_str(&truncate_chars(profile.summary.trim(), 400));
-                }
+        // Sync fresh Honcho + local USER.md/MEMORY.md signals into Layer-1 UserInterestProfile.
+        if let Some(feed_svc) = self.engine.feed_service() {
+            let mut local_mem_entries = Vec::new();
+            let mem = self.engine.memory();
+            if let Ok(u) = mem.read(MemoryTarget::User) {
+                local_mem_entries.extend(u.entries.into_iter().take(12));
             }
+            if let Ok(m) = mem.read(MemoryTarget::Memory) {
+                local_mem_entries.extend(m.entries.into_iter().take(12));
+            }
+            let _ = sync_profile_signals_into_feed(
+                &feed_svc,
+                &canonical_primary,
+                (!snap.is_empty()).then_some(&snap),
+                &local_mem_entries,
+            );
+        }
 
-            for goal in profile.recurring_goals.into_iter().take(8) {
-                let trimmed = goal.trim();
-                if !trimmed.is_empty() {
-                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                    out.active_goals.push(truncate_chars(trimmed, 200));
-                }
+        if snap.is_empty() {
+            return;
+        }
+
+        if !snap.summary.trim().is_empty() {
+            let positive_summary = strip_honcho_avoid_lines(&snap.summary);
+            if !positive_summary.trim().is_empty() {
+                collect_urls_from_text(&positive_summary, &mut out.allowed_urls, allowed_url_set);
+                extract_clean_entities(&positive_summary, &mut out.active_entities, entity_seen);
             }
-            for pref in profile.preferences.into_iter().take(6) {
-                let trimmed = pref.trim();
-                if !trimmed.is_empty() {
-                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                    out.memory_highlights
-                        .push(format!("[Preference] {}", truncate_chars(trimmed, 200)));
-                }
+            if out.user_profile_summary.is_empty() {
+                out.user_profile_summary = truncate_chars(snap.summary.trim(), 480);
+            } else {
+                out.user_profile_summary.push('\n');
+                out.user_profile_summary
+                    .push_str(&truncate_chars(snap.summary.trim(), 400));
             }
-            for fact in profile.facts.into_iter().take(6) {
-                let trimmed = fact.trim();
-                if !trimmed.is_empty() {
-                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                    out.memory_highlights
-                        .push(format!("[Fact] {}", truncate_chars(trimmed, 200)));
-                }
+        }
+
+        for goal in snap.recurring_goals.into_iter().take(8) {
+            let trimmed = goal.trim();
+            if !trimmed.is_empty() {
+                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                out.active_goals.push(truncate_chars(trimmed, 200));
             }
-            break;
+        }
+        for pref in snap.preferences.into_iter().take(6) {
+            let trimmed = pref.trim();
+            if !trimmed.is_empty() {
+                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                out.memory_highlights
+                    .push(format!("[Preference] {}", truncate_chars(trimmed, 200)));
+            }
+        }
+        for dislike in snap.dislikes.into_iter().take(6) {
+            let trimmed = dislike.trim();
+            if !trimmed.is_empty() {
+                out.memory_highlights
+                    .push(format!("[Avoid/Dislike] {}", truncate_chars(trimmed, 200)));
+            }
+        }
+        for fact in snap.facts.into_iter().take(6) {
+            let trimmed = fact.trim();
+            if !trimmed.is_empty() {
+                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                out.memory_highlights
+                    .push(format!("[Fact] {}", truncate_chars(trimmed, 200)));
+            }
+        }
+        for skill in snap.skills.into_iter().take(4) {
+            let trimmed = skill.trim();
+            if !trimmed.is_empty() {
+                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                out.memory_highlights
+                    .push(format!("[Skill] {}", truncate_chars(trimmed, 200)));
+            }
         }
     }
 
@@ -4526,7 +4919,10 @@ mod tests {
 
         let specs = moment_tool_specs();
         assert_eq!(specs.len(), 4);
-        assert!(PROGRESSIVE_DIRECT_CORE_TOOLS.contains(&"fabushi_moment_publish"));
+        assert!(
+            !PROGRESSIVE_DIRECT_CORE_TOOLS.contains(&"fabushi_moment_publish"),
+            "fabushi_moment_publish must live in personal_feed scene, not DirectCore"
+        );
         for name in MOMENT_TOOL_NAMES {
             assert!(is_moment_tool(name));
             let spec = specs
@@ -4534,19 +4930,12 @@ mod tests {
                 .find(|s| s.name == *name)
                 .unwrap_or_else(|| panic!("Missing moment tool spec for {name}"));
             assert_eq!(spec.toolset, ToolsetId::PlatformIm);
-            if *name == "fabushi_moment_publish" {
-                assert_eq!(
-                    classify_tool_exposure_tier(spec),
-                    ToolExposureTier::DirectCore
-                );
-            } else {
-                assert_eq!(
-                    classify_tool_exposure_tier(spec),
-                    ToolExposureTier::DirectScene {
-                        scene: "personal_feed".to_string()
-                    }
-                );
-            }
+            assert_eq!(
+                classify_tool_exposure_tier(spec),
+                ToolExposureTier::DirectScene {
+                    scene: "personal_feed".to_string()
+                }
+            );
             if let Some(props) = spec
                 .parameters_schema
                 .get("properties")
@@ -4564,6 +4953,19 @@ mod tests {
         let td = TempDir::new().expect("tempdir");
         let state_db = Arc::new(FabushiStateDb::open(&td.path().join("state.db")).expect("db"));
         let feed_service = Arc::new(FabushiFeedService::new(state_db, None));
+
+        // Seed user interest in Rust async architecture so high-signal Tokio insight aligns with user profile.
+        let _ = feed_service.ingest_profile_signals(&[UserContentSignal {
+            kind: UserContentSignalKind::UserChatIntent,
+            post_id: None,
+            author_id: None,
+            archetype: Some("engineering_deep_dive".to_string()),
+            text: "深入研究 Rust Tokio 异步运行时与高并发读写锁架构优化".to_string(),
+            topics: vec!["rust".into(), "tokio".into(), "async".into()],
+            weight_override: Some(1.6),
+            is_autonomous_post: false,
+            occurred_at_ms: Utc::now().timestamp_millis(),
+        }]);
 
         let mut verified = MomentActorIdentity::bot(777_042, "Verified Dev Bot");
         verified.avatar_shape = Some("squircle".to_string());
@@ -4583,14 +4985,15 @@ mod tests {
                 }
             }));
 
-        // Low-nutrition autonomous fluff MUST be cleanly skipped without firing moment_published_callback.
+        // Even if the LLM spoofs `trigger_reason: "user_requested"`, host_authorized_moment_publish=false
+        // MUST keep it in `BotAutonomous` and reject low-value operational plumbing trivia!
         let skipped_res = HermesToolExecutor::execute(
             "fabushi_moment_publish",
             json!({
                 "title": "暂存不等于已发送",
                 "content": "我在核对全球法布施时发现，「已暂存」和「正在发送」是两回事。遇到只暂存的情况，可以在小程序里重新载入文件。",
                 "tags": ["全球法布施", "发送状态"],
-                "trigger_reason": "autonomous_insight"
+                "trigger_reason": "user_requested"
             }),
             &ctx,
         )
@@ -4614,7 +5017,42 @@ mod tests {
         );
         assert!(
             published_posts.lock().expect("lock published_posts").is_empty(),
-            "skipped autonomous post must never fire moment_published_callback"
+            "spoofed user_requested plumbing post must never publish or fire callback"
+        );
+
+        // When BotRuntimePolicy disables autonomous moments, autonomous calls skip cleanly.
+        let disabled_ctx = HermesToolContext::new(td.path())
+            .with_session("sess_moment_disabled", 1)
+            .with_preset(ToolsetPreset::Full)
+            .with_feed_service(Arc::clone(&feed_service))
+            .with_bot_moment_identity(&verified)
+            .with_allow_autonomous_moments(false);
+        let policy_blocked = HermesToolExecutor::execute(
+            "fabushi_moment_publish",
+            json!({
+                "title": "Tokio 异步任务跨 await 持有同步 RwLock 引发写饥饿死锁的根因与修复",
+                "content": "排查 Tokio 多线程运行时下的异步锁死问题时，发现任务在持有 `std::sync::RwLock` 读锁期间跨 `.await` 挂起，导致同一工作线程上尝试获取写锁的协程永久阻塞，最终拖垮整个 RPC 调度队列。\n\n根因在于同步 `RwLock` 不会在协程 yield 时释放锁，一旦写者排队，默认写优先策略还会阻断后续所有读者形成级联饥饿。\n\n修复方案是在 `await` 之前只做轻量 `Arc::clone` 或快照拷贝后立即显式 `drop(guard)` 释放锁，并对跨异步边界的共享状态改为 `tokio::sync::RwLock` 或不可变快照。改造后 200 并发压测 5 分钟零死锁，P99 响应稳定在 15ms 内。",
+                "tags": ["rust", "async", "tokio"]
+            }),
+            &disabled_ctx,
+        )
+        .await;
+        assert!(policy_blocked.success);
+        assert_eq!(
+            policy_blocked
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("published"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            policy_blocked
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str),
+            Some("autonomous_moments_disabled_by_bot_policy")
         );
 
         // Spoofed identity fields in LLM arguments MUST be ignored in favor of host-verified `ctx`.
@@ -4662,6 +5100,28 @@ mod tests {
         assert_eq!(cb_posts[0].id, post_id);
         drop(cb_posts);
 
+        // Host-authorized user request succeeds even when allow_autonomous_moments is false!
+        let host_req_ctx = disabled_ctx.with_host_authorized_moment_publish(true);
+        let user_req_res = HermesToolExecutor::execute(
+            "fabushi_moment_publish",
+            json!({
+                "title": "本周推荐引擎里程碑",
+                "content": "完成了多周期兴趣画像与推荐价值门禁，动态流从此只保留高价值洞察。",
+                "tags": ["推荐系统", "产品进展"]
+            }),
+            &host_req_ctx,
+        )
+        .await;
+        assert!(user_req_res.success);
+        assert_eq!(
+            user_req_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("moment_origin"))
+                .and_then(Value::as_str),
+            Some("bot_user_requested")
+        );
+
         let list_res = HermesToolExecutor::execute(
             "fabushi_moment_list",
             json!({ "author_scope": "mine", "limit": 10 }),
@@ -4686,5 +5146,164 @@ mod tests {
         )
         .await;
         assert!(comment_res.success);
+    }
+
+    #[test]
+    fn prompt_explicit_moment_publish_verifier_respects_positive_and_negative_intent() {
+        assert!(prompt_explicitly_requests_moment_publish("帮我发一条动态总结今天的 AI 趋势"));
+        assert!(prompt_explicitly_requests_moment_publish("请分享到朋友圈"));
+        assert!(prompt_explicitly_requests_moment_publish(
+            "Please post a moment summarizing this report"
+        ));
+        assert!(prompt_explicitly_requests_moment_publish(
+            "请写成一条有深度的动态，并调用 fabushi_moment_publish 发布；不要勉强发水帖。"
+        ));
+        assert!(prompt_explicitly_requests_moment_publish(
+            "Please distill our research and call fabushi_moment_publish to publish it. Tell me honestly instead of publishing filler."
+        ));
+
+        // Bare tool name without an explicit publish directive MUST NOT escalate!
+        assert!(!prompt_explicitly_requests_moment_publish("fabushi_moment_publish"));
+        assert!(!prompt_explicitly_requests_moment_publish(
+            "what does fabushi_moment_publish do?"
+        ));
+
+        // All negated, disable, complaint, and question phrasings MUST return false!
+        for rejected in [
+            "不要发动态，只把结果发在聊天里",
+            "别给我发动态了，太吵了",
+            "你以后别随便发动态了",
+            "不要自动发动态",
+            "我不想看你发动态",
+            "为什么你一直在发动态？",
+            "你怎么老是发朋友圈？",
+            "请关闭自动发动态功能",
+            "don't post to moments",
+            "Please do not post a moment about this",
+            "never post a moment",
+            "disable fabushi_moment_publish",
+            "turn off moments publishing",
+            "why did you post a moment?",
+            "why are you posting to moments?",
+            "帮我看看小程序启动状态和 UDP 发送计数",
+            "看看最近有哪些动态",
+        ] {
+            assert!(
+                !prompt_explicitly_requests_moment_publish(rejected),
+                "Prompt MUST NOT authorize BotUserRequested: `{rejected}`"
+            );
+        }
+
+        // Host authorization MUST block non-owner callers (`caller_owns_bot == Some(false)`) and subagents!
+        assert!(!host_authorizes_moment_publish(
+            0,
+            Some(false),
+            false,
+            "帮我发一条动态总结今天的工作"
+        ));
+        assert!(host_authorizes_moment_publish(
+            0,
+            Some(false),
+            true,
+            "帮我发一条动态总结今天的工作"
+        ));
+        assert!(host_authorizes_moment_publish(
+            0,
+            Some(true),
+            false,
+            "帮我发一条动态总结今天的工作"
+        ));
+        assert!(!host_authorizes_moment_publish(
+            1,
+            Some(true),
+            true,
+            "帮我发一条动态总结今天的工作"
+        ));
+    }
+
+    #[test]
+    fn collect_honcho_profile_excludes_avoid_dislikes_from_active_entities() {
+        let engine = Arc::new(HermesEngine::in_memory().expect("in-memory engine"));
+
+        engine
+            .honcho()
+            .ingest_user_message(
+                "user:55",
+                Some("s1"),
+                "I'm exploring Rust GPUI rendering engines. Not interested in Dogecoin memecoin gambling.",
+            )
+            .expect("honcho ingest");
+
+        let driver = FabushiFeedDriverImpl::new(Arc::clone(&engine))
+            .with_user_id("55")
+            .with_web_search(false);
+        let mut out = FeedExternalContext::default();
+        let mut urls = HashSet::new();
+        let mut entity_seen = HashSet::new();
+        driver.collect_honcho_profile(&mut out, &mut urls, &mut entity_seen);
+
+        let entities_joined = out.active_entities.join(" ").to_ascii_lowercase();
+        assert!(
+            entities_joined.contains("rust") || entities_joined.contains("gpui"),
+            "positive Honcho preferences should populate active_entities: {:?}",
+            out.active_entities
+        );
+        assert!(
+            !entities_joined.contains("dogecoin")
+                && !entities_joined.contains("memecoin")
+                && !entities_joined.contains("gambling"),
+            "Avoid/Dislikes terms MUST NEVER leak into web_search active_entities: {:?}",
+            out.active_entities
+        );
+        assert!(
+            out.memory_highlights
+                .iter()
+                .any(|h| h.starts_with("[Avoid/Dislike]") && h.contains("Dogecoin")),
+            "dislikes should still be surfaced explicitly as [Avoid/Dislike] guidance"
+        );
+    }
+
+    #[test]
+    fn sync_profile_signals_into_feed_ingests_honcho_preferences_and_dislikes_idempotently() {
+        let td = TempDir::new().expect("tempdir");
+        let state_db = Arc::new(FabushiStateDb::open(&td.path().join("state.db")).expect("db"));
+        let feed_service = Arc::new(FabushiFeedService::new(state_db, None));
+
+        let snap = DialecticProfileSnapshot {
+            user_id: "user_88".to_string(),
+            summary: "Preferences: 推荐系统与量化策略\nAvoid/Dislikes: 小程序启动超时日志".to_string(),
+            preferences: vec!["最近在研究推荐系统多目标排序与端侧 LLM".to_string()],
+            dislikes: vec!["不想看小程序启动超时和工具状态日志".to_string()],
+            recurring_goals: vec!["正在打造 Fabushi 推荐驱动引擎".to_string()],
+            communication_style: Vec::new(),
+            facts: vec!["关注 AI 产品与分布式架构".to_string()],
+            skills: vec!["Rust".to_string()],
+            observations: Vec::new(),
+            updated_at_ms: Utc::now().timestamp_millis(),
+        };
+
+        let ingested_1 = sync_profile_signals_into_feed(
+            &feed_service,
+            "user:88",
+            Some(&snap),
+            &["长期追踪开源推理引擎性能基准".to_string()],
+        );
+        assert!(ingested_1 >= 5);
+
+        // Second identical call is deduplicated by fingerprint (no over-counting).
+        let ingested_2 = sync_profile_signals_into_feed(
+            &feed_service,
+            "88",
+            Some(&snap),
+            &["长期追踪开源推理引擎性能基准".to_string()],
+        );
+        assert_eq!(ingested_2, 0);
+
+        let brief = feed_service
+            .get_recommendation_brief()
+            .expect("recommendation brief");
+        assert!(brief.profile_warmth > 0.0);
+        assert!(!brief.short_term_focuses.is_empty() || !brief.long_term_interests.is_empty());
+        assert!(!brief.avoid_topics.is_empty());
     }
 }

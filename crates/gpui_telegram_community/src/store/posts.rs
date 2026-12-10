@@ -1,6 +1,9 @@
 //! SQLite operations for Posts, Multi-Post Threads, Edit History, Votes, Likes, Reposts, Bookmarks, Polls, Awards, and Schedulers.
 
-use super::actors::{bump_affinity_conn, get_actor_conn, insert_notification_conn};
+use super::actors::{
+    bump_affinity_conn, bump_post_tags_affinity_conn, extract_normalized_post_tags, get_actor_conn,
+    insert_notification_conn,
+};
 use super::communities::{enqueue_mod_item_tx, get_community_conn, get_member_role_conn};
 use super::{CommunityStore, db_err};
 use crate::model::{apply_poll_vote, extract_entities, validate_create_post_request};
@@ -1394,20 +1397,34 @@ pub fn vote_post_tx(
             "vote direction must be -1, 0, or 1".to_string(),
         ));
     }
-    let (author_id, comm_slug, mut up, mut down, created_at_ms): (
+    let (author_id, comm_slug, mut up, mut down, created_at_ms, hashtags_json, title_opt, body_md): (
         String,
         Option<String>,
         i64,
         i64,
         i64,
+        String,
+        Option<String>,
+        String,
     ) = tx
         .query_row(
-            "SELECT p.author_actor_id, c.slug, p.upvotes, p.downvotes, p.created_at_ms
+            "SELECT p.author_actor_id, c.slug, p.upvotes, p.downvotes, p.created_at_ms, p.hashtags_json, p.title, p.body_markdown
              FROM community_posts p
              LEFT JOIN communities c ON c.community_id = p.community_id
              WHERE p.post_id = ?1",
             params![post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| db_err("lookup post for vote", e))?
@@ -1473,6 +1490,8 @@ pub fn vote_post_tx(
         if let Some(slug) = comm_slug.as_deref() {
             bump_affinity_conn(tx, actor_id, "community", slug, aff_delta * 0.7, now_ms)?;
         }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, aff_delta * 0.65, now_ms)?;
     }
 
     Ok(VoteResponse {
@@ -1490,11 +1509,20 @@ pub fn toggle_like_post_tx(
     post_id: &str,
     now_ms: i64,
 ) -> Result<ToggleActionResponse> {
-    let author_id: String = tx
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
         .query_row(
-            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
             params![post_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| db_err("lookup post for like", e))?
@@ -1524,7 +1552,14 @@ pub fn toggle_like_post_tx(
             params![post_id],
         )
         .map_err(|e| db_err("inc post likes", e))?;
-        bump_affinity_conn(tx, actor_id, "author", &author_id, 1.0, now_ms)?;
+        if author_id != actor_id {
+            bump_affinity_conn(tx, actor_id, "author", &author_id, 1.0, now_ms)?;
+        }
+        if let Some(slug) = comm_slug.as_deref() {
+            bump_affinity_conn(tx, actor_id, "community", slug, 0.7, now_ms)?;
+        }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, 0.65, now_ms)?;
         true
     };
     let count: i64 = tx
@@ -1547,11 +1582,20 @@ pub fn toggle_repost_tx(
     post_id: &str,
     now_ms: i64,
 ) -> Result<RepostResponse> {
-    let author_id: String = tx
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
         .query_row(
-            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
             params![post_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| db_err("lookup post for repost", e))?
@@ -1580,7 +1624,14 @@ pub fn toggle_repost_tx(
             params![post_id],
         )
         .map_err(|e| db_err("inc reposts_count", e))?;
-        bump_affinity_conn(tx, actor_id, "author", &author_id, 2.5, now_ms)?;
+        if author_id != actor_id {
+            bump_affinity_conn(tx, actor_id, "author", &author_id, 2.5, now_ms)?;
+        }
+        if let Some(slug) = comm_slug.as_deref() {
+            bump_affinity_conn(tx, actor_id, "community", slug, 1.75, now_ms)?;
+        }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, 1.5, now_ms)?;
         insert_notification_conn(
             tx,
             &author_id,
@@ -1616,11 +1667,24 @@ pub fn toggle_bookmark_tx(
     force_remove: Option<bool>,
     now_ms: i64,
 ) -> Result<BookmarkResponse> {
-    if hydrate_post_row_conn(tx, post_id, None)?.is_none() {
-        return Err(TelegramError::NotFound(format!(
-            "post '{post_id}' not found"
-        )));
-    }
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
+            params![post_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| db_err("lookup post for bookmark", e))?
+        .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
     let folder = folder_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1660,6 +1724,14 @@ pub fn toggle_bookmark_tx(
         if exists.is_none() {
             tx.execute("UPDATE community_posts SET bookmarks_count = bookmarks_count + 1 WHERE post_id = ?1", params![post_id])
                 .map_err(|e| db_err("inc bookmarks_count", e))?;
+            if author_id != actor_id {
+                bump_affinity_conn(tx, actor_id, "author", &author_id, 2.0, now_ms)?;
+            }
+            if let Some(slug) = comm_slug.as_deref() {
+                bump_affinity_conn(tx, actor_id, "community", slug, 1.4, now_ms)?;
+            }
+            let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+            bump_post_tags_affinity_conn(tx, actor_id, &tags, 1.3, now_ms)?;
         }
         true
     };

@@ -2076,7 +2076,7 @@ pub(super) fn render_editorial_preview_cards(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.mark_editorial_post_read(pid.clone(), cx);
+                    this.record_moment_click_and_mark_read(pid.clone(), cx);
                     if is_allowed_editorial_link(&url) {
                         this.open_editorial_link(url.clone(), cx);
                     }
@@ -2235,7 +2235,7 @@ pub(super) fn render_editorial_preview_cards(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.mark_editorial_post_read(pid.clone(), cx);
+                    this.record_moment_click_and_mark_read(pid.clone(), cx);
                     if is_allowed_editorial_link(&url) {
                         this.open_editorial_link(url.clone(), cx);
                     }

@@ -89,6 +89,19 @@ pub async fn record_signal(
                 sync_report_to_ozone(&state, &auth.actor, &req.post_id, req.reason.as_deref())
                     .await;
             }
+            if let Some(uid) = auth.caller_user_id.or_else(|| {
+                auth.owner_user_id
+                    .and_then(|u| u64::try_from(u).ok())
+                    .filter(|&u| u > 0)
+                    .map(gpui_telegram_core::types::UserId)
+            }) {
+                crate::routes::moments_reco_bridge::forward_community_signal_to_feedgen_and_harness(
+                    &state,
+                    uid,
+                    &auth.actor_id,
+                    &req,
+                );
+            }
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(e) => map_community_err(e),

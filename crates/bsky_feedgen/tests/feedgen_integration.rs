@@ -817,3 +817,144 @@ async fn feedgen_bot_showcase_topic_dynamic_custom_feeds_and_bounds() {
         .unwrap();
     assert_eq!(unauth_inter.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn viewer_profile_snapshot_jetstream_updates_and_negative_repulsion() {
+    let srv = spawn_feedgen().await;
+    let now_ms = Utc::now().timestamp_millis();
+    let viewer = Did::parse("did:plc:viewerprofile01").unwrap();
+    let author_rust = Did::parse("did:plc:authorrust0001").unwrap();
+    let author_spam = Did::parse("did:plc:authorspam0001").unwrap();
+
+    let (rust_uri, rust_cid) = ingest_post(
+        &srv,
+        &author_rust,
+        "3k9rust1",
+        "Zero-copy SQLite WAL storage engine design #rust #databases",
+        &["rust", "databases"],
+        now_ms - 60_000,
+        None,
+    );
+    let (spam_uri, _spam_cid) = ingest_post(
+        &srv,
+        &author_spam,
+        "3k9spam1",
+        "Operational debug retry timeout status log loop switch #opsdebug",
+        &["opsdebug"],
+        now_ms - 30_000,
+        None,
+    );
+
+    // Cold-start snapshot has no interest vector yet.
+    let cold = srv.svc.get_viewer_profile_snapshot(&viewer).unwrap();
+    assert!(!cold.has_interest_vector);
+    assert!(cold.positive_interactions.is_empty());
+    assert!(cold.negative_interactions.is_empty());
+
+    // Jetstream Like on rust_uri updates viewer_interest_vectors immediately!
+    let (_, _, like_evt) = make_commit_event(
+        &viewer,
+        "app.bsky.feed.like",
+        "3k9like1",
+        "create",
+        Some(json!({
+            "$type": "app.bsky.feed.like",
+            "subject": {
+                "uri": rust_uri.as_str(),
+                "cid": rust_cid.to_string()
+            },
+            "createdAt": Datetime::now().as_str()
+        })),
+        (now_ms - 10_000) * 1_000,
+        &srv.tid_gen,
+    );
+    srv.svc.ingest_jetstream_event(&like_evt).unwrap();
+
+    let vec_after_like = srv
+        .svc
+        .store()
+        .get_viewer_interest_vector(&viewer)
+        .unwrap();
+    let rust_emb = srv
+        .svc
+        .store()
+        .get_post_embedding(rust_uri.as_str())
+        .unwrap()
+        .unwrap();
+    let spam_emb = srv
+        .svc
+        .store()
+        .get_post_embedding(spam_uri.as_str())
+        .unwrap()
+        .unwrap();
+    assert!(
+        bsky_feedgen::cosine_similarity_64(&vec_after_like, &rust_emb) > 0.9,
+        "Jetstream like must pull viewer interest vector toward liked post"
+    );
+
+    // Explicit sendInteractions: requestMore on rust + requestLess on spam (signed-EMA repulsion)
+    let sim_spam_before = bsky_feedgen::cosine_similarity_64(&vec_after_like, &spam_emb);
+    srv.svc
+        .send_interactions_direct(
+            &viewer,
+            &SendInteractionsInput {
+                interactions: vec![
+                    Interaction {
+                        item: Some(rust_uri.clone()),
+                        event: Some("app.bsky.feed.defs#requestMore".to_owned()),
+                        feed_context: None,
+                        req_id: None,
+                    },
+                    Interaction {
+                        item: Some(spam_uri.clone()),
+                        event: Some("app.bsky.feed.defs#requestLess".to_owned()),
+                        feed_context: None,
+                        req_id: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let vec_after_neg = srv
+        .svc
+        .store()
+        .get_viewer_interest_vector(&viewer)
+        .unwrap();
+    let sim_spam_after = bsky_feedgen::cosine_similarity_64(&vec_after_neg, &spam_emb);
+    assert!(
+        sim_spam_after < sim_spam_before - 0.25,
+        "requestLess must repel viewer interest vector away from disliked item: before={sim_spam_before}, after={sim_spam_after}"
+    );
+    assert!(
+        bsky_feedgen::cosine_similarity_64(&vec_after_neg, &rust_emb) > 0.65,
+        "positive rust interest must stay strong after negative repulsion"
+    );
+
+    // Profile snapshot exposes positive + negative interactions, tags, authors, and vector presence.
+    let snap = srv.svc.get_viewer_profile_snapshot(&viewer).unwrap();
+    assert!(snap.has_interest_vector);
+    assert!(snap.interest_vector_updated_at_ms.is_some());
+    assert!(
+        snap.positive_interactions
+            .iter()
+            .any(|i| i.item_uri == rust_uri.as_str() && i.net_delta > 0.0)
+    );
+    assert!(
+        snap.negative_interactions
+            .iter()
+            .any(|i| i.item_uri == spam_uri.as_str() && i.net_delta < 0.0 && i.negative_count >= 1)
+    );
+    assert!(snap.positive_tags.iter().any(|(t, w)| t == "rust" && *w > 0.0));
+    assert!(snap.negative_tags.iter().any(|(t, w)| t == "opsdebug" && *w < 0.0));
+    assert!(
+        snap.positive_authors
+            .iter()
+            .any(|(a, w)| a == author_rust.as_str() && *w > 0.0)
+    );
+    assert!(
+        snap.negative_authors
+            .iter()
+            .any(|(a, w)| a == author_spam.as_str() && *w < 0.0)
+    );
+}

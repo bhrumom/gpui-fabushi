@@ -71,6 +71,12 @@ impl FabushiFeedService {
             now_ms,
         )
         .map_err(|e| e.to_string())?;
+        self.mirror_engagement_to_user_profile(
+            &dismissed_post,
+            FeedEngagementKind::Dismiss,
+            None,
+            now_ms,
+        );
         let _ = self.events_tx.send(FeedEvent::PostDismissed {
             post_id: dismissed_post.id.clone(),
         });
@@ -196,6 +202,12 @@ impl FabushiFeedService {
             .store
             .record_engagement(post_id, FeedEngagementKind::Delete, reason, now_ms);
         self.update_taste_from_engagement(&deleted_post, FeedEngagementKind::Delete, reason, now_ms)?;
+        self.mirror_engagement_to_user_profile(
+            &deleted_post,
+            FeedEngagementKind::Delete,
+            reason,
+            now_ms,
+        );
         let _ = self.events_tx.send(FeedEvent::PostsChanged {
             reason: "post_deleted".to_string(),
             post_id: Some(post_id.to_string()),
@@ -246,6 +258,7 @@ impl FabushiFeedService {
         let _ = self.store.record_engagement(post_id, kind, None, now_ms);
         if is_read {
             let _ = self.update_taste_from_engagement(&updated, kind, None, now_ms);
+            self.mirror_engagement_to_user_profile(&updated, kind, None, now_ms);
         }
         let _ = self.events_tx.send(FeedEvent::PostsChanged {
             reason: "post_read_toggled".to_string(),
@@ -336,14 +349,37 @@ impl FabushiFeedService {
         self.record_positive_cta(post_id, FeedEngagementKind::Act, note)
     }
 
-    /// Distills a completed **main chat** turn into the Taste Profile (strictly ignoring side chats,
-    /// threads, forum topics, and group rooms). Returns `true` if ingested.
+    /// Distills a completed **main chat** turn into both the legacy Taste Profile and the
+    /// multi-horizon `UserInterestProfile` (strictly ignoring side chats, threads, topics, and groups).
     pub fn ingest_main_chat_signal(&self, turn: FeedMainChatTurn) -> Result<bool, FeedError> {
         let mut profile = self.store.get_taste_profile()?;
         if !apply_main_chat_signal(&mut profile, &turn) {
             return Ok(false);
         }
         self.store.save_taste_profile(&profile)?;
+        let mut chat_text = String::new();
+        if let Some(ref title) = turn.thread_title {
+            if !title.trim().is_empty() {
+                chat_text.push_str(title.trim());
+                chat_text.push(' ');
+            }
+        }
+        chat_text.push_str(turn.user_message.trim());
+        let topics = crate::feed::reco_embed::extract_interest_topics(&chat_text, &[], 6);
+        if !topics.is_empty() {
+            let sig = crate::feed::reco_profile::UserContentSignal {
+                kind: crate::feed::reco_profile::UserContentSignalKind::UserChatIntent,
+                post_id: None,
+                author_id: turn.bot_id.clone(),
+                archetype: None,
+                text: chat_text,
+                topics,
+                weight_override: None,
+                is_autonomous_post: false,
+                occurred_at_ms: turn.occurred_at_ms,
+            };
+            let _ = self.store.record_user_content_signal(&sig);
+        }
         let _ = self.events_tx.send(FeedEvent::TasteUpdated {
             activity_score: profile.activity_score,
         });
@@ -360,6 +396,7 @@ impl FabushiFeedService {
     ) -> Result<(), FeedError> {
         let _ = self.store.record_engagement(&updated.id, kind, None, now_ms);
         self.update_taste_from_engagement(updated, kind, None, now_ms)?;
+        self.mirror_engagement_to_user_profile(updated, kind, None, now_ms);
         self.nudge_adaptive_schedule(now_ms);
         let _ = self.events_tx.send(FeedEvent::PostsChanged {
             reason: event_reason.to_string(),
@@ -378,6 +415,7 @@ impl FabushiFeedService {
         let updated = self.store.increment_reply_count(post_id, now_ms)?;
         let _ = self.store.record_engagement(post_id, kind, note, now_ms);
         self.update_taste_from_engagement(&updated, kind, note, now_ms)?;
+        self.mirror_engagement_to_user_profile(&updated, kind, note, now_ms);
         self.nudge_adaptive_schedule(now_ms);
         let _ = self.events_tx.send(FeedEvent::PostsChanged {
             reason: kind.as_str().to_string(),

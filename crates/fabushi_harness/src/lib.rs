@@ -163,8 +163,10 @@ pub use engine::{
     MailboxMessage, MailboxMessageKind, SessionTurnContext, ToolDispatchOutcome, ToolExecutor,
 };
 pub use feed::{
-    AddMomentCommentInput, AutonomousMomentQualityVerdict, AutonomousPacingStats,
-    AutonomousRateLimitBlock, AutonomousSemanticMatch, BOT_AUTONOMOUS_COOLDOWN_MS,
+    AddMomentCommentInput, ArchetypeAffinity, AuthorAffinity, AutonomousCandidateHints,
+    AutonomousMomentQualityVerdict, AutonomousPacingStats, AutonomousPostCandidate,
+    AutonomousPublishAuditRow, AutonomousRateLimitBlock, AutonomousSemanticMatch,
+    AutonomousValueBreakdown, AutonomousValueDecision, BOT_AUTONOMOUS_COOLDOWN_MS,
     BOT_AUTONOMOUS_DAILY_CAP_GLOBAL, BOT_AUTONOMOUS_DAILY_CAP_PER_BOT,
     BOT_AUTONOMOUS_DEDUP_WINDOW_MS, BOT_AUTONOMOUS_GLOBAL_COOLDOWN_MS,
     BOT_AUTONOMOUS_SEMANTIC_DEDUP_WINDOW_MS, CreateFeedPostInput, DEFAULT_COVER_PRESET,
@@ -180,14 +182,21 @@ pub use feed::{
     GoodsUpdateArgs, MAX_GOODS_CATEGORY_CHARS, MAX_GOODS_DESCRIPTION_CHARS, MAX_GOODS_IMAGES,
     MAX_GOODS_LIST_LIMIT, MAX_GOODS_PRICE_CENTS, MAX_GOODS_STOCK, MAX_GOODS_TITLE_CHARS,
     MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
-    MAX_MOMENT_TITLE_CHARS, MOMENT_TOOL_NAMES, MomentActorIdentity, MomentToolSpec,
-    MomentsListFilter, ParsedGoodsToolCall, PublishMomentInput, RECENT_WINDOW_MS,
-    UpdateFeedPostPatch, evaluate_autonomous_moment_quality, evaluate_autonomous_pacing,
-    execute_feed_tool, execute_feed_tool_with_author, execute_moment_tool, fabushi_feed_tool_specs,
+    MAX_MOMENT_TITLE_CHARS, MOMENT_TOOL_NAMES, MomentActorIdentity, MomentFeedbackKind,
+    MomentFeedbackOutcome, MomentRankMode, MomentToolSpec, MomentsListFilter,
+    PLUMBING_HARD_THRESHOLD, ParsedGoodsToolCall, PlumbingAssessment, PreScreenDecision,
+    PublishMomentInput, RECO_EMBED_DIM, RECENT_WINDOW_MS, RankedMoment, RecommendationReason,
+    TopicAffinity, UpdateFeedPostPatch, UserContentSignal, UserContentSignalKind,
+    UserInterestProfile, UserRecommendationBrief, assess_internal_plumbing, blend_signed_ema_128,
+    cosine_128, embed_text_128, evaluate_autonomous_baseline_hygiene,
+    evaluate_autonomous_moment_quality, evaluate_autonomous_pacing, evaluate_autonomous_value_gate,
+    execute_feed_tool, execute_feed_tool_with_author, execute_moment_tool,
+    execute_moment_tool_with_policy, extract_interest_topics, fabushi_feed_tool_specs,
     find_semantic_duplicate, goods_tool_specs, is_feed_tool, is_goods_tool, is_moment_tool,
     moment_tool_specs, normalize_goods_status, parse_goods_create_args, parse_goods_delete_args,
     parse_goods_list_args, parse_goods_price_to_cents, parse_goods_tool_call,
-    parse_goods_update_args, register_feed_and_moment_tools_into_catalog,
+    parse_goods_update_args, prescreen_turn_for_user, rank_moments_for_user,
+    rank_posts_with_profile, register_feed_and_moment_tools_into_catalog,
     register_feed_tools_into_catalog, register_goods_tools_into_catalog,
     register_moment_tools_into_catalog, sanitize_autonomous_tags, validate_goods_image_url,
 };
@@ -199,7 +208,7 @@ pub use mcp::{
 };
 pub use memory::{
     FabushiMemoryService, FrozenWorkingMemory, L1MemoryLimits, MemoryAddOutcome, MemoryError,
-    MemorySearchHit, TranscriptSearchHit,
+    MemoryFactSummary, MemorySearchHit, TranscriptSearchHit,
 };
 pub use runtime_core::HarnessTurnFence;
 pub use scheduler::{

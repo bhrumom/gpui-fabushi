@@ -193,13 +193,35 @@ pub fn score_for_you(
     } else {
         0.0
     };
-    let hist_norm = ((author_hist + 0.7 * comm_hist) / 10.0).tanh() * 0.35;
-    let affinity_signal = (direct_follow + comm_bonus + two_hop + hist_norm).clamp(0.0, 1.3);
+    let mut tag_hist_sum = 0.0_f64;
+    let mut tag_matches = 0usize;
+    if !viewer.tag_affinities.is_empty() && !post.tags.is_empty() {
+        let mut seen_tags = std::collections::HashSet::new();
+        for raw_tag in &post.tags {
+            let norm = raw_tag.trim().trim_start_matches('#').to_lowercase();
+            if norm.is_empty() || !seen_tags.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(&val) = viewer.tag_affinities.get(&norm) {
+                if val.is_finite() {
+                    tag_hist_sum += val;
+                    tag_matches += 1;
+                }
+            }
+        }
+    }
+    let tag_hist = if tag_matches > 0 {
+        tag_hist_sum / (tag_matches as f64).sqrt()
+    } else {
+        0.0
+    };
+    let hist_norm = ((author_hist + 0.7 * comm_hist + 0.8 * tag_hist) / 10.0).tanh() * 0.45;
+    // Allow negative author/community/tag affinity to actively penalize score below neutral 0.0.
+    let affinity_signal = (direct_follow + comm_bonus + two_hop + hist_norm).clamp(-0.65, 1.35);
 
-    // 4. Semantic similarity + burst velocity
+    // 4. Semantic similarity (supporting signed-EMA negative repulsion) + burst velocity
     let semantic_signal = cosine_similarity_64(&viewer.interest_embedding, &cand.content_embedding)
-        .max(0.0)
-        .clamp(0.0, 1.0);
+        .clamp(-0.35, 1.0);
     let velocity_raw = reddit_rising(post.upvotes, post.downvotes, post.comments_count, age_hours);
     let velocity_signal = ((1.0 + velocity_raw).ln() / 5.0).clamp(0.0, 1.0);
 
@@ -250,8 +272,8 @@ pub fn score_for_you(
     let c_velocity = 0.08 * velocity_signal;
     let c_citizen = 0.10 * citizen_signal;
 
-    // Deterministic tie-breaking micro-jitter <= 0.02 (zero RNG!)
-    let seed = fnv1a_64(format!("{}:{}:{}", viewer.actor_id, post.post_id, now_ms / 60_000).as_bytes());
+    // Deterministic tie-breaking micro-jitter <= 0.02 (15-minute bucket for pagination stability)
+    let seed = fnv1a_64(format!("{}:{}:{}", viewer.actor_id, post.post_id, now_ms / 900_000).as_bytes());
     let jitter = splitmix64_unit(seed) * 0.02;
 
     let seen_count = viewer.seen_impressions.get(&post.post_id).copied().unwrap_or(0);

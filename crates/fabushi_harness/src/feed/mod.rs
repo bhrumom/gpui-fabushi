@@ -29,6 +29,14 @@ mod pipeline;
 pub mod prompt;
 pub mod quality;
 pub mod ranking;
+pub mod reco_embed;
+pub mod reco_engine;
+pub mod reco_plumbing;
+pub mod reco_profile;
+pub mod reco_ranker;
+pub mod reco_service;
+pub mod reco_signals;
+pub mod reco_store;
 pub mod scheduler;
 pub mod schema;
 mod service_ops;
@@ -75,13 +83,9 @@ pub use moments_quality::{
     AutonomousSemanticMatch, evaluate_autonomous_moment_quality, evaluate_autonomous_pacing,
     extract_semantic_features, find_semantic_duplicate, sanitize_autonomous_tags,
 };
-pub use parser::{GeneratedPostDraft, parse_llm_post_payload};
-pub use quality::{
-    QualityContext, QualityVerdict, evaluate_draft_quality, normalize_and_enrich_post,
-};
 pub use moments_tools::{
-    MOMENT_TOOL_NAMES, MomentToolSpec, execute_moment_tool, is_moment_tool, moment_tool_specs,
-    register_moment_tools_into_catalog,
+    MOMENT_TOOL_NAMES, MomentToolSpec, execute_moment_tool, execute_moment_tool_with_policy,
+    is_moment_tool, moment_tool_specs, register_moment_tools_into_catalog,
 };
 pub use moments_types::{
     AddMomentCommentInput, BOT_AUTONOMOUS_COOLDOWN_MS, BOT_AUTONOMOUS_DAILY_CAP_GLOBAL,
@@ -92,7 +96,37 @@ pub use moments_types::{
     MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS, MAX_MOMENT_TITLE_CHARS, MomentActorIdentity,
     MomentsListFilter, PublishMomentInput,
 };
-pub use ranking::{compute_usefulness_score, is_in_recent_bucket, rank_posts};
+pub use parser::{GeneratedPostDraft, parse_llm_post_payload};
+pub use prompt::build_generation_prompts_with_reco;
+pub use quality::{
+    QualityContext, QualityVerdict, evaluate_draft_quality, normalize_and_enrich_post,
+};
+pub use ranking::{
+    compute_profile_adjustment, compute_usefulness_score, is_in_recent_bucket, rank_posts,
+    rank_posts_with_profile,
+};
+pub use reco_embed::{
+    RECO_EMBED_DIM, blend_signed_ema_128, bytes_to_vec_128, cosine_128, embed_text_128,
+    exp_decay_factor, extract_interest_topics, is_nonzero_vec_128, is_operational_noise_topic,
+    normalize_topic_key, vec_to_bytes_128,
+};
+pub use reco_engine::{
+    AutonomousCandidateHints, AutonomousPostCandidate, AutonomousValueBreakdown,
+    AutonomousValueDecision, MomentRankMode, PreScreenDecision, RankedMoment, RecommendationReason,
+    evaluate_autonomous_baseline_hygiene, evaluate_autonomous_value_gate, prescreen_turn_for_user,
+    rank_moments_for_user, rank_moments_for_user_with_impressions,
+};
+pub use reco_plumbing::{PLUMBING_HARD_THRESHOLD, PlumbingAssessment, assess_internal_plumbing};
+pub use reco_profile::{
+    AUTHOR_HALF_LIFE_MS, ArchetypeAffinity, AuthorAffinity, LONG_TERM_HALF_LIFE_MS,
+    NEGATIVE_HALF_LIFE_MS, SHORT_TERM_HALF_LIFE_MS, SIGNAL_SRC_BOOKMARK, SIGNAL_SRC_BROWSER,
+    SIGNAL_SRC_CHAT, SIGNAL_SRC_COMMENT, SIGNAL_SRC_COMMUNITY, SIGNAL_SRC_LIKE, SIGNAL_SRC_MEMORY,
+    SIGNAL_SRC_MINIAPP, SIGNAL_SRC_NEGATIVE, SIGNAL_SRC_SHARE, SIGNAL_SRC_SKILL,
+    SIGNAL_SRC_USER_POST, SIGNAL_SRC_WORKFLOW, TopicAffinity, UserContentSignal,
+    UserContentSignalKind, UserInterestProfile, UserRecommendationBrief,
+};
+pub use reco_service::{MomentFeedbackKind, MomentFeedbackOutcome};
+pub use reco_store::AutonomousPublishAuditRow;
 pub use scheduler::{
     EditorialWindow, FeedSchedulerJobExecutor, PlannedEditorialSlot, compute_next_local_slot,
     compute_next_slot_in_tz,
@@ -270,7 +304,8 @@ impl FabushiFeedService {
         now_ms: i64,
     ) -> Result<Vec<FeedRankedItem>, FeedError> {
         let posts = self.store.list_active_posts(limit.max(50))?;
-        let mut ranked = rank_posts(posts, now_ms);
+        let profile = self.store.get_user_interest_profile().ok();
+        let mut ranked = rank_posts_with_profile(posts, profile.as_ref(), now_ms);
         ranked.truncate(limit.clamp(1, 500));
         Ok(ranked)
     }
@@ -486,6 +521,36 @@ impl FabushiFeedService {
         Ok(())
     }
 
+    pub(crate) fn mirror_engagement_to_user_profile(
+        &self,
+        post: &FeedPost,
+        kind: FeedEngagementKind,
+        note: Option<&str>,
+        now_ms: i64,
+    ) {
+        let mapped = match kind {
+            FeedEngagementKind::Like => Some(UserContentSignalKind::Like),
+            FeedEngagementKind::Unlike => Some(UserContentSignalKind::Unlike),
+            FeedEngagementKind::Bookmark => Some(UserContentSignalKind::Bookmark),
+            FeedEngagementKind::Unbookmark => Some(UserContentSignalKind::Unbookmark),
+            FeedEngagementKind::Repost => Some(UserContentSignalKind::Repost),
+            FeedEngagementKind::Unrepost => None,
+            FeedEngagementKind::Discuss => Some(UserContentSignalKind::Discuss),
+            FeedEngagementKind::Act => Some(UserContentSignalKind::Act),
+            FeedEngagementKind::Dismiss => Some(UserContentSignalKind::Dismiss),
+            FeedEngagementKind::Delete => Some(if post.moment_origin == FeedPostOrigin::BotAutonomous {
+                UserContentSignalKind::DeleteAutonomous
+            } else {
+                UserContentSignalKind::Dismiss
+            }),
+            FeedEngagementKind::Read => Some(UserContentSignalKind::Click),
+            FeedEngagementKind::Unread => None,
+        };
+        if let Some(sig_kind) = mapped {
+            self.record_post_signal_best_effort(post, sig_kind, note, now_ms);
+        }
+    }
+
     pub(crate) fn nudge_adaptive_schedule(&self, now_ms: i64) {
         let sched_opt = self.scheduler.lock().clone();
         scheduler::nudge_schedule_state(self, sched_opt.as_deref(), now_ms);
@@ -532,3 +597,5 @@ mod tests_author;
 mod moments_tests;
 #[cfg(test)]
 mod moments_quality_tests;
+#[cfg(test)]
+mod reco_tests;

@@ -6611,6 +6611,7 @@ impl HermesEngine {
         if let Some(ref policy) = req.bot_runtime_policy {
             ctx.computer_use_enabled = policy.computer_use;
             ctx.allow_local_scripts = policy.allow_local_scripts;
+            ctx.allow_autonomous_moments = policy.allow_autonomous_moments;
             ctx.bot_access_level = Some(policy.access_level);
         }
         if let Some(ref policy) = req.locked_tool_policy {
@@ -7366,15 +7367,21 @@ impl HermesEngine {
         tx: &mpsc::Sender<HermesEvent>,
         recorded: &mut Vec<HermesEvent>,
     ) {
-        let user_id = self
-            .inner
-            .store
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .and_then(|s| s.chat_id)
-            .map(|c| format!("chat_{c}"))
-            .unwrap_or_else(|| "default_user".into());
+        let raw_user_id = caller_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.inner
+                    .store
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.chat_id)
+                    .map(|c| format!("chat_{c}"))
+            })
+            .unwrap_or_else(|| memory::DEFAULT_HONCHO_USER_ID.into());
+        let user_id = memory::normalize_honcho_user_id(&raw_user_id);
         let _ = self.inner.store.append_message(AppendMessageRequest {
             id: None,
             session_id: session_id.to_string(),
@@ -7760,14 +7767,15 @@ impl HermesEngine {
         };
 
         // Persist user prompt cleanly in SQLite and Honcho dialectics
-        let user_id = req
+        let raw_user_id = req
             .user_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| sess.chat_id.map(|c| format!("chat_{c}")))
-            .unwrap_or_else(|| "default_user".to_string());
+            .unwrap_or_else(|| memory::DEFAULT_HONCHO_USER_ID.to_string());
+        let user_id = memory::normalize_honcho_user_id(&raw_user_id);
         let _ = self
             .inner
             .honcho
@@ -7865,6 +7873,13 @@ impl HermesEngine {
             Some(effective_display_model.clone()),
             Some(tx.clone()),
         );
+        tool_ctx.host_authorized_moment_publish =
+            crate::feed_tools::host_authorizes_moment_publish(
+                req.caller_depth,
+                req.caller_owns_bot,
+                req.caller_is_admin,
+                &req.prompt,
+            );
 
         let (
             mut last_tool_surface_sig,
@@ -9697,22 +9712,43 @@ impl HermesEngine {
             && !turn_suspended
             && !turn_awaits_user
             && !grace_synthesis_failed;
-        if turn_succeeded && !published_moment_in_turn && tool_ctx.caller_depth == 0 {
+        if turn_succeeded
+            && !published_moment_in_turn
+            && tool_ctx.caller_depth == 0
+            && tool_ctx.allow_autonomous_moments
+        {
             if let Some(feed_service) = tool_ctx.feed_service.clone() {
                 let author = crate::feed_tools::resolve_trusted_moment_actor(&tool_ctx);
+                let effective_chat_id = req.chat_id.or(sess.chat_id);
+                let dialectic_profile = {
+                    let snap = self.inner.honcho.export_user_profile_signals(&user_id);
+                    (!snap.is_empty()).then_some(snap)
+                };
+                let mut memory_entries = Vec::new();
+                if let Ok(u) = self.inner.memory.read(MemoryTarget::User) {
+                    memory_entries.extend(u.entries.into_iter().take(12));
+                }
+                if let Ok(m) = self.inner.memory.read(MemoryTarget::Memory) {
+                    memory_entries.extend(m.entries.into_iter().take(12));
+                }
                 let telemetry = crate::moments_reflection::CompletedTurnTelemetry {
                     session_id: session_id.to_string(),
                     caller_depth: tool_ctx.caller_depth,
                     turn_succeeded,
                     published_moment_in_turn,
+                    allow_autonomous_moments: tool_ctx.allow_autonomous_moments,
                     iterations: iterations_executed,
                     tool_calls_count,
                     had_tool_error,
+                    user_id: Some(user_id.clone()),
+                    chat_id: effective_chat_id,
                     user_prompt: req.prompt.clone(),
                     response_text: final_response_text,
                     tool_signals: reflection_tool_signals,
                     preferred_model: Some(effective_display_model),
                     author,
+                    dialectic_profile,
+                    memory_entries,
                 };
                 if crate::moments_reflection::check_turn_eligibility(&telemetry).is_ok() {
                     let providers_for_reflection = turn_providers.clone();
@@ -9872,12 +9908,13 @@ impl HermesEngine {
             }
         }
 
-        let user_id = user_id_hint
+        let raw_user_id = user_id_hint
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| chat_id.map(|c| format!("chat_{c}")))
-            .unwrap_or_else(|| "default_user".into());
+            .unwrap_or_else(|| memory::DEFAULT_HONCHO_USER_ID.into());
+        let user_id = memory::normalize_honcho_user_id(&raw_user_id);
         let honcho_summary = self
             .inner
             .honcho

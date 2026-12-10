@@ -1130,6 +1130,56 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn fabushi_moments_list_ranked_with_active_token(
+        &self,
+        author_id: Option<&str>,
+        limit: Option<usize>,
+        mode: Option<gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentRankModeDto>,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentsListResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .list_moments_ranked(&token, author_id, None, limit, mode)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_submit_feedback_with_active_token(
+        &self,
+        post_id: &str,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentFeedbackRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentFeedbackResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .submit_moment_feedback(&token, post_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_get_recommendation_profile_with_active_token(
+        &self,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileSummaryDto,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .get_moment_recommendation_profile(&token)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub fn scenes(&self) -> crate::net::ScenesClient {
         crate::net::ScenesClient::new(self.http_client.clone())
     }

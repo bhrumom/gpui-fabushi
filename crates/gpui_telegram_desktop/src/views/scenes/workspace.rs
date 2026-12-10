@@ -225,6 +225,8 @@ impl ScenesWorkspace {
 
         let hide_stage = self.is_stage_occluded();
         #[cfg(target_os = "macos")]
+        let allow_first_responder = !popover_passthrough && !self.has_focused_text_input();
+        #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.wkwebview {
             if hide_stage {
                 let _ = wv.request_bgra_snapshot();
@@ -232,7 +234,7 @@ impl ScenesWorkspace {
                 wv.set_hidden(true);
             } else {
                 wv.set_popover_passthrough(popover_passthrough);
-                wv.set_allow_first_responder(!popover_passthrough && !self.has_focused_text_input());
+                wv.set_allow_first_responder(allow_first_responder);
             }
         }
         if let Some(ref surf) = self.cef_surface {
@@ -546,18 +548,23 @@ impl ScenesWorkspace {
                 .detach();
             }
         }
+        let desired_url = if show_native {
+            self.active_stage_url()
+        } else {
+            None
+        };
+        let popover_passthrough = self.popover_passthrough;
+        let allow_first_responder = !popover_passthrough && !self.has_focused_text_input();
         if let Some(ref mut wv) = self.wkwebview {
             if show_native {
-                if let Some(url) = self.active_stage_url() {
+                if let Some(url) = desired_url {
                     if self.loaded_stage_url != url {
                         self.loaded_stage_url = url.clone();
                         wv.load_url(&url);
                     }
                 }
-                wv.set_popover_passthrough(self.popover_passthrough);
-                wv.set_allow_first_responder(
-                    !self.popover_passthrough && !self.has_focused_text_input(),
-                );
+                wv.set_popover_passthrough(popover_passthrough);
+                wv.set_allow_first_responder(allow_first_responder);
             } else {
                 wv.set_allow_first_responder(false);
             }

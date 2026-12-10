@@ -4893,3 +4893,17 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - **Total Verified: 580 / 580 headless Rust tests PASS (`0` failures)**.
   - Lockstep version `2.42.0` synchronized across `Cargo.toml`, 28-crate `Cargo.lock`, `scripts/macos/{FabushiInstaller.swift, generate_dmg_background.py}`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`2.42.0` at index `0`, 149 entries, valid JSON).
   - Delivery gates: `check_opencode_guardrails.py` (**6 / 6 PASS**), `check_fabushi_harness_guardrails.py` (**7 / 7 strict PASS**, `282` files, max `799` lines), `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (**Gates 1–6.6 PASS**, `0` non-`dist/` Gate 6.7 violations), `clean_build_garbage.py` (**PASS**), `inherited/` untouched, `crates/browser-policy/Cargo.toml` free of `{ workspace = true }`, `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+
+### Fabushi v2.42.1 Cross-Platform Release & CI Stabilization Fix (macOS `scenes/workspace.rs` Borrow Fix, `GatewayHub` Shutdown Weak Ref, Windows Scaffold Path Normalization & Dynamic `whats_new` Version Assertion) (2026-12-10, Append-Only)
+
+- **Root Causes & Surgical Fixes (`v2.42.1`, atop `v2.42.0` `54460c3a`, `v2.41.0` `80ba926e` & `v2.40.1` `a3239f35`)**:
+  - **macOS arm64 Release Blocker (`crates/gpui_telegram_desktop/src/views/scenes/workspace.rs:227-237, 549-567`)**: Precomputed `allow_first_responder`, `popover_passthrough`, and `desired_url` before mutably borrowing `self.wkwebview` inside `#[cfg(target_os = "macos")]` blocks in `set_externally_occluded` and `sync_native_wkwebview`, resolving all 3 `E0502` macOS compiler errors introduced in `v2.40.0`.
+  - **macOS & Linux CI `GatewayHub` Shutdown Leak (`crates/gpui_telegram_server/src/routes/computers.rs:131, 189-195`)**: Switched `ComputerControlService::gateway_hub` from `Option<Arc<GatewayHub>>` to `Option<std::sync::Weak<GatewayHub>>`, breaking the strong reference chain (`workflow_service` scheduler -> `fabushi_bots` -> `computers` -> `gateway_hub`) during graceful WebSocket shutdown.
+  - **Windows CI Workspace Confinement (`crates/fabushi_harness/src/apps/submission_scaffold.rs:133`)**: Wrapped `fs::canonicalize(workspace_root)?` with `crate::workspace::normalize_git_path(...)` (matching `repo_git.rs:277`) so Windows `\\?\` verbatim prefixes pass `browser_policy::verify_within_root`.
+  - **Dynamic `whats_new_releases.json` Top-Entry Check (`crates/gpui_telegram_desktop/tests/browser_task_spaces_and_overlay_tests.rs:624-669`)**: Updated `test_whats_new_releases_v2_41_0_top_entry_and_branded_fabushi` to assert `entries[0]["version"] == env!("CARGO_PKG_VERSION")` with zero legacy brands while locating and validating the `"2.41.0"` entry by version.
+- **Automated Verification (`--offline --locked`)**:
+  - `test_ws_shutdown_while_client_connected_releases_tantivy_lock_and_allows_immediate_reboot`: **1 / 1 PASS**.
+  - 5 `submission_scaffold` / `game_template` / `tests_ecosystem` / `tests_repo` tests: **5 / 5 PASS**.
+  - `browser_task_spaces_and_overlay_tests` (**12 / 12 PASS**), `desktop_autoupdate_e2e_tests` (**5 / 5 PASS**), `fabushi_scenes_desktop_tests` (**2 / 2 PASS**).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**; `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**; `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

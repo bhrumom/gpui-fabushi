@@ -630,15 +630,31 @@ fn test_whats_new_releases_v2_41_0_top_entry_and_branded_fabushi() {
     assert!(!entries.is_empty());
 
     let top = &entries[0];
-    assert_eq!(top["version"].as_str(), Some("2.41.0"));
     assert_eq!(
-        top["url"].as_str(),
+        top["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "top whats_new_releases.json entry must match current workspace version"
+    );
+    let top_serialized = serde_json::to_string(top).expect("serialize latest entry");
+    for forbidden in ["Hermes", "OpenBot", "Orca", "OpenCode", "Magpie"] {
+        assert!(
+            !top_serialized.contains(forbidden),
+            "latest release notes must not introduce legacy brand `{forbidden}`"
+        );
+    }
+
+    let v241 = entries
+        .iter()
+        .find(|e| e["version"].as_str() == Some("2.41.0"))
+        .expect("v2.41.0 release notes entry must remain present");
+    assert_eq!(
+        v241["url"].as_str(),
         Some("https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.41.0")
     );
-    assert!(top["zh"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
-    assert!(top["en"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
+    assert!(v241["zh"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
+    assert!(v241["en"]["groups"].as_array().is_some_and(|g| !g.is_empty()));
 
-    let serialized = serde_json::to_string(top).expect("serialize v2.41.0 entry");
+    let serialized = serde_json::to_string(v241).expect("serialize v2.41.0 entry");
     assert!(serialized.contains("Fabushi"));
     assert!(serialized.contains("browser_code"));
     assert!(serialized.contains("TaskSpaces"));

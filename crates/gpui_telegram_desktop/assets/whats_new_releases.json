@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.42.1",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.42.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS arm64 原生 `WKWebView` 代码场景舞台（`views/scenes/workspace.rs`）中 3 处条件编译借用冲突，恢复全平台 macOS Apple Silicon 签名打包与正式发布链路。",
+            "修复后端服务优雅关闭期间 `ComputerControlService` 持有强引用 `Arc<GatewayHub>` 导致的 WebSocket 关闭后引用残留问题（改用 `Weak<GatewayHub>` 解环，确保重启与索引锁立即释放）。",
+            "修复 Windows 环境下小程序脚手架目录校验（`submission_scaffold.rs`）未剥离 `\\\\?\\` 扩展路径前缀导致的跨平台工作区限域误拒，并修复版本更新单测动态匹配当前版本号。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed 3 macOS-only `E0502` borrow conflicts in the native `WKWebView` Code Scenes stage (`views/scenes/workspace.rs`), restoring full macOS Apple Silicon signed & notarized release packaging.",
+            "Fixed a `GatewayHub` reference leak across graceful WebSocket shutdown by switching `ComputerControlService::gateway_hub` from a strong `Arc` to `Weak<GatewayHub>` so shutdown releases all resources and Tantivy writer locks immediately.",
+            "Fixed Windows `\\\\?\\` verbatim path prefix handling in MiniApp workspace scaffolding (`submission_scaffold.rs`) via `normalize_git_path` to match `repo_git.rs` confinement checks, and updated `whats_new_releases` tests to assert against `CARGO_PKG_VERSION` dynamically."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.42.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.42.0",

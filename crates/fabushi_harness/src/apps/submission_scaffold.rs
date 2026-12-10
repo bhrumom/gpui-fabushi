@@ -130,7 +130,7 @@ pub fn scaffold_miniapp_project(
     }
 
     fs::create_dir_all(workspace_root)?;
-    let canonical_root = fs::canonicalize(workspace_root)?;
+    let canonical_root = crate::workspace::normalize_git_path(fs::canonicalize(workspace_root)?);
     let root_str = canonical_root.to_str().ok_or_else(|| {
         SubmissionError::WorkspaceConfinement("workspace_root is not valid UTF-8".to_string())
     })?;

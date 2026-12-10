@@ -128,7 +128,7 @@ pub struct ComputerControlService {
     ssrf_allow_private_nets: std::sync::atomic::AtomicBool,
     agent_exec_token: RwLock<Option<String>>,
     tailnet: RwLock<Option<Arc<crate::routes::tailnet::TailnetCoordService>>>,
-    gateway_hub: RwLock<Option<Arc<crate::ws::GatewayHub>>>,
+    gateway_hub: RwLock<Option<std::sync::Weak<crate::ws::GatewayHub>>>,
     approval_timeout_override: RwLock<Option<Duration>>,
     exec_timeout_override: RwLock<Option<Duration>>,
 }
@@ -187,11 +187,11 @@ impl ComputerControlService {
     }
 
     pub fn set_gateway_hub(&self, hub: Arc<crate::ws::GatewayHub>) {
-        *self.gateway_hub.write() = Some(hub);
+        *self.gateway_hub.write() = Some(Arc::downgrade(&hub));
     }
 
     fn gateway_hub(&self) -> Option<Arc<crate::ws::GatewayHub>> {
-        self.gateway_hub.read().clone()
+        self.gateway_hub.read().as_ref().and_then(|w| w.upgrade())
     }
 
     fn effective_approval_timeout(&self) -> Duration {

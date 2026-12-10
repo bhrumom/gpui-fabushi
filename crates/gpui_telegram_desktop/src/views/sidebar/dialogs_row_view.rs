@@ -961,6 +961,22 @@ fn render_openbot_bot_avatar(
             dark_scheme,
         );
     }
+    if let Some(head_case) = parsed.head_case {
+        return crate::components::avatar::render_head_case_bot_avatar_interactive(
+            instance_key,
+            hover_group_key,
+            source_id,
+            head_case,
+            avatar_size_px,
+            mood,
+            activity,
+            working_faces,
+            AvatarMotionMode::Hover,
+            false,
+            cutout_ring,
+            dark_scheme,
+        );
+    }
     let stripped = trimmed
         .strip_prefix("plush:")
         .or_else(|| trimmed.strip_prefix("PLUSH:"))

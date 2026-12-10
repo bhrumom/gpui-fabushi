@@ -121,28 +121,32 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
     GROK_AVATAR_FALLBACK_COLOR_IDS[grok_shipped_color_index(agent_id)].to_string()
 }
 
-/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot
-/// Plush (`plush`, `plush:<id>`) or Bloub (`bloub`, `bloub:<id>`) avatar spec.
+/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot / Fabushi
+/// Plush (`plush`, `plush:<id>`), Bloub (`bloub`, `bloub:<id>`), Buddhist Sutra Head Case
+/// (`sutra`, `sutra:<id>`), or Fabushi Crew Head Case (`headcase`, `headcase:<id>`) avatar spec.
 pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
-    if normalized == "plush" || normalized == "bloub" {
+    if matches!(normalized, "plush" | "bloub" | "sutra" | "headcase") {
         return true;
     }
     let Some(rest) = normalized
         .strip_prefix("plush:")
         .or_else(|| normalized.strip_prefix("bloub:"))
+        .or_else(|| normalized.strip_prefix("sutra:"))
+        .or_else(|| normalized.strip_prefix("headcase:"))
     else {
         return false;
     };
     !rest.is_empty()
         && rest.len() <= 48
+        && !rest.contains("..")
         && rest.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
         })
 }
 
-/// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot
-/// `plush:*` / `bloub:*` avatar spec, or `"classic"`, mapping legacy aliases and falling
-/// back deterministically via `grok_shipped_shape_hash(agent_id)`.
+/// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot/Fabushi
+/// `plush:*` / `bloub:*` / `sutra:*` / `headcase:*` avatar spec, or `"classic"`, mapping legacy
+/// aliases and falling back deterministically via `grok_shipped_shape_hash(agent_id)`.
 pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String {
     if let Some(raw) = shape {
         let normalized = raw.trim().to_ascii_lowercase();
@@ -2731,5 +2735,76 @@ mod tests {
             MiniAppApprovalPolicy::ConfirmOnce
         );
         assert_eq!(roundtrip_spec.intents, spec.intents);
+    }
+
+    #[test]
+    fn test_head_cases_sutra_and_crew_avatar_shape_validation() {
+        let sutra_tokens = [
+            "sutra:shakya",
+            "sutra:guanyin",
+            "sutra:manjushri",
+            "sutra:vimalakirti",
+            "sutra:ksitigarbha",
+            "sutra:ananda",
+            "sutra:kasyapa",
+            "sutra:sudhana",
+            "sutra:bodhidharma",
+            "sutra:budai",
+            "sutra:weituo",
+            "sutra:longnv",
+        ];
+        let crew_tokens = [
+            "headcase:astro",
+            "headcase:noir",
+            "headcase:mecha",
+            "headcase:botanist",
+            "headcase:kitsune",
+            "headcase:ronin",
+            "headcase:oracle",
+            "headcase:diver",
+            "headcase:phantom",
+            "headcase:aviator",
+            "headcase:alchemist",
+            "headcase:chef",
+            "headcase:tiger",
+            "headcase:catbot",
+            "headcase:turtle",
+            "headcase:shaman",
+            "headcase:vinyl",
+            "headcase:glitch",
+        ];
+        for tok in sutra_tokens.iter().chain(crew_tokens.iter()) {
+            assert!(
+                is_valid_openbot_avatar_shape(tok),
+                "{tok} must pass proto validation"
+            );
+            assert_eq!(normalize_fabushi_avatar_shape(tok, "bot-1"), *tok);
+            let upper = tok.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_shape(&upper, "bot-1"), *tok);
+        }
+        assert!(is_valid_openbot_avatar_shape("sutra"));
+        assert!(is_valid_openbot_avatar_shape("headcase"));
+        assert!(is_valid_openbot_avatar_shape("plush:nexo"));
+        assert!(is_valid_openbot_avatar_shape("bloub:fantome"));
+        assert_eq!(normalize_fabushi_avatar_shape("classic", "bot-1"), "classic");
+
+        for bad in [
+            "sutra:",
+            "headcase:",
+            "sutra:../etc",
+            "headcase:bad/path",
+            "sutra:foo..bar",
+            "headcase:UPPER",
+            "sutra:a b",
+        ] {
+            assert!(
+                !is_valid_openbot_avatar_shape(bad),
+                "{bad} must be rejected"
+            );
+        }
+        assert_ne!(
+            normalize_fabushi_avatar_shape("sutra:../etc", "bot-1"),
+            "sutra:../etc"
+        );
     }
 }

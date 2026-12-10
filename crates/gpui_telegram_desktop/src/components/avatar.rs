@@ -166,24 +166,30 @@ pub fn legacy_shape_to_bloub_shape(
 }
 
 /// Parsed representation of a Fabushi / OpenBot `avatar_shape` + `avatar_color` pair,
-/// supporting `plush:<shape>[.<expr>]`, `bloub:<shape>[.<expr>]`, legacy Grok shape aliases,
-/// `#rrggbb` hex colors, named hues, and empty Auto color.
+/// supporting `sutra:<id>`, `headcase:<id>`, `plush:<shape>[.<expr>]`, `bloub:<shape>[.<expr>]`,
+/// legacy Grok shape aliases, `#rrggbb` hex colors, named hues, and empty Auto color.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFabushiAvatarSpec {
     pub style_flat: bool,
     pub shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
+    pub head_case: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
     pub expression: Option<fabushi_ui_specs::contracts::avatar::BloubExpression>,
     pub hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     pub color_hex: Option<String>,
 }
 
 /// Parses a Fabushi / OpenBot `avatar_shape` and `avatar_color` pair into canonical style,
-/// silhouette, optional expression override, named hue, and lowercase `#rrggbb` hex color.
+/// silhouette, optional 2.5D Head Case identity, optional expression override, named hue, and
+/// lowercase `#rrggbb` hex color.
 pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabushiAvatarSpec {
+    use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
     use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubExpression, BloubShape};
 
     let lower_shape = raw_shape.trim().to_ascii_lowercase();
     let style_flat = lower_shape == "bloub" || lower_shape.starts_with("bloub:");
+    let is_head_case_prefixed = lower_shape.starts_with("sutra:")
+        || lower_shape.starts_with("headcase:")
+        || lower_shape.starts_with("core:");
     let stripped = lower_shape
         .strip_prefix("plush:")
         .or_else(|| lower_shape.strip_prefix("bloub:"))
@@ -192,10 +198,32 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
         Some((s, e)) => (s, Some(e)),
         None => (stripped, None),
     };
-    let shape = BloubShape::parse(shape_tok)
-        .or_else(|| legacy_shape_to_bloub_shape(shape_tok))
-        .or_else(|| legacy_shape_to_bloub_shape(stripped));
-    let expression = expr_tok.and_then(BloubExpression::parse);
+    let shape = if is_head_case_prefixed {
+        None
+    } else {
+        BloubShape::parse(shape_tok)
+            .or_else(|| legacy_shape_to_bloub_shape(shape_tok))
+            .or_else(|| legacy_shape_to_bloub_shape(stripped))
+    };
+    let head_case = if style_flat || lower_shape == "classic" || lower_shape.starts_with("grok2d:")
+    {
+        None
+    } else if is_head_case_prefixed {
+        HeadCaseId::parse(&lower_shape)
+    } else if lower_shape.starts_with("plush:") {
+        HeadCaseId::parse(&format!("plush:{shape_tok}"))
+    } else if matches!(lower_shape.as_str(), "" | "blob" | "teardrop" | "plush" | "sutra" | "headcase")
+    {
+        None
+    } else {
+        HeadCaseId::parse(shape_tok)
+            .or_else(|| shape.map(HeadCaseId::from_bloub_shape))
+    };
+    let expression = if is_head_case_prefixed {
+        None
+    } else {
+        expr_tok.and_then(BloubExpression::parse)
+    };
 
     let trimmed_color = raw_color.trim();
     let mut hue = None;
@@ -228,6 +256,7 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
     ParsedFabushiAvatarSpec {
         style_flat,
         shape,
+        head_case,
         expression,
         hue,
         color_hex,
@@ -393,8 +422,57 @@ pub fn render_plush_bot_avatar(
     )
 }
 
+/// Renders a live interactive 2.5D Head Cases avatar for an explicit [`HeadCaseId`] (any of the
+/// 12 Buddhist Sutra figures `sutra:*` or 18 Crew &《山海经》characters `headcase:*`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_head_case_bot_avatar_interactive(
+    instance_key: impl Into<String>,
+    hover_group_key: Option<&str>,
+    seed: &str,
+    head_case: fabushi_ui_specs::avatar::head_cases::HeadCaseId,
+    size_px: f32,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
+    working_faces: bool,
+    motion: crate::components::bloub_avatar::AvatarMotionMode,
+    follow_pointer: bool,
+    cutout_ring: Option<crate::components::bloub_avatar::SidebarPlushRingKind>,
+    dark_scheme: bool,
+) -> Div {
+    use crate::components::bloub_avatar::{
+        AgentAvatarProps, LiveAvatarSpec, render_live_agent_avatar,
+    };
+    let safe_size = if size_px.is_finite() && size_px > 0.0 {
+        size_px
+    } else {
+        32.0
+    };
+    let clean_seed = if seed.trim().is_empty() {
+        head_case.wire_id()
+    } else {
+        seed.trim()
+    };
+    let mut props = AgentAvatarProps::new(clean_seed)
+        .with_size(safe_size)
+        .with_mood(mood)
+        .with_activity(activity)
+        .with_working_faces(working_faces)
+        .with_motion(motion)
+        .with_follow_pointer(follow_pointer)
+        .with_head_case_override(Some(head_case))
+        .with_allow_hover_face(true);
+    props.cutout_ring = cutout_ring;
+    props.dark_scheme = dark_scheme;
+
+    render_live_agent_avatar(
+        LiveAvatarSpec::new(instance_key, props)
+            .with_optional_hover_group(hover_group_key.map(str::to_string))
+            .with_head_case(Some(head_case)),
+    )
+}
+
 /// Canonical renderer for a cloud-persisted Fabushi/OpenBot bot avatar given its
-/// `(seed / agent_id, raw_shape, raw_color)` — guarantees identical silhouette and color
+/// `(seed / agent_id, raw_shape, raw_color)` — guarantees identical silhouette and character
 /// across Sidebar, Stage Header, Create Group Modal, Global Search, Mention Popup,
 /// Group Cluster, Message Bubbles, and Inspector Member Roster.
 pub fn render_canonical_bot_avatar(
@@ -451,6 +529,23 @@ pub fn render_canonical_bot_avatar(
             parsed.expression,
             parsed.hue,
             parsed.color_hex.as_deref().or(auto_hex.as_deref()),
+            size_px,
+            mood,
+            activity,
+            false,
+            AvatarMotionMode::Hover,
+            false,
+            None,
+            dark_scheme,
+        );
+    }
+
+    if let Some(head_case) = parsed.head_case {
+        return render_head_case_bot_avatar_interactive(
+            instance_key,
+            None,
+            clean_seed,
+            head_case,
             size_px,
             mood,
             activity,
@@ -544,7 +639,7 @@ fn is_usable_custom_avatar_url(url: &str) -> bool {
 }
 
 /// Curated Fabushi《山海经》2.5D Living Avatar presets (`plush:*` wire tokens preserved for
-/// backward compatibility) shared by the Create Bot dialog and Bot Inspector avatar editor.
+/// backward compatibility) shared by legacy callers and regression suites.
 pub const OPENBOT_PLUSH_AVATAR_PRESETS: [(&str, &str); 10] = [
     ("plush:nexo", "青龙 · 应龙"),
     ("plush:vita", "瑞兽 · 麒麟"),
@@ -574,6 +669,100 @@ pub fn shanhaijing_preset_label(raw_shape: &str) -> Option<&'static str> {
         .iter()
         .find(|(spec, _)| spec.strip_prefix("plush:").unwrap_or(spec) == normalized)
         .map(|(_, label)| *label)
+}
+
+/// 12 Buddhist Sutra 2.5D Head Cases avatar presets (`sutra:*` canonical wire tokens).
+pub const FABUSHI_SUTRA_AVATAR_PRESETS: [(&str, &str); 12] = [
+    ("sutra:shakya", "释迦世尊 · SHAKYA"),
+    ("sutra:guanyin", "白衣观音 · GUANYIN"),
+    ("sutra:manjushri", "五髻文殊 · MANJUSHRI"),
+    ("sutra:vimalakirti", "维摩居士 · VIMALAKIRTI"),
+    ("sutra:ksitigarbha", "地藏愿王 · KSITIGARBHA"),
+    ("sutra:ananda", "多闻阿难 · ANANDA"),
+    ("sutra:kasyapa", "头陀迦叶 · KASYAPA"),
+    ("sutra:sudhana", "善财童子 · SUDHANA"),
+    ("sutra:bodhidharma", "面壁达摩 · DHARMA"),
+    ("sutra:budai", "布袋弥勒 · BUDAI"),
+    ("sutra:weituo", "护法韦驮 · WEITUO"),
+    ("sutra:longnv", "献珠龙女 · NAGA GIRL"),
+];
+
+/// 18 Fabushi Crew &《山海经》2.5D Head Cases avatar presets (`headcase:*` canonical wire tokens).
+pub const FABUSHI_CREW_AVATAR_PRESETS: [(&str, &str); 18] = [
+    ("headcase:astro", "远航宇航员 · ASTRO"),
+    ("headcase:noir", "墨影侦探 · NOIR"),
+    ("headcase:mecha", "铁芯机仆 · MECHA"),
+    ("headcase:botanist", "苍木树灵 · SYLVAN"),
+    ("headcase:kitsune", "青丘狐面 · KITSUNE"),
+    ("headcase:ronin", "青龙剑客 · AZURE"),
+    ("headcase:oracle", "白泽玄术 · ORACLE"),
+    ("headcase:diver", "深潜鲲鹏 · NAUTILUS"),
+    ("headcase:phantom", "夜枭暗影 · NOCTURNE"),
+    ("headcase:aviator", "赤翼飞客 · PHOENIX"),
+    ("headcase:alchemist", "炼金博士 · ALCHEMIST"),
+    ("headcase:chef", "食神大厨 · MAESTRO"),
+    ("headcase:tiger", "白虎拳手 · BAIHU"),
+    ("headcase:catbot", "招财墨猫 · INKCAT"),
+    ("headcase:turtle", "玄武隐士 · XUANWU"),
+    ("headcase:shaman", "灵鹿夫诸 · FUZHU"),
+    ("headcase:vinyl", "音浪骑师 · GROOVE"),
+    ("headcase:glitch", "游灵墨客 · MOKE"),
+];
+
+/// Complete 30-character Fabushi Head Cases catalog (12 Buddhist Sutra + 18 Crew &《山海经》).
+pub const FABUSHI_ALL_HEAD_CASE_PRESETS: [(&str, &str); 30] = [
+    ("sutra:shakya", "释迦世尊 · SHAKYA"),
+    ("sutra:guanyin", "白衣观音 · GUANYIN"),
+    ("sutra:manjushri", "五髻文殊 · MANJUSHRI"),
+    ("sutra:vimalakirti", "维摩居士 · VIMALAKIRTI"),
+    ("sutra:ksitigarbha", "地藏愿王 · KSITIGARBHA"),
+    ("sutra:ananda", "多闻阿难 · ANANDA"),
+    ("sutra:kasyapa", "头陀迦叶 · KASYAPA"),
+    ("sutra:sudhana", "善财童子 · SUDHANA"),
+    ("sutra:bodhidharma", "面壁达摩 · DHARMA"),
+    ("sutra:budai", "布袋弥勒 · BUDAI"),
+    ("sutra:weituo", "护法韦驮 · WEITUO"),
+    ("sutra:longnv", "献珠龙女 · NAGA GIRL"),
+    ("headcase:astro", "远航宇航员 · ASTRO"),
+    ("headcase:noir", "墨影侦探 · NOIR"),
+    ("headcase:mecha", "铁芯机仆 · MECHA"),
+    ("headcase:botanist", "苍木树灵 · SYLVAN"),
+    ("headcase:kitsune", "青丘狐面 · KITSUNE"),
+    ("headcase:ronin", "青龙剑客 · AZURE"),
+    ("headcase:oracle", "白泽玄术 · ORACLE"),
+    ("headcase:diver", "深潜鲲鹏 · NAUTILUS"),
+    ("headcase:phantom", "夜枭暗影 · NOCTURNE"),
+    ("headcase:aviator", "赤翼飞客 · PHOENIX"),
+    ("headcase:alchemist", "炼金博士 · ALCHEMIST"),
+    ("headcase:chef", "食神大厨 · MAESTRO"),
+    ("headcase:tiger", "白虎拳手 · BAIHU"),
+    ("headcase:catbot", "招财墨猫 · INKCAT"),
+    ("headcase:turtle", "玄武隐士 · XUANWU"),
+    ("headcase:shaman", "灵鹿夫诸 · FUZHU"),
+    ("headcase:vinyl", "音浪骑师 · GROOVE"),
+    ("headcase:glitch", "游灵墨客 · MOKE"),
+];
+
+/// Resolves the bilingual Chinese + English display label (`"释迦世尊 · SHAKYA"`, etc.) for any
+/// `sutra:*`, `headcase:*`, `plush:*`, or bare Head Cases avatar token.
+pub fn head_case_preset_label(raw_shape: &str) -> Option<&'static str> {
+    let trimmed = raw_shape.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed == "classic"
+        || trimmed == "bloub"
+        || trimmed.starts_with("bloub:")
+        || trimmed.starts_with("grok2d:")
+    {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("plush:") {
+        let base = rest.split('.').next().unwrap_or("");
+        format!("plush:{base}")
+    } else {
+        trimmed
+    };
+    let hc = fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse(&normalized)?;
+    Some(FABUSHI_ALL_HEAD_CASE_PRESETS[hc.index()].1)
 }
 
 /// Curated Fabushi flat parametric avatar specs (`bloub:*`) shared by the Create Bot
@@ -606,6 +795,7 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     size_px: f32,
 ) -> Div {
     use crate::components::bloub_avatar::PlushCharacterId;
+    use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
     use fabushi_ui_specs::contracts::avatar::{
         AvatarStyle, BloubExpression, BloubShape, avatar_style_for_seed, bloub_avatar_profile,
     };
@@ -627,6 +817,25 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     } else {
         label.trim()
     };
+
+    if lower.starts_with("sutra:") || lower.starts_with("headcase:") || lower.starts_with("core:") {
+        if let Some(hc) = HeadCaseId::parse(&lower) {
+            return render_head_case_bot_avatar_interactive(
+                instance_key,
+                hover_group_key,
+                base_seed,
+                hc,
+                safe_size,
+                mood,
+                activity,
+                working_faces,
+                motion,
+                follow_pointer,
+                cutout_ring,
+                dark_scheme,
+            );
+        }
+    }
 
     if lower == "bloub"
         || lower.starts_with("bloub:")
@@ -1035,5 +1244,41 @@ mod tests {
             assert_eq!(shanhaijing_preset_label(bare), Some(label));
         }
         assert_eq!(shanhaijing_preset_label(""), None);
+    }
+
+    #[std::prelude::v1::test]
+    fn head_cases_avatar_presets_and_spec_parser_cover_all_30_characters() {
+        use fabushi_ui_specs::avatar::head_cases::{
+            HEAD_CASE_COUNT, HEAD_CASE_CREW_COUNT, HEAD_CASE_SUTRA_COUNT, HeadCaseId,
+        };
+        assert_eq!(FABUSHI_SUTRA_AVATAR_PRESETS.len(), HEAD_CASE_SUTRA_COUNT);
+        assert_eq!(FABUSHI_CREW_AVATAR_PRESETS.len(), HEAD_CASE_CREW_COUNT);
+        assert_eq!(FABUSHI_ALL_HEAD_CASE_PRESETS.len(), HEAD_CASE_COUNT);
+
+        for (idx, &(spec, label)) in FABUSHI_ALL_HEAD_CASE_PRESETS.iter().enumerate() {
+            let expected_id = HeadCaseId::ALL[idx];
+            assert_eq!(spec, expected_id.wire_id());
+            assert_eq!(head_case_preset_label(spec), Some(label));
+            let parsed = parse_fabushi_avatar_spec(spec, "");
+            assert!(!parsed.style_flat);
+            assert_eq!(parsed.head_case, Some(expected_id));
+        }
+
+        let flat = parse_fabushi_avatar_spec("bloub:fantome", "#3b93f0");
+        assert!(flat.style_flat);
+        assert_eq!(flat.head_case, None);
+        assert_eq!(head_case_preset_label("bloub:fantome"), None);
+        assert_eq!(head_case_preset_label("classic"), None);
+        assert_eq!(head_case_preset_label(""), None);
+
+        // Legacy plush:* maps cleanly to canonical HeadCase labels too
+        assert_eq!(
+            head_case_preset_label("plush:nexo"),
+            Some("青龙剑客 · AZURE")
+        );
+        assert_eq!(
+            parse_fabushi_avatar_spec("plush:nexo", "").head_case,
+            Some(HeadCaseId::Ronin)
+        );
     }
 }

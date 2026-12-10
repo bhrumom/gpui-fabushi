@@ -8,6 +8,7 @@ pub mod bot_engine;
 pub mod clusters_and_editor;
 pub mod crew_pile;
 pub mod eyefit;
+pub mod head_cases_renderer;
 pub mod image_normalizer;
 pub mod live_avatar;
 pub mod plush_felt;
@@ -50,6 +51,7 @@ pub use clusters_and_editor::{
 };
 pub use crew_pile::*;
 pub use eyefit::*;
+pub use head_cases_renderer::*;
 pub use image_normalizer::*;
 pub use live_avatar::*;
 pub use plush_felt::*;
@@ -60,15 +62,21 @@ pub use fabushi_ui_specs::avatar::{
     AvatarClusterEvalReport, AvatarEvalError, AvatarEvalProfileReport, AvatarEvalReport,
     AvatarEvalRequest, AvatarEyeSideReport, AvatarEyesEvalReport, AvatarHorizonCullProbeReport,
     AvatarMidMorphProbeReport, AvatarNormalizedImageEvalReport, AvatarOrnamentsEvalReport,
-    CrewPilePhysicsProbeReport, CrewPileReducedMotionProbeReport, SHANHAIJING_BEAST_COUNT,
-    SHANHAIJING_CLOUD_ASSET, SHANHAIJING_EMOTE_DURATION_SEC, SHANHAIJING_SPECS,
-    ShanhaijingBeastId, ShanhaijingBeastParts, ShanhaijingBeastSpec, ShanhaijingEyeSpec,
-    ShanhaijingFramePose, ShanhaijingMotionInput, ShanhaijingQuadrupedPose, ShanhaijingRigKind,
-    ShanhaijingRigPivots, ShanhaijingRigPose, ShanhaijingSerpentPose, ShanhaijingTailedPose,
-    ShanhaijingWingedPose, evaluate_avatar_spec, majestic_wing_curve, probe_avatar_horizon_cull,
-    probe_avatar_mid_morph, probe_crew_pile_physics,
-    probe_crew_pile_reduced_motion_and_broken_url, sample_shanhaijing_pose,
-    shanhaijing_blink_amount, shanhaijing_emote_envelope,
+    CrewPilePhysicsProbeReport, CrewPileReducedMotionProbeReport, HEAD_CASE_ALL24_COUNT,
+    HEAD_CASE_BLINK_DURATION_SEC, HEAD_CASE_COUNT, HEAD_CASE_CREW_COUNT, HEAD_CASE_MAX_PITCH_RAD,
+    HEAD_CASE_MAX_ROLL_RAD, HEAD_CASE_MAX_YAW_RAD, HEAD_CASE_POWER_DURATION_SEC, HEAD_CASE_SPECS,
+    HEAD_CASE_SUTRA_COUNT, HEAD_CASE_YAWN_DURATION_SEC, HeadCaseBrowKind, HeadCaseFramePose,
+    HeadCaseGroup, HeadCaseId, HeadCaseMotionInput, HeadCaseNoseKind, HeadCaseSpec, HeadProjPoint,
+    SHANHAIJING_BEAST_COUNT, SHANHAIJING_CLOUD_ASSET, SHANHAIJING_EMOTE_DURATION_SEC,
+    SHANHAIJING_SPECS, ShanhaijingBeastId, ShanhaijingBeastParts, ShanhaijingBeastSpec,
+    ShanhaijingEyeSpec, ShanhaijingFramePose, ShanhaijingMotionInput, ShanhaijingQuadrupedPose,
+    ShanhaijingRigKind, ShanhaijingRigPivots, ShanhaijingRigPose, ShanhaijingSerpentPose,
+    ShanhaijingTailedPose, ShanhaijingWingedPose, evaluate_avatar_spec, head_case_blink_amount,
+    head_case_clamp01, head_case_emote_envelope, head_case_power_envelope, head_case_smoothstep,
+    head_case_yawn_amount, is_valid_head_case_wire_token, majestic_wing_curve,
+    probe_avatar_horizon_cull, probe_avatar_mid_morph, probe_crew_pile_physics,
+    probe_crew_pile_reduced_motion_and_broken_url, project_head_point, sample_head_case_pose,
+    sample_shanhaijing_pose, shanhaijing_blink_amount, shanhaijing_emote_envelope,
 };
 
 /// Public type alias matching `CrewPilePhysics`.

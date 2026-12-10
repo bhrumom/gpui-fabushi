@@ -206,6 +206,7 @@ pub struct AgentAvatarProps {
     pub mood: AvatarMood,
     pub animation_offset: Option<f64>,
     pub shape_override: Option<BloubShape>,
+    pub head_case_override: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
     pub expression_override: Option<BloubExpression>,
     pub transition: PlushTransition,
     pub follow_pointer: bool,
@@ -245,6 +246,7 @@ impl AgentAvatarProps {
             mood: AvatarMood::Idle,
             animation_offset: None,
             shape_override: None,
+            head_case_override: None,
             expression_override: None,
             transition: PlushTransition::Pop,
             follow_pointer: false,
@@ -324,6 +326,14 @@ impl AgentAvatarProps {
 
     pub fn with_shape_override(mut self, shape: Option<BloubShape>) -> Self {
         self.shape_override = shape;
+        self
+    }
+
+    pub fn with_head_case_override(
+        mut self,
+        head_case: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
+    ) -> Self {
+        self.head_case_override = head_case;
         self
     }
 
@@ -871,7 +881,7 @@ pub fn render_agent_avatar(
         .unwrap_or(now_sec + resolved.initial_phase);
     let eng_shape = bloub_to_engine_shape(resolved.shape);
 
-    if resolved.style == AvatarStyle::Flat {
+    if resolved.style == AvatarStyle::Flat && props.head_case_override.is_none() {
         let eng_state = resolved.flat_state.to_parametric();
         let sample = BloubBotEngine::new(eng_shape, resolved.expression, eng_state)
             .sample(sample_t, props.reduced_motion || !resolved.animated);
@@ -893,23 +903,6 @@ pub fn render_agent_avatar(
             );
     }
 
-    let mut renderer = PlushFeltRenderer::new(
-        eng_shape,
-        &resolved.color,
-        resolved.expression,
-        resolved.plush_state,
-    );
-    let eff_eye_scale = small_size_eye_scale(base_size).max(
-        if props.eye_scale.is_finite() && props.eye_scale > 0.0 {
-            props.eye_scale
-        } else {
-            1.0
-        },
-    );
-    renderer.set_eye_scale(eff_eye_scale);
-    let plush_sample =
-        renderer.sample_plush_frame(sample_t, props.reduced_motion || !resolved.animated);
-
     let plush_size = base_size * breathe_scale;
     let ring_spec = props.cutout_ring.map(SidebarPlushRingKind::spec);
     let dark_scheme = props.dark_scheme;
@@ -919,6 +912,66 @@ pub fn render_agent_avatar(
         0.0
     };
     let inner_size = (plush_size - 2.0 * border_px).max(8.0);
+
+    let inner_el = if let Some(hc) = props.head_case_override {
+        let target_pixels = plush_pixels(inner_size, 2.0);
+        let asleep = props.mood == AvatarMood::Asleep || resolved.plush_state == PlushState::Asleep;
+        let failed = props.mood == AvatarMood::Failed || resolved.plush_state == PlushState::Failed;
+        let waiting = props.mood == AvatarMood::Waiting || resolved.plush_state == PlushState::Notify;
+        let responded = props.mood == AvatarMood::Responded;
+        let render_img = if props.reduced_motion || !resolved.animated {
+            cached_static_head_case_render_image(
+                hc,
+                asleep,
+                waiting,
+                failed,
+                responded,
+                target_pixels,
+            )
+        } else {
+            let hc_in = fabushi_ui_specs::avatar::head_cases::HeadCaseMotionInput::calm(
+                hc,
+                sample_t,
+                inner_size >= 64.0,
+            )
+            .with_mood(props.mood);
+            rgba_to_gpui_render_image(super::head_cases_renderer::composite_head_case_live(
+                &hc_in,
+                target_pixels,
+                1.0,
+                true,
+            ))
+        };
+        div()
+            .relative()
+            .w(px(inner_size))
+            .h(px(inner_size))
+            .flex_shrink_0()
+            .child(
+                img(render_img)
+                    .w(px(inner_size))
+                    .h(px(inner_size))
+                    .object_fit(ObjectFit::Contain),
+            )
+    } else {
+        let mut renderer = PlushFeltRenderer::new(
+            eng_shape,
+            &resolved.color,
+            resolved.expression,
+            resolved.plush_state,
+        );
+        let eff_eye_scale = small_size_eye_scale(base_size).max(
+            if props.eye_scale.is_finite() && props.eye_scale > 0.0 {
+                props.eye_scale
+            } else {
+                1.0
+            },
+        );
+        renderer.set_eye_scale(eff_eye_scale);
+        let plush_sample =
+            renderer.sample_plush_frame(sample_t, props.reduced_motion || !resolved.animated);
+        render_plush_avatar_element(&plush_sample, inner_size)
+    };
 
     div()
         .relative()
@@ -940,7 +993,7 @@ pub fn render_agent_avatar(
                 .border(px(border_px))
                 .border_color(rgb(ring_rgb))
         })
-        .child(render_plush_avatar_element(&plush_sample, inner_size))
+        .child(inner_el)
 }
 
 pub const SIDEBAR_WAIT_TOOLTIP_OPEN_DELAY_MS: u64 = 350;
@@ -2193,13 +2246,34 @@ pub fn render_channel_avatar_with_hover(
     let resolve_brief_avatar =
         |brief: Option<&ChannelAgentBrief>,
          fallback_id: &str|
-         -> (String, Option<BloubShape>, Option<PlushCharacterId>) {
+         -> (
+            String,
+            Option<BloubShape>,
+            Option<PlushCharacterId>,
+            Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
+        ) {
+            use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
             let Some(b) = brief else {
-                return (fallback_id.to_string(), None, None);
+                return (fallback_id.to_string(), None, None, None);
             };
             let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
             if !raw_seed.is_empty() {
                 let lower = raw_seed.to_ascii_lowercase();
+                if lower.starts_with("sutra:") || lower.starts_with("headcase:") {
+                    if let Some((spec_part, real_seed)) = lower.split_once('|') {
+                        let seed = if real_seed.trim().is_empty() {
+                            b.id.clone()
+                        } else {
+                            real_seed.trim().to_string()
+                        };
+                        if let Some(hc) = HeadCaseId::parse(spec_part) {
+                            return (seed, None, None, Some(hc));
+                        }
+                    }
+                    if let Some(hc) = HeadCaseId::parse(&lower) {
+                        return (b.id.clone(), None, None, Some(hc));
+                    }
+                }
                 if let Some(rest) = lower
                     .strip_prefix("plush:")
                     .or_else(|| lower.strip_prefix("bloub:"))
@@ -2213,28 +2287,39 @@ pub fn render_channel_avatar_with_hover(
                         };
                         if is_plush {
                             if let Some(ch) = PlushCharacterId::parse(tok) {
-                                return (seed, None, Some(ch));
+                                return (seed, None, Some(ch), Some(HeadCaseId::from_plush_character(ch)));
+                            }
+                            if let Some(hc) = HeadCaseId::parse(&format!("plush:{tok}")) {
+                                return (seed, None, None, Some(hc));
                             }
                         }
                         let parsed = BloubShape::parse(tok).or_else(|| {
                             crate::components::avatar::legacy_shape_to_bloub_shape(tok)
                         });
-                        return (seed, parsed, None);
+                        return (seed, parsed, None, None);
                     }
                     if is_plush {
                         if let Some(ch) = PlushCharacterId::parse(rest) {
-                            return (b.id.clone(), None, Some(ch));
+                            return (
+                                b.id.clone(),
+                                None,
+                                Some(ch),
+                                Some(HeadCaseId::from_plush_character(ch)),
+                            );
+                        }
+                        if let Some(hc) = HeadCaseId::parse(&format!("plush:{rest}")) {
+                            return (b.id.clone(), None, None, Some(hc));
                         }
                     }
                     if let Some(parsed) = BloubShape::parse(rest)
                         .or_else(|| crate::components::avatar::legacy_shape_to_bloub_shape(rest))
                     {
-                        return (b.id.clone(), Some(parsed), None);
+                        return (b.id.clone(), Some(parsed), None, None);
                     }
                 }
-                return (raw_seed.to_string(), None, None);
+                return (raw_seed.to_string(), None, None, None);
             }
-            (fallback_id.to_string(), None, None)
+            (fallback_id.to_string(), None, None, None)
         };
 
     match layout {
@@ -2251,7 +2336,7 @@ pub fn render_channel_avatar_with_hover(
             let mut row = div().flex().items_center().h(px(eval.size_px));
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
-                let (resolved_seed, resolved_shape, resolved_char) =
+                let (resolved_seed, resolved_shape, resolved_char, resolved_hc) =
                     resolve_brief_avatar(brief, agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
@@ -2260,6 +2345,7 @@ pub fn render_channel_avatar_with_hover(
                         brief.and_then(|b| b.avatar_color.clone()),
                     )
                     .with_shape_override(resolved_shape)
+                    .with_head_case_override(resolved_hc)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
                 p.cutout_ring = None;
@@ -2273,7 +2359,8 @@ pub fn render_channel_avatar_with_hover(
                 let face_el = super::live_avatar::render_live_agent_avatar(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
                         .with_optional_hover_group(hover_group_owned.clone())
-                        .with_character(resolved_char),
+                        .with_character(resolved_char)
+                        .with_head_case(resolved_hc),
                 );
                 row = row.child(
                     div()
@@ -2349,7 +2436,7 @@ pub fn render_channel_avatar_with_hover(
                 let (left_px, top_px, circle_d) = slot_rect(cell_idx);
                 let inner_px = (circle_d - 2.0 * border_px).max(8.0);
 
-                let (resolved_seed, resolved_shape, resolved_char) =
+                let (resolved_seed, resolved_shape, resolved_char, resolved_hc) =
                     resolve_brief_avatar(brief, &cell.agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
@@ -2358,6 +2445,7 @@ pub fn render_channel_avatar_with_hover(
                         brief.and_then(|b| b.avatar_color.clone()),
                     )
                     .with_shape_override(resolved_shape)
+                    .with_head_case_override(resolved_hc)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
                 p.cutout_ring = None;
@@ -2372,7 +2460,8 @@ pub fn render_channel_avatar_with_hover(
                 let face_el = super::live_avatar::render_live_agent_avatar(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
                         .with_optional_hover_group(hover_group_owned.clone())
-                        .with_character(resolved_char),
+                        .with_character(resolved_char)
+                        .with_head_case(resolved_hc),
                 );
 
                 container = container.child(

@@ -151,6 +151,13 @@ pub fn classify_unified_avatar_spec(raw_spec: &str) -> &'static str {
     if lower == "plush" || lower.starts_with("plush:") {
         return "bloub_plush";
     }
+    if lower == "headcase"
+        || lower.starts_with("headcase:")
+        || lower == "sutra"
+        || lower.starts_with("sutra:")
+    {
+        return "head_case";
+    }
     if LEGACY_GROK_AVATAR_SHAPES.contains(&lower.as_str()) {
         return "grok_bot";
     }

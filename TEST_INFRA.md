@@ -4907,3 +4907,28 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - 5 `submission_scaffold` / `game_template` / `tests_ecosystem` / `tests_repo` tests: **5 / 5 PASS**.
   - `browser_task_spaces_and_overlay_tests` (**12 / 12 PASS**), `desktop_autoupdate_e2e_tests` (**5 / 5 PASS**), `fabushi_scenes_desktop_tests` (**2 / 2 PASS**).
   - `python3 scripts/clean_build_garbage.py`: **PASS**; `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**; `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+### Fabushi v2.43.0 Pure-Code 2.5D Head Cases Editorial Ink & Ben-Day Halftone Living Avatars (12 Buddhist Sutra + 18 Crew/Shanhaijing) (2026-12-10, Append-Only)
+
+- **Layer-0 Pure-Rust Head Cases Catalog, Projection & Motion Specs (`crates/fabushi_ui_specs/src/avatar/{head_cases_catalog.rs, head_cases.rs, mod.rs}`, `src/ui_probe/fusion.rs`)**:
+  - Added `#![forbid(unsafe_code)]`, zero-GPUI 30-character Head Cases specification (`HEAD_CASE_COUNT = 30`: 12 Buddhist Sutra figures `sutra:*` + 18 Fabushi Crew &《山海经》characters `headcase:*`), true 3D spherical gaze & nose projection (`project_head_point`), deterministic yaw/pitch/roll head turns, organic blinking/yawning, all 6 mood ornaments, 2.8s click-to-trigger signature power envelopes, and full backward-compatible bijection from legacy `plush:*`, `ShanhaijingBeastId`, `EngineShapeId`, and `BloubShape`.
+- **Protocol Wire Validation (`crates/gpui_telegram_proto/src/miniapp_contracts.rs`)**:
+  - Extended `is_valid_openbot_avatar_shape` to accept `sutra` / `sutra:<id>` / `headcase` / `headcase:<id>` (with path-traversal `..` rejection) alongside legacy `plush:*`, `bloub:*`, and `classic` tokens.
+- **Layer-3 Pure-Code `tiny-skia` 2.5D Renderer, Live Engine & Tabbed 30-Character Avatar Studio (`crates/gpui_telegram_desktop`)**:
+  - Built native `tiny-skia` 2.5D editorial ink & strictly clipped 45° Ben-Day halftone renderer (`src/components/bloub_avatar/head_cases_renderer/{mod,canvas,face_base,sutra_chars,sutra_fx,crew_chars,crew_chars_front,crew_fx}.rs`, all `<= 705` lines, zero `unsafe`) with warm archival linen paper backdrop, 3/4 silhouette & profile nose rendering, all 12 Sutra + 18 Crew bespoke click-power FX, and `thread_local!` 256×256-capped scratch pixmap pool.
+  - Wired Head Cases as primary live avatar engine (`live_avatar.rs`, `plush_felt.rs`, `clusters_and_editor.rs`, `avatar.rs`) with 0-FPS idle/power-settle static caching, 256-entry quantized `HeadCaseLiveLruCache`, smooth pointer gaze, click-to-trigger 2.8s signature powers, and full app-wide routing (`dialogs_row_view.rs`, `openbot_stage_chrome.rs`, `stage_bubble.rs`, `shell_bot_fusion.rs`).
+  - Upgraded Create Bot Studio (`create_managed_bot_box.rs`), Context Inspector (`context_inspector.rs`, `bot_computer_inspector.rs`), and Bot Identity Edit Modal (`shell_overlays_render.rs`) into tabbed 30-character pickers (`佛经人物 · 12` / `工坊山海 · 18`) with bilingual names, live 2.5D preview tiles, and interactive hero click-power playback.
+- **Post-Rebase Automated Verification (`--offline --locked` at `v2.43.0` cleanly atop `v2.42.1` `d5beed1b`)**:
+  - `cargo test --offline --locked -p fabushi_ui_specs -p gpui_telegram_proto`: **`fabushi_ui_specs` 21 / 21 PASS**; **`gpui_telegram_proto` 91 / 91 PASS** (incl. `test_head_cases_sutra_and_crew_avatar_shape_validation`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test head_cases_avatars_regression_tests --test shanhaijing_avatars_regression_tests`: **`head_cases_avatars_regression_tests` 3 / 3 PASS** (all 30 characters @ 36/64/128px, 2.5D gaze turns, click-power FX, all 6 moods, proto/preset/legacy `plush:*` alignment, 0-FPS settle); **`shanhaijing_avatars_regression_tests` 2 / 2 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**; `browser_task_spaces_and_overlay_tests -- test_whats_new_releases`: **2 / 2 PASS** (validates dynamic `env!("CARGO_PKG_VERSION") == "2.43.0"`, `v2.20.0`, and `v2.41.0` across 151-entry bilingual `whats_new_releases.json`).
+  - Wave 1 visual QA & desktop unit suites: `openbot_avatar_theme_tests` (**12 / 12 headless PASS**), `gpui_telegram_desktop --lib avatar` (**14 / 14 PASS**), and 30-character × 5-state (150 portraits) Rust contact-sheet visual audit (**PASS**, `0` defects).
+  - **Total Post-Rebase Verified at `v2.43.0`: 124 / 124 targeted headless Rust tests PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates (`v2.43.0`)**:
+  - Lockstep bumped `2.42.1 -> 2.43.0` atop `d5beed1b` across `Cargo.toml`, `Cargo.lock` (28 workspace crates + `tiny-skia` edge in `gpui_telegram_desktop`, `0` third-party drift; `fabushi_miniapp` unchanged at `1.6.4`), `scripts/macos/{FabushiInstaller.swift, generate_dmg_background.py}`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (151 entries, `2.43.0` at index `0`, preserving `2.42.1` / `2.42.0` / `2.41.0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, R3 & all 9 R5 layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

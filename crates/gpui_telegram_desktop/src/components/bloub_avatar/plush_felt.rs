@@ -1526,20 +1526,70 @@ fn paint_doll_face_overlay(
     }
 }
 
-/// Default CPU RGBA8 bot avatar compositor: routes to the Imperial《山海经》2.5D Live2D
-/// compositor when `assets/shanhaijing_avatars` is present on disk, with clean fallback to
-/// legacy `BundledPlushAssets` in isolated environments.
+/// Default CPU RGBA8 bot avatar compositor: routes directly to the pure-code 2.5D Head Cases
+/// editorial ink & Ben-Day halftone compositor (`head_cases_renderer`) across all 30 characters
+/// (12 Buddhist Sutra + 18 Crew &《山海经》) with zero external bitmap dependencies.
 pub fn composite_plush_rgba(sample: &PlushFrameSample, pixel_size: u32) -> image::RgbaImage {
-    if let Some(shanhaijing_rgba) =
-        super::shanhaijing_renderer::try_composite_shanhaijing_from_plush(sample, pixel_size, 1.0)
-    {
-        return shanhaijing_rgba;
+    super::head_cases_renderer::try_composite_head_case_from_plush(sample, pixel_size, 1.0)
+}
+
+/// Permanently caches static 0-FPS full-bleed circular 2.5D Head Cases avatar frames keyed by
+/// `(head_case_id, asleep, notify, failed, responded, pixel_size)` so idle sidebar rows consume 0% CPU.
+pub fn cached_static_head_case_render_image(
+    id: fabushi_ui_specs::avatar::head_cases::HeadCaseId,
+    asleep: bool,
+    notify: bool,
+    failed: bool,
+    responded: bool,
+    pixel_size: u32,
+) -> Arc<gpui::RenderImage> {
+    static STATIC_HC_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> = OnceLock::new();
+    let cache =
+        STATIC_HC_CACHE.get_or_init(|| Mutex::new(BoundedCache::new(MAX_FRAME_CACHE_ENTRIES)));
+    let key = format!(
+        "hc|{}|{}|{}|{}|{}|{}",
+        id.as_str(),
+        u8::from(asleep),
+        u8::from(notify),
+        u8::from(failed),
+        u8::from(responded),
+        pixel_size
+    );
+    if let Some(hit) = cache.lock().get(&key) {
+        return hit;
     }
-    composite_plush_rgba_with_assets(sample, pixel_size, 1.0, BundledPlushAssets::global())
+    let mut input = fabushi_ui_specs::avatar::head_cases::HeadCaseMotionInput::calm(
+        id,
+        0.0,
+        pixel_size >= 112,
+    );
+    input.asleep = asleep;
+    input.waiting = notify;
+    input.failed = failed;
+    input.responded = responded;
+    input.mood = if failed {
+        AvatarMood::Failed
+    } else if notify {
+        AvatarMood::Waiting
+    } else if asleep {
+        AvatarMood::Asleep
+    } else if responded {
+        AvatarMood::Responded
+    } else {
+        AvatarMood::Idle
+    };
+    input.reduced_motion = true;
+    let rgba = super::head_cases_renderer::composite_head_case_live(&input, pixel_size, 1.0, true);
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let evicted = cache
+        .lock()
+        .insert_returning_evicted(key, rendered.clone());
+    crate::ui::enqueue_evicted_render_images(evicted);
+    rendered
 }
 
 /// Permanently caches static 0-FPS full-bleed circular《山海经》avatar frames keyed by
-/// `(beast, asleep, notify, failed, pixel_size)` so idle sidebar rows consume 0% CPU.
+/// `(beast, asleep, notify, failed, pixel_size)` (legacy compatibility helper).
 pub fn cached_static_shanhaijing_render_image(
     beast: fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId,
     asleep: bool,
@@ -1573,7 +1623,10 @@ pub fn cached_static_shanhaijing_render_image(
     input.reduced_motion = true;
     let rgba = super::shanhaijing_renderer::composite_shanhaijing_live(&input, pixel_size, 1.0)?;
     let rendered = rgba_to_gpui_render_image(rgba);
-    cache.lock().insert(key, rendered.clone());
+    let evicted = cache
+        .lock()
+        .insert_returning_evicted(key, rendered.clone());
+    crate::ui::enqueue_evicted_render_images(evicted);
     Some(rendered)
 }
 
@@ -1581,45 +1634,21 @@ pub fn cached_static_plush_render_image(
     sample: &PlushFrameSample,
     pixel_size: u32,
 ) -> Arc<gpui::RenderImage> {
-    if super::shanhaijing_renderer::shanhaijing_assets_available() {
-        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
-            sample.character,
-            sample.shape,
-        );
-        if let Some(hit) = cached_static_shanhaijing_render_image(
-            beast,
-            sample.state == PlushState::Asleep,
-            sample.state == PlushState::Notify || sample.notif_ball.is_some(),
-            sample.state == PlushState::Failed,
-            pixel_size,
-        ) {
-            return hit;
-        }
-    }
-    static STATIC_PLUSH_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
-        OnceLock::new();
-    let cache =
-        STATIC_PLUSH_CACHE.get_or_init(|| Mutex::new(BoundedCache::new(MAX_FRAME_CACHE_ENTRIES)));
-    let key = format!(
-        "static|{:?}|{:?}|{:?}|{:?}|{}|{:.2}|{}",
+    let head_case = fabushi_ui_specs::avatar::head_cases::HeadCaseId::resolve(
         sample.character,
         sample.shape,
-        sample.state,
-        sample.expression,
-        sample.ink_hex,
-        sample.eye_scale,
-        pixel_size
     );
-    if let Some(hit) = cache.lock().get(&key) {
-        return hit;
-    }
-    let rgba = composite_plush_rgba(sample, pixel_size);
-    let rendered = rgba_to_gpui_render_image(rgba);
-    cache.lock().insert(key, rendered.clone());
-    rendered
+    cached_static_head_case_render_image(
+        head_case,
+        sample.state == PlushState::Asleep,
+        sample.state == PlushState::Notify || sample.notif_ball.is_some(),
+        sample.state == PlushState::Failed,
+        sample.state == PlushState::Idle && sample.expression == BloubExpression::Heureux,
+        pixel_size,
+    )
 }
 
-/// Bounded periodic phase quantization for《山海经》frames routed through
+/// Bounded periodic phase quantization for Head Cases &《山海经》frames routed through
 /// `cached_animated_plush_render_image`: `Winged` uses its exact `4.6s` wing cycle (`55` buckets
 /// @ 12 Hz) and other rigs use `6.0s` (`72` buckets @ 12 Hz), keeping the working set well below
 /// `MAX_ANIMATED_PLUSH_CACHE_ENTRIES` (`256`) so active animations achieve >95% steady-state hits.
@@ -1666,118 +1695,45 @@ fn shanhaijing_plush_phase_bucket(
 
 /// Computes a quantized visual-pose hash of `PlushFrameSample` so periodic working/breathing/sleep
 /// avatar cycles reuse cached `RenderImage` textures instead of re-compositing RGBA buffers on
-/// CPU and re-uploading Metal textures every frame.
+/// CPU and re-uploading GPU textures every frame.
 fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    if super::shanhaijing_renderer::shanhaijing_assets_available() {
-        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
-            sample.character,
-            sample.shape,
-        );
-        let t = if sample.time_sec.is_finite() {
-            sample.time_sec.max(0.0)
-        } else {
-            0.0
-        };
-        let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
-        let (phase_bucket, _) = shanhaijing_plush_phase_bucket(beast, t, reduced_motion);
-        let asleep = sample.state == PlushState::Asleep;
-        let thinking = sample.state == PlushState::Thinking;
+    let head_case = fabushi_ui_specs::avatar::head_cases::HeadCaseId::resolve(
+        sample.character,
+        sample.shape,
+    );
+    let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
+        sample.character,
+        sample.shape,
+    );
+    let t = if sample.time_sec.is_finite() {
+        sample.time_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
+    let (phase_bucket, _) = shanhaijing_plush_phase_bucket(beast, t, reduced_motion);
+    let asleep = sample.state == PlushState::Asleep;
+    let thinking = sample.state == PlushState::Thinking;
 
-        "shj_plush_v2".hash(&mut h);
-        (beast.index() as u8).hash(&mut h);
-        pixel_size.hash(&mut h);
-        std::mem::discriminant(&sample.state).hash(&mut h);
-        sample.notif_ball.is_some().hash(&mut h);
-        reduced_motion.hash(&mut h);
-        phase_bucket.hash(&mut h);
-        if !asleep && !thinking && (sample.gaze.yaw.abs() > 1.5 || sample.gaze.pitch.abs() > 1.5) {
-            true.hash(&mut h);
-            ((((sample.gaze.yaw + 26.0) / 16.0).clamp(-1.0, 1.0) * 12.0).round() as i8)
-                .hash(&mut h);
-            ((((10.0 - sample.gaze.pitch) / 13.0).clamp(-1.0, 1.0) * 12.0).round() as i8)
-                .hash(&mut h);
-        } else {
-            false.hash(&mut h);
-        }
-        return h.finish();
-    }
-    sample
-        .character
-        .as_ref()
-        .map(std::mem::discriminant)
-        .hash(&mut h);
-    std::mem::discriminant(&sample.shape).hash(&mut h);
-    std::mem::discriminant(&sample.state).hash(&mut h);
-    std::mem::discriminant(&sample.expression).hash(&mut h);
-    sample.ink_hex.hash(&mut h);
-    sample.avant_body_asset.hash(&mut h);
-    sample.apres_body_asset.hash(&mut h);
-    sample.notify_color.hash(&mut h);
+    "hc_plush_v1".hash(&mut h);
+    (head_case.index() as u8).hash(&mut h);
     pixel_size.hash(&mut h);
-    ((sample.body_alpha * 32.0).round() as i32).hash(&mut h);
-    ((sample.breath_sy * 120.0).round() as i32).hash(&mut h);
-    ((sample.eye_scale * 50.0).round() as i32).hash(&mut h);
-    ((sample.gaze.yaw * 2.0).round() as i32).hash(&mut h);
-    ((sample.gaze.pitch * 2.0).round() as i32).hash(&mut h);
-    std::mem::discriminant(&sample.transition_sample.corps).hash(&mut h);
-    sample.transition_sample.fini.hash(&mut h);
-    sample.transition_sample.bascule.hash(&mut h);
-    ((sample.transition_sample.sx * 32.0).round() as i32).hash(&mut h);
-    ((sample.transition_sample.sy * 32.0).round() as i32).hash(&mut h);
-    ((sample.transition_sample.melange * 32.0).round() as i32).hash(&mut h);
-    for eye in &sample.eyes {
-        ((eye.transform.open * 32.0).round() as i32).hash(&mut h);
-        ((eye.transform.alpha * 32.0).round() as i32).hash(&mut h);
-        eye.transform.culled.hash(&mut h);
-        for m in eye.transform.matrix {
-            ((m * 16.0).round() as i32).hash(&mut h);
-        }
-        ((eye.pad_opacity * 32.0).round() as i32).hash(&mut h);
-        ((eye.translate_x * 2.0).round() as i32).hash(&mut h);
-        ((eye.translate_y * 2.0).round() as i32).hash(&mut h);
-        eye.lid.is_some().hash(&mut h);
-        eye.closed_arc
-            .map(|a| {
-                (
-                    (a.opacity * 32.0).round() as i32,
-                    (a.bend_y * 4.0).round() as i32,
-                )
-            })
-            .hash(&mut h);
-    }
-    sample.busy_dots.len().hash(&mut h);
-    for b in &sample.busy_dots {
-        (
-            b.x.round() as i32,
-            b.y.round() as i32,
-            (b.size * 2.0).round() as i32,
-            (b.opacity * 16.0).round() as i32,
-        )
-            .hash(&mut h);
-    }
-    sample.sleep_zs.len().hash(&mut h);
-    for z in &sample.sleep_zs {
-        (
-            z.x.round() as i32,
-            z.y.round() as i32,
-            (z.opacity * 16.0).round() as i32,
-        )
-            .hash(&mut h);
-    }
-    sample
-        .notif_ball
-        .as_ref()
-        .map(|b| {
-            (
-                b.x.round() as i32,
-                b.y.round() as i32,
-                (b.size * 2.0).round() as i32,
-                (b.opacity * 16.0).round() as i32,
-            )
-        })
+    std::mem::discriminant(&sample.state).hash(&mut h);
+    sample.notif_ball.is_some().hash(&mut h);
+    (sample.state == PlushState::Idle && sample.expression == BloubExpression::Heureux)
         .hash(&mut h);
+    reduced_motion.hash(&mut h);
+    phase_bucket.hash(&mut h);
+    if !asleep && !thinking && (sample.gaze.yaw.abs() > 1.5 || sample.gaze.pitch.abs() > 1.5) {
+        true.hash(&mut h);
+        ((((sample.gaze.yaw + 26.0) / 16.0).clamp(-1.0, 1.0) * 12.0).round() as i8).hash(&mut h);
+        ((((10.0 - sample.gaze.pitch) / 13.0).clamp(-1.0, 1.0) * 12.0).round() as i8)
+            .hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -1794,27 +1750,23 @@ fn cached_animated_plush_render_image_with_hit(
     if let Some(hit) = cache.lock().get(&key) {
         return (hit, Vec::new(), true);
     }
-    let rgba = if super::shanhaijing_renderer::shanhaijing_assets_available() {
-        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
-            sample.character,
-            sample.shape,
-        );
-        let t = if sample.time_sec.is_finite() {
-            sample.time_sec.max(0.0)
-        } else {
-            0.0
-        };
-        let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
-        if reduced_motion {
-            composite_plush_rgba(sample, pixel_size)
-        } else {
-            let (_, q_time) = shanhaijing_plush_phase_bucket(beast, t, false);
-            let mut quantized = sample.clone();
-            quantized.time_sec = q_time;
-            composite_plush_rgba(&quantized, pixel_size)
-        }
+    let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
+        sample.character,
+        sample.shape,
+    );
+    let t = if sample.time_sec.is_finite() {
+        sample.time_sec.max(0.0)
     } else {
+        0.0
+    };
+    let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
+    let rgba = if reduced_motion {
         composite_plush_rgba(sample, pixel_size)
+    } else {
+        let (_, q_time) = shanhaijing_plush_phase_bucket(beast, t, false);
+        let mut quantized = sample.clone();
+        quantized.time_sec = q_time;
+        composite_plush_rgba(&quantized, pixel_size)
     };
     let rendered = rgba_to_gpui_render_image(rgba);
     let evicted = cache.lock().insert_returning_evicted(key, rendered.clone());
@@ -1854,25 +1806,22 @@ fn cached_plush_render_image(sample: &PlushFrameSample, pixel_size: u32) -> Arc<
     }
     let rgba = composite_plush_rgba(sample, pixel_size);
     let rendered = rgba_to_gpui_render_image(rgba);
-    cache.lock().insert(key, rendered.clone());
+    let evicted = cache
+        .lock()
+        .insert_returning_evicted(key, rendered.clone());
+    crate::ui::enqueue_evicted_render_images(evicted);
     rendered
 }
 
-/// Renders a `PlushFrameSample` into a GPUI `Div`: full-bleed `safe_size × safe_size` circle for
-/// Imperial《山海经》avatars, or legacy `128% × 1.15` optical framing when assets are absent.
+/// Renders a `PlushFrameSample` into a GPUI `Div` as a full-bleed `safe_size × safe_size`
+/// circular 2.5D Head Cases medallion.
 pub fn render_plush_avatar_element(sample: &PlushFrameSample, size_px: f32) -> gpui::Div {
     let safe_size = if size_px.is_finite() && size_px > 0.0 {
         size_px
     } else {
         32.0
     };
-    let (inner_px, offset_px) = if super::shanhaijing_renderer::shanhaijing_assets_available() {
-        (safe_size, 0.0)
-    } else {
-        let inflated = safe_size * 1.28 * (PLUSH_BODY_SCALE as f32);
-        (inflated, (safe_size - inflated) * 0.5)
-    };
-    let target_pixels = plush_pixels(inner_px, 2.0);
+    let target_pixels = plush_pixels(safe_size, 2.0);
     let render_img = cached_plush_render_image(sample, target_pixels);
 
     div()
@@ -1883,10 +1832,10 @@ pub fn render_plush_avatar_element(sample: &PlushFrameSample, size_px: f32) -> g
         .child(
             img(render_img)
                 .absolute()
-                .left(px(offset_px))
-                .top(px(offset_px))
-                .w(px(inner_px))
-                .h(px(inner_px))
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(safe_size))
+                .h(px(safe_size))
                 .object_fit(ObjectFit::Contain),
         )
 }

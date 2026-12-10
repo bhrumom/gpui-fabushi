@@ -174,6 +174,8 @@ pub fn filter_add_member_candidates<'a>(
 pub struct BotAvatarEditorDraft {
     pub bot_id: u64,
     pub shape: BloubShape,
+    /// Explicit Head Cases wire token (`"sutra:<id>"` or `"headcase:<id>"`) when selected.
+    pub head_case_spec: Option<String>,
     pub style_flat: bool,
     pub expression: BloubExpression,
     /// Empty string means Auto color; otherwise `#rrggbb` or named hue.
@@ -268,6 +270,8 @@ pub struct ContextInspector {
     /// Intentionally preserved across `clear_peer_facts()` so `AppShell` can dispatch it reliably.
     pub pending_flushed_bot_patch: Option<InspectorAction>,
     pub bot_avatar_style_flat: bool,
+    /// Active Head Cases category tab in Inspector avatar editor: `0` = 佛经人物 · 12, `1` = 工坊山海 · 18.
+    pub bot_avatar_category_tab: u8,
     pub bot_avatar_expression: BloubExpression,
     pub bot_avatar_custom_photo: Option<String>,
     pub bot_avatar_editor_draft: Option<BotAvatarEditorDraft>,
@@ -413,6 +417,7 @@ impl ContextInspector {
             bot_autosave: BotIdentityAutosaveState::default(),
             pending_flushed_bot_patch: None,
             bot_avatar_style_flat: false,
+            bot_avatar_category_tab: 0,
             bot_avatar_expression: BloubExpression::Neutre,
             bot_avatar_custom_photo: None,
             bot_avatar_editor_draft: None,
@@ -717,6 +722,7 @@ impl ContextInspector {
         self.bot_draft_title.clear();
         self.bot_draft_description.clear();
         self.bot_avatar_style_flat = false;
+        self.bot_avatar_category_tab = 0;
         self.bot_avatar_expression = BloubExpression::Neutre;
         self.bot_avatar_custom_photo = None;
         self.bot_avatar_editor_draft = None;
@@ -922,6 +928,11 @@ impl ContextInspector {
             )
             .shape
         });
+        let head_case_spec = if parsed.style_flat {
+            None
+        } else {
+            parsed.head_case.map(|hc| hc.wire_id().to_string())
+        };
         let expression = parsed.expression.unwrap_or(BloubExpression::Neutre);
         let color = parsed
             .color_hex
@@ -933,6 +944,7 @@ impl ContextInspector {
         Some(BotAvatarEditorDraft {
             bot_id,
             shape,
+            head_case_spec,
             style_flat: parsed.style_flat,
             expression,
             color,
@@ -948,10 +960,20 @@ impl ContextInspector {
         self.bot_avatar_editor_draft.as_mut()
     }
 
-    /// Updates only the modal draft's Plush vs Flat style (does not persist until Save).
+    /// Updates only the modal draft's Head Cases vs Flat style (does not persist until Save).
     pub fn set_bot_avatar_draft_style_flat(&mut self, style_flat: bool) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.style_flat = style_flat;
+        }
+    }
+
+    /// Updates only the modal draft's explicit Head Cases wire spec (`sutra:*` or `headcase:*`).
+    pub fn set_bot_avatar_draft_head_case(&mut self, spec: impl Into<String>) {
+        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
+            draft.style_flat = false;
+            draft.head_case_spec = Some(spec.into());
+            draft.custom_photo = None;
+            draft.remove_custom_photo = true;
         }
     }
 
@@ -959,6 +981,7 @@ impl ContextInspector {
     pub fn set_bot_avatar_draft_shape(&mut self, shape: BloubShape) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.shape = shape;
+            draft.head_case_spec = None;
             draft.custom_photo = None;
             draft.remove_custom_photo = true;
         }
@@ -986,11 +1009,12 @@ impl ContextInspector {
         }
     }
 
-    /// Resets the modal draft to default Plush Cercle / Neutre / Auto color (does not persist until Save).
+    /// Resets the modal draft to default Head Case (`sutra:shakya`) / Neutre / Auto color (does not persist until Save).
     pub fn reset_bot_avatar_draft(&mut self) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.style_flat = false;
             draft.shape = BloubShape::Cercle;
+            draft.head_case_spec = Some("sutra:shakya".to_string());
             draft.expression = BloubExpression::Neutre;
             draft.color.clear();
             draft.custom_photo = None;
@@ -1007,6 +1031,7 @@ impl ContextInspector {
     ) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.shape = shape;
+            draft.head_case_spec = None;
             draft.expression = expression;
             draft.color = color.into();
             draft.custom_photo = None;
@@ -1086,11 +1111,23 @@ impl ContextInspector {
 
         let avatar_draft = self.bot_avatar_editor_draft.take();
         let (avatar_shape, avatar_color) = if let Some(ref draft) = avatar_draft {
-            let shape_spec = crate::components::avatar::format_fabushi_avatar_shape_spec(
-                draft.style_flat,
-                draft.shape,
-                draft.expression,
-            );
+            let shape_spec = if !draft.style_flat {
+                if let Some(ref hc_spec) = draft.head_case_spec {
+                    hc_spec.clone()
+                } else {
+                    crate::components::avatar::format_fabushi_avatar_shape_spec(
+                        false,
+                        draft.shape,
+                        draft.expression,
+                    )
+                }
+            } else {
+                crate::components::avatar::format_fabushi_avatar_shape_spec(
+                    true,
+                    draft.shape,
+                    draft.expression,
+                )
+            };
             let color_spec = draft.color.trim().to_string();
             self.bot_avatar_style_flat = draft.style_flat;
             self.bot_avatar_expression = draft.expression;
@@ -1534,6 +1571,11 @@ impl ContextInspector {
             );
             self.active_fabushi_bot = bot.clone();
             self.bot_avatar_style_flat = parsed_avatar.style_flat;
+            if !same_modal_bot {
+                if let Some(hc) = parsed_avatar.head_case {
+                    self.bot_avatar_category_tab = u8::from(hc.is_crew());
+                }
+            }
             self.bot_avatar_expression =
                 parsed_avatar.expression.unwrap_or(BloubExpression::Neutre);
             if !b.display_name.trim().is_empty() {

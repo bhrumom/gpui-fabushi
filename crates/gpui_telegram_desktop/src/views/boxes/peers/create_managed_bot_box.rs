@@ -735,9 +735,10 @@ impl CreateManagedBotBoxPeers {
         );
         self.status_message = None;
         if self.avatar_shape == "blob" && self.avatar_color == "blue" {
-            self.avatar_shape = "plush:cercle".to_string();
+            self.avatar_shape = "sutra:shakya".to_string();
             self.avatar_color = STUDIO_AUTO_HEX.to_string();
             self.auto_avatar_color = true;
+            self.avatar_style_tab = 0;
         }
     }
 
@@ -1228,15 +1229,20 @@ impl CreateManagedBotBoxPeers {
         self.pending_provider_recovery_action.take()
     }
 
-    /// Renders the Fabushi《山海经》avatar studio block: `72x72px` interactive full-bleed
-    /// circular hero + `9x2` 18 circular color swatches + 10 curated《山海经》mythic beasts.
+    /// Renders the Fabushi Head Cases 2.5D avatar studio block: `72x72px` interactive full-bleed
+    /// circular hero (click to trigger signature power), category switcher (`佛经人物 · 12` /
+    /// `工坊山海 · 18`), live 2.5D character tiles for all 30 Head Cases with Chinese + English
+    /// labels, and `9x2` 18 circular color swatches.
     fn render_studio_avatar_picker(
         &self,
         pal: TdesktopThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
+
         let ob = pal.openbot_palette();
         let dark = pal.mode.is_dark();
+        let lang = self.language_id.as_str();
         let accent_ring = ob.accent_text();
         let accent_soft = ob.accent_soft();
         let hover_bg = ob.hover();
@@ -1245,17 +1251,26 @@ impl CreateManagedBotBoxPeers {
         let text_muted = ob.text_muted();
 
         let (active_shape, active_expr) = resolve_studio_shape_and_expr(&self.avatar_shape);
-        let stripped_shape = self
-            .avatar_shape
-            .trim()
-            .to_ascii_lowercase();
+        let stripped_shape = self.avatar_shape.trim().to_ascii_lowercase();
         let stripped_token = stripped_shape
             .strip_prefix("plush:")
             .unwrap_or(stripped_shape.as_str());
         let active_character =
             crate::components::bloub_avatar::PlushCharacterId::parse(stripped_token);
+        let active_head_case = HeadCaseId::parse(&self.avatar_shape)
+            .or_else(|| active_character.map(HeadCaseId::from_plush_character))
+            .unwrap_or_else(|| HeadCaseId::from_bloub_shape(active_shape));
         let active_preset_label =
-            crate::components::avatar::shanhaijing_preset_label(&self.avatar_shape);
+            crate::components::avatar::head_case_preset_label(&self.avatar_shape)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} · {}",
+                        active_head_case.display_zh(),
+                        active_head_case.display_en()
+                    )
+                });
+        let active_role_zh = active_head_case.role_zh();
         let active_hex = resolve_studio_hex(&self.avatar_color, self.auto_avatar_color);
         let hero_seed = if self.bot_name.trim().is_empty() {
             "new-agent".to_string()
@@ -1277,6 +1292,7 @@ impl CreateManagedBotBoxPeers {
                 .with_hue_and_color(None, Some(active_hex.clone()))
                 .with_motion(crate::components::bloub_avatar::AvatarMotionMode::Hover)
                 .with_follow_pointer(true)
+                .with_head_case_override(Some(active_head_case))
                 .with_allow_hover_face(true);
             props.shape_override = if active_character.is_some() {
                 None
@@ -1297,7 +1313,8 @@ impl CreateManagedBotBoxPeers {
                     props,
                 )
                 .with_hover_group(hero_hover_key)
-                .with_character(active_character),
+                .with_character(active_character)
+                .with_head_case(Some(active_head_case)),
             )
             .into_any_element()
         } else {
@@ -1343,10 +1360,197 @@ impl CreateManagedBotBoxPeers {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.hero_wink_toggle = !this.hero_wink_toggle;
+                    crate::components::bloub_avatar::trigger_live_avatar_power(
+                        "create-managed-bot-hero",
+                    );
                     cx.notify();
                 }),
             )
             .child(hero_visual);
+
+        // Category switcher: Tab 0 = 佛经人物 · 12 (Sutra), Tab 1 = 工坊山海 · 18 (Crew)
+        let active_cat_tab = if self.avatar_style_tab == 1 { 1u8 } else { 0u8 };
+        let category_bar = div()
+            .p(px(2.5))
+            .rounded(px(9.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .id("studio-avatar-cat-sutra")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.5))
+                    .rounded(px(7.0))
+                    .bg(if active_cat_tab == 0 {
+                        ob.bg_control_active()
+                    } else {
+                        Rgba::default()
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active_cat_tab == 0 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active_cat_tab == 0 {
+                        ob.text_primary()
+                    } else {
+                        text_muted
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.avatar_style_tab = 0;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "佛经人物 · 12", "Sutra · 12")),
+            )
+            .child(
+                div()
+                    .id("studio-avatar-cat-crew")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.5))
+                    .rounded(px(7.0))
+                    .bg(if active_cat_tab == 1 {
+                        ob.bg_control_active()
+                    } else {
+                        Rgba::default()
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active_cat_tab == 1 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active_cat_tab == 1 {
+                        ob.text_primary()
+                    } else {
+                        text_muted
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.avatar_style_tab = 1;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "工坊山海 · 18", "Crew · 18")),
+            );
+
+        // Live 2.5D Head Cases character grid: 6 columns (2 rows for 12 Sutra, 3 rows for 18 Crew)
+        let presets_slice: &[(&str, &str)] = if active_cat_tab == 0 {
+            &crate::components::avatar::FABUSHI_SUTRA_AVATAR_PRESETS
+        } else {
+            &crate::components::avatar::FABUSHI_CREW_AVATAR_PRESETS
+        };
+        let mut head_case_grid = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0));
+        for (row_idx, row_presets) in presets_slice.chunks(6).enumerate() {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0));
+            for (col_idx, &(spec, label)) in row_presets.iter().enumerate() {
+                let idx = row_idx * 6 + col_idx;
+                let tile_hc = HeadCaseId::parse(spec);
+                let is_selected = self.use_dynamic_avatar
+                    && (self.avatar_shape.trim().eq_ignore_ascii_case(spec)
+                        || tile_hc == Some(active_head_case));
+                let (zh_name, en_name) = match label.split_once('·') {
+                    Some((zh, en)) => (zh.trim(), en.trim()),
+                    None => (label.trim(), ""),
+                };
+                let shape_spec = spec.to_string();
+                let preview = crate::components::avatar::render_canonical_bot_avatar(
+                    &format!("studio-hc-{active_cat_tab}-{idx}-{spec}"),
+                    Some(spec),
+                    (!self.auto_avatar_color).then_some(active_hex.as_str()),
+                    30.0,
+                    AvatarMood::Idle,
+                    None,
+                    dark,
+                );
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "studio-face-choice-{active_cat_tab}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .py(px(4.0))
+                        .px(px(2.0))
+                        .rounded(px(10.0))
+                        .when(is_selected, |el| {
+                            el.bg(accent_soft).border_1().border_color(accent_ring)
+                        })
+                        .when(!is_selected, |el| {
+                            el.border_1().border_color(gpui::transparent_black())
+                        })
+                        .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.avatar_shape = shape_spec.clone();
+                                this.use_dynamic_avatar = true;
+                                crate::components::bloub_avatar::trigger_live_avatar_power(
+                                    "create-managed-bot-hero",
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(preview)
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .line_height(px(11.5))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    ob.text_primary()
+                                } else {
+                                    text_sec
+                                })
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(zh_name),
+                        )
+                        .when(!en_name.is_empty(), |tile| {
+                            tile.child(
+                                div()
+                                    .text_size(px(8.0))
+                                    .line_height(px(9.5))
+                                    .text_color(text_muted)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(en_name),
+                            )
+                        }),
+                );
+            }
+            head_case_grid = head_case_grid.child(row);
+        }
 
         // Exact 9x2 = 18 circular swatches: index 0 Auto (#8b5cf6) + 17 AVATAR_COLOR_CHOICES
         let mut swatch_cells: Vec<AnyElement> = Vec::with_capacity(18);
@@ -1448,104 +1652,37 @@ impl CreateManagedBotBoxPeers {
                     .children(row_2),
             );
 
-        // 10 curated《山海经》2.5D Living Avatar presets (2 rows x 5 columns, wire tokens unchanged)
-        let mut beast_grid = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.0));
-        for (row_idx, row_presets) in crate::components::avatar::OPENBOT_PLUSH_AVATAR_PRESETS
-            .chunks(5)
-            .enumerate()
-        {
-            let mut row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(4.0));
-            for (col_idx, &(spec, label)) in row_presets.iter().enumerate() {
-                let idx = row_idx * 5 + col_idx;
-                let preset_tok = spec.strip_prefix("plush:").unwrap_or(spec);
-                let is_selected = self.use_dynamic_avatar
-                    && (self.avatar_shape.trim().eq_ignore_ascii_case(spec)
-                        || stripped_token == preset_tok);
-                let short_name = label.split('·').last().map(str::trim).unwrap_or(label);
-                let shape_spec = spec.to_string();
-                let preview = crate::components::avatar::render_canonical_bot_avatar(
-                    &format!("studio-shanhai-{idx}-{preset_tok}"),
-                    Some(spec),
-                    (!self.auto_avatar_color).then_some(active_hex.as_str()),
-                    28.0,
-                    AvatarMood::Idle,
-                    None,
-                    dark,
-                );
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("studio-face-choice-{idx}")))
-                        .cursor_pointer()
-                        .flex_1()
-                        .py(px(4.0))
-                        .px(px(2.0))
-                        .rounded(px(10.0))
-                        .when(is_selected, |el| {
-                            el.bg(accent_soft).border_1().border_color(accent_ring)
-                        })
-                        .when(!is_selected, |el| {
-                            el.border_1().border_color(gpui::transparent_black())
-                        })
-                        .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.avatar_shape = shape_spec.clone();
-                                this.use_dynamic_avatar = true;
-                                cx.notify();
-                            }),
-                        )
-                        .child(preview)
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(12.0))
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_selected { text_sec } else { text_muted })
-                                .whitespace_nowrap()
-                                .child(short_name),
-                        ),
-                );
-            }
-            beast_grid = beast_grid.child(row);
-        }
-
         div()
             .w_full()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(hero_btn)
-            .when_some(active_preset_label.filter(|_| self.use_dynamic_avatar), |col, lbl| {
+            .when(self.use_dynamic_avatar, |col| {
                 col.child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_sec)
-                        .child(lbl),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(active_preset_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(text_muted)
+                                .child(active_role_zh),
+                        ),
                 )
             })
-            .child(beast_grid)
+            .child(category_bar)
+            .child(head_case_grid)
             .child(color_grid)
     }
 

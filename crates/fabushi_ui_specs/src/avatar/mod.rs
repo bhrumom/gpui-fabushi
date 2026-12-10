@@ -8,6 +8,8 @@ pub mod crew_pile;
 pub mod crew_pile_physics;
 pub mod eyefit_data;
 pub mod eyefit_fit;
+pub mod head_cases;
+pub mod head_cases_catalog;
 pub mod image_normalizer;
 pub mod image_normalizer_decode;
 pub mod plush_motion;
@@ -29,6 +31,16 @@ pub use crew_pile_physics::{
 };
 pub use eyefit_data::{
     DecalageOffset, GazeAngles, compose_eye_transforms, expression_def, project_eyes_3d,
+};
+pub use head_cases::{
+    HEAD_CASE_ALL24_COUNT, HEAD_CASE_BLINK_DURATION_SEC, HEAD_CASE_COUNT,
+    HEAD_CASE_CREW_COUNT, HEAD_CASE_MAX_PITCH_RAD, HEAD_CASE_MAX_ROLL_RAD, HEAD_CASE_MAX_YAW_RAD,
+    HEAD_CASE_POWER_DURATION_SEC, HEAD_CASE_SPECS, HEAD_CASE_SUTRA_COUNT,
+    HEAD_CASE_YAWN_DURATION_SEC, HeadCaseBrowKind, HeadCaseFramePose, HeadCaseGroup, HeadCaseId,
+    HeadCaseMotionInput, HeadCaseNoseKind, HeadCaseSpec, HeadProjPoint, head_case_blink_amount,
+    head_case_clamp01, head_case_emote_envelope, head_case_power_envelope, head_case_smoothstep,
+    head_case_yawn_amount, is_valid_head_case_wire_token, project_head_point,
+    sample_head_case_pose,
 };
 pub use image_normalizer::AvatarImageNormalizer;
 pub use image_normalizer_decode::AvatarNormalizeError;

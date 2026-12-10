@@ -1,16 +1,14 @@
-//! Live interactive OpenBot-aligned avatar runtime & GPUI canvas renderer.
+//! Live interactive Fabushi 2.5D Head Cases & OpenBot avatar runtime & GPUI canvas renderer.
 //!
-//! Aligns Fabushi bot avatars 1:1 with `nightly-labs/openbot`:
+//! Renders pure-code 2.5D Head Cases avatars (12 Buddhist Sutra figures + 18 Crew &《山海经》)
+//! as the primary live avatar engine, alongside flat `BloubBotEngine` and custom photo support:
 //! - Persistent per-instance `AgentAvatarController`, `PlushFeltRenderer`, and `BloubBotEngine`
-//! - Hover reactions (`HOVER_FACES`: `Wink`, `Surpris`, `Excite`, `Attentif`, `Curieux`) triggered
-//!   both by direct avatar hover (`Hitbox` + `MouseMoveEvent`) and enclosing parent hover groups
-//!   (sidebar rows, pinned tiles, compact rail buttons, stage header, message sender avatars,
-//!   and group channel clusters)
-//! - Smooth `easeOutQuint` morphing across hover enter/leave, working face cycles
-//!   (`700..=3200ms`), tool activity moods (`1400ms` minimum hold), `Thinking` 3 pulsing dots +
-//!   up-right gaze, `Failed` head shake + sad face, `Waiting` notify ball, and `Asleep` Zs
-//! - GPU sprite-atlas-safe 2-slot frame ring buffer (`current_image` / `retired_image`) with
-//!   explicit `Window::drop_image` retirement and zero-CPU static caching when idle
+//! - 0-FPS idle static caching (`cached_static_head_case_render_image`) when stationary
+//! - Quantized LRU frame cache + GPU sprite-atlas-safe 2-slot frame ring buffer
+//!   (`current_image` / `retired_image`) with explicit deferred `Window::drop_image` retirement
+//! - Smooth pointer gaze tracking (`yaw`/`pitch` head turns), hover reactions (`HOVER_FACES` +
+//!   enclosing parent hover groups), click-to-trigger signature power animation (`2.8s`), and
+//!   full mood support (`Thinking`, `Working`, `Waiting`, `Responded`, `Failed`, `Asleep`)
 //! - Live 60fps `Working3Balls` hopping plush felt badge (`960ms` cycle, `0/130/260ms` stagger)
 
 use std::collections::HashMap;
@@ -18,13 +16,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use fabushi_ui_specs::avatar::head_cases::{
+    HEAD_CASE_POWER_DURATION_SEC, HeadCaseId, HeadCaseMotionInput, head_case_emote_envelope,
+    head_case_power_envelope,
+};
 use fabushi_ui_specs::contracts::avatar::{
     AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, bloub_avatar_profile,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div, EntityId,
-    HitboxBehavior, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage, Styled,
-    StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
+    HitboxBehavior, InteractiveElement, MouseButton, MouseMoveEvent, ObjectFit, ParentElement,
+    Pixels, RenderImage, Styled, StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
 };
 use parking_lot::Mutex;
 
@@ -36,31 +38,26 @@ use super::clusters_and_editor::{
     WorkingBadgeLayoutSnapshot, cached_custom_url_render_image, cached_ui_felt_webp_shared,
     compute_working_badge_layout,
 };
-use fabushi_ui_specs::avatar::shanhaijing::{
-    SHANHAIJING_EMOTE_DURATION_SEC, SHANHAIJING_WING_PERIOD_SEC, ShanhaijingBeastId,
-    ShanhaijingMotionInput, ShanhaijingRigKind, shanhaijing_emote_envelope,
-};
+use super::head_cases_renderer::composite_head_case_live;
 use super::plush_felt::{
-    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine, cached_animated_plush_render_image,
-    cached_static_plush_render_image, cached_static_shanhaijing_render_image, composite_plush_rgba,
-    plush_pixels, rgba_to_gpui_render_image, small_size_eye_scale,
+    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine,
+    cached_static_head_case_render_image, plush_pixels, rgba_to_gpui_render_image,
+    small_size_eye_scale,
 };
-use super::shanhaijing_renderer::{composite_shanhaijing_live, shanhaijing_assets_available};
-use super::silhouettes::{
-    DEFAULT_PAPER, Silhouette, VIEW_BOX, bloub_shape_radii, silhouette_gpui_path,
-};
+use super::silhouettes::DEFAULT_PAPER;
 
 /// Duration after hover-leave, pointer-move, or state/expression change during which the live
 /// avatar continues animating so smooth morphs, shakes, and decor exits complete cleanly before
 /// settling to 0 FPS.
 const MORPH_SETTLE_SEC: f64 = 0.85;
-const SHANHAIJING_INTERACTIVE_FPS: u32 = 24;
-const SHANHAIJING_WORKING_FPS: u32 = 20;
-const MAX_SHANHAIJING_LIVE_CACHE_ENTRIES: usize = 256;
-const SHANHAIJING_PHASE_STEPS_PER_SEC: f64 = 12.0;
-const SHANHAIJING_DEFAULT_LOOP_SEC: f64 = 7.2;
-const SHANHAIJING_EMOTE_STEPS: f64 = 12.0;
-const SHANHAIJING_GAZE_STEPS: f64 = 12.0;
+const HEAD_CASE_INTERACTIVE_FPS: u32 = 24;
+const HEAD_CASE_WORKING_FPS: u32 = 20;
+const MAX_HEAD_CASE_LIVE_CACHE_ENTRIES: usize = 256;
+const HEAD_CASE_PHASE_STEPS_PER_SEC: f64 = 12.0;
+const HEAD_CASE_DEFAULT_LOOP_SEC: f64 = 7.2;
+const HEAD_CASE_EMOTE_STEPS: f64 = 12.0;
+const HEAD_CASE_POWER_STEPS: f64 = 24.0;
+const HEAD_CASE_GAZE_STEPS: f64 = 12.0;
 const POINTER_GAZE_DEADZONE: f64 = 0.025;
 const POINTER_GAZE_THROTTLE_SEC: f64 = 0.040;
 const POINTER_INTERACT_RADIUS_MIN_PX: f32 = 160.0;
@@ -192,22 +189,38 @@ fn pointer_gaze_anim_active(
         && (now_sec - last_pointer_move_sec) <= MORPH_SETTLE_SEC
 }
 
-/// Returns whether a《山海经》or plush live avatar should actively tick frames.
+#[inline]
+fn power_anim_active(
+    power_start_sec: f64,
+    now_sec: f64,
+    reduced_motion: bool,
+    window_focused: bool,
+) -> bool {
+    let elapsed = now_sec - power_start_sec;
+    !reduced_motion
+        && window_focused
+        && elapsed.is_finite()
+        && elapsed >= 0.0
+        && elapsed < HEAD_CASE_POWER_DURATION_SEC
+}
+
+/// Returns whether a 2.5D Head Cases live avatar should actively tick frames.
 ///
 /// Idle `follow_pointer` avatars settle strictly to 0 FPS / 0% CPU static frames once
-/// `!resolved_animated && !settling && !interacting && !pointer_anim_active`.
+/// `!resolved_animated && !settling && !interacting && !pointer_anim_active && !power_active`.
 #[inline]
-fn shanhaijing_should_animate(
+fn head_case_should_animate(
     resolved_animated: bool,
     settling: bool,
     interacting: bool,
     pointer_anim_active: bool,
+    power_active: bool,
     reduced_motion: bool,
     window_focused: bool,
 ) -> bool {
     !reduced_motion
         && window_focused
-        && (resolved_animated || settling || interacting || pointer_anim_active)
+        && (resolved_animated || settling || interacting || pointer_anim_active || power_active)
 }
 
 #[inline]
@@ -286,23 +299,23 @@ fn evaluate_pointer_move_update(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ShanhaijingLiveFrameKey {
-    beast_id: u8,
+struct HeadCaseLiveFrameKey {
+    head_case_id: u8,
     target_pixels: u32,
-    state_bits: u8,
+    state_bits: u16,
     quantized_phase: u16,
-    quantized_emote: u8,
+    quantized_power: u8,
     quantized_gaze_x: i8,
     quantized_gaze_y: i8,
 }
 
-struct ShanhaijingLiveLruCache {
-    entries: HashMap<ShanhaijingLiveFrameKey, (Arc<RenderImage>, u64)>,
+struct HeadCaseLiveLruCache {
+    entries: HashMap<HeadCaseLiveFrameKey, (Arc<RenderImage>, u64)>,
     clock: u64,
     limit: usize,
 }
 
-impl ShanhaijingLiveLruCache {
+impl HeadCaseLiveLruCache {
     fn new(limit: usize) -> Self {
         let cap = limit.max(1);
         Self {
@@ -312,7 +325,7 @@ impl ShanhaijingLiveLruCache {
         }
     }
 
-    fn get(&mut self, key: &ShanhaijingLiveFrameKey) -> Option<Arc<RenderImage>> {
+    fn get(&mut self, key: &HeadCaseLiveFrameKey) -> Option<Arc<RenderImage>> {
         let entry = self.entries.get_mut(key)?;
         self.clock = self.clock.wrapping_add(1);
         entry.1 = self.clock;
@@ -321,7 +334,7 @@ impl ShanhaijingLiveLruCache {
 
     fn insert(
         &mut self,
-        key: ShanhaijingLiveFrameKey,
+        key: HeadCaseLiveFrameKey,
         value: Arc<RenderImage>,
     ) -> Vec<Arc<RenderImage>> {
         let mut evicted = Vec::new();
@@ -349,17 +362,9 @@ impl ShanhaijingLiveLruCache {
 }
 
 #[inline]
-fn shanhaijing_loop_period_sec(beast: ShanhaijingBeastId) -> f64 {
-    match beast.spec().rig_kind {
-        ShanhaijingRigKind::Winged => SHANHAIJING_WING_PERIOD_SEC,
-        _ => SHANHAIJING_DEFAULT_LOOP_SEC,
-    }
-}
-
-#[inline]
-fn shanhaijing_thinking_emote_k(anim_t: f64, beast: ShanhaijingBeastId) -> f64 {
-    let period = shanhaijing_loop_period_sec(beast);
-    let max_phase_buckets = (period * SHANHAIJING_PHASE_STEPS_PER_SEC)
+fn head_case_thinking_emote_k(anim_t: f64) -> f64 {
+    let period = HEAD_CASE_DEFAULT_LOOP_SEC;
+    let max_phase_buckets = (period * HEAD_CASE_PHASE_STEPS_PER_SEC)
         .round()
         .max(1.0) as u16;
     let wrapped = if anim_t.is_finite() {
@@ -367,34 +372,40 @@ fn shanhaijing_thinking_emote_k(anim_t: f64, beast: ShanhaijingBeastId) -> f64 {
     } else {
         0.0
     };
-    let bucket = ((wrapped * SHANHAIJING_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
-    let q_phase_t = f64::from(bucket) / SHANHAIJING_PHASE_STEPS_PER_SEC;
-    0.18 + 0.16 * ((std::f64::consts::TAU * q_phase_t / period).sin().max(0.0))
+    let bucket = ((wrapped * HEAD_CASE_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
+    let q_phase_t = f64::from(bucket) / HEAD_CASE_PHASE_STEPS_PER_SEC;
+    0.16 + 0.14 * ((std::f64::consts::TAU * q_phase_t / period).sin().max(0.0))
 }
 
-fn quantize_shanhaijing_motion_input(
-    input: &ShanhaijingMotionInput,
+fn quantize_head_case_motion_input(
+    input: &HeadCaseMotionInput,
     target_pixels: u32,
-) -> (ShanhaijingLiveFrameKey, ShanhaijingMotionInput) {
-    let period = shanhaijing_loop_period_sec(input.beast);
-    let max_phase_buckets = (period * SHANHAIJING_PHASE_STEPS_PER_SEC)
+) -> (HeadCaseLiveFrameKey, HeadCaseMotionInput) {
+    let period = HEAD_CASE_DEFAULT_LOOP_SEC;
+    let max_phase_buckets = (period * HEAD_CASE_PHASE_STEPS_PER_SEC)
         .round()
         .max(1.0) as u16;
     let (quantized_phase, q_time_sec) = if input.reduced_motion || !input.time_sec.is_finite() {
         (0u16, 0.0)
     } else {
         let wrapped = input.time_sec.max(0.0).rem_euclid(period);
-        let bucket = ((wrapped * SHANHAIJING_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
-        (bucket, f64::from(bucket) / SHANHAIJING_PHASE_STEPS_PER_SEC)
+        let bucket = ((wrapped * HEAD_CASE_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
+        (bucket, f64::from(bucket) / HEAD_CASE_PHASE_STEPS_PER_SEC)
     };
 
-    let (quantized_emote, q_emote_k) =
-        if input.reduced_motion || input.asleep || !input.emote_k.is_finite() {
-            (0u8, 0.0)
-        } else {
+    let (power_active_flag, quantized_power, q_power_t, q_emote_k) =
+        if input.reduced_motion || input.asleep {
+            (false, 0u8, None, 0.0)
+        } else if let Some(pt) = input.power_t.filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0) {
+            let bucket = (pt.clamp(0.0, 1.0) * HEAD_CASE_POWER_STEPS).round() as u8;
+            let q_pt = (f64::from(bucket) / HEAD_CASE_POWER_STEPS).clamp(0.001, 0.999);
+            (true, bucket, Some(q_pt), head_case_power_envelope(q_pt))
+        } else if input.emote_k.is_finite() && input.emote_k > 0.0 {
             let clamped = input.emote_k.clamp(0.0, 1.0);
-            let bucket = (clamped * SHANHAIJING_EMOTE_STEPS).round() as u8;
-            (bucket, f64::from(bucket) / SHANHAIJING_EMOTE_STEPS)
+            let bucket = (clamped * HEAD_CASE_EMOTE_STEPS).round() as u8;
+            (false, bucket, None, f64::from(bucket) / HEAD_CASE_EMOTE_STEPS)
+        } else {
+            (false, 0u8, None, 0.0)
         };
 
     let (pointer_active, quantized_gaze_x, quantized_gaze_y, q_pointer_xy) =
@@ -409,73 +420,75 @@ fn quantize_shanhaijing_motion_input(
             } else {
                 0.0
             };
-            let qx = (cx * SHANHAIJING_GAZE_STEPS).round() as i8;
-            let qy = (cy * SHANHAIJING_GAZE_STEPS).round() as i8;
+            let qx = (cx * HEAD_CASE_GAZE_STEPS).round() as i8;
+            let qy = (cy * HEAD_CASE_GAZE_STEPS).round() as i8;
             (
                 true,
                 qx,
                 qy,
                 Some((
-                    f64::from(qx) / SHANHAIJING_GAZE_STEPS,
-                    f64::from(qy) / SHANHAIJING_GAZE_STEPS,
+                    f64::from(qx) / HEAD_CASE_GAZE_STEPS,
+                    f64::from(qy) / HEAD_CASE_GAZE_STEPS,
                 )),
             )
         } else {
             (false, 0i8, 0i8, None)
         };
 
-    let state_bits: u8 = u8::from(input.is_hero)
-        | (u8::from(input.asleep) << 1)
-        | (u8::from(input.thinking) << 2)
-        | (u8::from(input.notify) << 3)
-        | (u8::from(input.failed) << 4)
-        | (u8::from(pointer_active) << 5)
-        | (u8::from(input.reduced_motion) << 6);
+    let state_bits: u16 = u16::from(input.is_hero)
+        | (u16::from(input.asleep) << 1)
+        | (u16::from(input.thinking) << 2)
+        | (u16::from(input.working) << 3)
+        | (u16::from(input.waiting) << 4)
+        | (u16::from(input.responded) << 5)
+        | (u16::from(input.failed) << 6)
+        | (u16::from(pointer_active) << 7)
+        | (u16::from(input.reduced_motion) << 8)
+        | (u16::from(power_active_flag) << 9);
 
-    let key = ShanhaijingLiveFrameKey {
-        beast_id: input.beast.index() as u8,
+    let key = HeadCaseLiveFrameKey {
+        head_case_id: input.id.index() as u8,
         target_pixels,
         state_bits,
         quantized_phase,
-        quantized_emote,
+        quantized_power,
         quantized_gaze_x,
         quantized_gaze_y,
     };
 
     let mut quantized_input = *input;
     quantized_input.time_sec = q_time_sec;
+    quantized_input.power_t = q_power_t;
     quantized_input.emote_k = q_emote_k;
     quantized_input.pointer_xy = q_pointer_xy;
 
     (key, quantized_input)
 }
 
-fn cached_live_shanhaijing_render_image_with_status(
-    input: &ShanhaijingMotionInput,
+fn cached_live_head_case_render_image_with_status(
+    input: &HeadCaseMotionInput,
     target_pixels: u32,
-) -> Option<(Arc<RenderImage>, Vec<Arc<RenderImage>>, bool)> {
-    static SHJ_LIVE_CACHE: OnceLock<Mutex<ShanhaijingLiveLruCache>> = OnceLock::new();
-    let cache = SHJ_LIVE_CACHE.get_or_init(|| {
-        Mutex::new(ShanhaijingLiveLruCache::new(
-            MAX_SHANHAIJING_LIVE_CACHE_ENTRIES,
-        ))
+) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>, bool) {
+    static HC_LIVE_CACHE: OnceLock<Mutex<HeadCaseLiveLruCache>> = OnceLock::new();
+    let cache = HC_LIVE_CACHE.get_or_init(|| {
+        Mutex::new(HeadCaseLiveLruCache::new(MAX_HEAD_CASE_LIVE_CACHE_ENTRIES))
     });
-    let (key, q_input) = quantize_shanhaijing_motion_input(input, target_pixels);
+    let (key, q_input) = quantize_head_case_motion_input(input, target_pixels);
     if let Some(hit) = cache.lock().get(&key) {
-        return Some((hit, Vec::new(), true));
+        return (hit, Vec::new(), true);
     }
-    let rgba = composite_shanhaijing_live(&q_input, target_pixels, 1.0)?;
+    let rgba = composite_head_case_live(&q_input, target_pixels, 1.0, true);
     let rendered = rgba_to_gpui_render_image(rgba);
     let evicted = cache.lock().insert(key, rendered.clone());
-    Some((rendered, evicted, false))
+    (rendered, evicted, false)
 }
 
-fn cached_live_shanhaijing_render_image(
-    input: &ShanhaijingMotionInput,
+fn cached_live_head_case_render_image(
+    input: &HeadCaseMotionInput,
     target_pixels: u32,
-) -> Option<(Arc<RenderImage>, Vec<Arc<RenderImage>>)> {
-    let (img, evicted, _) = cached_live_shanhaijing_render_image_with_status(input, target_pixels)?;
-    Some((img, evicted))
+) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>) {
+    let (img, evicted, _) = cached_live_head_case_render_image_with_status(input, target_pixels);
+    (img, evicted)
 }
 
 #[inline]
@@ -497,22 +510,25 @@ pub fn avatar_clock_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Specification for rendering a live interactive OpenBot avatar.
+/// Specification for rendering a live interactive Fabushi 2.5D Head Cases / OpenBot avatar.
 #[derive(Debug, Clone)]
 pub struct LiveAvatarSpec {
     pub instance_key: String,
     pub hover_group_key: Option<String>,
     pub props: AgentAvatarProps,
     pub character: Option<PlushCharacterId>,
+    pub head_case: Option<HeadCaseId>,
 }
 
 impl LiveAvatarSpec {
     pub fn new(instance_key: impl Into<String>, props: AgentAvatarProps) -> Self {
+        let head_case = props.head_case_override;
         Self {
             instance_key: instance_key.into(),
             hover_group_key: None,
             props,
             character: None,
+            head_case,
         }
     }
 
@@ -530,6 +546,24 @@ impl LiveAvatarSpec {
         self.character = character;
         self
     }
+
+    pub fn with_head_case(mut self, head_case: Option<HeadCaseId>) -> Self {
+        self.head_case = head_case;
+        self
+    }
+}
+
+fn resolve_live_head_case(spec: &LiveAvatarSpec) -> HeadCaseId {
+    if let Some(hc) = spec.head_case.or(spec.props.head_case_override) {
+        return hc;
+    }
+    if let Some(ch) = spec.character {
+        return HeadCaseId::from_plush_character(ch);
+    }
+    if let Some(shape) = spec.props.shape_override {
+        return HeadCaseId::from_bloub_shape(shape);
+    }
+    HeadCaseId::from_seed(&spec.props.seed)
 }
 
 struct LiveAvatarRuntime {
@@ -548,7 +582,7 @@ struct LiveAvatarRuntime {
     morph_settle_until_sec: f64,
     last_frame_sec: f64,
     last_seen_sec: f64,
-    /// Pixel dimension of `current_image` so settled pointer-gaze frames can be reused at 0% CPU.
+    /// Pixel dimension of `current_image` so settled frames can be reused at 0% CPU.
     current_image_pixels: u32,
     /// Dynamic animated frame painted in the current/most recent frame (owned by this runtime,
     /// NEVER a shared static cache entry).
@@ -556,10 +590,15 @@ struct LiveAvatarRuntime {
     /// Dynamic animated frame from the previous frame, safely dropped via `window.drop_image`
     /// once superseded so GPUI's GPU sprite atlas never leaks.
     retired_image: Option<Arc<RenderImage>>,
-    /// Timestamp when the sovereign 3.0s《山海经》hover emote began (`NEG_INFINITY` when idle).
-    shj_emote_start_sec: f64,
-    /// Exponentially smoothed normalized pointer coordinates for silky 2.5D parallax & eye gaze.
-    shj_smooth_pointer: (f64, f64),
+    /// Timestamp when the hover emote pulse began (`NEG_INFINITY` when idle).
+    hover_emote_start_sec: f64,
+    /// Timestamp when a click-triggered 2.8s Head Cases signature power animation began.
+    power_start_sec: f64,
+    /// Exponentially smoothed normalized pointer coordinates for silky 2.5D head yaw/pitch turns.
+    smooth_pointer: (f64, f64),
+    /// Most recent GPUI view `EntityId` captured during `Window::draw()` so click handlers can
+    /// schedule throttled frames safely without calling `window.current_view()` outside paint.
+    last_view_id: Option<EntityId>,
     /// Whether the most recently painted frame was actively animating (false when settled at 0 FPS).
     last_is_animating: bool,
 }
@@ -585,8 +624,10 @@ impl LiveAvatarRuntime {
             current_image_pixels: 0,
             current_image: None,
             retired_image: None,
-            shj_emote_start_sec: f64::NEG_INFINITY,
-            shj_smooth_pointer: (0.0, 0.0),
+            hover_emote_start_sec: f64::NEG_INFINITY,
+            power_start_sec: f64::NEG_INFINITY,
+            smooth_pointer: (0.0, 0.0),
+            last_view_id: None,
             last_is_animating: false,
         }
     }
@@ -691,6 +732,31 @@ static LIVE_AVATAR_REGISTRY: OnceLock<Mutex<LiveAvatarRegistry>> = OnceLock::new
 
 fn registry() -> &'static Mutex<LiveAvatarRegistry> {
     LIVE_AVATAR_REGISTRY.get_or_init(|| Mutex::new(LiveAvatarRegistry::default()))
+}
+
+/// Triggers the 2.8s Head Cases signature power animation on `instance_key` at an explicit
+/// timestamp (primarily for deterministic tests; UI callers use [`trigger_live_avatar_power`]).
+pub fn trigger_live_avatar_power_at(instance_key: &str, now_sec: f64) -> Option<EntityId> {
+    if instance_key.trim().is_empty() || !now_sec.is_finite() {
+        return None;
+    }
+    let mut reg = registry().lock();
+    let rt = reg
+        .instances
+        .entry(instance_key.to_string())
+        .or_insert_with(|| LiveAvatarRuntime::new(instance_key, now_sec));
+    rt.power_start_sec = now_sec;
+    rt.last_seen_sec = now_sec;
+    rt.morph_settle_until_sec = rt
+        .morph_settle_until_sec
+        .max(now_sec + HEAD_CASE_POWER_DURATION_SEC + 0.12);
+    rt.last_view_id
+}
+
+/// Triggers the 2.8s Head Cases signature power animation on `instance_key` (e.g. on click or
+/// when selecting a new character in Studio / Inspector).
+pub fn trigger_live_avatar_power(instance_key: &str) {
+    let _ = trigger_live_avatar_power_at(instance_key, avatar_clock_sec());
 }
 
 /// Updates the shared parent hover-group state (OpenBot `HOVER_GROUP` semantics).
@@ -924,6 +990,12 @@ pub fn step_live_avatar_for_test(
         rt.last_pointer_move_sec,
         now_sec,
     );
+    let power_active = power_anim_active(
+        rt.power_start_sec,
+        now_sec,
+        spec.props.reduced_motion,
+        spec.props.document_focused,
+    );
     let mut resolve_props = spec.props.clone();
     resolve_props.follow_pointer = pointer_anim_active;
     let (resolved, interacting_changed) =
@@ -945,11 +1017,12 @@ pub fn step_live_avatar_for_test(
         spec.props.document_focused,
     );
     let settling = settling && spec.props.document_focused;
-    let is_animating = shanhaijing_should_animate(
+    let is_animating = head_case_should_animate(
         resolved.animated,
         settling,
         interacting,
         pointer_anim_active,
+        power_active,
         spec.props.reduced_motion,
         spec.props.document_focused,
     );
@@ -983,37 +1056,6 @@ pub fn step_live_avatar_for_test(
     }
 }
 
-fn paint_cutout_ring(
-    bounds: Bounds<Pixels>,
-    ring_kind: SidebarPlushRingKind,
-    shape: BloubShape,
-    sil: &Silhouette,
-    dark_scheme: bool,
-    window: &mut Window,
-) {
-    let ring = ring_kind.spec();
-    let center = bounds.center();
-    let min_dim = f32::from(bounds.size.width.min(bounds.size.height));
-    let px_per_vb = (min_dim / (VIEW_BOX as f32)).max(0.01);
-    let ring_rgb = if dark_scheme {
-        ring.dark_fallback_rgb
-    } else {
-        ring.light_fallback_rgb
-    };
-    let dilate_scale = 1.0 + f64::from(ring.dilate_radius_px / (min_dim * 0.32).max(1.0));
-    let ring_sil = Silhouette {
-        radii: bloub_shape_radii(shape),
-        rot: sil.rot,
-        cx: sil.cx,
-        cy: sil.cy,
-        sx: sil.sx * dilate_scale,
-        sy: sil.sy * dilate_scale,
-    };
-    if let Some(ring_path) = silhouette_gpui_path(&ring_sil, center, px_per_vb) {
-        window.paint_path(ring_path, rgb(ring_rgb));
-    }
-}
-
 fn paint_circular_cutout_ring(
     bounds: Bounds<Pixels>,
     ring_kind: SidebarPlushRingKind,
@@ -1036,13 +1078,15 @@ fn paint_circular_cutout_ring(
     window.paint_quad(fill(ring_bounds, rgb(ring_rgb)).corner_radii(px(w.min(h) * 0.5)));
 }
 
-/// Renders an interactive, live-animated OpenBot avatar (`Plush`, `Flat`, or custom photo).
+/// Renders an interactive, live-animated Fabushi 2.5D Head Cases avatar (or `Flat` / custom photo).
 ///
-/// - Idle avatars render from the permanent static sprite cache at 0% CPU.
-/// - Hovering the avatar or its enclosing `hover_group_key` triggers a smooth morph into a
-///   non-repeating `HOVER_FACES` reaction at 60fps, then smoothly morphs back on leave.
-/// - Working avatars smoothly cycle faces (`working_faces = true`) or animate thinking dots /
-///   tool activity moods (`working_faces = false`).
+/// - Idle avatars render from the permanent static Head Cases cache at 0% CPU / 0 FPS.
+/// - Hovering the avatar or its enclosing `hover_group_key` triggers smooth 2.5D hover reactions
+///   at 24fps, then smoothly settles back to 0 FPS on leave.
+/// - Clicking the avatar triggers the character's bespoke 2.8s signature power animation (without
+///   stopping event propagation to parent rows/buttons).
+/// - Working/Thinking/Waiting/Responded/Failed/Asleep moods animate smoothly via the bounded LRU
+///   cache and 2-slot GPU image retirement ring buffer.
 pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
     let base_size = if spec.props.size_px.is_finite() {
         spec.props.size_px.clamp(8.0, 512.0)
@@ -1107,11 +1151,23 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
     let spec_arc = Arc::new(spec);
     let prepaint_follow_pointer =
         spec_arc.props.follow_pointer && !spec_arc.props.reduced_motion;
+    let click_instance_key = spec_arc.instance_key.clone();
+    let click_reduced_motion = spec_arc.props.reduced_motion;
+
     div()
         .relative()
         .w(px(base_size))
         .h(px(base_size))
         .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, move |_event, window, app| {
+            if !click_reduced_motion && window.is_window_active() {
+                if let Some(view_id) =
+                    trigger_live_avatar_power_at(&click_instance_key, avatar_clock_sec())
+                {
+                    schedule_throttled_view_frame(window, view_id, app, HEAD_CASE_INTERACTIVE_FPS);
+                }
+            }
+        })
         .child(
             canvas(
                 move |bounds, window, _cx| {
@@ -1178,7 +1234,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             win,
                                             view_id,
                                             app,
-                                            SHANHAIJING_INTERACTIVE_FPS,
+                                            HEAD_CASE_INTERACTIVE_FPS,
                                         );
                                     }
                                 },
@@ -1218,16 +1274,13 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             optical_box: f32,
                             optical_offset_y: f32,
                         },
-                        Plush {
+                        HeadCase {
                             image: Arc<RenderImage>,
                             ring_kind: Option<SidebarPlushRingKind>,
-                            shape: BloubShape,
-                            silhouette: Silhouette,
                             dark_scheme: bool,
-                            plush_left: f32,
-                            plush_top: f32,
-                            plush_px: f32,
-                            shanhaijing_circle: bool,
+                            left_px: f32,
+                            top_px: f32,
+                            draw_px: f32,
                         },
                         Empty,
                     }
@@ -1243,6 +1296,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             .entry(spec_arc.instance_key.clone())
                             .or_insert_with(|| LiveAvatarRuntime::new(&live_props.seed, now_sec));
                         rt.last_seen_sec = now_sec;
+                        rt.last_view_id = Some(view_id);
                         if !window_active || !window_hovered {
                             rt.direct_hovered = false;
                         }
@@ -1257,6 +1311,12 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             live_props.follow_pointer && window_focused,
                             rt.last_pointer_move_sec,
                             now_sec,
+                        );
+                        let power_active = power_anim_active(
+                            rt.power_start_sec,
+                            now_sec,
+                            live_props.reduced_motion,
+                            window_focused,
                         );
                         let mut resolve_props = live_props.clone();
                         resolve_props.follow_pointer = pointer_anim_active;
@@ -1292,6 +1352,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             }
                         } else if resolved.style == AvatarStyle::Flat
                             && spec_arc.character.is_none()
+                            && spec_arc.head_case.is_none()
+                            && spec_arc.props.head_case_override.is_none()
                         {
                             let anim_t = now_sec + resolved.initial_phase;
                             let eng_shape = bloub_shape_to_engine(resolved.shape);
@@ -1383,12 +1445,11 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 base_size,
                                 window_focused,
                             );
-                            let shj_active = shanhaijing_assets_available();
                             if interacting && interacting_changed {
-                                rt.shj_emote_start_sec = now_sec;
+                                rt.hover_emote_start_sec = now_sec;
                             }
                             if live_props.reduced_motion || !window_focused {
-                                rt.shj_smooth_pointer = (0.0, 0.0);
+                                rt.smooth_pointer = (0.0, 0.0);
                             } else {
                                 let elapsed_since_ptr = now_sec - rt.last_pointer_move_sec;
                                 let gaze_returning = !interacting
@@ -1400,22 +1461,23 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 } else {
                                     (0.0, 0.0)
                                 };
-                                rt.shj_smooth_pointer.0 += (tpx - rt.shj_smooth_pointer.0) * 0.16;
-                                rt.shj_smooth_pointer.1 += (tpy - rt.shj_smooth_pointer.1) * 0.16;
+                                rt.smooth_pointer.0 += (tpx - rt.smooth_pointer.0) * 0.18;
+                                rt.smooth_pointer.1 += (tpy - rt.smooth_pointer.1) * 0.18;
                             }
 
                             let settling = settling && window_focused;
-                            let is_animating = shanhaijing_should_animate(
+                            let is_animating = head_case_should_animate(
                                 resolved.animated,
                                 settling,
                                 interacting,
                                 pointer_anim_active,
+                                power_active,
                                 live_props.reduced_motion,
                                 window_focused,
                             );
                             rt.last_is_animating = is_animating;
                             if !is_animating {
-                                rt.shj_smooth_pointer = (0.0, 0.0);
+                                rt.smooth_pointer = (0.0, 0.0);
                                 if !pointer_anim_active {
                                     rt.pointer_gaze = None;
                                 }
@@ -1434,284 +1496,160 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             });
 
                             if let Some(sample) = sample_opt {
-                                if shj_active {
-                                    let beast = ShanhaijingBeastId::resolve(
-                                        spec_arc.character,
-                                        bloub_shape_to_engine(resolved.shape),
-                                    );
-                                    let asleep = resolved.plush_state == PlushState::Asleep;
-                                    let thinking = resolved.plush_state == PlushState::Thinking
-                                        || resolved.busy;
-                                    let notify = resolved.plush_state == PlushState::Notify
-                                        || sample.notif_ball.is_some();
-                                    let failed = resolved.plush_state == PlushState::Failed;
-                                    let target_pixels = plush_pixels(base_size, scale_factor);
+                                let head_case = resolve_live_head_case(&spec_arc);
+                                let asleep = live_props.mood == AvatarMood::Asleep
+                                    || resolved.plush_state == PlushState::Asleep;
+                                let failed = live_props.mood == AvatarMood::Failed
+                                    || resolved.plush_state == PlushState::Failed;
+                                let waiting = live_props.mood == AvatarMood::Waiting
+                                    || resolved.plush_state == PlushState::Notify
+                                    || sample.notif_ball.is_some();
+                                let thinking = live_props.mood == AvatarMood::Connecting
+                                    || resolved.plush_state == PlushState::Thinking;
+                                let working = live_props.mood == AvatarMood::Working
+                                    || (resolved.busy && !thinking && !waiting && !failed && !asleep);
+                                let responded = live_props.mood == AvatarMood::Responded
+                                    || (resolved.plush_state == PlushState::Idle
+                                        && resolved.expression == BloubExpression::Heureux);
+                                let target_pixels = plush_pixels(base_size, scale_factor);
 
-                                    if !is_animating {
-                                        if let Some(old) = rt.retired_image.take() {
-                                            if Arc::strong_count(&old) <= 1 {
-                                                to_drop.push(old);
-                                            }
-                                        }
-                                        if let Some(prev) = rt.current_image.take() {
-                                            rt.retired_image = Some(prev);
-                                        }
-                                        rt.current_image_pixels = 0;
-                                        let static_img = cached_static_shanhaijing_render_image(
-                                            beast,
-                                            asleep,
-                                            notify,
-                                            failed,
-                                            target_pixels,
-                                        )
-                                        .unwrap_or_else(|| {
-                                            cached_static_plush_render_image(&sample, target_pixels)
-                                        });
-                                        PaintPlan::Plush {
-                                            image: static_img,
-                                            ring_kind: live_props.cutout_ring,
-                                            shape: resolved.shape,
-                                            silhouette: sample.silhouette,
-                                            dark_scheme: live_props.dark_scheme,
-                                            plush_left: 0.0,
-                                            plush_top: 0.0,
-                                            plush_px: base_size,
-                                            shanhaijing_circle: true,
-                                        }
-                                    } else {
-                                        let target_fps = if settling
-                                            || interacting
-                                            || pointer_anim_active
-                                            || !live_props.motion.is_static()
-                                        {
-                                            SHANHAIJING_INTERACTIVE_FPS
-                                        } else {
-                                            SHANHAIJING_WORKING_FPS
-                                        };
-                                        requested_fps = Some(target_fps);
-                                        let min_dt = 1.0 / f64::from(target_fps.max(1));
-                                        let need_fresh = rt.current_image.is_none()
-                                            || rt.current_image_pixels != target_pixels
-                                            || changed
-                                            || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
-
-                                        let hover_env = shanhaijing_emote_envelope(
-                                            now_sec - rt.shj_emote_start_sec,
-                                            SHANHAIJING_EMOTE_DURATION_SEC,
-                                        );
-                                        let emote_k = if interacting {
-                                            hover_env
-                                        } else if settling {
-                                            let fade = ((rt.morph_settle_until_sec - now_sec)
-                                                / MORPH_SETTLE_SEC)
-                                                .clamp(0.0, 1.0);
-                                            hover_env * fade
-                                        } else if thinking {
-                                            shanhaijing_thinking_emote_k(anim_t, beast)
-                                        } else {
-                                            0.0
-                                        };
-                                        let has_smooth_gaze = rt.shj_smooth_pointer.0.abs() > 0.015
-                                            || rt.shj_smooth_pointer.1.abs() > 0.015;
-                                        let pointer_xy = if live_props.follow_pointer
-                                            && window_focused
-                                            && (rt.pointer_gaze.is_some() || has_smooth_gaze)
-                                        {
-                                            Some(rt.shj_smooth_pointer)
-                                        } else {
-                                            None
-                                        };
-
-                                        let img_to_paint = if need_fresh {
-                                            let mut shj_in = ShanhaijingMotionInput::calm(
-                                                beast,
-                                                anim_t,
-                                                base_size >= 64.0,
-                                            );
-                                            shj_in.emote_k = emote_k;
-                                            shj_in.pointer_xy = pointer_xy;
-                                            shj_in.asleep = asleep;
-                                            shj_in.thinking = thinking;
-                                            shj_in.notify = notify;
-                                            shj_in.failed = failed;
-                                            let (fresh, evicted) =
-                                                cached_live_shanhaijing_render_image(
-                                                    &shj_in,
-                                                    target_pixels,
-                                                )
-                                                .unwrap_or_else(|| {
-                                                    cached_animated_plush_render_image(
-                                                        &sample,
-                                                        target_pixels,
-                                                    )
-                                                });
-                                            for ev in evicted {
-                                                if Arc::strong_count(&ev) <= 1 {
-                                                    to_drop.push(ev);
-                                                }
-                                            }
-                                            let same_frame =
-                                                rt.current_image.as_ref().is_some_and(|cur| {
-                                                    cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
-                                                });
-                                            if !same_frame {
-                                                if let Some(old) = rt.retired_image.take() {
-                                                    if Arc::strong_count(&old) <= 1 {
-                                                        to_drop.push(old);
-                                                    }
-                                                }
-                                                rt.retired_image =
-                                                    rt.current_image.replace(fresh.clone());
-                                            }
-                                            rt.current_image_pixels = target_pixels;
-                                            rt.last_frame_sec = now_sec;
-                                            fresh
-                                        } else {
-                                            rt.current_image
-                                                .clone()
-                                                .expect("current_image present when !need_fresh")
-                                        };
-                                        let shake_dx = (sample.shake_deg * 0.12) as f32;
-                                        PaintPlan::Plush {
-                                            image: img_to_paint,
-                                            ring_kind: live_props.cutout_ring,
-                                            shape: resolved.shape,
-                                            silhouette: sample.silhouette,
-                                            dark_scheme: live_props.dark_scheme,
-                                            plush_left: shake_dx,
-                                            plush_top: 0.0,
-                                            plush_px: base_size,
-                                            shanhaijing_circle: true,
+                                if !is_animating {
+                                    if let Some(old) = rt.retired_image.take() {
+                                        if Arc::strong_count(&old) <= 1 {
+                                            to_drop.push(old);
                                         }
                                     }
+                                    if let Some(prev) = rt.current_image.take() {
+                                        rt.retired_image = Some(prev);
+                                    }
+                                    rt.current_image_pixels = 0;
+                                    let static_img = cached_static_head_case_render_image(
+                                        head_case,
+                                        asleep,
+                                        waiting,
+                                        failed,
+                                        responded,
+                                        target_pixels,
+                                    );
+                                    PaintPlan::HeadCase {
+                                        image: static_img,
+                                        ring_kind: live_props.cutout_ring,
+                                        dark_scheme: live_props.dark_scheme,
+                                        left_px: 0.0,
+                                        top_px: 0.0,
+                                        draw_px: base_size,
+                                    }
                                 } else {
-                                    let breathe_scale =
-                                        if resolved.breathe_amount > 0.0 && is_animating {
-                                            let wave = ((std::f64::consts::TAU * now_sec)
-                                                / AVATAR_BREATHE_PERIOD_SEC)
-                                                .cos();
-                                            (1.0 - resolved.breathe_amount * wave) as f32
-                                        } else {
-                                            1.0
-                                        };
-                                    let optical_box = live_props.optical_box_px() * breathe_scale;
-                                    let optical_offset_y = live_props.optical_offset_px();
-                                    let plush_px = optical_box * resolved.plush_body_scale;
-                                    let target_pixels = plush_pixels(plush_px, scale_factor);
+                                    let target_fps = if settling
+                                        || interacting
+                                        || pointer_anim_active
+                                        || power_active
+                                        || !live_props.motion.is_static()
+                                    {
+                                        HEAD_CASE_INTERACTIVE_FPS
+                                    } else {
+                                        HEAD_CASE_WORKING_FPS
+                                    };
+                                    requested_fps = Some(target_fps);
+                                    let min_dt = 1.0 / f64::from(target_fps.max(1));
+                                    let need_fresh = rt.current_image.is_none()
+                                        || rt.current_image_pixels != target_pixels
+                                        || changed
+                                        || power_active
+                                        || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
 
-                                    if !is_animating {
-                                        let static_img = if live_props.follow_pointer
-                                            && window_focused
-                                            && rt.pointer_gaze.is_some()
-                                        {
-                                            if !changed
-                                                && rt.current_image_pixels == target_pixels
-                                                && let Some(ref cached) = rt.current_image
-                                            {
-                                                cached.clone()
-                                            } else {
-                                                let rgba =
-                                                    composite_plush_rgba(&sample, target_pixels);
-                                                let fresh = rgba_to_gpui_render_image(rgba);
-                                                if let Some(old) = rt.retired_image.take() {
-                                                    if Arc::strong_count(&old) <= 1 {
-                                                        to_drop.push(old);
-                                                    }
-                                                }
-                                                rt.retired_image =
-                                                    rt.current_image.replace(fresh.clone());
-                                                rt.current_image_pixels = target_pixels;
-                                                fresh
+                                    let power_t = if power_active {
+                                        Some(
+                                            ((now_sec - rt.power_start_sec)
+                                                / HEAD_CASE_POWER_DURATION_SEC)
+                                                .clamp(0.001, 0.999),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let hover_env = head_case_emote_envelope(
+                                        now_sec - rt.hover_emote_start_sec,
+                                        HEAD_CASE_POWER_DURATION_SEC,
+                                    );
+                                    let emote_k = if let Some(pt) = power_t {
+                                        head_case_power_envelope(pt)
+                                    } else if interacting {
+                                        hover_env * 0.65
+                                    } else if settling {
+                                        let fade = ((rt.morph_settle_until_sec - now_sec)
+                                            / MORPH_SETTLE_SEC)
+                                            .clamp(0.0, 1.0);
+                                        hover_env * 0.65 * fade
+                                    } else if thinking || working {
+                                        head_case_thinking_emote_k(anim_t)
+                                    } else {
+                                        0.0
+                                    };
+                                    let has_smooth_gaze = rt.smooth_pointer.0.abs() > 0.015
+                                        || rt.smooth_pointer.1.abs() > 0.015;
+                                    let pointer_xy = if live_props.follow_pointer
+                                        && window_focused
+                                        && (rt.pointer_gaze.is_some() || has_smooth_gaze)
+                                    {
+                                        Some(rt.smooth_pointer)
+                                    } else {
+                                        None
+                                    };
+
+                                    let img_to_paint = if need_fresh {
+                                        let mut hc_in = HeadCaseMotionInput::calm(
+                                            head_case,
+                                            anim_t,
+                                            base_size >= 64.0,
+                                        );
+                                        hc_in.mood = live_props.mood;
+                                        hc_in.power_t = power_t;
+                                        hc_in.emote_k = emote_k;
+                                        hc_in.pointer_xy = pointer_xy;
+                                        hc_in.asleep = asleep;
+                                        hc_in.thinking = thinking;
+                                        hc_in.working = working;
+                                        hc_in.waiting = waiting;
+                                        hc_in.responded = responded;
+                                        hc_in.failed = failed;
+                                        let (fresh, evicted) = cached_live_head_case_render_image(
+                                            &hc_in,
+                                            target_pixels,
+                                        );
+                                        for ev in evicted {
+                                            if Arc::strong_count(&ev) <= 1 {
+                                                to_drop.push(ev);
                                             }
-                                        } else {
+                                        }
+                                        let same_frame =
+                                            rt.current_image.as_ref().is_some_and(|cur| {
+                                                cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
+                                            });
+                                        if !same_frame {
                                             if let Some(old) = rt.retired_image.take() {
                                                 if Arc::strong_count(&old) <= 1 {
                                                     to_drop.push(old);
                                                 }
                                             }
-                                            if let Some(prev) = rt.current_image.take() {
-                                                rt.retired_image = Some(prev);
-                                            }
-                                            rt.current_image_pixels = 0;
-                                            cached_static_plush_render_image(&sample, target_pixels)
-                                        };
-                                        let plush_left = (base_size - plush_px) * 0.5;
-                                        let plush_top =
-                                            (base_size - plush_px) * 0.5 + optical_offset_y;
-                                        PaintPlan::Plush {
-                                            image: static_img,
-                                            ring_kind: live_props.cutout_ring,
-                                            shape: resolved.shape,
-                                            silhouette: sample.silhouette,
-                                            dark_scheme: live_props.dark_scheme,
-                                            plush_left,
-                                            plush_top,
-                                            plush_px,
-                                            shanhaijing_circle: false,
+                                            rt.retired_image =
+                                                rt.current_image.replace(fresh.clone());
                                         }
+                                        rt.current_image_pixels = target_pixels;
+                                        rt.last_frame_sec = now_sec;
+                                        fresh
                                     } else {
-                                        let target_fps = if settling
-                                            || interacting
-                                            || pointer_anim_active
-                                            || !live_props.motion.is_static()
-                                        {
-                                            AVATAR_FPS
-                                        } else {
-                                            resolved.fps.min(BACKGROUND_AVATAR_FPS).max(1)
-                                        };
-                                        requested_fps = Some(target_fps);
-                                        let min_dt = 1.0 / f64::from(target_fps.max(1));
-                                        let need_fresh = rt.current_image.is_none()
-                                            || rt.current_image_pixels != target_pixels
-                                            || changed
-                                            || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
-                                        let img_to_paint = if need_fresh {
-                                            let (fresh, evicted) =
-                                                cached_animated_plush_render_image(
-                                                    &sample,
-                                                    target_pixels,
-                                                );
-                                            for ev in evicted {
-                                                if Arc::strong_count(&ev) <= 1 {
-                                                    to_drop.push(ev);
-                                                }
-                                            }
-                                            let same_frame =
-                                                rt.current_image.as_ref().is_some_and(|cur| {
-                                                    cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
-                                                });
-                                            if !same_frame {
-                                                if let Some(old) = rt.retired_image.take() {
-                                                    if Arc::strong_count(&old) <= 1 {
-                                                        to_drop.push(old);
-                                                    }
-                                                }
-                                                rt.retired_image =
-                                                    rt.current_image.replace(fresh.clone());
-                                            }
-                                            rt.current_image_pixels = target_pixels;
-                                            rt.last_frame_sec = now_sec;
-                                            fresh
-                                        } else {
-                                            rt.current_image
-                                                .clone()
-                                                .expect("current_image present when !need_fresh")
-                                        };
-                                        let shake_dx = (sample.shake_deg * 0.14) as f32;
-                                        let plush_left = (base_size - plush_px) * 0.5 + shake_dx;
-                                        let plush_top =
-                                            (base_size - plush_px) * 0.5 + optical_offset_y;
-                                        PaintPlan::Plush {
-                                            image: img_to_paint,
-                                            ring_kind: live_props.cutout_ring,
-                                            shape: resolved.shape,
-                                            silhouette: sample.silhouette,
-                                            dark_scheme: live_props.dark_scheme,
-                                            plush_left,
-                                            plush_top,
-                                            plush_px,
-                                            shanhaijing_circle: false,
-                                        }
+                                        rt.current_image
+                                            .clone()
+                                            .expect("current_image present when !need_fresh")
+                                    };
+                                    let shake_dx = (sample.shake_deg * 0.12) as f32;
+                                    PaintPlan::HeadCase {
+                                        image: img_to_paint,
+                                        ring_kind: live_props.cutout_ring,
+                                        dark_scheme: live_props.dark_scheme,
+                                        left_px: shake_dx,
+                                        top_px: 0.0,
+                                        draw_px: base_size,
                                     }
                                 }
                             } else {
@@ -1810,16 +1748,13 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 window,
                             );
                         }
-                        PaintPlan::Plush {
+                        PaintPlan::HeadCase {
                             image,
                             ring_kind,
-                            shape,
-                            silhouette,
                             dark_scheme,
-                            plush_left,
-                            plush_top,
-                            plush_px,
-                            shanhaijing_circle,
+                            left_px,
+                            top_px,
+                            draw_px,
                         } => {
                             if publish_dock_mirror {
                                 if let Some(old_dock_img) =
@@ -1828,45 +1763,29 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             instance_key: spec_arc.instance_key.clone(),
                                             image_id: image.id.0 as u64,
                                             image: image.clone(),
-                                            offset_x: plush_left,
-                                            offset_y: plush_top,
-                                            draw_size: plush_px,
+                                            offset_x: left_px,
+                                            offset_y: top_px,
+                                            draw_size: draw_px,
                                             base_size,
-                                            clip_circle: shanhaijing_circle,
+                                            clip_circle: true,
                                         },
                                     )
                                 {
                                     crate::ui::defer_drop_exclusive_images(window, [old_dock_img]);
                                 }
                             }
-                            let plush_bounds = Bounds::new(
+                            let draw_bounds = Bounds::new(
                                 point(
-                                    bounds.origin.x + px(plush_left),
-                                    bounds.origin.y + px(plush_top),
+                                    bounds.origin.x + px(left_px),
+                                    bounds.origin.y + px(top_px),
                                 ),
-                                size(px(plush_px), px(plush_px)),
+                                size(px(draw_px), px(draw_px)),
                             );
                             if let Some(rk) = ring_kind {
-                                if shanhaijing_circle {
-                                    paint_circular_cutout_ring(
-                                        plush_bounds,
-                                        rk,
-                                        dark_scheme,
-                                        window,
-                                    );
-                                } else {
-                                    paint_cutout_ring(
-                                        plush_bounds,
-                                        rk,
-                                        shape,
-                                        &silhouette,
-                                        dark_scheme,
-                                        window,
-                                    );
-                                }
+                                paint_circular_cutout_ring(draw_bounds, rk, dark_scheme, window);
                             }
                             let _ = window.paint_image(
-                                plush_bounds,
+                                draw_bounds,
                                 Corners::default(),
                                 image,
                                 0,
@@ -2067,26 +1986,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_follow_pointer_shanhaijing_avatar_settles_to_zero_fps() {
+    fn idle_follow_pointer_head_case_avatar_settles_to_zero_fps_and_wakes_on_click_power() {
         // Pure guard: idle follow_pointer avatar must NOT animate when !resolved_animated,
-        // !settling, !interacting, and !pointer_anim_active (hero_ambient_live lock removed).
-        assert!(!shanhaijing_should_animate(false, false, false, false, false, true));
-        assert!(shanhaijing_should_animate(true, false, false, false, false, true));
-        assert!(shanhaijing_should_animate(false, true, false, false, false, true));
-        assert!(shanhaijing_should_animate(false, false, true, false, false, true));
-        assert!(shanhaijing_should_animate(false, false, false, true, false, true));
-        assert!(!shanhaijing_should_animate(true, true, true, true, true, true));
-        assert!(!shanhaijing_should_animate(true, true, true, true, false, false));
+        // !settling, !interacting, !pointer_anim_active, and !power_active.
+        assert!(!head_case_should_animate(false, false, false, false, false, false, true));
+        assert!(head_case_should_animate(true, false, false, false, false, false, true));
+        assert!(head_case_should_animate(false, true, false, false, false, false, true));
+        assert!(head_case_should_animate(false, false, true, false, false, false, true));
+        assert!(head_case_should_animate(false, false, false, true, false, false, true));
+        assert!(head_case_should_animate(false, false, false, false, true, false, true));
+        assert!(!head_case_should_animate(true, true, true, true, true, true, true));
+        assert!(!head_case_should_animate(true, true, true, true, true, false, false));
 
         // Stateful lifecycle: follow_pointer=true idle starts at 0 FPS, wakes on nearby pointer
-        // move, and cleanly settles back to 0 FPS after MORPH_SETTLE_SEC (0.85s).
+        // move, settles to 0 FPS after MORPH_SETTLE_SEC, wakes on click-power, and settles to
+        // 0 FPS after HEAD_CASE_POWER_DURATION_SEC.
         let key = "test-follow-pointer-idle-zero-fps";
-        let mut props = AgentAvatarProps::new("shj-hero-idle-test")
+        let mut props = AgentAvatarProps::new("hc-hero-idle-test")
             .with_size(52.0)
             .with_allow_hover_face(true)
             .with_follow_pointer(true);
         props.mood = AvatarMood::Idle;
-        let spec = LiveAvatarSpec::new(key, props.clone());
+        let spec = LiveAvatarSpec::new(key, props.clone()).with_head_case(Some(HeadCaseId::Shakya));
 
         let idle0 = step_live_avatar_for_test(&spec, Some(false), 50.0, 50_000);
         assert!(!idle0.is_animating, "idle follow_pointer avatar must start at 0 FPS");
@@ -2131,11 +2052,29 @@ mod tests {
         assert_eq!(settled.resolved.fps, 0);
         assert!(!is_live_avatar_animating(key));
 
+        // Click-to-trigger signature power wakes an idle avatar for HEAD_CASE_POWER_DURATION_SEC.
+        let _ = trigger_live_avatar_power_at(key, 60.0);
+        let power_mid = step_live_avatar_for_test(&spec, Some(false), 61.2, 61_200);
+        assert!(power_mid.is_animating, "click-power must animate during 2.8s window");
+        assert!(is_live_avatar_animating(key));
+
+        let power_done = step_live_avatar_for_test(
+            &spec,
+            Some(false),
+            60.0 + HEAD_CASE_POWER_DURATION_SEC + 0.35,
+            63_200,
+        );
+        assert!(
+            !power_done.is_animating,
+            "click-power must settle cleanly back to 0 FPS after duration"
+        );
+        assert!(!is_live_avatar_animating(key));
+
         // Working / Thinking mood still activates animation.
         let mut working_props = props;
         working_props.mood = AvatarMood::Working;
         let working_spec = LiveAvatarSpec::new(key, working_props);
-        let working = step_live_avatar_for_test(&working_spec, Some(false), 53.0, 53_000);
+        let working = step_live_avatar_for_test(&working_spec, Some(false), 65.0, 65_000);
         assert!(working.is_animating);
         assert!(is_live_avatar_animating(key));
     }
@@ -2262,15 +2201,15 @@ mod tests {
     }
 
     #[test]
-    fn shanhaijing_live_lru_cache_hits_over_95_percent_and_evicts_lru() {
+    fn head_case_live_lru_cache_hits_over_95_percent_and_evicts_lru() {
         // Pure LRU eviction order & ImageId preservation test (no disk assets required).
-        let mut lru = ShanhaijingLiveLruCache::new(2);
-        let mk_key = |phase: u16| ShanhaijingLiveFrameKey {
-            beast_id: 0,
+        let mut lru = HeadCaseLiveLruCache::new(2);
+        let mk_key = |phase: u16| HeadCaseLiveFrameKey {
+            head_case_id: 0,
             target_pixels: 64,
             state_bits: 0,
             quantized_phase: phase,
-            quantized_emote: 0,
+            quantized_power: 0,
             quantized_gaze_x: 0,
             quantized_gaze_y: 0,
         };
@@ -2292,37 +2231,35 @@ mod tests {
         assert!(lru.get(&mk_key(1)).is_some());
         assert!(lru.get(&mk_key(3)).is_some());
 
-        if !shanhaijing_assets_available() {
-            return;
-        }
-
-        // End-to-end quantized Shanhaijing live cache test: warm 1 cycle, measure steady state.
-        let beast = ShanhaijingBeastId::Phoenix;
-        let period = shanhaijing_loop_period_sec(beast);
+        // End-to-end quantized Head Cases live cache test: warm 1 cycle, measure steady state.
+        let hc = HeadCaseId::Guanyin;
+        let period = HEAD_CASE_DEFAULT_LOOP_SEC;
         let warm_steps = ((period * 24.0).ceil() as usize) + 4;
         for step in 0..warm_steps {
             let t = (step as f64) / 24.0;
-            let mut input = ShanhaijingMotionInput::calm(beast, t, false);
+            let mut input = HeadCaseMotionInput::calm(hc, t, false);
             input.thinking = true;
-            input.emote_k = shanhaijing_thinking_emote_k(t, beast);
-            let _ = cached_live_shanhaijing_render_image_with_status(&input, 64);
+            input.emote_k = head_case_thinking_emote_k(t);
+            let _ = cached_live_head_case_render_image_with_status(&input, 64);
         }
 
         let mut hits = 0usize;
         let total = 200usize;
-        let mut prev: Option<(ShanhaijingLiveFrameKey, Arc<RenderImage>)> = None;
+        let mut prev: Option<(HeadCaseLiveFrameKey, Arc<RenderImage>)> = None;
         for step in warm_steps..(warm_steps + total) {
             let t = (step as f64) / 24.0;
-            let mut input = ShanhaijingMotionInput::calm(beast, t, false);
+            let mut input = HeadCaseMotionInput::calm(hc, t, false);
             input.thinking = true;
-            input.emote_k = shanhaijing_thinking_emote_k(t, beast);
-            let (key, _) = quantize_shanhaijing_motion_input(&input, 64);
-            let (img, evicted, hit) = cached_live_shanhaijing_render_image_with_status(&input, 64)
-                .expect("shanhaijing live frame");
+            input.emote_k = head_case_thinking_emote_k(t);
+            let (key, _) = quantize_head_case_motion_input(&input, 64);
+            let (img, evicted, hit) = cached_live_head_case_render_image_with_status(&input, 64);
             if hit {
                 hits += 1;
             }
-            assert!(evicted.is_empty(), "single active beast must not evict from 256-entry LRU");
+            assert!(
+                evicted.is_empty(),
+                "single active head case must not evict from 256-entry LRU"
+            );
             if let Some((prev_key, ref prev_img)) = prev {
                 if prev_key == key {
                     assert_eq!(prev_img.id, img.id, "cache hit must preserve exact ImageId");
@@ -2334,7 +2271,7 @@ mod tests {
         let hit_rate = (hits as f64) / (total as f64);
         assert!(
             hit_rate >= 0.95,
-            "steady-state Shanhaijing live LRU hit rate must be >= 95%, got {:.1}% ({hits}/{total})",
+            "steady-state Head Cases live LRU hit rate must be >= 95%, got {:.1}% ({hits}/{total})",
             hit_rate * 100.0
         );
     }

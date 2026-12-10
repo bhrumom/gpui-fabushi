@@ -6391,7 +6391,17 @@ impl AppShell {
         let is_dark = pal.mode.is_dark();
         let lang = self.active_lang_id();
 
-        let (fab_opt, draft_opt, name_val, title_val, desc_val, preedit, text_focus, save_error) = {
+        let (
+            fab_opt,
+            draft_opt,
+            name_val,
+            title_val,
+            desc_val,
+            preedit,
+            text_focus,
+            save_error,
+            avatar_cat_tab,
+        ) = {
             let insp = self.inspector.read(cx);
             let fab = insp.active_fabushi_bot.clone();
             let draft = insp
@@ -6422,6 +6432,7 @@ impl AppShell {
                 insp.openbot_input_preedit(cx),
                 insp.openbot_text_focus,
                 insp.bot_autosave.save_error.clone(),
+                insp.bot_avatar_category_tab,
             )
         };
 
@@ -6437,6 +6448,14 @@ impl AppShell {
         let cur_hue = parsed_color.hue;
         let cur_color_hex = parsed_color.color_hex;
         let cur_shape = draft.shape;
+        let cur_head_case = if draft.style_flat {
+            None
+        } else {
+            draft
+                .head_case_spec
+                .as_deref()
+                .and_then(fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse)
+        };
         let is_flat = draft.style_flat;
         let cur_expr = draft.expression;
         let custom_photo = draft.custom_photo.clone();
@@ -6535,6 +6554,22 @@ impl AppShell {
                         .object_fit(ObjectFit::Cover),
                 )
                 .into_any_element()
+        } else if let Some(hc) = cur_head_case {
+            crate::components::avatar::render_head_case_bot_avatar_interactive(
+                format!("dot-bot-edit-hero:{target_bot_id}"),
+                None,
+                &seed_base,
+                hc,
+                76.0,
+                AvatarMood::Idle,
+                None,
+                false,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                true,
+                None,
+                is_dark,
+            )
+            .into_any_element()
         } else {
             make_preview(cur_shape, cur_expr, 76.0).into_any_element()
         };
@@ -6774,7 +6809,7 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(lang, "神兽", "Mythic")),
+                            .child(tr_str(lang, "人像", "2.5D")),
                     )
                     .child(
                         div()
@@ -6865,7 +6900,11 @@ impl AppShell {
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     trigger_grok_avatar_bounce(&agent_reset);
+                                    crate::components::bloub_avatar::trigger_live_avatar_power(
+                                        &format!("dot-bot-edit-hero:{target_bot_id}"),
+                                    );
                                     this.inspector.update(cx, |insp, icx| {
+                                        insp.bot_avatar_category_tab = 0;
                                         insp.reset_bot_avatar_draft();
                                         icx.notify();
                                     });
@@ -6900,13 +6939,13 @@ impl AppShell {
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     trigger_grok_avatar_bounce(&agent_shuffle);
+                                    crate::components::bloub_avatar::trigger_live_avatar_power(
+                                        &format!("dot-bot-edit-hero:{target_bot_id}"),
+                                    );
                                     let tick = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.subsec_nanos() as usize)
                                         .unwrap_or(1);
-                                    let next_shape = BloubShape::ALL[tick % BloubShape::ALL.len()];
-                                    let next_expr = BloubExpression::ALL
-                                        [(tick / 7) % BloubExpression::ALL.len()];
                                     let next_choice = AVATAR_COLOR_CHOICES
                                         [(tick / 13) % AVATAR_COLOR_CHOICES.len()];
                                     let color_val = match next_choice {
@@ -6918,9 +6957,21 @@ impl AppShell {
                                         }
                                     };
                                     this.inspector.update(cx, |insp, icx| {
-                                        insp.shuffle_bot_avatar_draft(
-                                            next_shape, next_expr, color_val,
-                                        );
+                                        if !is_flat {
+                                            let all = crate::components::avatar::FABUSHI_ALL_HEAD_CASE_PRESETS;
+                                            let pick_idx = tick % all.len();
+                                            insp.bot_avatar_category_tab = u8::from(pick_idx >= 12);
+                                            insp.set_bot_avatar_draft_head_case(all[pick_idx].0);
+                                            insp.set_bot_avatar_draft_color(color_val);
+                                        } else {
+                                            let next_shape =
+                                                BloubShape::ALL[tick % BloubShape::ALL.len()];
+                                            let next_expr = BloubExpression::ALL
+                                                [(tick / 7) % BloubExpression::ALL.len()];
+                                            insp.shuffle_bot_avatar_draft(
+                                                next_shape, next_expr, color_val,
+                                            );
+                                        }
                                         icx.notify();
                                     });
                                     cx.notify();
@@ -6935,109 +6986,302 @@ impl AppShell {
                     ),
             );
 
-        // Dot-style 5-column rounded-square avatar tile grid (`image_3.png`):
-        // Tile 0 = Upload custom image; Tiles 1..=13 = All 13 OpenBot silhouettes!
-        let mut shape_tiles: Vec<AnyElement> = Vec::with_capacity(14);
-        shape_tiles.push(
-            div()
-                .id("dot-bot-avatar-upload-tile")
-                .flex_1()
-                .h(px(50.0))
-                .cursor_pointer()
-                .rounded(px(12.0))
-                .bg(tile_bg)
-                .border_1()
-                .border_color(if has_custom_photo {
-                    selected_ring
-                } else {
-                    border_soft
-                })
-                .hover(move |s| s.bg(tile_hover))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.handle_inspector_action(InspectorAction::OpenEditPeer, cx);
-                        cx.notify();
-                    }),
-                )
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::Upload,
-                    15.0,
-                    ob.text_secondary(),
-                ))
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(ob.text_muted())
-                        .child(tr_str(lang, "上传", "Photo")),
-                )
-                .into_any_element(),
-        );
-
-        for (idx, &shape) in BloubShape::ALL.iter().enumerate() {
-            let selected = !has_custom_photo && cur_shape == shape;
-            let agent_bounce = seed_base.clone();
-            shape_tiles.push(
+        // Dot-style 5-column rounded-square avatar tile grid:
+        // Non-flat mode shows category switcher (佛经人物 · 12 / 工坊山海 · 18) + Upload + Head Cases;
+        // Flat mode shows Upload + all 13 OpenBot silhouettes.
+        let mut shape_grid = div().w_full().flex().flex_col().gap(px(5.0));
+        let upload_tile = div()
+            .id("dot-bot-avatar-upload-tile")
+            .flex_1()
+            .h(px(54.0))
+            .cursor_pointer()
+            .rounded(px(12.0))
+            .bg(tile_bg)
+            .border_1()
+            .border_color(if has_custom_photo {
+                selected_ring
+            } else {
+                border_soft
+            })
+            .hover(move |s| s.bg(tile_hover))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_inspector_action(InspectorAction::OpenEditPeer, cx);
+                    cx.notify();
+                }),
+            )
+            .child(openbot_stage_icon(
+                OpenBotStageIcon::Upload,
+                15.0,
+                ob.text_secondary(),
+            ))
+            .child(
                 div()
-                    .id(SharedString::from(format!("dot-bot-shape-tile-{idx}")))
-                    .relative()
-                    .flex_1()
-                    .h(px(50.0))
-                    .cursor_pointer()
-                    .rounded(px(12.0))
+                    .text_size(px(9.5))
+                    .text_color(ob.text_muted())
+                    .child(tr_str(lang, "上传", "Photo")),
+            )
+            .into_any_element();
+
+        let mut shape_tiles: Vec<AnyElement> = Vec::with_capacity(20);
+        shape_tiles.push(upload_tile);
+
+        if !is_flat {
+            let active_cat = if avatar_cat_tab == 1 { 1u8 } else { 0u8 };
+            let active_pill_bg: Rgba = if is_dark {
+                rgb(0x36363B).into()
+            } else {
+                rgb(0xFFFFFF).into()
+            };
+            shape_grid = shape_grid.child(
+                div()
+                    .w_full()
+                    .p(px(2.5))
+                    .rounded(px(10.0))
                     .bg(tile_bg)
-                    .when(selected, |el| el.border_2().border_color(selected_ring))
-                    .when(!selected, |el| el.border_1().border_color(border_soft))
-                    .hover(move |s| s.bg(tile_hover))
+                    .border_1()
+                    .border_color(border_soft)
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            trigger_grok_avatar_bounce(&agent_bounce);
-                            this.inspector.update(cx, |insp, icx| {
-                                insp.set_bot_avatar_draft_shape(shape);
-                                icx.notify();
-                            });
-                            cx.notify();
-                        }),
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("dot-bot-avatar-cat-sutra")
+                            .flex_1()
+                            .cursor_pointer()
+                            .py(px(4.0))
+                            .rounded(px(7.5))
+                            .bg(if active_cat == 0 {
+                                active_pill_bg
+                            } else {
+                                Rgba::default()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(if active_cat == 0 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active_cat == 0 {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.inspector.update(cx, |insp, icx| {
+                                        insp.bot_avatar_category_tab = 0;
+                                        icx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "佛经人物 · 12", "Sutra · 12")),
                     )
-                    .child(make_preview(shape, cur_expr, 34.0))
-                    .when(selected, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .right(px(4.0))
-                                .bottom(px(4.0))
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .rounded_full()
-                                .bg(modal_bg)
-                                .border_1()
-                                .border_color(border_soft)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Edit,
-                                    8.5,
-                                    ob.text_primary(),
-                                )),
-                        )
-                    })
-                    .into_any_element(),
+                    .child(
+                        div()
+                            .id("dot-bot-avatar-cat-crew")
+                            .flex_1()
+                            .cursor_pointer()
+                            .py(px(4.0))
+                            .rounded(px(7.5))
+                            .bg(if active_cat == 1 {
+                                active_pill_bg
+                            } else {
+                                Rgba::default()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(if active_cat == 1 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active_cat == 1 {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.inspector.update(cx, |insp, icx| {
+                                        insp.bot_avatar_category_tab = 1;
+                                        icx.notify();
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "工坊山海 · 18", "Crew · 18")),
+                    ),
             );
+
+            let presets_slice: &[(&str, &str)] = if active_cat == 0 {
+                &crate::components::avatar::FABUSHI_SUTRA_AVATAR_PRESETS
+            } else {
+                &crate::components::avatar::FABUSHI_CREW_AVATAR_PRESETS
+            };
+            for (idx, &(spec, label)) in presets_slice.iter().enumerate() {
+                let tile_hc = fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse(spec);
+                let selected = !has_custom_photo && tile_hc.is_some() && tile_hc == cur_head_case;
+                let (zh_name, en_name) = match label.split_once('·') {
+                    Some((zh, en)) => (zh.trim(), en.trim()),
+                    None => (label.trim(), ""),
+                };
+                let agent_bounce = seed_base.clone();
+                let shape_spec = spec.to_string();
+                let preview = crate::components::avatar::render_canonical_bot_avatar(
+                    &format!("dot-modal-hc-{active_cat}-{idx}-{spec}"),
+                    Some(spec),
+                    cur_color_hex.as_deref(),
+                    30.0,
+                    AvatarMood::Idle,
+                    None,
+                    is_dark,
+                );
+                shape_tiles.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "dot-bot-hc-tile-{active_cat}-{idx}"
+                        )))
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(54.0))
+                        .px(px(2.0))
+                        .cursor_pointer()
+                        .rounded(px(12.0))
+                        .bg(tile_bg)
+                        .when(selected, |el| el.border_2().border_color(selected_ring))
+                        .when(!selected, |el| el.border_1().border_color(border_soft))
+                        .hover(move |s| s.bg(tile_hover))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(1.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                trigger_grok_avatar_bounce(&agent_bounce);
+                                crate::components::bloub_avatar::trigger_live_avatar_power(
+                                    &format!("dot-bot-edit-hero:{target_bot_id}"),
+                                );
+                                this.inspector.update(cx, |insp, icx| {
+                                    insp.set_bot_avatar_draft_head_case(shape_spec.clone());
+                                    icx.notify();
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(preview)
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .line_height(px(10.5))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(zh_name),
+                        )
+                        .when(!en_name.is_empty(), |tile| {
+                            tile.child(
+                                div()
+                                    .text_size(px(7.5))
+                                    .line_height(px(8.5))
+                                    .text_color(ob.text_muted())
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(en_name),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        } else {
+            for (idx, &shape) in BloubShape::ALL.iter().enumerate() {
+                let selected = !has_custom_photo && cur_shape == shape;
+                let agent_bounce = seed_base.clone();
+                shape_tiles.push(
+                    div()
+                        .id(SharedString::from(format!("dot-bot-shape-tile-{idx}")))
+                        .relative()
+                        .flex_1()
+                        .h(px(54.0))
+                        .cursor_pointer()
+                        .rounded(px(12.0))
+                        .bg(tile_bg)
+                        .when(selected, |el| el.border_2().border_color(selected_ring))
+                        .when(!selected, |el| el.border_1().border_color(border_soft))
+                        .hover(move |s| s.bg(tile_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                trigger_grok_avatar_bounce(&agent_bounce);
+                                this.inspector.update(cx, |insp, icx| {
+                                    insp.set_bot_avatar_draft_shape(shape);
+                                    icx.notify();
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(make_preview(shape, cur_expr, 34.0))
+                        .when(selected, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(4.0))
+                                    .bottom(px(4.0))
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .rounded_full()
+                                    .bg(modal_bg)
+                                    .border_1()
+                                    .border_color(border_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::Edit,
+                                        8.5,
+                                        ob.text_primary(),
+                                    )),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
         }
 
-        let mut shape_grid = div().w_full().flex().flex_col().gap(px(5.0));
         let mut iter = shape_tiles.into_iter();
         loop {
             let chunk: Vec<AnyElement> = iter.by_ref().take(5).collect();
@@ -7050,7 +7294,7 @@ impl AppShell {
                 row = row.child(tile);
             }
             for _ in 0..missing {
-                row = row.child(div().flex_1().h(px(50.0)));
+                row = row.child(div().flex_1().h(px(54.0)));
             }
             shape_grid = shape_grid.child(row);
         }

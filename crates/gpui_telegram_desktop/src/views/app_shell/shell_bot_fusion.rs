@@ -8146,6 +8146,25 @@ impl AppShell {
                 } else {
                     fab.agent_id.clone()
                 };
+                if !parsed.style_flat {
+                    if let Some(head_case) = parsed.head_case {
+                        return crate::components::avatar::render_head_case_bot_avatar_interactive(
+                            flight_instance_key,
+                            None,
+                            &seed_base,
+                            head_case,
+                            size_px,
+                            mood,
+                            activity,
+                            false,
+                            crate::components::bloub_avatar::AvatarMotionMode::Idle,
+                            false,
+                            None,
+                            is_dark,
+                        )
+                        .into_any_element();
+                    }
+                }
                 let effective_seed = if parsed.style_flat {
                     if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_base)
                         == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat

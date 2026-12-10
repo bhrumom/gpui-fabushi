@@ -1798,6 +1798,22 @@ pub fn render_fabushi_plush_avatar_interactive(
                 dark_scheme,
             );
         }
+        if let Some(head_case) = parsed.head_case {
+            return crate::components::avatar::render_head_case_bot_avatar_interactive(
+                instance_key,
+                hover_group_key,
+                seed,
+                head_case,
+                size_px,
+                mood,
+                activity,
+                working_faces,
+                motion,
+                follow_pointer,
+                None,
+                dark_scheme,
+            );
+        }
         let stripped = lower_shape
             .strip_prefix("plush:")
             .unwrap_or(lower_shape.as_str());

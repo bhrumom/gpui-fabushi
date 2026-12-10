@@ -28,6 +28,7 @@ fabushi_subscription = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
 gpui = { workspace = true }
 image = { workspace = true }
+tiny-skia = "0.11.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }

@@ -1434,21 +1434,22 @@ pub fn render_bot_avatar_editor_popover(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.bot_avatar_style_flat = false;
-                                let shape_spec =
-                                    crate::components::avatar::format_fabushi_avatar_shape_spec(
-                                        false, cur_shape, cur_expr,
-                                    );
+                                let default_spec = if this.bot_avatar_category_tab == 1 {
+                                    "headcase:astro"
+                                } else {
+                                    "sutra:shakya"
+                                };
                                 this.pending_action = Some(InspectorAction::PatchFabushiBot {
                                     bot_id: target_bot_id,
                                     req: PatchFabushiBotRequest {
-                                        avatar_shape: Some(shape_spec),
+                                        avatar_shape: Some(default_spec.to_string()),
                                         ..Default::default()
                                     },
                                 });
                                 cx.notify();
                             }),
                         )
-                        .child(tr_str(lang, "神兽", "Mythic")),
+                        .child(tr_str(lang, "人像", "2.5D")),
                 )
                 .child(
                     div()
@@ -1510,13 +1511,17 @@ pub fn render_bot_avatar_editor_popover(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 trigger_grok_avatar_bounce(&agent_reset);
+                                crate::components::bloub_avatar::trigger_live_avatar_power(
+                                    &format!("inspector-hero:{target_bot_id}"),
+                                );
                                 this.bot_avatar_style_flat = false;
+                                this.bot_avatar_category_tab = 0;
                                 this.bot_avatar_expression = BloubExpression::Neutre;
                                 this.bot_avatar_custom_photo = None;
                                 this.pending_action = Some(InspectorAction::PatchFabushiBot {
                                     bot_id: target_bot_id,
                                     req: PatchFabushiBotRequest {
-                                        avatar_shape: Some("plush:cercle".to_string()),
+                                        avatar_shape: Some("sutra:shakya".to_string()),
                                         avatar_color: Some(String::new()),
                                         ..Default::default()
                                     },
@@ -1541,26 +1546,33 @@ pub fn render_bot_avatar_editor_popover(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 trigger_grok_avatar_bounce(&agent_shuffle);
+                                crate::components::bloub_avatar::trigger_live_avatar_power(
+                                    &format!("inspector-hero:{target_bot_id}"),
+                                );
                                 let tick = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.subsec_nanos() as usize)
                                     .unwrap_or(1);
-                                let next_shape = BloubShape::ALL[tick % BloubShape::ALL.len()];
-                                let next_expr =
-                                    BloubExpression::ALL[(tick / 7) % BloubExpression::ALL.len()];
                                 let next_choice =
                                     AVATAR_COLOR_CHOICES[(tick / 13) % AVATAR_COLOR_CHOICES.len()];
                                 let color_val = match next_choice {
                                     AvatarColorChoice::Hue { hue, .. } => hue.swatch().to_string(),
                                     AvatarColorChoice::Preset { color, .. } => color.to_string(),
                                 };
-                                this.bot_avatar_expression = next_expr;
-                                let shape_spec =
+                                let shape_spec = if !this.bot_avatar_style_flat {
+                                    let all = crate::components::avatar::FABUSHI_ALL_HEAD_CASE_PRESETS;
+                                    let pick_idx = tick % all.len();
+                                    this.bot_avatar_category_tab = u8::from(pick_idx >= 12);
+                                    all[pick_idx].0.to_string()
+                                } else {
+                                    let next_shape = BloubShape::ALL[tick % BloubShape::ALL.len()];
+                                    let next_expr =
+                                        BloubExpression::ALL[(tick / 7) % BloubExpression::ALL.len()];
+                                    this.bot_avatar_expression = next_expr;
                                     crate::components::avatar::format_fabushi_avatar_shape_spec(
-                                        this.bot_avatar_style_flat,
-                                        next_shape,
-                                        next_expr,
-                                    );
+                                        true, next_shape, next_expr,
+                                    )
+                                };
                                 this.pending_action = Some(InspectorAction::PatchFabushiBot {
                                     bot_id: target_bot_id,
                                     req: PatchFabushiBotRequest {
@@ -1576,7 +1588,7 @@ pub fn render_bot_avatar_editor_popover(
                 ),
         );
 
-    // 5-column grid: 10 curated《山海经》mythic beasts in default mode, or 13 flat shapes
+    // 4-column grid: all 30 Head Cases across 佛经人物 · 12 and 工坊山海 · 18, or 13 flat shapes
     let mut shape_grid = div()
         .w_full()
         .px(px(10.0))
@@ -1585,27 +1597,117 @@ pub fn render_bot_avatar_editor_popover(
         .flex_col()
         .gap(px(4.0));
     if !is_flat {
+        let active_cat_tab = if inspector.bot_avatar_category_tab == 1 {
+            1u8
+        } else {
+            0u8
+        };
+        let active_hc = parsed
+            .head_case
+            .or_else(|| fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse(&fab.avatar_shape));
+        let cat_bar = div()
+            .w_full()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(ob.bg_canvas())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .id("bot-avatar-cat-sutra")
+                    .flex_1()
+                    .cursor_pointer()
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if active_cat_tab == 0 {
+                        ob.bg_control_active()
+                    } else {
+                        Rgba::default()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(if active_cat_tab == 0 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active_cat_tab == 0 {
+                        ob.text_primary()
+                    } else {
+                        ob.text_muted()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.bot_avatar_category_tab = 0;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "佛经人物 · 12", "Sutra · 12")),
+            )
+            .child(
+                div()
+                    .id("bot-avatar-cat-crew")
+                    .flex_1()
+                    .cursor_pointer()
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if active_cat_tab == 1 {
+                        ob.bg_control_active()
+                    } else {
+                        Rgba::default()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(if active_cat_tab == 1 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active_cat_tab == 1 {
+                        ob.text_primary()
+                    } else {
+                        ob.text_muted()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.bot_avatar_category_tab = 1;
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, "工坊山海 · 18", "Crew · 18")),
+            );
+        shape_grid = shape_grid.child(cat_bar);
+
+        let presets_slice: &[(&str, &str)] = if active_cat_tab == 0 {
+            &crate::components::avatar::FABUSHI_SUTRA_AVATAR_PRESETS
+        } else {
+            &crate::components::avatar::FABUSHI_CREW_AVATAR_PRESETS
+        };
         let current_lower = fab.avatar_shape.trim().to_ascii_lowercase();
-        let current_tok = current_lower
-            .strip_prefix("plush:")
-            .unwrap_or(current_lower.as_str())
-            .split('.')
-            .next()
-            .unwrap_or("");
-        for (row_idx, chunk) in crate::components::avatar::OPENBOT_PLUSH_AVATAR_PRESETS
-            .chunks(5)
-            .enumerate()
-        {
+        for (row_idx, chunk) in presets_slice.chunks(4).enumerate() {
             let mut row = div().w_full().flex().items_center().gap(px(4.0));
             for (col_idx, &(spec, label)) in chunk.iter().enumerate() {
-                let idx = row_idx * 5 + col_idx;
-                let preset_tok = spec.strip_prefix("plush:").unwrap_or(spec);
-                let selected = current_lower == spec || current_tok == preset_tok;
-                let short_name = label.split('·').last().map(str::trim).unwrap_or(label);
+                let idx = row_idx * 4 + col_idx;
+                let tile_hc = fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse(spec);
+                let selected = current_lower == spec
+                    || (tile_hc.is_some() && tile_hc == active_hc);
+                let (zh_name, en_name) = match label.split_once('·') {
+                    Some((zh, en)) => (zh.trim(), en.trim()),
+                    None => (label.trim(), ""),
+                };
                 let agent_bounce = seed_base.clone();
                 let shape_spec = spec.to_string();
                 let preview = crate::components::avatar::render_canonical_bot_avatar(
-                    &format!("insp-shanhai-{idx}-{preset_tok}"),
+                    &format!("insp-hc-{active_cat_tab}-{idx}-{spec}"),
                     Some(spec),
                     cur_color_hex.as_deref(),
                     30.0,
@@ -1615,9 +1717,13 @@ pub fn render_bot_avatar_editor_popover(
                 );
                 row = row.child(
                     div()
-                        .id(SharedString::from(format!("fabushi-insp-plush-{idx}")))
+                        .id(SharedString::from(format!(
+                            "fabushi-insp-plush-{active_cat_tab}-{idx}"
+                        )))
                         .flex_1()
+                        .min_w(px(0.0))
                         .py(px(4.0))
+                        .px(px(2.0))
                         .cursor_pointer()
                         .rounded(px(8.0))
                         .bg(if selected {
@@ -1636,11 +1742,14 @@ pub fn render_bot_avatar_editor_popover(
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(2.5))
+                        .gap(px(2.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 trigger_grok_avatar_bounce(&agent_bounce);
+                                crate::components::bloub_avatar::trigger_live_avatar_power(
+                                    &format!("inspector-hero:{target_bot_id}"),
+                                );
                                 this.bot_avatar_style_flat = false;
                                 this.pending_action = Some(InspectorAction::PatchFabushiBot {
                                     bot_id: target_bot_id,
@@ -1657,15 +1766,35 @@ pub fn render_bot_avatar_editor_popover(
                             div()
                                 .text_size(px(9.5))
                                 .line_height(px(11.0))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
                                 .text_color(if selected {
                                     ob.text_primary()
                                 } else {
-                                    ob.text_muted()
+                                    ob.text_secondary()
                                 })
                                 .whitespace_nowrap()
-                                .child(short_name),
-                        ),
+                                .truncate()
+                                .child(zh_name),
+                        )
+                        .when(!en_name.is_empty(), |tile| {
+                            tile.child(
+                                div()
+                                    .text_size(px(8.0))
+                                    .line_height(px(9.5))
+                                    .text_color(ob.text_muted())
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(en_name),
+                            )
+                        }),
                 );
+            }
+            for _ in chunk.len()..4 {
+                row = row.child(div().flex_1().min_w(px(0.0)));
             }
             shape_grid = shape_grid.child(row);
         }
@@ -5489,44 +5618,65 @@ pub fn render_openbot_bot_settings_root(
         } else {
             fab.agent_id.clone()
         };
-        let effective_seed = if parsed.style_flat {
-            if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_base)
-                == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
-            {
-                seed_base.clone()
-            } else {
-                format!("{seed_base}:flat:0")
-            }
-        } else {
-            seed_base.clone()
-        };
-        let auto_hex = if parsed.style_flat && parsed.color_hex.is_none() && parsed.hue.is_none() {
-            Some(
-                fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(&seed_base, None, None)
-                    .color,
+        if !parsed.style_flat && let Some(head_case) = parsed.head_case {
+            crate::components::avatar::render_head_case_bot_avatar_interactive(
+                format!("inspector-hero:{}", fab.bot_user_id),
+                None,
+                &seed_base,
+                head_case,
+                hero_px,
+                mood,
+                activity,
+                false,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                true,
+                None,
+                is_dark,
             )
+            .into_any_element()
         } else {
-            None
-        };
-        crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
-            format!("inspector-hero:{}", fab.bot_user_id),
-            None,
-            &effective_seed,
-            parsed.shape,
-            None,
-            parsed.expression,
-            parsed.hue,
-            parsed.color_hex.as_deref().or(auto_hex.as_deref()),
-            hero_px,
-            mood,
-            activity,
-            false,
-            crate::components::bloub_avatar::AvatarMotionMode::Hover,
-            true,
-            None,
-            is_dark,
-        )
-        .into_any_element()
+            let effective_seed = if parsed.style_flat {
+                if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_base)
+                    == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
+                {
+                    seed_base.clone()
+                } else {
+                    format!("{seed_base}:flat:0")
+                }
+            } else {
+                seed_base.clone()
+            };
+            let auto_hex =
+                if parsed.style_flat && parsed.color_hex.is_none() && parsed.hue.is_none() {
+                    Some(
+                        fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(
+                            &seed_base, None, None,
+                        )
+                        .color,
+                    )
+                } else {
+                    None
+                };
+            crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
+                format!("inspector-hero:{}", fab.bot_user_id),
+                None,
+                &effective_seed,
+                parsed.shape,
+                None,
+                parsed.expression,
+                parsed.hue,
+                parsed.color_hex.as_deref().or(auto_hex.as_deref()),
+                hero_px,
+                mood,
+                activity,
+                false,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                true,
+                None,
+                is_dark,
+            )
+            .into_any_element()
+        }
     } else {
         let seed = if !clean_username.is_empty() {
             clean_username.as_str()

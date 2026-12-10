@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.43.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.43.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出 100% 纯代码矢量 2.5D「Head Cases」版画手绘墨线 × 45° Ben-Day 网点活态头像引擎（内置 `tiny-skia` 实时绘制、暖色典藏亚麻纸纹理与零漏色网点裁切），一次上线 30 位鲜明原创角色：12 位佛经人物（`sutra:*`：释迦世尊、白衣观音、五髻文殊、维摩居士、地藏愿王、多闻阿难、头陀迦叶、善财童子、面壁达摩、布袋弥勒、护法韦驮、献珠龙女）与 18 位工坊山海角色（`headcase:*`：远航宇航员、墨影侦探、铁芯机仆、苍木树灵、青丘狐面、青龙剑客、白泽玄术、深潜鲲鹏、夜枭暗影、赤翼飞客、炼金博士、食神大厨、白虎拳手、招财墨猫、玄武隐士、灵鹿夫诸、音浪骑师、游灵墨客）。",
+            "引入真 3D 球面目光追踪与 3/4 侧脸立体鼻部投影引擎（`fabushi_ui_specs::avatar::head_cases`）：支持平滑偏航/俯仰/滚转头动、自然眨眼与打哈欠、六种完整神态装饰（平静、悬停、思考、工作、等待、休眠/异常），并为全部 30 位角色手工编排独一无二的「点击触发 2.8 秒招牌神通特效」（如拈花微笑、杨枝甘露、慧剑斩惑、一默如雷、一苇渡江、狐火环绕、八卦曼陀罗与手绘咖啡气泡等）；闲置与特效结束后自动回落 0 FPS / 0% CPU，辅以 256 帧量化 LRU 缓存与零堆分配线程局部画布。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面升级创建助手工坊、右侧属性检查器与助手身份编辑弹窗为「双标签 30 角色头像工坊」：支持「佛经人物 · 12」与「工坊山海 · 18」一键切换、双语角色铭牌、实时 2.5D 瓷贴预览、大图点击神通试玩及随机/重置操作；协议层与全端聊天侧边栏、对话顶栏、消息气泡及群组头像全面支持 `sutra:*` / `headcase:*` 路由，同时保持既有 `plush:*` 标识 100% 向后兼容。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the 100% pure-code 2.5D Head Cases editorial ink & 45° Ben-Day halftone living avatar engine (native `tiny-skia` vector rendering on a warm archival linen backdrop with strictly clipped halftone shading), introducing 30 distinct characters: 12 Buddhist Sutra figures (`sutra:*`: Shakya, Guanyin, Manjushri, Vimalakirti, Ksitigarbha, Ananda, Kasyapa, Sudhana, Bodhidharma, Budai, Weituo, and Naga Girl) and 18 Fabushi Crew & Shanhaijing personas (`headcase:*`: Astro, Noir, Mecha, Sylvan, Kitsune, Azure, Oracle, Nautilus, Nocturne, Phoenix, Alchemist, Maestro, Baihu, Inkcat, Xuanwu, Fuzhu, Groove, and Moke).",
+            "Engineered true 3D spherical gaze tracking and profile nose projection (`fabushi_ui_specs::avatar::head_cases`) with smooth yaw/pitch/roll head turns, organic blinking and yawning, all 6 mood ornaments (calm, hover, thinking, working, waiting, asleep/failed), and click-to-trigger 2.8s signature powers featuring bespoke editorial ink & comic FX for every single one of the 30 characters — backed by a 256-entry quantized LRU frame cache and thread-local scratch buffers that settle cleanly back to 0 FPS / 0% CPU when idle."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded the Bot Creation Studio, Context Inspector popover, and Bot Identity Edit modal into a tabbed 30-character Avatar Studio with `佛经人物 · 12` / `工坊山海 · 18` switching, bilingual character titles, live 2.5D preview tiles, interactive hero click-power playback, and shuffle/reset controls; wired `sutra:*` and `headcase:*` routing end-to-end across protocol validation, sidebar rows, stage headers, message bubbles, and group clusters while preserving 100% backward compatibility with legacy `plush:*` wire tokens."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.42.1",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.42.1",

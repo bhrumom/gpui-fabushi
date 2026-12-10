@@ -1109,6 +1109,7 @@ fn test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_a
         additional_folders: vec!["/tmp/shared-docs".to_string()],
         excluded_folders: vec!["/tmp/secrets".to_string()],
         busy_mode: "queue".to_string(),
+        allow_autonomous_moments: false,
         persona_override: Some("Always verify locally.".to_string()),
         updated_at_ms: 12345,
     };

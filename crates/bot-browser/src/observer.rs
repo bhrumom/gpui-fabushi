@@ -139,15 +139,58 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       '.tippy-box'
     ].join(', ');
 
+    const SCROLL_QUIET_MS = 240;
+    const SCROLL_RESUME_DELAY_MS = 260;
+    const IDLE_DEBOUNCE_MS = 200;
+    const ACTIVE_PROBE_WINDOW_MS = 4000;
+    const ACTIVE_DEBOUNCE_MS = 40;
+    const MAX_PENDING_TARGETS = 48;
+
     const state = {
       v: 1,
       seq: 0,
       events: [],
       lastMutationAt: Date.now(),
+      lastScrollAt: 0,
+      lastProbeAt: 0,
       pendingRequests: 0,
       observedDocs: new WeakSet(),
-      recentDedup: new Map()
+      scrollTargets: new WeakSet(),
+      recentDedup: new Map(),
+      pendingTargets: new Map(),
+      pendingFullScan: false,
+      flushTimer: null,
+      flushTimerUrgent: false,
+      idleHandle: null
     };
+
+    function isScrollingNow(now) {
+      return state.lastScrollAt > 0 && (now - state.lastScrollAt) < SCROLL_QUIET_MS;
+    }
+
+    function isDocumentHidden() {
+      try {
+        return Boolean(document && document.hidden === true);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function onScrollActivity() {
+      state.lastScrollAt = Date.now();
+    }
+
+    function attachScrollListeners(target) {
+      if (!target || typeof target.addEventListener !== 'function') return;
+      if (state.scrollTargets.has(target)) return;
+      state.scrollTargets.add(target);
+      try {
+        const opts = { passive: true, capture: true };
+        target.addEventListener('scroll', onScrollActivity, opts);
+        target.addEventListener('wheel', onScrollActivity, opts);
+        target.addEventListener('touchmove', onScrollActivity, opts);
+      } catch (_) {}
+    }
 
     function sanitizeText(raw) {
       let s = String(raw || '').replace(/\s+/g, ' ').trim();
@@ -179,19 +222,47 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       );
     }
 
-    function isNodeVisible(el) {
-      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
-      if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return false;
-      try {
-        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-        const st = win.getComputedStyle(el);
-        if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.opacity === '0') {
-          return false;
+    function readElementStyle(el, batchCache) {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return null;
+      if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return null;
+      let entry = batchCache ? batchCache.get(el) : null;
+      if (!entry) {
+        let st = null;
+        let styleOk = true;
+        try {
+          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          st = win.getComputedStyle(el);
+          if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.opacity === '0') {
+            styleOk = false;
+          }
+        } catch (_) {
+          styleOk = true;
         }
-        const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-        if (!r || (r.width <= 0 && r.height <= 0)) return false;
-      } catch (_) {}
-      return true;
+        entry = { styleOk, st, rectChecked: false, rectOk: false, r: null };
+        if (batchCache) batchCache.set(el, entry);
+      }
+      return entry;
+    }
+
+    function readElementLayout(el, batchCache) {
+      const entry = readElementStyle(el, batchCache);
+      if (!entry || !entry.styleOk) return null;
+      if (!entry.rectChecked) {
+        entry.rectChecked = true;
+        try {
+          const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+          entry.r = r;
+          entry.rectOk = Boolean(r && (r.width > 0 || r.height > 0));
+        } catch (_) {
+          entry.r = null;
+          entry.rectOk = true;
+        }
+      }
+      return entry.rectOk ? entry : null;
+    }
+
+    function isNodeVisible(el, batchCache) {
+      return Boolean(readElementLayout(el, batchCache));
     }
 
     function readCleanText(el) {
@@ -287,8 +358,9 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       return String(el.tagName || 'div').toLowerCase();
     }
 
-    function looksLikeFloatingToast(el) {
-      if (!el || el.nodeType !== 1 || !isNodeVisible(el)) return false;
+    function looksLikeFloatingToast(el, batchCache) {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+      if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return false;
       const tag = String(el.tagName || '').toLowerCase();
       if (tag === 'html' || tag === 'body' || tag === 'nav' || tag === 'header' || tag === 'footer' || tag === 'aside' || tag === 'table' || tag === 'form') {
         return false;
@@ -303,16 +375,19 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
         return false;
       }
       try {
-        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-        const st = win.getComputedStyle(el);
-        if (!st) return false;
+        const styleEntry = readElementStyle(el, batchCache);
+        if (!styleEntry || !styleEntry.styleOk || !styleEntry.st) return false;
+        const st = styleEntry.st;
         const z = parseInt(st.zIndex || '0', 10) || 0;
         const isFloating = st.position === 'fixed' || (st.position === 'absolute' && z >= 500) || (st.position === 'sticky' && z >= 500);
         if (!isFloating) return false;
-        const r = el.getBoundingClientRect();
+        const layout = readElementLayout(el, batchCache);
+        if (!layout || !layout.r) return false;
+        const r = layout.r;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
         const vw = Number(win.innerWidth || 1280);
         const vh = Number(win.innerHeight || 800);
-        if (!r || r.width < 36 || r.height < 18 || r.height > 260 || r.width > vw * 0.92) return false;
+        if (r.width < 36 || r.height < 18 || r.height > 260 || r.width > vw * 0.92) return false;
         // Avoid full-screen overlays or pinned corner chat widgets
         if (r.width > vw * 0.75 && r.height > vh * 0.5) return false;
         // Skip elements with many interactive controls (those are dialogs/toolbars, not toasts)
@@ -325,11 +400,17 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       }
     }
 
-    function inspectCandidateElement(el, allowHeuristic) {
-      if (!el || el.nodeType !== 1 || !isNodeVisible(el)) return;
+    function inspectCandidateElement(el, allowHeuristic, batchVisited, batchCache) {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return;
+      if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return;
+      if (batchVisited) {
+        if (batchVisited.has(el)) return;
+        batchVisited.add(el);
+      }
       try {
         if (typeof el.matches === 'function') {
           if (el.matches(TOAST_SELECTOR)) {
+            if (!isNodeVisible(el, batchCache)) return;
             const txt = readCleanText(el);
             if (txt) {
               const role = String(el.getAttribute('role') || '').toLowerCase();
@@ -339,6 +420,7 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
             return;
           }
           if (el.matches(INLINE_ERR_SELECTOR)) {
+            if (!isNodeVisible(el, batchCache)) return;
             if (el.getAttribute && el.getAttribute('aria-invalid') === 'true') {
               const descId = el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby');
               if (descId && el.ownerDocument) {
@@ -354,7 +436,7 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           }
         }
       } catch (_) {}
-      if (allowHeuristic && looksLikeFloatingToast(el)) {
+      if (allowHeuristic && looksLikeFloatingToast(el, batchCache)) {
         const txt = readCleanText(el);
         if (txt) {
           pushEvent('toast', classifyLevel(el, txt, 'info'), txt, describeSource(el));
@@ -362,14 +444,14 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       }
     }
 
-    function scanNodeTree(node, allowHeuristic) {
-      if (!node || node.nodeType !== 1) return;
-      inspectCandidateElement(node, allowHeuristic);
+    function scanNodeTree(node, allowHeuristic, batchVisited, batchCache) {
+      if (!node || node.nodeType !== 1 || !node.isConnected) return;
+      inspectCandidateElement(node, allowHeuristic, batchVisited, batchCache);
       if (typeof node.querySelectorAll === 'function') {
         try {
           const hits = node.querySelectorAll(TOAST_SELECTOR + ', ' + INLINE_ERR_SELECTOR);
           const cap = Math.min(hits.length, 24);
-          for (let i = 0; i < cap; i++) inspectCandidateElement(hits[i], false);
+          for (let i = 0; i < cap; i++) inspectCandidateElement(hits[i], false, batchVisited, batchCache);
         } catch (_) {}
       }
       // Check if an added text/child mutated inside a known toast ancestor
@@ -378,7 +460,7 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       while (anc && anc.nodeType === 1 && d < 4) {
         try {
           if (typeof anc.matches === 'function' && (anc.matches(TOAST_SELECTOR) || anc.matches(INLINE_ERR_SELECTOR))) {
-            inspectCandidateElement(anc, false);
+            inspectCandidateElement(anc, false, batchVisited, batchCache);
             break;
           }
         } catch (_) {}
@@ -402,16 +484,17 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       return docs;
     }
 
-    function scanVisibleInDoc(doc) {
+    function scanVisibleInDoc(doc, batchVisited, batchCache) {
       if (!doc || !doc.querySelectorAll) return;
       try {
         const hits = doc.querySelectorAll(TOAST_SELECTOR);
         const cap = Math.min(hits.length, 24);
-        for (let i = 0; i < cap; i++) inspectCandidateElement(hits[i], false);
+        for (let i = 0; i < cap; i++) inspectCandidateElement(hits[i], false, batchVisited, batchCache);
       } catch (_) {}
     }
 
-    function collectInlineErrors() {
+    function collectInlineErrors(batchCache) {
+      const cache = batchCache || new WeakMap();
       const out = [];
       const seen = new Set();
       for (const doc of collectDocs()) {
@@ -420,13 +503,13 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           const cap = Math.min(hits.length, 32);
           for (let i = 0; i < cap; i++) {
             const el = hits[i];
-            if (!isNodeVisible(el)) continue;
+            if (!isNodeVisible(el, cache)) continue;
             let txt = '';
             if (el.getAttribute && el.getAttribute('aria-invalid') === 'true') {
               const descId = el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby');
               if (descId && doc.getElementById) {
                 const descEl = doc.getElementById(descId);
-                if (descEl && isNodeVisible(descEl)) txt = readCleanText(descEl);
+                if (descEl && isNodeVisible(descEl, cache)) txt = readCleanText(descEl);
               }
             } else {
               txt = readCleanText(el);
@@ -442,61 +525,172 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       return out;
     }
 
-    function countVisibleOverlays() {
+    function countVisibleOverlays(batchCache) {
+      const cache = batchCache || new WeakMap();
       let count = 0;
       for (const doc of collectDocs()) {
         try {
           const nodes = doc.querySelectorAll(OVERLAY_SELECTOR);
           const cap = Math.min(nodes.length, 48);
           for (let i = 0; i < cap; i++) {
-            if (isNodeVisible(nodes[i])) count++;
+            if (isNodeVisible(nodes[i], cache)) count++;
           }
         } catch (_) {}
       }
       return count;
     }
 
+    function cancelScheduledFlush() {
+      if (state.flushTimer !== null) {
+        try { clearTimeout(state.flushTimer); } catch (_) {}
+        state.flushTimer = null;
+        state.flushTimerUrgent = false;
+      }
+      if (state.idleHandle !== null) {
+        try {
+          if (typeof window.cancelIdleCallback === 'function') {
+            window.cancelIdleCallback(state.idleHandle);
+          }
+        } catch (_) {}
+        state.idleHandle = null;
+      }
+    }
+
+    function enqueuePendingTarget(node, flags) {
+      if (!node || node.nodeType !== 1) return;
+      const prev = state.pendingTargets.get(node) || 0;
+      if (!prev && state.pendingTargets.size >= MAX_PENDING_TARGETS) {
+        const oldest = state.pendingTargets.keys().next().value;
+        if (oldest !== undefined) state.pendingTargets.delete(oldest);
+      }
+      state.pendingTargets.set(node, prev | flags);
+    }
+
+    function flushPending(force, sharedVisited, sharedCache) {
+      cancelScheduledFlush();
+      if (!force) {
+        if (isDocumentHidden()) return;
+        const now = Date.now();
+        if (isScrollingNow(now)) {
+          scheduleFlush(false);
+          return;
+        }
+      }
+      const needFullScan = state.pendingFullScan;
+      state.pendingFullScan = false;
+      if (state.pendingTargets.size === 0 && !needFullScan) return;
+      const entries = state.pendingTargets.size > 0 ? Array.from(state.pendingTargets.entries()) : [];
+      state.pendingTargets.clear();
+      const batchVisited = sharedVisited || new WeakSet();
+      const batchCache = sharedCache || new WeakMap();
+      if (needFullScan) {
+        for (const doc of collectDocs()) scanVisibleInDoc(doc, batchVisited, batchCache);
+      }
+      for (let i = 0; i < entries.length; i++) {
+        const node = entries[i][0];
+        const flags = entries[i][1];
+        if (!node || !node.isConnected) continue;
+        if ((flags & 2) !== 0) {
+          scanNodeTree(node, (flags & 1) !== 0, batchVisited, batchCache);
+        } else {
+          inspectCandidateElement(node, (flags & 1) !== 0, batchVisited, batchCache);
+        }
+      }
+    }
+
+    function scheduleFlush(urgent) {
+      if (isDocumentHidden()) return;
+      const now = Date.now();
+      const scrolling = isScrollingNow(now);
+      const aiActive = state.lastProbeAt > 0 && (now - state.lastProbeAt) < ACTIVE_PROBE_WINDOW_MS;
+      const wantUrgent = !scrolling && (urgent || aiActive);
+
+      if (state.flushTimer !== null) {
+        if (wantUrgent && !state.flushTimerUrgent) {
+          cancelScheduledFlush();
+        } else {
+          return;
+        }
+      } else if (state.idleHandle !== null) {
+        if (wantUrgent) {
+          cancelScheduledFlush();
+        } else {
+          return;
+        }
+      }
+
+      const delayMs = scrolling
+        ? Math.max(SCROLL_RESUME_DELAY_MS, SCROLL_QUIET_MS + 20 - (now - state.lastScrollAt))
+        : (wantUrgent ? ACTIVE_DEBOUNCE_MS : IDLE_DEBOUNCE_MS);
+      const useIdle = !wantUrgent;
+      state.flushTimerUrgent = wantUrgent;
+      state.flushTimer = setTimeout(() => {
+        state.flushTimer = null;
+        state.flushTimerUrgent = false;
+        if (isDocumentHidden()) return;
+        const fireNow = Date.now();
+        if (isScrollingNow(fireNow)) {
+          scheduleFlush(false);
+          return;
+        }
+        if (useIdle && typeof window.requestIdleCallback === 'function') {
+          if (state.idleHandle !== null) return;
+          state.idleHandle = window.requestIdleCallback(() => {
+            state.idleHandle = null;
+            flushPending(false);
+          }, { timeout: SCROLL_RESUME_DELAY_MS });
+        } else {
+          flushPending(false);
+        }
+      }, delayMs);
+    }
+
     function attachDoc(doc) {
       if (!doc || !doc.documentElement || state.observedDocs.has(doc)) return;
       state.observedDocs.add(doc);
+      attachScrollListeners(doc);
+      try {
+        if (doc.defaultView) attachScrollListeners(doc.defaultView);
+      } catch (_) {}
       try {
         const mo = new MutationObserver((mutations) => {
           state.lastMutationAt = Date.now();
-          let processed = 0;
-          const delayed = [];
+          let queued = 0;
+          let hasUrgent = false;
           for (const m of mutations) {
-            if (processed >= 40) break;
+            if (queued >= 40) break;
             if (m.type === 'childList') {
               for (const n of m.addedNodes) {
-                if (processed >= 40) break;
+                if (queued >= 40) break;
                 if (n && n.nodeType === 1) {
-                  processed++;
-                  scanNodeTree(n, true);
-                  if (delayed.length < 6) delayed.push(n);
+                  queued++;
+                  enqueuePendingTarget(n, 3);
                   if (String(n.tagName || '').toLowerCase() === 'iframe') {
                     setTimeout(() => {
                       try { if (n.contentDocument) attachDoc(n.contentDocument); } catch (_) {}
                     }, 120);
                   }
                 } else if (n && n.nodeType === 3 && m.target && m.target.nodeType === 1) {
-                  processed++;
-                  scanNodeTree(m.target, false);
+                  queued++;
+                  enqueuePendingTarget(m.target, 2);
                 }
               }
             } else if (m.type === 'characterData' && m.target && m.target.parentElement) {
-              processed++;
-              scanNodeTree(m.target.parentElement, false);
+              queued++;
+              enqueuePendingTarget(m.target.parentElement, 2);
             } else if (m.type === 'attributes' && m.target && m.target.nodeType === 1) {
-              processed++;
-              inspectCandidateElement(m.target, true);
+              queued++;
+              const attr = m.attributeName;
+              if (attr === 'aria-invalid' || attr === 'open' || attr === 'hidden' || attr === 'aria-hidden') {
+                hasUrgent = true;
+                enqueuePendingTarget(m.target, 3);
+              } else {
+                enqueuePendingTarget(m.target, 1);
+              }
             }
           }
-          if (delayed.length > 0) {
-            setTimeout(() => {
-              for (const node of delayed) {
-                if (node && node.isConnected) scanNodeTree(node, true);
-              }
-            }, 80);
+          if (queued > 0) {
+            scheduleFlush(hasUrgent);
           }
         });
         mo.observe(doc.documentElement, {
@@ -504,9 +698,14 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           subtree: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'open', 'aria-invalid']
+          attributeFilter: ['class', 'hidden', 'aria-hidden', 'open', 'aria-invalid']
         });
-        scanVisibleInDoc(doc);
+        if (!isDocumentHidden() && !isScrollingNow(Date.now())) {
+          scanVisibleInDoc(doc, new WeakSet(), new WeakMap());
+        } else {
+          state.pendingFullScan = true;
+          scheduleFlush(false);
+        }
       } catch (_) {}
     }
 
@@ -557,6 +756,14 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
     } catch (_) {}
 
     try {
+      attachScrollListeners(window);
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (!isDocumentHidden() && (state.pendingTargets.size > 0 || state.pendingFullScan)) {
+            scheduleFlush(false);
+          }
+        }, { passive: true });
+      }
       window.addEventListener('error', (ev) => {
         const m = sanitizeText((ev && ev.message) || (ev && ev.error && ev.error.message) || '');
         if (m && !/resizeobserver/i.test(m)) pushEvent('console_error', 'error', m, 'window.error');
@@ -594,22 +801,44 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       v: 1,
       seq: () => state.seq,
       ensureFrames,
-      scanVisible: () => {
-        ensureFrames();
-        for (const doc of collectDocs()) scanVisibleInDoc(doc);
+      flush: () => {
+        state.lastProbeAt = Date.now();
+        flushPending(true);
       },
-      eventsSince: eventsSinceFn,
+      scanVisible: () => {
+        state.lastProbeAt = Date.now();
+        ensureFrames();
+        const batchVisited = new WeakSet();
+        const batchCache = new WeakMap();
+        flushPending(true, batchVisited, batchCache);
+        for (const doc of collectDocs()) scanVisibleInDoc(doc, batchVisited, batchCache);
+      },
+      eventsSince: (sinceSeq, maxAgeMs) => {
+        state.lastProbeAt = Date.now();
+        flushPending(true);
+        return eventsSinceFn(sinceSeq, maxAgeMs);
+      },
       recent: (maxAgeMs, limit) => {
+        state.lastProbeAt = Date.now();
+        flushPending(true);
         const cap = Number(maxAgeMs || 20000);
         const lim = Number(limit || 12);
         const now = Date.now();
         const filtered = state.events.filter((e) => (now - e.ts_ms) <= cap);
         return formatEvents(filtered.slice(Math.max(0, filtered.length - lim)));
       },
-      inlineErrors: collectInlineErrors,
+      inlineErrors: () => {
+        state.lastProbeAt = Date.now();
+        flushPending(true);
+        return collectInlineErrors();
+      },
       state: (sinceSeq) => {
+        state.lastProbeAt = Date.now();
         ensureFrames();
-        for (const doc of collectDocs()) scanVisibleInDoc(doc);
+        const batchVisited = new WeakSet();
+        const batchCache = new WeakMap();
+        flushPending(true, batchVisited, batchCache);
+        for (const doc of collectDocs()) scanVisibleInDoc(doc, batchVisited, batchCache);
         let ae = document.activeElement;
         let aeGuard = 0;
         while (ae && aeGuard < 16) {
@@ -679,9 +908,9 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           ready_state: String(document['ready' + 'State'] || ''),
           pending_requests: state.pendingRequests,
           ms_since_mutation: Math.max(0, Date.now() - state.lastMutationAt),
-          overlay_count: countVisibleOverlays(),
+          overlay_count: countVisibleOverlays(batchCache),
           events: eventsSinceFn(sinceSeq, 30000),
-          inline_errors: collectInlineErrors(),
+          inline_errors: collectInlineErrors(batchCache),
           active_element_tag: activeTag,
           active_element_value: activeVal,
           active_element_readonly: activeReadonly,

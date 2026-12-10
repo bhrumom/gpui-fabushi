@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use gpui::Window;
 use objc::declare::ClassDecl;
@@ -57,6 +58,8 @@ const NS_LINE_BREAK_BY_TRUNCATING_TAIL: usize = 4;
 const NS_FOCUS_RING_TYPE_NONE: usize = 1;
 const NS_TRACKING_MOUSE_ENTERED_AND_EXITED: usize = 0x01;
 const NS_TRACKING_ACTIVE_IN_KEY_WINDOW: usize = 0x20;
+const MAX_NS_IMAGE_CACHE_ENTRIES: usize = 64;
+const MIN_OVERLAY_IMAGE_UPDATE_INTERVAL_MS: u64 = 80;
 
 thread_local! {
     /// Tracks the active native bot-dock overlay `NSView` per parent `NSView` on the AppKit main
@@ -509,9 +512,15 @@ pub struct MacOsFullViewBotDockOverlay {
     last_avatar_rect: Option<LocalRectPx>,
     last_avatar_hit: Option<LocalRectPx>,
     last_pill_rect: Option<LocalRectPx>,
+    last_rendered_pill_rect: Option<LocalRectPx>,
     last_image_sig: Option<(u64, u32, u32)>,
+    last_image_upload_at: Option<Instant>,
+    ns_image_cache: HashMap<(u64, u32, u32), (*mut Object, u64)>,
+    ns_image_cache_clock: u64,
     last_initials: Option<(String, u32)>,
     last_pill_style: Option<BotDockPillStyle>,
+    initials_hidden: bool,
+    pill_hidden: bool,
 }
 
 impl MacOsFullViewBotDockOverlay {
@@ -662,9 +671,15 @@ impl MacOsFullViewBotDockOverlay {
                 last_avatar_rect: None,
                 last_avatar_hit: None,
                 last_pill_rect: None,
+                last_rendered_pill_rect: None,
                 last_image_sig: None,
+                last_image_upload_at: None,
+                ns_image_cache: HashMap::with_capacity(MAX_NS_IMAGE_CACHE_ENTRIES),
+                ns_image_cache_clock: 0,
                 last_initials: None,
                 last_pill_style: None,
+                initials_hidden: true,
+                pill_hidden: true,
             },
             rx,
         ))
@@ -673,6 +688,32 @@ impl MacOsFullViewBotDockOverlay {
     pub fn matches_window(&self, window: &Window) -> bool {
         EmbeddedWkWebView::window_parent_ns_view_addr(window)
             .is_some_and(|addr| addr == self.parent_ns_view as usize)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.is_hidden
+    }
+
+    /// Returns true when the overlay already holds a cached `NSImage` for `(image_sig, pw, ph)`
+    /// or when an active animation update falls within the `>= 80ms` throttle window, allowing
+    /// callers to skip `premultiply_bgra8_for_cg` completely.
+    pub fn can_skip_bitmap_prep(
+        &self,
+        image_sig: u64,
+        pw: u32,
+        ph: u32,
+        allow_throttle: bool,
+    ) -> bool {
+        let sig_key = (image_sig, pw, ph);
+        if self.last_image_sig == Some(sig_key) || self.ns_image_cache.contains_key(&sig_key) {
+            return true;
+        }
+        allow_throttle
+            && !self.is_hidden
+            && self.last_image_sig.is_some()
+            && self.last_image_upload_at.is_some_and(|t| {
+                t.elapsed() < Duration::from_millis(MIN_OVERLAY_IMAGE_UPDATE_INTERVAL_MS)
+            })
     }
 
     pub fn take_clicked(&self) -> bool {
@@ -720,17 +761,23 @@ impl MacOsFullViewBotDockOverlay {
 
     /// Synchronizes geometry, premultiplied BGRA8 avatar bitmap, optional peer initials, and
     /// optional activity status pill onto the topmost AppKit overlay view.
+    ///
+    /// Returns `true` when the requested `(image_sig, width, height)` is committed on the overlay
+    /// (either already active, served from the bounded `NSImage` cache, or newly uploaded), and
+    /// `false` if the image swap was deferred by the `>= 80ms` animation throttle or invalid bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         geom: BotDockOverlayGeometry,
         image_sig: u64,
+        image_dims: Option<(u32, u32)>,
         premul_bgra: Option<(&[u8], u32, u32)>,
+        allow_image_throttle: bool,
         peer_initials: Option<(&str, f32)>,
         pill_style: Option<&BotDockPillStyle>,
-    ) {
+    ) -> bool {
         if self.overlay_view.is_null() || self.parent_ns_view.is_null() {
-            return;
+            return false;
         }
         autoreleasepool(|| unsafe {
             let parent_bounds: CgRect = msg_send![self.parent_ns_view, bounds];
@@ -739,8 +786,9 @@ impl MacOsFullViewBotDockOverlay {
             let h = f64::from(wr.height);
             if w < 2.0 || h < 2.0 {
                 self.set_hidden(true);
-                return;
+                return false;
             }
+            let was_hidden = self.is_hidden;
             let x = parent_bounds.origin.x + f64::from(wr.x);
             let y = (parent_bounds.origin.y + parent_bounds.size.height - f64::from(wr.y) - h)
                 .max(0.0);
@@ -769,32 +817,94 @@ impl MacOsFullViewBotDockOverlay {
                 self.last_pill_rect = geom.pill_local_rect;
             }
 
-            // Update avatar sprite image & frame
+            // Update avatar sprite image & frame with bounded `NSImage` cache + >=80ms throttle
             let av_rect_changed = self.last_avatar_rect != Some(geom.avatar_sprite_local_rect);
+            let mut image_applied = false;
             if !self.avatar_image_view.is_null() {
                 if av_rect_changed {
                     let av_cg = cg_rect_from_local(geom.avatar_sprite_local_rect);
                     let _: () = msg_send![self.avatar_image_view, setFrame: av_cg];
                     self.last_avatar_rect = Some(geom.avatar_sprite_local_rect);
                 }
-                if let Some((pixels, pw, ph)) = premul_bgra {
+                let dims_opt = premul_bgra.map(|(_, pw, ph)| (pw, ph)).or(image_dims);
+                if let Some((pw, ph)) = dims_opt {
                     let sig_key = (image_sig, pw, ph);
-                    if self.last_image_sig != Some(sig_key) {
-                        let cg_img = create_cg_image_from_premul_bgra8(pixels, pw, ph);
-                        if !cg_img.is_null() {
-                            let img_alloc: *mut Object = msg_send![class!(NSImage), alloc];
-                            let img_size = CgSize {
-                                width: f64::from(geom.avatar_sprite_local_rect.width.max(1.0)),
-                                height: f64::from(geom.avatar_sprite_local_rect.height.max(1.0)),
-                            };
-                            let ns_img: *mut Object =
-                                msg_send![img_alloc, initWithCGImage: cg_img size: img_size];
-                            if !ns_img.is_null() {
+                    if self.last_image_sig == Some(sig_key) {
+                        image_applied = true;
+                    } else {
+                        let throttled = allow_image_throttle
+                            && !was_hidden
+                            && self.last_image_sig.is_some()
+                            && self.last_image_upload_at.is_some_and(|t| {
+                                t.elapsed()
+                                    < Duration::from_millis(MIN_OVERLAY_IMAGE_UPDATE_INTERVAL_MS)
+                            });
+                        if !throttled {
+                            if let Some((cached_ns_img, stamp)) =
+                                self.ns_image_cache.get_mut(&sig_key)
+                            {
+                                self.ns_image_cache_clock =
+                                    self.ns_image_cache_clock.wrapping_add(1);
+                                *stamp = self.ns_image_cache_clock;
+                                let ns_img = *cached_ns_img;
                                 let _: () = msg_send![self.avatar_image_view, setImage: ns_img];
-                                let _: () = msg_send![ns_img, release];
+                                self.last_image_sig = Some(sig_key);
+                                self.last_image_upload_at = Some(Instant::now());
+                                image_applied = true;
+                            } else if let Some((pixels, pw, ph)) = premul_bgra {
+                                let cg_img = create_cg_image_from_premul_bgra8(pixels, pw, ph);
+                                if !cg_img.is_null() {
+                                    let img_alloc: *mut Object = msg_send![class!(NSImage), alloc];
+                                    let img_size = CgSize {
+                                        width: f64::from(
+                                            geom.avatar_sprite_local_rect.width.max(1.0),
+                                        ),
+                                        height: f64::from(
+                                            geom.avatar_sprite_local_rect.height.max(1.0),
+                                        ),
+                                    };
+                                    let ns_img: *mut Object =
+                                        msg_send![img_alloc, initWithCGImage: cg_img size: img_size];
+                                    CGImageRelease(cg_img);
+                                    if !ns_img.is_null() {
+                                        let _: () =
+                                            msg_send![self.avatar_image_view, setImage: ns_img];
+                                        self.ns_image_cache_clock =
+                                            self.ns_image_cache_clock.wrapping_add(1);
+                                        if let Some((prev_img, _)) = self
+                                            .ns_image_cache
+                                            .insert(sig_key, (ns_img, self.ns_image_cache_clock))
+                                        {
+                                            if !prev_img.is_null() && prev_img != ns_img {
+                                                let _: () = msg_send![prev_img, release];
+                                            }
+                                        }
+                                        while self.ns_image_cache.len() > MAX_NS_IMAGE_CACHE_ENTRIES
+                                        {
+                                            let oldest = self
+                                                .ns_image_cache
+                                                .iter()
+                                                .filter(|(k, _)| **k != sig_key)
+                                                .min_by_key(|(_, (_, ts))| *ts)
+                                                .map(|(k, _)| *k);
+                                            if let Some(old_key) = oldest {
+                                                if let Some((old_img, _)) =
+                                                    self.ns_image_cache.remove(&old_key)
+                                                {
+                                                    if !old_img.is_null() {
+                                                        let _: () = msg_send![old_img, release];
+                                                    }
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        self.last_image_sig = Some(sig_key);
+                                        self.last_image_upload_at = Some(Instant::now());
+                                        image_applied = true;
+                                    }
+                                }
                             }
-                            CGImageRelease(cg_img);
-                            self.last_image_sig = Some(sig_key);
                         }
                     }
                 }
@@ -804,22 +914,26 @@ impl MacOsFullViewBotDockOverlay {
             if !self.initials_label.is_null() {
                 if let Some((initials, font_sz)) = peer_initials.filter(|(s, _)| !s.is_empty()) {
                     let key = (initials.to_string(), (font_sz * 10.0).round() as u32);
-                    let text_h = (font_sz * 1.35).clamp(14.0, geom.avatar_sprite_local_rect.height);
-                    let lbl_rect = CgRect {
-                        origin: CgPoint {
-                            x: f64::from(geom.avatar_sprite_local_rect.x),
-                            y: f64::from(
-                                geom.avatar_sprite_local_rect.y
-                                    + (geom.avatar_sprite_local_rect.height - text_h) * 0.5,
-                            ),
-                        },
-                        size: CgSize {
-                            width: f64::from(geom.avatar_sprite_local_rect.width),
-                            height: f64::from(text_h),
-                        },
-                    };
-                    let _: () = msg_send![self.initials_label, setFrame: lbl_rect];
-                    if self.last_initials.as_ref() != Some(&key) {
+                    let initials_changed = self.last_initials.as_ref() != Some(&key);
+                    if av_rect_changed || initials_changed || self.initials_hidden {
+                        let text_h =
+                            (font_sz * 1.35).clamp(14.0, geom.avatar_sprite_local_rect.height);
+                        let lbl_rect = CgRect {
+                            origin: CgPoint {
+                                x: f64::from(geom.avatar_sprite_local_rect.x),
+                                y: f64::from(
+                                    geom.avatar_sprite_local_rect.y
+                                        + (geom.avatar_sprite_local_rect.height - text_h) * 0.5,
+                                ),
+                            },
+                            size: CgSize {
+                                width: f64::from(geom.avatar_sprite_local_rect.width),
+                                height: f64::from(text_h),
+                            },
+                        };
+                        let _: () = msg_send![self.initials_label, setFrame: lbl_rect];
+                    }
+                    if initials_changed {
                         let font: *mut Object =
                             msg_send![class!(NSFont), boldSystemFontOfSize: f64::from(font_sz)];
                         if !font.is_null() {
@@ -830,9 +944,15 @@ impl MacOsFullViewBotDockOverlay {
                         let _: () = msg_send![ns_str, release];
                         self.last_initials = Some(key);
                     }
-                    let _: () = msg_send![self.initials_label, setHidden: NO];
+                    if self.initials_hidden {
+                        let _: () = msg_send![self.initials_label, setHidden: NO];
+                        self.initials_hidden = false;
+                    }
                 } else {
-                    let _: () = msg_send![self.initials_label, setHidden: YES];
+                    if !self.initials_hidden {
+                        let _: () = msg_send![self.initials_label, setHidden: YES];
+                        self.initials_hidden = true;
+                    }
                     self.last_initials = None;
                 }
             }
@@ -840,104 +960,128 @@ impl MacOsFullViewBotDockOverlay {
             // Update optional live activity status pill
             if !self.pill_view.is_null() {
                 if let (Some(pr), Some(style)) = (geom.pill_local_rect, pill_style) {
-                    let pill_cg = cg_rect_from_local(pr);
-                    let _: () = msg_send![self.pill_view, setFrame: pill_cg];
-                    let layer: *mut Object = msg_send![self.pill_view, layer];
+                    let pill_rect_changed = self.last_rendered_pill_rect != Some(pr);
                     let style_changed = self.last_pill_style.as_ref() != Some(style);
-                    if !layer.is_null() {
-                        let radius = f64::from(pr.height) * 0.5;
-                        let _: () = msg_send![layer, setCornerRadius: radius];
-                        if style_changed {
-                            let bg_ns = ns_color_rgba(
-                                style.bg_rgba[0],
-                                style.bg_rgba[1],
-                                style.bg_rgba[2],
-                                style.bg_rgba[3],
-                            );
-                            let bg_cg: *mut c_void = msg_send![bg_ns, CGColor];
-                            let _: () = msg_send![layer, setBackgroundColor: bg_cg];
-                            let bd_ns = ns_color_rgba(
-                                style.border_rgba[0],
-                                style.border_rgba[1],
-                                style.border_rgba[2],
-                                style.border_rgba[3],
-                            );
-                            let bd_cg: *mut c_void = msg_send![bd_ns, CGColor];
-                            let _: () = msg_send![layer, setBorderColor: bd_cg];
-                            let bw: f64 = 1.0;
-                            let _: () = msg_send![layer, setBorderWidth: bw];
-                            let sh_op: f32 = 0.24;
-                            let sh_rad: f64 = 8.0;
-                            let sh_off = CgSize {
-                                width: 0.0,
-                                height: -2.0,
-                            };
-                            let _: () = msg_send![layer, setShadowOpacity: sh_op];
-                            let _: () = msg_send![layer, setShadowRadius: sh_rad];
-                            let _: () = msg_send![layer, setShadowOffset: sh_off];
-                        }
+                    if pill_rect_changed {
+                        let pill_cg = cg_rect_from_local(pr);
+                        let _: () = msg_send![self.pill_view, setFrame: pill_cg];
+                        self.last_rendered_pill_rect = Some(pr);
                     }
-                    if !self.pill_dot_view.is_null() {
-                        let dot_rect = CgRect {
-                            origin: CgPoint {
-                                x: 11.0,
-                                y: ((f64::from(pr.height) - 6.0) * 0.5).max(0.0),
-                            },
-                            size: CgSize {
-                                width: 6.0,
-                                height: 6.0,
-                            },
-                        };
-                        let _: () = msg_send![self.pill_dot_view, setFrame: dot_rect];
-                        let dot_layer: *mut Object = msg_send![self.pill_dot_view, layer];
-                        if !dot_layer.is_null() && style_changed {
-                            let _: () = msg_send![dot_layer, setCornerRadius: 3.0_f64];
-                            let dot_ns = ns_color_rgb_u32(style.dot_rgb, 1.0);
-                            let dot_cg: *mut c_void = msg_send![dot_ns, CGColor];
-                            let _: () = msg_send![dot_layer, setBackgroundColor: dot_cg];
+                    if pill_rect_changed || style_changed {
+                        let layer: *mut Object = msg_send![self.pill_view, layer];
+                        if !layer.is_null() {
+                            if pill_rect_changed {
+                                let radius = f64::from(pr.height) * 0.5;
+                                let _: () = msg_send![layer, setCornerRadius: radius];
+                            }
+                            if style_changed {
+                                let bg_ns = ns_color_rgba(
+                                    style.bg_rgba[0],
+                                    style.bg_rgba[1],
+                                    style.bg_rgba[2],
+                                    style.bg_rgba[3],
+                                );
+                                let bg_cg: *mut c_void = msg_send![bg_ns, CGColor];
+                                let _: () = msg_send![layer, setBackgroundColor: bg_cg];
+                                let bd_ns = ns_color_rgba(
+                                    style.border_rgba[0],
+                                    style.border_rgba[1],
+                                    style.border_rgba[2],
+                                    style.border_rgba[3],
+                                );
+                                let bd_cg: *mut c_void = msg_send![bd_ns, CGColor];
+                                let _: () = msg_send![layer, setBorderColor: bd_cg];
+                                let bw: f64 = 1.0;
+                                let _: () = msg_send![layer, setBorderWidth: bw];
+                                let sh_op: f32 = 0.24;
+                                let sh_rad: f64 = 8.0;
+                                let sh_off = CgSize {
+                                    width: 0.0,
+                                    height: -2.0,
+                                };
+                                let _: () = msg_send![layer, setShadowOpacity: sh_op];
+                                let _: () = msg_send![layer, setShadowRadius: sh_rad];
+                                let _: () = msg_send![layer, setShadowOffset: sh_off];
+                            }
                         }
-                    }
-                    if !self.pill_label.is_null() {
-                        let text_x = 23.0;
-                        let text_w = (f64::from(pr.width) - text_x - 10.0).max(8.0);
-                        let text_h = 16.0_f64.min(f64::from(pr.height));
-                        let lbl_rect = CgRect {
-                            origin: CgPoint {
-                                x: text_x,
-                                y: ((f64::from(pr.height) - text_h) * 0.5).max(0.0),
-                            },
-                            size: CgSize {
-                                width: text_w,
-                                height: text_h,
-                            },
-                        };
-                        let _: () = msg_send![self.pill_label, setFrame: lbl_rect];
-                        if style_changed {
-                            let txt_ns = ns_color_rgba(
-                                style.text_rgba[0],
-                                style.text_rgba[1],
-                                style.text_rgba[2],
-                                style.text_rgba[3],
-                            );
-                            let _: () = msg_send![self.pill_label, setTextColor: txt_ns];
-                            let ns_str = alloc_nsstring(&style.label);
-                            let _: () = msg_send![self.pill_label, setStringValue: ns_str];
-                            let _: () = msg_send![ns_str, release];
+                        if !self.pill_dot_view.is_null() {
+                            if pill_rect_changed {
+                                let dot_rect = CgRect {
+                                    origin: CgPoint {
+                                        x: 11.0,
+                                        y: ((f64::from(pr.height) - 6.0) * 0.5).max(0.0),
+                                    },
+                                    size: CgSize {
+                                        width: 6.0,
+                                        height: 6.0,
+                                    },
+                                };
+                                let _: () = msg_send![self.pill_dot_view, setFrame: dot_rect];
+                            }
+                            if style_changed {
+                                let dot_layer: *mut Object = msg_send![self.pill_dot_view, layer];
+                                if !dot_layer.is_null() {
+                                    let _: () = msg_send![dot_layer, setCornerRadius: 3.0_f64];
+                                    let dot_ns = ns_color_rgb_u32(style.dot_rgb, 1.0);
+                                    let dot_cg: *mut c_void = msg_send![dot_ns, CGColor];
+                                    let _: () = msg_send![dot_layer, setBackgroundColor: dot_cg];
+                                }
+                            }
+                        }
+                        if !self.pill_label.is_null() {
+                            if pill_rect_changed {
+                                let text_x = 23.0;
+                                let text_w = (f64::from(pr.width) - text_x - 10.0).max(8.0);
+                                let text_h = 16.0_f64.min(f64::from(pr.height));
+                                let lbl_rect = CgRect {
+                                    origin: CgPoint {
+                                        x: text_x,
+                                        y: ((f64::from(pr.height) - text_h) * 0.5).max(0.0),
+                                    },
+                                    size: CgSize {
+                                        width: text_w,
+                                        height: text_h,
+                                    },
+                                };
+                                let _: () = msg_send![self.pill_label, setFrame: lbl_rect];
+                            }
+                            if style_changed {
+                                let txt_ns = ns_color_rgba(
+                                    style.text_rgba[0],
+                                    style.text_rgba[1],
+                                    style.text_rgba[2],
+                                    style.text_rgba[3],
+                                );
+                                let _: () = msg_send![self.pill_label, setTextColor: txt_ns];
+                                let ns_str = alloc_nsstring(&style.label);
+                                let _: () = msg_send![self.pill_label, setStringValue: ns_str];
+                                let _: () = msg_send![ns_str, release];
+                            }
                         }
                     }
                     if style_changed {
                         self.last_pill_style = Some(style.clone());
                     }
-                    let _: () = msg_send![self.pill_view, setHidden: NO];
+                    if self.pill_hidden {
+                        let _: () = msg_send![self.pill_view, setHidden: NO];
+                        self.pill_hidden = false;
+                    }
                 } else {
-                    let _: () = msg_send![self.pill_view, setHidden: YES];
+                    if !self.pill_hidden {
+                        let _: () = msg_send![self.pill_view, setHidden: YES];
+                        self.pill_hidden = true;
+                    }
                     self.last_pill_style = None;
+                    self.last_rendered_pill_rect = None;
                 }
             }
 
-            let was_hidden = self.is_hidden;
             self.set_hidden(false);
-            raise_bot_dock_overlay_above_subviews(self.parent_ns_view);
+            // Only re-raise z-order on hidden -> visible transitions (WKWebView additions and
+            // tab switches already invoke `raise_bot_dock_overlay_above_subviews` directly).
+            if was_hidden {
+                raise_bot_dock_overlay_above_subviews(self.parent_ns_view);
+            }
             if frame_changed || hit_changed || was_hidden {
                 let _: () = msg_send![self.overlay_view, updateTrackingAreas];
                 let win: *mut Object = msg_send![self.overlay_view, window];
@@ -945,7 +1089,8 @@ impl MacOsFullViewBotDockOverlay {
                     let _: () = msg_send![win, invalidateCursorRectsForView: self.overlay_view];
                 }
             }
-        });
+            image_applied
+        })
     }
 
     pub fn destroy(&mut self) {
@@ -963,6 +1108,11 @@ impl MacOsFullViewBotDockOverlay {
             });
         }
         autoreleasepool(|| unsafe {
+            for (_, (ns_img, _)) in self.ns_image_cache.drain() {
+                if !ns_img.is_null() {
+                    let _: () = msg_send![ns_img, release];
+                }
+            }
             if !self.overlay_view.is_null() {
                 let _: () = msg_send![self.overlay_view, setHidden: YES];
                 let _: () = msg_send![self.overlay_view, removeFromSuperview];
@@ -988,6 +1138,11 @@ impl MacOsFullViewBotDockOverlay {
         self.overlay_view = ptr::null_mut();
         self.parent_ns_view = ptr::null_mut();
         self.is_hidden = true;
+        self.last_image_sig = None;
+        self.last_image_upload_at = None;
+        self.last_rendered_pill_rect = None;
+        self.initials_hidden = true;
+        self.pill_hidden = true;
     }
 }
 

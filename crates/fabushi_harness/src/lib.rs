@@ -213,6 +213,7 @@ pub use security::approval::{
     ApprovalCheckResult, ApprovalLedger, ApprovalPolicyError, SanitizedArguments,
     UNTRUSTED_ARG_TRUST_FIELDS, canonical_args_sha256, is_safe_readonly_command,
     is_safe_readonly_command_in_workspace, sanitize_tool_arguments,
+    tool_arguments_need_sanitization,
 };
 pub use security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 pub use security::http_client::{

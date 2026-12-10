@@ -508,6 +508,26 @@ impl WorkspaceTabSessionV1 {
     }
 }
 
+const CANONICAL_SAVED_AT_PREFIX: &[u8] = b"{\"version\":1,\"saved_at_unix_ms\":0,";
+const _: () = assert!(WORKSPACE_TAB_SESSION_SCHEMA_VERSION == 1);
+
+/// Splices `saved_at_unix_ms` into already-serialized canonical compact JSON without running a
+/// second `serde_json` pass over the full session graph.
+fn splice_saved_at_timestamp(canonical: &[u8], saved_at_unix_ms: u64) -> Vec<u8> {
+    if saved_at_unix_ms == 0 || !canonical.starts_with(CANONICAL_SAVED_AT_PREFIX) {
+        return canonical.to_vec();
+    }
+    let rest = &canonical[CANONICAL_SAVED_AT_PREFIX.len()..];
+    let prefix = format!(
+        "{{\"version\":{},\"saved_at_unix_ms\":{},",
+        WORKSPACE_TAB_SESSION_SCHEMA_VERSION, saved_at_unix_ms
+    );
+    let mut out = Vec::with_capacity(prefix.len() + rest.len());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(rest);
+    out
+}
+
 pub fn serialize_workspace_tab_session_canonical(session: &WorkspaceTabSessionV1) -> Result<Vec<u8>, String> {
     let mut normalized = session.clone();
     normalized.version = WORKSPACE_TAB_SESSION_SCHEMA_VERSION;
@@ -515,16 +535,25 @@ pub fn serialize_workspace_tab_session_canonical(session: &WorkspaceTabSessionV1
     normalized.sanitize();
     serde_json::to_vec(&normalized).map_err(|e| format!("Failed serializing tab session: {e}"))
 }
-pub fn save_workspace_tab_session(preferences_dir: &Path, session: &WorkspaceTabSessionV1) -> Result<Vec<u8>, String> {
-    let mut sanitized = session.clone();
-    sanitized.version = WORKSPACE_TAB_SESSION_SCHEMA_VERSION;
-    sanitized.sanitize();
-    let canonical = serialize_workspace_tab_session_canonical(&sanitized)?;
-    let pretty = serde_json::to_vec_pretty(&sanitized).map_err(|e| format!("Failed serializing tab session JSON: {e}"))?;
+
+/// Atomically writes pre-serialized canonical tab-session bytes (splicing `saved_at_unix_ms`
+/// without re-serializing) under the process-wide I/O lock.
+pub fn write_workspace_tab_session_bytes(
+    preferences_dir: &Path,
+    canonical: &[u8],
+    saved_at_unix_ms: u64,
+) -> Result<(), String> {
+    let payload = splice_saved_at_timestamp(canonical, saved_at_unix_ms);
     let target = preferences_dir.join(WORKSPACE_TAB_SESSION_FILE);
     let _guard = io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    fabushi_harness::storage::write_file_atomic(&target, &pretty, true)
-        .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+    fabushi_harness::storage::write_file_atomic(&target, &payload, true)
+        .map_err(|e| format!("Failed writing {}: {e}", target.display()))
+}
+
+pub fn save_workspace_tab_session(preferences_dir: &Path, session: &WorkspaceTabSessionV1) -> Result<Vec<u8>, String> {
+    let saved_at = session.saved_at_unix_ms;
+    let canonical = serialize_workspace_tab_session_canonical(session)?;
+    write_workspace_tab_session_bytes(preferences_dir, &canonical, saved_at)?;
     Ok(canonical)
 }
 fn quarantine_corrupt_session_file(path: &Path, reason: &str) {
@@ -586,6 +615,7 @@ mod tests {
         session.saved_at_unix_ms = 1_799_999_999_999;
         assert_eq!(fp1, serialize_workspace_tab_session_canonical(&session).expect("canonical"));
         let loaded = load_workspace_tab_session(dir.path()).expect("load");
+        assert_eq!(loaded.saved_at_unix_ms, 1_700_000_000_000);
         assert_eq!((loaded.active_chat_id, loaded.side_panels_by_chat[&42].total_tab_count()), (Some(42), 4));
         assert_eq!(loaded.browser_session.as_ref().unwrap().tabs[0].url, "https://example.com/docs");
     }

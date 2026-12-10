@@ -2169,6 +2169,21 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
+    /// Zero-snapshot fast path for high-frequency transfer progress commands
+    /// (`TransferChunkAcked` and `TransferLocalProgress`). Updates counters, progress,
+    /// current country, and visual beams in place while skipping the 250-country
+    /// `ViewModelSnapshot` clone and `Vec<CanvasDrawCmd>` generation.
+    pub fn apply_progress_command(&mut self, cmd: UiCommand) -> bool {
+        match cmd {
+            progress @ (UiCommand::TransferChunkAcked { .. }
+            | UiCommand::TransferLocalProgress { .. }) => {
+                let _ = self.dispatch_logic_only(progress);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Advances visual scene motion & Zen Room timer without fabricating transfer progress.
     /// Transfer progress ONLY advances via real server-acknowledged `TransferChunkAcked` / `TransferCompleted`.
     pub fn tick_logic_only(
@@ -3240,5 +3255,50 @@ mod tests {
         assert!(toast.contains("转经轮 4 圈"), "toast was: {toast}");
         assert!(toast.contains("场能 2 次"), "toast was: {toast}");
         assert!(!toast.contains("个节点"), "toast must never say 个节点: {toast}");
+    }
+
+    #[test]
+    fn apply_progress_command_updates_counters_and_rejects_non_progress() {
+        let mut st = FabushiClientState::new(40_000.0);
+        st.dispatch(UiCommand::TransferSessionStarted {
+            session_id: "lite_1".into(),
+            content_title: "金刚经".into(),
+            content_kind: "佛典经文".into(),
+            target_countries: vec!["ALL".into()],
+            total_bytes: 1_000_000,
+            chunk_size_bytes: 250_000,
+            total_chunks: 4,
+        });
+
+        assert!(st.apply_progress_command(UiCommand::TransferChunkAcked {
+            session_id: "lite_1".into(),
+            chunk_index: 0,
+            chunk_bytes: 250_000,
+            received_bytes: 250_000,
+            total_bytes: 1_000_000,
+            throughput_bps: 1_500_000,
+            country_code: Some("JP".into()),
+            beam_duration_ms: Some(900.0),
+        }));
+        assert_eq!(st.global_data_sent_bytes, 250_000);
+        assert_eq!(st.global_sent_count, 1);
+        assert_eq!(st.current_sending_country, "日本");
+        assert!((st.current_country_progress - 0.25).abs() < 1e-6);
+
+        assert!(st.apply_progress_command(UiCommand::TransferLocalProgress {
+            session_id: "lite_1".into(),
+            loopback_rounds: 6,
+            field_pulses: 3,
+            bytes_delta: 50_000,
+            throughput_bps: 1_600_000,
+            label: None,
+        }));
+        assert_eq!(st.loopback_count, 6);
+        assert_eq!(st.field_broadcast_count, 3);
+        assert_eq!(st.global_data_sent_bytes, 300_000);
+
+        // Non-progress commands must return false without mutating state.
+        assert!(!st.apply_progress_command(UiCommand::ToggleLooping));
+        assert!(!st.is_looping);
     }
 }

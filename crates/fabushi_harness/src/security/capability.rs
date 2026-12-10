@@ -120,7 +120,11 @@ impl CapabilityToken {
     }
 
     pub fn is_toolset_allowed(&self, toolset: &str) -> bool {
-        let normalized = toolset.trim().to_ascii_lowercase();
+        let trimmed = toolset.trim();
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.toolsets.contains(trimmed);
+        }
+        let normalized = trimmed.to_ascii_lowercase();
         self.toolsets.contains(&normalized)
     }
 

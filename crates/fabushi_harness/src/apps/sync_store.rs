@@ -7,7 +7,7 @@
 //! - Monotonic per-app revision clock + delete tombstones + deterministic LWW conflict resolution.
 //! - SQLite WAL mode with `0600` owner-only file permissions via `atomic_io::harden_sqlite_permissions`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::manifest::AppTrustTier;
+use super::sync_store_quota::{
+    bump_desired_state_rev, check_quota_limits, current_head_revision, existing_live_value_len,
+    init_schema, query_table_quota_usage, set_head_revision, validate_key, validate_value,
+};
 use crate::atomic_io::harden_sqlite_permissions;
 
 /// 1:1 CloudStorage quotas for `storage.sync`.
@@ -55,7 +59,7 @@ pub enum SyncStoreError {
 }
 
 /// Storage namespace selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageNamespace {
     Local,
     Sync,
@@ -127,6 +131,9 @@ pub struct AppStorageStore {
     path: PathBuf,
     device_id: String,
     conn: Mutex<Connection>,
+    /// Per-`(app_id, namespace)` cached `(active_row_count, total_key_plus_value_bytes)`,
+    /// hydrated once from SQLite and updated O(1) strictly after transaction commit.
+    quota_cache: Mutex<HashMap<(String, StorageNamespace), (usize, usize)>>,
 }
 
 impl AppStorageStore {
@@ -147,6 +154,8 @@ impl AppStorageStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -8_000i64)?;
         init_schema(&conn)?;
         harden_sqlite_permissions(&path).map_err(|reason| SyncStoreError::PermissionHardening {
             path: path.clone(),
@@ -161,6 +170,7 @@ impl AppStorageStore {
                 dev
             },
             conn: Mutex::new(conn),
+            quota_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -170,6 +180,28 @@ impl AppStorageStore {
 
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_quota_usage(
+        &self,
+        app_id: &str,
+        namespace: StorageNamespace,
+    ) -> Option<(usize, usize)> {
+        self.quota_cache
+            .lock()
+            .get(&(app_id.to_string(), namespace))
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_live_quota_usage(
+        &self,
+        app_id: &str,
+        namespace: StorageNamespace,
+    ) -> Result<(usize, usize), SyncStoreError> {
+        let conn = self.conn.lock();
+        query_table_quota_usage(&conn, app_id, namespace)
     }
 
     /// Reads the requested keys from `storage.local` or `storage.sync` scoped strictly to `app_id`.
@@ -231,44 +263,87 @@ impl AppStorageStore {
             validate_value(app_id, v, namespace)?;
         }
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut head_rev = current_head_revision(&tx, app_id)?;
+        let cache_key = (app_id.to_string(), namespace);
+        let cached_initial = self.quota_cache.lock().get(&cache_key).copied();
+        let tx_outcome: Result<(u64, (usize, usize)), SyncStoreError> = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut head_rev = current_head_revision(&tx, app_id)?;
+            let (mut row_count, mut total_bytes) = match cached_initial {
+                Some(usage) => usage,
+                None => query_table_quota_usage(&tx, app_id, namespace)?,
+            };
 
-        match namespace {
-            StorageNamespace::Local => {
-                for (k, v) in items {
-                    tx.execute(
-                        "INSERT INTO app_kv_local(app_id, key, value, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT(app_id, key) DO UPDATE SET
-                             value = excluded.value,
-                             updated_at_ms = excluded.updated_at_ms",
-                        params![app_id, k, v, now_ms],
-                    )?;
+            match namespace {
+                StorageNamespace::Local => {
+                    for (k, v) in items {
+                        if let Some(old_val_len) =
+                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Local)?
+                        {
+                            total_bytes = total_bytes
+                                .saturating_sub(old_val_len)
+                                .saturating_add(v.len());
+                        } else {
+                            row_count = row_count.saturating_add(1);
+                            total_bytes = total_bytes
+                                .saturating_add(k.len())
+                                .saturating_add(v.len());
+                        }
+                        tx.execute(
+                            "INSERT INTO app_kv_local(app_id, key, value, updated_at_ms)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(app_id, key) DO UPDATE SET
+                                 value = excluded.value,
+                                 updated_at_ms = excluded.updated_at_ms",
+                            params![app_id, k, v, now_ms],
+                        )?;
+                    }
+                    check_quota_limits(app_id, StorageNamespace::Local, row_count, total_bytes)?;
                 }
-                enforce_table_quota(&tx, app_id, StorageNamespace::Local)?;
+                StorageNamespace::Sync => {
+                    for (k, v) in items {
+                        if let Some(old_val_len) =
+                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Sync)?
+                        {
+                            total_bytes = total_bytes
+                                .saturating_sub(old_val_len)
+                                .saturating_add(v.len());
+                        } else {
+                            row_count = row_count.saturating_add(1);
+                            total_bytes = total_bytes
+                                .saturating_add(k.len())
+                                .saturating_add(v.len());
+                        }
+                        head_rev = head_rev.saturating_add(1);
+                        tx.execute(
+                            "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
+                             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
+                             ON CONFLICT(app_id, key) DO UPDATE SET
+                                 value = excluded.value,
+                                 deleted = 0,
+                                 revision = excluded.revision,
+                                 updated_at_ms = excluded.updated_at_ms,
+                                 device_id = excluded.device_id",
+                            params![app_id, k, v, head_rev as i64, now_ms, &self.device_id],
+                        )?;
+                    }
+                    check_quota_limits(app_id, StorageNamespace::Sync, row_count, total_bytes)?;
+                    set_head_revision(&tx, app_id, head_rev)?;
+                }
             }
-            StorageNamespace::Sync => {
-                for (k, v) in items {
-                    head_rev = head_rev.saturating_add(1);
-                    tx.execute(
-                        "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
-                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
-                         ON CONFLICT(app_id, key) DO UPDATE SET
-                             value = excluded.value,
-                             deleted = 0,
-                             revision = excluded.revision,
-                             updated_at_ms = excluded.updated_at_ms,
-                             device_id = excluded.device_id",
-                        params![app_id, k, v, head_rev as i64, now_ms, &self.device_id],
-                    )?;
-                }
-                enforce_table_quota(&tx, app_id, StorageNamespace::Sync)?;
-                set_head_revision(&tx, app_id, head_rev)?;
+            tx.commit()?;
+            Ok((head_rev, (row_count, total_bytes)))
+        })();
+
+        match tx_outcome {
+            Ok((head_rev, new_usage)) => {
+                self.quota_cache.lock().insert(cache_key, new_usage);
+                Ok(head_rev)
+            }
+            Err(err) => {
+                self.quota_cache.lock().remove(&cache_key);
+                Err(err)
             }
         }
-        tx.commit()?;
-        Ok(head_rev)
     }
 
     /// Removes keys (hard delete for `storage.local`; revisioned tombstone for `storage.sync`).
@@ -293,38 +368,72 @@ impl AppStorageStore {
             validate_key(k, namespace)?;
         }
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut head_rev = current_head_revision(&tx, app_id)?;
+        let cache_key = (app_id.to_string(), namespace);
+        let cached_initial = self.quota_cache.lock().get(&cache_key).copied();
+        let tx_outcome: Result<(u64, Option<(usize, usize)>), SyncStoreError> = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut head_rev = current_head_revision(&tx, app_id)?;
+            let mut tracked_usage = cached_initial;
 
-        match namespace {
-            StorageNamespace::Local => {
-                for k in keys {
-                    tx.execute(
-                        "DELETE FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
-                        params![app_id, k],
-                    )?;
+            match namespace {
+                StorageNamespace::Local => {
+                    for k in keys {
+                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut()
+                            && let Some(old_val_len) =
+                                existing_live_value_len(&tx, app_id, k, StorageNamespace::Local)?
+                        {
+                            *row_count = row_count.saturating_sub(1);
+                            *total_bytes = total_bytes
+                                .saturating_sub(k.len().saturating_add(old_val_len));
+                        }
+                        tx.execute(
+                            "DELETE FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
+                            params![app_id, k],
+                        )?;
+                    }
+                }
+                StorageNamespace::Sync => {
+                    for k in keys {
+                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut()
+                            && let Some(old_val_len) =
+                                existing_live_value_len(&tx, app_id, k, StorageNamespace::Sync)?
+                        {
+                            *row_count = row_count.saturating_sub(1);
+                            *total_bytes = total_bytes
+                                .saturating_sub(k.len().saturating_add(old_val_len));
+                        }
+                        head_rev = head_rev.saturating_add(1);
+                        tx.execute(
+                            "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
+                             VALUES (?1, ?2, NULL, 1, ?3, ?4, ?5)
+                             ON CONFLICT(app_id, key) DO UPDATE SET
+                                 value = NULL,
+                                 deleted = 1,
+                                 revision = excluded.revision,
+                                 updated_at_ms = excluded.updated_at_ms,
+                                 device_id = excluded.device_id",
+                            params![app_id, k, head_rev as i64, now_ms, &self.device_id],
+                        )?;
+                    }
+                    set_head_revision(&tx, app_id, head_rev)?;
                 }
             }
-            StorageNamespace::Sync => {
-                for k in keys {
-                    head_rev = head_rev.saturating_add(1);
-                    tx.execute(
-                        "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
-                         VALUES (?1, ?2, NULL, 1, ?3, ?4, ?5)
-                         ON CONFLICT(app_id, key) DO UPDATE SET
-                             value = NULL,
-                             deleted = 1,
-                             revision = excluded.revision,
-                             updated_at_ms = excluded.updated_at_ms,
-                             device_id = excluded.device_id",
-                        params![app_id, k, head_rev as i64, now_ms, &self.device_id],
-                    )?;
+            tx.commit()?;
+            Ok((head_rev, tracked_usage))
+        })();
+
+        match tx_outcome {
+            Ok((head_rev, maybe_usage)) => {
+                if let Some(new_usage) = maybe_usage {
+                    self.quota_cache.lock().insert(cache_key, new_usage);
                 }
-                set_head_revision(&tx, app_id, head_rev)?;
+                Ok(head_rev)
+            }
+            Err(err) => {
+                self.quota_cache.lock().remove(&cache_key);
+                Err(err)
             }
         }
-        tx.commit()?;
-        Ok(head_rev)
     }
 
     /// Lists all active (non-deleted) keys in `namespace` for `app_id`.
@@ -406,77 +515,111 @@ impl AppStorageStore {
         }
 
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut head_rev = current_head_revision(&tx, app_id)?;
-        let mut applied = 0usize;
-        let mut skipped = 0usize;
-
-        for incoming in &batch.entries {
-            let existing: Option<(i64, String, bool)> = tx
-                .query_row(
-                    "SELECT updated_at_ms, device_id, deleted
-                     FROM app_kv_sync WHERE app_id = ?1 AND key = ?2",
-                    params![app_id, &incoming.key],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)? != 0,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            let incoming_wins = match existing {
-                None => true,
-                Some((local_ts, local_dev, local_del)) => {
-                    (incoming.updated_at_ms, incoming.device_id.as_str(), incoming.deleted)
-                        > (local_ts, local_dev.as_str(), local_del)
-                }
+        let cache_key = (app_id.to_string(), StorageNamespace::Sync);
+        let cached_initial = self.quota_cache.lock().get(&cache_key).copied();
+        let tx_outcome: Result<(SyncMergeReport, (usize, usize)), SyncStoreError> = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut head_rev = current_head_revision(&tx, app_id)?;
+            let (mut row_count, mut total_bytes) = match cached_initial {
+                Some(usage) => usage,
+                None => query_table_quota_usage(&tx, app_id, StorageNamespace::Sync)?,
             };
+            let mut applied = 0usize;
+            let mut skipped = 0usize;
 
-            if incoming_wins {
-                head_rev = head_rev.max(incoming.revision).saturating_add(1);
-                let val_opt = if incoming.deleted {
-                    None
-                } else {
-                    incoming.value.as_deref()
+            for incoming in &batch.entries {
+                let existing: Option<(i64, String, bool, usize)> = tx
+                    .query_row(
+                        "SELECT updated_at_ms, device_id, deleted, LENGTH(CAST(COALESCE(value, '') AS BLOB))
+                         FROM app_kv_sync WHERE app_id = ?1 AND key = ?2",
+                        params![app_id, &incoming.key],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)? != 0,
+                                row.get::<_, i64>(3)?.max(0) as usize,
+                            ))
+                        },
+                    )
+                    .optional()?;
+
+                let incoming_wins = match &existing {
+                    None => true,
+                    Some((local_ts, local_dev, local_del, _)) => {
+                        (incoming.updated_at_ms, incoming.device_id.as_str(), incoming.deleted)
+                            > (*local_ts, local_dev.as_str(), *local_del)
+                    }
                 };
-                tx.execute(
-                    "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(app_id, key) DO UPDATE SET
-                         value = excluded.value,
-                         deleted = excluded.deleted,
-                         revision = excluded.revision,
-                         updated_at_ms = excluded.updated_at_ms,
-                         device_id = excluded.device_id",
-                    params![
-                        app_id,
-                        &incoming.key,
-                        val_opt,
-                        i64::from(incoming.deleted),
-                        head_rev as i64,
-                        incoming.updated_at_ms,
-                        &incoming.device_id
-                    ],
-                )?;
-                applied += 1;
-            } else {
-                skipped += 1;
+
+                if incoming_wins {
+                    if let Some((_, _, false, old_val_len)) = existing {
+                        row_count = row_count.saturating_sub(1);
+                        total_bytes = total_bytes
+                            .saturating_sub(incoming.key.len().saturating_add(old_val_len));
+                    }
+                    if !incoming.deleted {
+                        let new_val_len = incoming.value.as_deref().map_or(0, str::len);
+                        row_count = row_count.saturating_add(1);
+                        total_bytes = total_bytes
+                            .saturating_add(incoming.key.len().saturating_add(new_val_len));
+                    }
+                    head_rev = head_rev.max(incoming.revision).saturating_add(1);
+                    let val_opt = if incoming.deleted {
+                        None
+                    } else {
+                        incoming.value.as_deref()
+                    };
+                    tx.execute(
+                        "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(app_id, key) DO UPDATE SET
+                             value = excluded.value,
+                             deleted = excluded.deleted,
+                             revision = excluded.revision,
+                             updated_at_ms = excluded.updated_at_ms,
+                             device_id = excluded.device_id",
+                        params![
+                            app_id,
+                            &incoming.key,
+                            val_opt,
+                            i64::from(incoming.deleted),
+                            head_rev as i64,
+                            incoming.updated_at_ms,
+                            &incoming.device_id
+                        ],
+                    )?;
+                    applied += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+
+            check_quota_limits(app_id, StorageNamespace::Sync, row_count, total_bytes)?;
+            set_head_revision(&tx, app_id, head_rev)?;
+            tx.commit()?;
+
+            Ok((
+                SyncMergeReport {
+                    app_id: app_id.to_string(),
+                    applied_entries: applied,
+                    skipped_stale_entries: skipped,
+                    new_head_revision: head_rev,
+                },
+                (row_count, total_bytes),
+            ))
+        })();
+
+        match tx_outcome {
+            Ok((report, new_usage)) => {
+                self.quota_cache.lock().insert(cache_key, new_usage);
+                Ok(report)
+            }
+            Err(err) => {
+                self.quota_cache.lock().remove(&cache_key);
+                Err(err)
             }
         }
-
-        enforce_table_quota(&tx, app_id, StorageNamespace::Sync)?;
-        set_head_revision(&tx, app_id, head_rev)?;
-        tx.commit()?;
-
-        Ok(SyncMergeReport {
-            app_id: app_id.to_string(),
-            applied_entries: applied,
-            skipped_stale_entries: skipped,
-            new_head_revision: head_rev,
-        })
     }
 
     /// Upserts a cross-device desired-state entry and advances the desired-state revision.
@@ -561,165 +704,17 @@ impl AppStorageStore {
     /// Deletes all `storage.local`, `storage.sync`, and revision metadata for `app_id`.
     pub fn purge_app_data(&self, app_id: &str) -> Result<(), SyncStoreError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM app_kv_local WHERE app_id = ?1", params![app_id])?;
-        tx.execute("DELETE FROM app_kv_sync WHERE app_id = ?1", params![app_id])?;
-        tx.execute("DELETE FROM app_sync_meta WHERE app_id = ?1", params![app_id])?;
-        tx.commit()?;
-        Ok(())
+        let outcome: Result<(), SyncStoreError> = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM app_kv_local WHERE app_id = ?1", params![app_id])?;
+            tx.execute("DELETE FROM app_kv_sync WHERE app_id = ?1", params![app_id])?;
+            tx.execute("DELETE FROM app_sync_meta WHERE app_id = ?1", params![app_id])?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let mut cache = self.quota_cache.lock();
+        cache.remove(&(app_id.to_string(), StorageNamespace::Local));
+        cache.remove(&(app_id.to_string(), StorageNamespace::Sync));
+        outcome
     }
-}
-
-fn init_schema(conn: &Connection) -> Result<(), SyncStoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS app_kv_local (
-             app_id TEXT NOT NULL,
-             key TEXT NOT NULL,
-             value TEXT NOT NULL,
-             updated_at_ms INTEGER NOT NULL,
-             PRIMARY KEY (app_id, key)
-         );
-         CREATE TABLE IF NOT EXISTS app_kv_sync (
-             app_id TEXT NOT NULL,
-             key TEXT NOT NULL,
-             value TEXT,
-             deleted INTEGER NOT NULL DEFAULT 0,
-             revision INTEGER NOT NULL,
-             updated_at_ms INTEGER NOT NULL,
-             device_id TEXT NOT NULL,
-             PRIMARY KEY (app_id, key)
-         );
-         CREATE INDEX IF NOT EXISTS idx_app_kv_sync_rev
-             ON app_kv_sync(app_id, revision);
-         CREATE TABLE IF NOT EXISTS app_sync_meta (
-             app_id TEXT PRIMARY KEY,
-             head_revision INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS installed_apps_desired_state (
-             app_id TEXT PRIMARY KEY,
-             version TEXT NOT NULL,
-             enabled INTEGER NOT NULL DEFAULT 1,
-             pinned_nav_rail INTEGER NOT NULL DEFAULT 0,
-             granted_capabilities_json TEXT NOT NULL DEFAULT '[]',
-             trust_tier TEXT NOT NULL DEFAULT 'localDev',
-             updated_at_ms INTEGER NOT NULL,
-             deleted INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS desired_state_meta (
-             id INTEGER PRIMARY KEY CHECK (id = 1),
-             revision INTEGER NOT NULL DEFAULT 0,
-             updated_at TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
-
-fn current_head_revision(conn: &Connection, app_id: &str) -> Result<u64, SyncStoreError> {
-    let rev: Option<i64> = conn
-        .query_row(
-            "SELECT head_revision FROM app_sync_meta WHERE app_id = ?1",
-            params![app_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(rev.unwrap_or(0).max(0) as u64)
-}
-
-fn set_head_revision(conn: &Connection, app_id: &str, rev: u64) -> Result<(), SyncStoreError> {
-    conn.execute(
-        "INSERT INTO app_sync_meta(app_id, head_revision) VALUES (?1, ?2)
-         ON CONFLICT(app_id) DO UPDATE SET head_revision = excluded.head_revision",
-        params![app_id, rev as i64],
-    )?;
-    Ok(())
-}
-
-fn bump_desired_state_rev(conn: &Connection) -> Result<u64, SyncStoreError> {
-    let cur: i64 = conn
-        .query_row(
-            "SELECT revision FROM desired_state_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-    let next = cur.saturating_add(1);
-    let now = Utc::now().to_rfc3339();
-    conn.execute(
-        "INSERT INTO desired_state_meta(id, revision, updated_at) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at",
-        params![next, now],
-    )?;
-    Ok(next as u64)
-}
-
-fn validate_key(key: &str, namespace: StorageNamespace) -> Result<(), SyncStoreError> {
-    let max_bytes = match namespace {
-        StorageNamespace::Local => LOCAL_STORAGE_MAX_KEY_BYTES,
-        StorageNamespace::Sync => SYNC_STORAGE_MAX_KEY_BYTES,
-    };
-    if key.is_empty() || key.len() > max_bytes || key.contains('\0') {
-        return Err(SyncStoreError::InvalidKey {
-            key: key.to_string(),
-            reason: format!("key must be 1..={max_bytes} non-NUL bytes"),
-        });
-    }
-    Ok(())
-}
-
-fn validate_value(
-    app_id: &str,
-    value: &str,
-    namespace: StorageNamespace,
-) -> Result<(), SyncStoreError> {
-    let max_val = match namespace {
-        StorageNamespace::Local => LOCAL_STORAGE_MAX_VALUE_BYTES,
-        StorageNamespace::Sync => SYNC_STORAGE_MAX_VALUE_BYTES,
-    };
-    if value.len() > max_val {
-        return Err(SyncStoreError::QuotaExceeded {
-            app_id: app_id.to_string(),
-            namespace: namespace.as_str(),
-            reason: format!("value size {} exceeds limit {} bytes", value.len(), max_val),
-        });
-    }
-    Ok(())
-}
-
-fn enforce_table_quota(
-    conn: &Connection,
-    app_id: &str,
-    namespace: StorageNamespace,
-) -> Result<(), SyncStoreError> {
-    let (sql, max_keys, max_total) = match namespace {
-        StorageNamespace::Local => (
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0)
-             FROM app_kv_local WHERE app_id = ?1",
-            LOCAL_STORAGE_MAX_KEYS,
-            LOCAL_STORAGE_MAX_TOTAL_BYTES,
-        ),
-        StorageNamespace::Sync => (
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(COALESCE(value, '') AS BLOB))), 0)
-             FROM app_kv_sync WHERE app_id = ?1 AND deleted = 0",
-            SYNC_STORAGE_MAX_KEYS,
-            SYNC_STORAGE_MAX_TOTAL_BYTES,
-        ),
-    };
-    let (count, total_bytes): (i64, i64) =
-        conn.query_row(sql, params![app_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if count as usize > max_keys {
-        return Err(SyncStoreError::QuotaExceeded {
-            app_id: app_id.to_string(),
-            namespace: namespace.as_str(),
-            reason: format!("key count {count} exceeds max {max_keys}"),
-        });
-    }
-    if total_bytes as usize > max_total {
-        return Err(SyncStoreError::QuotaExceeded {
-            app_id: app_id.to_string(),
-            namespace: namespace.as_str(),
-            reason: format!("total bytes {total_bytes} exceeds max {max_total}"),
-        });
-    }
-    Ok(())
 }

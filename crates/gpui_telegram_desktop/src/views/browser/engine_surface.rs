@@ -8,7 +8,7 @@
 //! 240px progress bar + MB readout, verifying/paused, plain-language failure + Retry, and
 //! unsupported fallback).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bot_browser::backend::BrowserHealthState;
@@ -29,40 +29,56 @@ use crate::views::app_shell::shell_stage_actions::open_path_with_os;
 use crate::views::browser::openbot_browser_chrome::{openbot_browser_icon, OpenBotBrowserIcon};
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 
+fn validate_bgra_frame_len(width: u32, height: u32, len: usize) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "invalid zero-dimension CEF frame ({width}x{height})"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("CEF BGRA frame dimensions overflow ({width}x{height})"))?;
+    if len != expected {
+        return Err(format!(
+            "CEF BGRA buffer size mismatch: got {len}, expected {expected} ({width}x{height})"
+        ));
+    }
+    Ok(())
+}
+
+fn bgra_bytes_to_render_image(
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    let rgba_container = image::RgbaImage::from_raw(width, height, bytes)
+        .ok_or_else(|| "failed to construct RgbaImage wrapper for BGRA8 frame".to_string())?;
+    let img_frame = image::Frame::new(rgba_container);
+    Ok((Arc::new(RenderImage::new(vec![img_frame])), (width, height)))
+}
+
+/// Converts an owned CEF native BGRA8 [`BgraFrame`] directly into a GPUI [`RenderImage`].
+///
+/// When this caller holds the sole remaining `Arc` reference to `frame.bgra`, ownership of the
+/// `Vec<u8>` is transferred via [`Arc::try_unwrap`] with **zero memcpy**; otherwise it clones once.
+pub fn bgra_frame_into_render_image(
+    frame: BgraFrame,
+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len())?;
+    let width = frame.width;
+    let height = frame.height;
+    let bytes = Arc::try_unwrap(frame.bgra).unwrap_or_else(|shared| shared.as_ref().clone());
+    bgra_bytes_to_render_image(width, height, bytes)
+}
+
 /// Converts a CEF native BGRA8 [`BgraFrame`] directly into a GPUI [`RenderImage`] with
 /// zero PNG encoding/decoding and zero channel swapping (GPUI 0.2.2 consumes BGRA8 directly).
 pub fn bgra_frame_to_render_image(
     frame: &BgraFrame,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err(format!(
-            "invalid zero-dimension CEF frame ({}x{})",
-            frame.width, frame.height
-        ));
-    }
-    let expected = (frame.width as usize)
-        .saturating_mul(frame.height as usize)
-        .saturating_mul(4);
-    if frame.bgra.len() != expected {
-        return Err(format!(
-            "CEF BGRA buffer size mismatch: got {}, expected {} ({}x{})",
-            frame.bgra.len(),
-            expected,
-            frame.width,
-            frame.height
-        ));
-    }
-    let rgba_container = image::RgbaImage::from_raw(
-        frame.width,
-        frame.height,
-        frame.bgra.as_ref().clone(),
-    )
-    .ok_or_else(|| "failed to construct RgbaImage wrapper for BGRA8 frame".to_string())?;
-    let img_frame = image::Frame::new(rgba_container);
-    Ok((
-        Arc::new(RenderImage::new(vec![img_frame])),
-        (frame.width, frame.height),
-    ))
+    validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len())?;
+    bgra_bytes_to_render_image(frame.width, frame.height, frame.bgra.as_ref().clone())
 }
 
 /// Computes the drawn rectangle `(x_off, y_off, draw_w, draw_h, css_w, css_h)` inside an area of
@@ -321,12 +337,47 @@ pub(crate) fn format_download_error_text(err: Option<&str>, is_zh: bool) -> Stri
     }
 }
 
+/// ABA-safe identity key for the latest [`RenderImage`] cached on a [`CefEngineSurface`].
+///
+/// Retaining only a [`Weak<Vec<u8>>`] holds zero pixel memory once a frame is superseded while
+/// proving the live `Arc<Vec<u8>>` allocation has not been freed and reused at the same address.
+#[derive(Clone)]
+struct CachedFrameKey {
+    surface_ptr: usize,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    bgra_weak: Weak<Vec<u8>>,
+}
+
+impl CachedFrameKey {
+    fn from_surface_frame(sf: &Arc<TabSurfaceFrame>, frame: &BgraFrame) -> Self {
+        Self {
+            surface_ptr: Arc::as_ptr(sf) as usize,
+            frame_id: frame.frame_id,
+            width: frame.width,
+            height: frame.height,
+            bgra_weak: Arc::downgrade(&frame.bgra),
+        }
+    }
+
+    fn matches_frame(&self, sf: &Arc<TabSurfaceFrame>, frame: &BgraFrame) -> bool {
+        self.surface_ptr == Arc::as_ptr(sf) as usize
+            && self.frame_id == frame.frame_id
+            && self.width == frame.width
+            && self.height == frame.height
+            && self.bgra_weak.strong_count() > 0
+            && std::ptr::eq(self.bgra_weak.as_ptr(), Arc::as_ptr(&frame.bgra))
+    }
+}
+
 /// Interactive GPUI viewport backed by OpenCode's out-of-process CEF 156 sidecar (`CefEngineHost`).
 pub struct CefEngineSurface {
     host: Arc<CefEngineHost>,
     tab_id: u64,
     surface_frame: Option<Arc<TabSurfaceFrame>>,
     rendered_frame: Option<Arc<RenderImage>>,
+    cached_frame_key: Option<CachedFrameKey>,
     fallback_preview: Option<Arc<RenderImage>>,
     frame_pixel_size: Option<(u32, u32)>,
     rendered_generation: u64,
@@ -370,6 +421,7 @@ impl CefEngineSurface {
             if let Some(prev) = this.rendered_frame.take() {
                 crate::ui::drop_exclusive_image_app(cx, prev);
             }
+            this.cached_frame_key = None;
             this.fallback_preview = None;
         })
         .detach();
@@ -379,6 +431,7 @@ impl CefEngineSurface {
             tab_id,
             surface_frame,
             rendered_frame: None,
+            cached_frame_key: None,
             fallback_preview: None,
             frame_pixel_size: None,
             rendered_generation: 0,
@@ -508,6 +561,67 @@ impl CefEngineSurface {
                     }
                 }
 
+                // Prepare and convert any new BGRA8 frame on the background executor so even when
+                // `TabSurfaceFrame` retains a shared `Arc<Vec<u8>>`, the 16MB buffer conversion
+                // never stalls the GPUI main UI thread.
+                let Some((still_alive, pending_build)) = weak
+                    .read_with(app, |this, _| {
+                        if this.wake_generation != gen_id {
+                            return (false, None);
+                        }
+                        if !this.visible {
+                            return (true, None);
+                        }
+                        let Some(host_sf) = this.host.tab_surface(this.tab_id) else {
+                            return (true, None);
+                        };
+                        let same_surface = this
+                            .surface_frame
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &host_sf));
+                        let frame_gen = host_sf.generation();
+                        if frame_gen == 0
+                            || (same_surface
+                                && frame_gen == this.rendered_generation
+                                && this.rendered_frame.is_some())
+                        {
+                            return (true, None);
+                        }
+                        let Some(frame) = host_sf.latest() else {
+                            return (true, None);
+                        };
+                        if same_surface
+                            && this.rendered_frame.is_some()
+                            && this
+                                .cached_frame_key
+                                .as_ref()
+                                .is_some_and(|k| k.matches_frame(&host_sf, &frame))
+                        {
+                            return (true, None);
+                        }
+                        let key = CachedFrameKey::from_surface_frame(&host_sf, &frame);
+                        (true, Some((this.tab_id, host_sf, frame_gen, key, frame)))
+                    })
+                    .ok()
+                else {
+                    break;
+                };
+                if !still_alive {
+                    break;
+                }
+
+                let prebuilt = if let Some((built_tab_id, built_sf, built_gen, built_key, frame)) =
+                    pending_build
+                {
+                    let built = app
+                        .background_executor()
+                        .spawn(async move { bgra_frame_into_render_image(frame) })
+                        .await;
+                    Some((built_tab_id, built_sf, built_gen, built_key, built))
+                } else {
+                    None
+                };
+
                 let alive = weak
                     .update(app, |this, cx| {
                         if this.wake_generation != gen_id {
@@ -519,7 +633,51 @@ impl CefEngineSurface {
                             this.last_host_state_generation = cur_state_gen;
                         }
                         let frame_updated = if this.visible {
-                            this.sync_latest_frame(cx)
+                            match prebuilt {
+                                Some((
+                                    built_tab_id,
+                                    built_sf,
+                                    built_gen,
+                                    built_key,
+                                    Ok((img, dims)),
+                                )) => {
+                                    let matches_current_tab = this.tab_id == built_tab_id
+                                        && this
+                                            .host
+                                            .tab_surface(this.tab_id)
+                                            .is_some_and(|cur| Arc::ptr_eq(&cur, &built_sf));
+                                    if matches_current_tab {
+                                        let same_surface = this
+                                            .surface_frame
+                                            .as_ref()
+                                            .is_some_and(|cur| Arc::ptr_eq(cur, &built_sf));
+                                        if !same_surface {
+                                            this.surface_frame = Some(Arc::clone(&built_sf));
+                                            this.rendered_generation = 0;
+                                            this.last_aspect_repair_at = None;
+                                        }
+                                        if built_gen > this.rendered_generation
+                                            || this.rendered_frame.is_none()
+                                        {
+                                            if let Some(prev) = this.install_rendered_frame(
+                                                img,
+                                                dims,
+                                                built_gen,
+                                                built_key,
+                                            ) {
+                                                crate::ui::drop_exclusive_image_app(cx, prev);
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        this.sync_latest_frame(cx)
+                                    }
+                                }
+                                Some((_, _, _, _, Err(_))) => false,
+                                None => this.sync_latest_frame(cx),
+                            }
                         } else {
                             false
                         };
@@ -575,6 +733,7 @@ impl CefEngineSurface {
         if let Some(prev) = self.rendered_frame.take() {
             crate::ui::drop_exclusive_image_app(cx, prev);
         }
+        self.cached_frame_key = None;
         self.frame_pixel_size = None;
         // Proactively push our known desktop pane size to the newly selected tab BEFORE first
         // paint so tab opens/switches never flash a wide `1280x800` letterboxed window — unless a
@@ -662,6 +821,28 @@ impl CefEngineSurface {
         *self.viewport_bounds.lock()
     }
 
+    fn install_rendered_frame(
+        &mut self,
+        img: Arc<RenderImage>,
+        dims: (u32, u32),
+        generation: u64,
+        key: CachedFrameKey,
+    ) -> Option<Arc<RenderImage>> {
+        let prev = self.rendered_frame.replace(img);
+        self.cached_frame_key = Some(key);
+        self.fallback_preview = None;
+        self.frame_pixel_size = Some(dims);
+        self.rendered_generation = generation;
+        if self.pending_resize_target.is_some()
+            && (*self.viewport_bounds.lock())
+                .is_some_and(|bounds| self.frame_matches_bounds_aspect(bounds))
+        {
+            self.pending_resize_target = None;
+            self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
+        }
+        prev
+    }
+
     fn sync_latest_frame_inner(&mut self) -> (bool, Option<Arc<RenderImage>>) {
         let host_sf = self.host.tab_surface(self.tab_id);
         match (&self.surface_frame, &host_sf) {
@@ -679,32 +860,30 @@ impl CefEngineSurface {
             }
             (None, None) => return (false, None),
         }
-        let Some(ref sf) = self.surface_frame else {
+        let Some(sf) = self.surface_frame.as_ref() else {
             return (false, None);
         };
         let generation = sf.generation();
-        if generation == 0 || generation == self.rendered_generation {
+        if generation == 0
+            || (generation == self.rendered_generation && self.rendered_frame.is_some())
+        {
             return (false, None);
         }
         let Some(frame) = sf.latest() else {
             return (false, None);
         };
-        match bgra_frame_to_render_image(&frame) {
-            Ok((img, dims)) => {
-                let prev = self.rendered_frame.replace(img);
-                self.fallback_preview = None;
-                self.frame_pixel_size = Some(dims);
-                self.rendered_generation = generation;
-                if self.pending_resize_target.is_some()
-                    && (*self.viewport_bounds.lock())
-                        .is_some_and(|bounds| self.frame_matches_bounds_aspect(bounds))
-                {
-                    self.pending_resize_target = None;
-                    self.resize_watchdog_generation =
-                        self.resize_watchdog_generation.wrapping_add(1);
-                }
-                (true, prev)
-            }
+        if self.rendered_frame.is_some()
+            && self
+                .cached_frame_key
+                .as_ref()
+                .is_some_and(|cached| cached.matches_frame(sf, &frame))
+        {
+            self.rendered_generation = generation;
+            return (false, None);
+        }
+        let key = CachedFrameKey::from_surface_frame(sf, &frame);
+        match bgra_frame_into_render_image(frame) {
+            Ok((img, dims)) => (true, self.install_rendered_frame(img, dims, generation, key)),
             Err(_) => (false, None),
         }
     }
@@ -3177,5 +3356,76 @@ mod download_ui_helper_tests {
         );
         assert_eq!(format_download_error_text(None, true), "下载失败");
     }
+
+    #[std::prelude::v1::test]
+    fn test_bgra_frame_into_render_image_and_cached_key() {
+        use super::{
+            bgra_frame_into_render_image, bgra_frame_to_render_image, CachedFrameKey,
+        };
+        use bot_browser::engine::{BgraFrame, TabSurfaceFrame};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let sf = Arc::new(TabSurfaceFrame::new());
+        let sole = BgraFrame {
+            frame_id: 7,
+            width: 4,
+            height: 3,
+            bgra: Arc::new(vec![0x55u8; 4 * 3 * 4]),
+            captured_at: Instant::now(),
+        };
+        let key = CachedFrameKey::from_surface_frame(&sf, &sole);
+        assert!(key.matches_frame(&sf, &sole));
+
+        let shared_clone = sole.clone();
+        assert!(key.matches_frame(&sf, &shared_clone));
+
+        // Shared path (strong_count == 2) clones cleanly and leaves original Arc intact.
+        let (_img_shared, dims_shared) =
+            bgra_frame_into_render_image(shared_clone).expect("shared frame converts");
+        assert_eq!(dims_shared, (4, 3));
+        assert_eq!(Arc::strong_count(&sole.bgra), 1);
+
+        // Borrowed API stays compatible.
+        let (_img_ref, dims_ref) =
+            bgra_frame_to_render_image(&sole).expect("borrowed frame converts");
+        assert_eq!(dims_ref, (4, 3));
+
+        // Uniquely owned path consumes Arc<Vec<u8>> via Arc::try_unwrap (weak count drops to 0 strong).
+        let (_img_owned, dims_owned) =
+            bgra_frame_into_render_image(sole).expect("sole-owner frame converts zero-copy");
+        assert_eq!(dims_owned, (4, 3));
+        assert_eq!(key.bgra_weak.strong_count(), 0);
+
+        // A freshly allocated frame with the same id/dims must NOT match the dropped key (ABA-safe).
+        let fresh = BgraFrame {
+            frame_id: 7,
+            width: 4,
+            height: 3,
+            bgra: Arc::new(vec![0x55u8; 4 * 3 * 4]),
+            captured_at: Instant::now(),
+        };
+        assert!(!key.matches_frame(&sf, &fresh));
+
+        // Validation rejects zero dims and mismatched byte lengths.
+        let bad_dims = BgraFrame {
+            frame_id: 8,
+            width: 0,
+            height: 4,
+            bgra: Arc::new(Vec::new()),
+            captured_at: Instant::now(),
+        };
+        assert!(bgra_frame_into_render_image(bad_dims).is_err());
+
+        let bad_len = BgraFrame {
+            frame_id: 9,
+            width: 4,
+            height: 4,
+            bgra: Arc::new(vec![0u8; 8]),
+            captured_at: Instant::now(),
+        };
+        assert!(bgra_frame_into_render_image(bad_len).is_err());
+    }
 }
+
 

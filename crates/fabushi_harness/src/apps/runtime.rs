@@ -1,15 +1,18 @@
 //! Portable `fabushi.host.v1` JSON-RPC bridge dispatcher, capability attenuation,
 //! contribution activation, and `fabushi-app://` URI serving.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 
 use super::installer::{
-    FabushiAppInstaller, InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset,
+    AppSlot, FabushiAppInstaller, InstalledAppRecord, InstalledAppStatus, InstallerError,
+    VerifiedAsset,
 };
 use super::manifest::{
     AppPlatform, FABUSHI_APP_URI_SCHEME, FABUSHI_HOST_API_VERSION, FABUSHI_HOST_PROTOCOL_V1,
@@ -23,7 +26,9 @@ use super::runtime_handlers::require_cap;
 pub use super::runtime_types::*;
 use super::sync_store::{AppStorageStore, StorageNamespace};
 use super::wasm_runtime::{WasmLogicRuntime, WasmiModuleCache};
-use crate::security::approval::{ApprovalLedger, sanitize_tool_arguments};
+use crate::security::approval::{
+    ApprovalLedger, sanitize_tool_arguments, tool_arguments_need_sanitization,
+};
 use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 use crate::security::http_client::SafeHttpClient;
 use crate::security::udp_egress::UdpEgressSocketPool;
@@ -31,6 +36,24 @@ use crate::skills::{FabushiSkillsManager, scan_skill_content};
 use crate::tools::catalog::{FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource};
 use crate::vault::KeyringBackend;
 use crate::workflows::DurableWorkflow;
+
+const MAX_APP_CAPABILITY_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone)]
+struct CachedAppCapability {
+    version: String,
+    status: InstalledAppStatus,
+    active_slot: AppSlot,
+    install_path: PathBuf,
+    granted_capabilities: Vec<String>,
+    token: Arc<CapabilityToken>,
+}
+
+/// Zero-allocation read-only scan returning `true` iff `params` contains any restricted
+/// trust-claim key or exceeds the sanitization nesting limit.
+pub(super) fn params_need_sanitization(params: &Value) -> bool {
+    tool_arguments_need_sanitization(params)
+}
 
 /// Parses a `fabushi-app://<app_id>/<rel_path>` URI into `(app_id, rel_path)`.
 pub fn parse_fabushi_app_uri(uri: &str) -> Result<(String, String), String> {
@@ -99,6 +122,9 @@ pub struct HostBridgeDispatcher {
     pub(super) wasmi_cache: Arc<WasmiModuleCache>,
     pub(super) app_states: Mutex<BTreeMap<String, Value>>,
     pub(super) shell_actions: Mutex<Vec<HostShellAction>>,
+    capability_cache: Mutex<HashMap<String, CachedAppCapability>>,
+    capability_cache_hits: AtomicU64,
+    capability_cache_misses: AtomicU64,
 }
 
 impl HostBridgeDispatcher {
@@ -130,6 +156,9 @@ impl HostBridgeDispatcher {
             wasmi_cache: Arc::new(WasmiModuleCache::new()),
             app_states: Mutex::new(BTreeMap::new()),
             shell_actions: Mutex::new(Vec::new()),
+            capability_cache: Mutex::new(HashMap::new()),
+            capability_cache_hits: AtomicU64::new(0),
+            capability_cache_misses: AtomicU64::new(0),
         }
     }
 
@@ -197,6 +226,7 @@ impl HostBridgeDispatcher {
 
     pub fn with_root_capability(mut self, token: CapabilityToken) -> Self {
         self.root_capability = token;
+        self.capability_cache.get_mut().clear();
         self
     }
 
@@ -220,6 +250,14 @@ impl HostBridgeDispatcher {
         &self.approvals
     }
 
+    /// Returns `(hits, misses)` counters for the per-app attenuated capability token cache.
+    pub fn capability_cache_stats(&self) -> (u64, u64) {
+        (
+            self.capability_cache_hits.load(Ordering::Relaxed),
+            self.capability_cache_misses.load(Ordering::Relaxed),
+        )
+    }
+
     /// Grants a single-use value-bound approval for a high-risk `fabushi.host.v1` RPC call.
     pub fn approve_once_rpc(&self, app_id: &str, method: &str, params: &Value) -> String {
         let canonical = Self::canonicalize_approval_params_for_method(method, params);
@@ -227,12 +265,38 @@ impl HostBridgeDispatcher {
             .grant_once(&format!("fapp:{app_id}"), method, &canonical)
     }
 
-    /// Derives a strictly attenuated [`CapabilityToken`] scoped to a single installed app's
-    /// granted capabilities and `data/` directory (`child = host_root ∩ app_granted`).
-    pub fn derive_app_capability_token(
+    /// Derives (or reuses from cache) a strictly attenuated `Arc<CapabilityToken>` scoped to
+    /// `record`, recomputing automatically whenever `(version, status, active_slot, install_path,
+    /// granted_capabilities)` or root cancellation/identity changes.
+    pub(super) fn derive_app_capability_token_arc(
         &self,
         record: &InstalledAppRecord,
-    ) -> Result<CapabilityToken, CapabilityError> {
+    ) -> Result<Arc<CapabilityToken>, CapabilityError> {
+        if self.root_capability.is_cancelled() {
+            return Err(CapabilityError::ParentCancelled);
+        }
+        let install_path = self
+            .installer
+            .app_dir(&record.app_id)
+            .join(record.active_slot.dir_name());
+        let root_token_id = self.root_capability.token_id();
+        {
+            let cache = self.capability_cache.lock();
+            if let Some(entry) = cache.get(&record.app_id)
+                && entry.version == record.version
+                && entry.status == record.status
+                && entry.active_slot == record.active_slot
+                && entry.install_path == install_path
+                && entry.granted_capabilities == record.granted_capabilities
+                && entry.token.parent_token_id() == Some(root_token_id)
+                && !entry.token.is_cancelled()
+            {
+                self.capability_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.token));
+            }
+        }
+
+        self.capability_cache_misses.fetch_add(1, Ordering::Relaxed);
         let requested_toolsets: BTreeSet<String> = record
             .granted_capabilities
             .iter()
@@ -245,7 +309,37 @@ impl HostBridgeDispatcher {
             requested_chat_ids: None,
             requested_workspace_root: Some(self.installer.app_data_dir(&record.app_id)),
         };
-        self.root_capability.derive_child(&req)
+        let token = Arc::new(self.root_capability.derive_child(&req)?);
+        {
+            let mut cache = self.capability_cache.lock();
+            if cache.len() >= MAX_APP_CAPABILITY_CACHE_ENTRIES
+                && !cache.contains_key(&record.app_id)
+            {
+                cache.clear();
+            }
+            cache.insert(
+                record.app_id.clone(),
+                CachedAppCapability {
+                    version: record.version.clone(),
+                    status: record.status,
+                    active_slot: record.active_slot,
+                    install_path,
+                    granted_capabilities: record.granted_capabilities.clone(),
+                    token: Arc::clone(&token),
+                },
+            );
+        }
+        Ok(token)
+    }
+
+    /// Derives a strictly attenuated [`CapabilityToken`] scoped to a single installed app's
+    /// granted capabilities and `data/` directory (`child = host_root ∩ app_granted`).
+    pub fn derive_app_capability_token(
+        &self,
+        record: &InstalledAppRecord,
+    ) -> Result<CapabilityToken, CapabilityError> {
+        self.derive_app_capability_token_arc(record)
+            .map(|tok| (*tok).clone())
     }
 
     /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI into constant-time verified offline bytes,
@@ -258,7 +352,7 @@ impl HostBridgeDispatcher {
             })?;
         let mut asset = self.installer.resolve_verified_asset(&app_id, &rel_path)?;
         if let Some(server_url) = self.host_server_url() {
-            if let Some(rec) = self.installer.get_installed(&app_id) {
+            if let Some(rec) = self.installer.get_installed_arc(&app_id) {
                 asset.csp_header =
                     super::installer_assets::build_strict_csp_with_extra_connect_origins(
                         &rec.manifest,
@@ -274,6 +368,26 @@ impl HostBridgeDispatcher {
         std::mem::take(&mut *self.shell_actions.lock())
     }
 
+    /// Drains only host-shell UI/chat/workflow actions emitted by `app_id`, preserving
+    /// queued actions for all other apps in their original FIFO order.
+    pub fn drain_shell_actions_for_app(&self, app_id: &str) -> Vec<HostShellAction> {
+        let mut guard = self.shell_actions.lock();
+        if !guard.iter().any(|action| action.app_id == app_id) {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        let mut remaining = Vec::with_capacity(guard.len());
+        for action in guard.drain(..) {
+            if action.app_id == app_id {
+                matched.push(action);
+            } else {
+                remaining.push(action);
+            }
+        }
+        *guard = remaining;
+        matched
+    }
+
     /// Reads the latest `ai.emitState` snapshot published by `app_id`.
     pub fn latest_app_state(&self, app_id: &str) -> Option<Value> {
         self.app_states.lock().get(app_id).cloned()
@@ -286,7 +400,7 @@ impl HostBridgeDispatcher {
     ) -> Result<(AppActivationSummary, Vec<DurableWorkflow>), InstallerError> {
         let rec = self
             .installer
-            .get_installed(app_id)
+            .get_installed_arc(app_id)
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
             })?;
@@ -296,6 +410,7 @@ impl HostBridgeDispatcher {
                 status: rec.status,
                 reason: rec
                     .quarantine_reason
+                    .clone()
                     .unwrap_or_else(|| "app is not active".to_string()),
             });
         }
@@ -332,7 +447,7 @@ impl HostBridgeDispatcher {
         }
 
         for skill in &rec.manifest.contributions.skills {
-            let asset = self.installer.resolve_verified_asset(app_id, &skill.path)?;
+            let asset = self.installer.resolve_verified_asset_arc(app_id, &skill.path)?;
             let text = String::from_utf8_lossy(&asset.bytes);
             let report = scan_skill_content(&text);
             if let Some(skills_mgr) = &self.skills_manager {
@@ -349,7 +464,7 @@ impl HostBridgeDispatcher {
 
         let mut workflows = Vec::new();
         for wf in &rec.manifest.contributions.workflows {
-            let asset = self.installer.resolve_verified_asset(app_id, &wf.path)?;
+            let asset = self.installer.resolve_verified_asset_arc(app_id, &wf.path)?;
             let parsed: DurableWorkflow = serde_json::from_slice(&asset.bytes)?;
             summary.loaded_workflows.push(parsed.workflow_id.clone());
             workflows.push(parsed);
@@ -370,7 +485,7 @@ impl HostBridgeDispatcher {
             );
         }
 
-        let Some(rec) = self.installer.get_installed(&req.app_id) else {
+        let Some(rec) = self.installer.get_installed_arc(&req.app_id) else {
             return HostBridgeResponse::err(
                 &req.id,
                 RPC_ERR_INVALID_REQUEST,
@@ -386,12 +501,13 @@ impl HostBridgeDispatcher {
                 RPC_ERR_APP_QUARANTINED,
                 "APP_QUARANTINED",
                 rec.quarantine_reason
+                    .clone()
                     .unwrap_or_else(|| format!("app `{}` is not active ({:?})", rec.app_id, rec.status)),
                 Some(json!({ "status": rec.status, "canRollback": rec.previous_slot.is_some() })),
             );
         }
 
-        let cap_token = match self.derive_app_capability_token(&rec) {
+        let cap_token = match self.derive_app_capability_token_arc(&rec) {
             Ok(tok) => tok,
             Err(err) => {
                 return HostBridgeResponse::err(
@@ -405,7 +521,12 @@ impl HostBridgeDispatcher {
         };
 
         // Strip untrusted trust-claim fields (`approveNode`, `allowedRoots`, `walletBalance`, etc.)
-        let sanitized_params = sanitize_tool_arguments(&req.params).value;
+        // with zero-copy borrowing when read-only scan proves no restricted key or deep nesting exists.
+        let sanitized_params: Cow<'_, Value> = if params_need_sanitization(&req.params) {
+            Cow::Owned(sanitize_tool_arguments(&req.params).value)
+        } else {
+            Cow::Borrowed(&req.params)
+        };
 
         match req.method.as_str() {
             "host.getCapabilities" => self.handle_get_capabilities(req, &rec, &cap_token),
@@ -459,7 +580,7 @@ impl HostBridgeDispatcher {
             }
             "ui.haptics" => self.handle_ui_action(req, &cap_token, "ui.haptics", &sanitized_params),
             "ui.close" => {
-                self.record_shell_action(&req.app_id, "ui.close", sanitized_params);
+                self.record_shell_action(&req.app_id, "ui.close", sanitized_params.into_owned());
                 HostBridgeResponse::ok(&req.id, json!({ "closed": true }))
             }
             "ui.openExternal" => {
@@ -472,7 +593,7 @@ impl HostBridgeDispatcher {
                 if let Some(err) = require_cap(req, &cap_token, "chat.sendCard") {
                     return err;
                 }
-                self.record_shell_action(&req.app_id, "chat.sendCard", sanitized_params);
+                self.record_shell_action(&req.app_id, "chat.sendCard", sanitized_params.into_owned());
                 HostBridgeResponse::ok(&req.id, json!({ "dispatched": true }))
             }
             "chat.sendData" => {
@@ -482,7 +603,7 @@ impl HostBridgeDispatcher {
                 if let Some(err) = self.require_high_risk_approval(req, "chat.sendMessage", &sanitized_params) {
                     return err;
                 }
-                self.record_shell_action(&req.app_id, "chat.sendData", sanitized_params);
+                self.record_shell_action(&req.app_id, "chat.sendData", sanitized_params.into_owned());
                 HostBridgeResponse::ok(&req.id, json!({ "sent": true }))
             }
             "ai.registerTools" => {

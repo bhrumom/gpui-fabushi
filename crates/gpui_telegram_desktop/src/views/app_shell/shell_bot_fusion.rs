@@ -1487,6 +1487,36 @@ impl Drop for LocalSideTerminalHandle {
     }
 }
 
+/// Last committed native macOS bot-dock overlay snapshot used to short-circuit unchanged frames
+/// in O(1) before running `premultiply_bgra8_for_cg` or any AppKit/CoreGraphics calls.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeBotDockOverlayCommitState {
+    pub instance_key: String,
+    pub image_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub viewport_size_bits: [u32; 2],
+    pub cluster_bounds_bits: [u32; 4],
+    pub avatar_slot_bounds_bits: [u32; 4],
+    pub pill_bounds_bits: Option<[u32; 4]>,
+    pub sprite_layout_bits: [u32; 5],
+    pub peer_initials: Option<(String, u32)>,
+    pub pill_style: Option<crate::components::bots::bot_dock_overlay::BotDockPillStyle>,
+    pub visible: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn bounds_to_bits(bounds: Bounds<Pixels>) -> [u32; 4] {
+    [
+        f32::from(bounds.origin.x).to_bits(),
+        f32::from(bounds.origin.y).to_bits(),
+        f32::from(bounds.size.width).to_bits(),
+        f32::from(bounds.size.height).to_bits(),
+    ]
+}
+
 /// Grouped state for Native Bot Fusion stored on `AppShell`.
 #[derive(Default)]
 pub struct ShellBotFusionState {
@@ -1531,6 +1561,9 @@ pub struct ShellBotFusionState {
     #[cfg(target_os = "macos")]
     pub native_bot_dock_overlay:
         Option<crate::components::bots::macos_bot_dock_overlay::MacOsFullViewBotDockOverlay>,
+    /// Last committed overlay `(image_id, width, height, bounds, visible)` snapshot for O(1) skip.
+    #[cfg(target_os = "macos")]
+    pub native_bot_dock_last_commit: Option<NativeBotDockOverlayCommitState>,
     /// Active hover group key mirrored into the native macOS bot dock overlay for hover reactions.
     pub native_bot_dock_hover_key: Option<String>,
 }
@@ -10366,8 +10399,11 @@ impl AppShell {
             let _ = crate::components::bloub_avatar::set_live_avatar_group_hover(key, false);
         }
         #[cfg(target_os = "macos")]
-        if let Some(ref mut overlay) = self.bot_fusion.native_bot_dock_overlay {
-            overlay.set_hidden(true);
+        {
+            if let Some(ref mut overlay) = self.bot_fusion.native_bot_dock_overlay {
+                overlay.set_hidden(true);
+            }
+            self.bot_fusion.native_bot_dock_last_commit = None;
         }
         crate::components::bots::bot_dock_overlay::clear_dock_avatar_frame();
     }
@@ -10419,6 +10455,9 @@ impl AppShell {
         pill_style: Option<&crate::components::bots::bot_dock_overlay::BotDockPillStyle>,
         cx: &mut Context<Self>,
     ) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         use crate::components::bots::bot_dock_overlay::{
             compute_bot_dock_overlay_geometry, latest_dock_avatar_frame, premultiply_bgra8_for_cg,
             rasterize_fallback_plush_bgra, rasterize_group_plush_row_bgra,
@@ -10440,6 +10479,7 @@ impl AppShell {
             .is_none_or(|ov| !ov.matches_window(window));
         if need_reattach {
             self.bot_fusion.native_bot_dock_overlay = None;
+            self.bot_fusion.native_bot_dock_last_commit = None;
             if let Some((ov, mut rx)) = MacOsFullViewBotDockOverlay::attach_to_window(window) {
                 self.bot_fusion.native_bot_dock_overlay = Some(ov);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -10462,16 +10502,26 @@ impl AppShell {
         let Some(ref mut overlay) = self.bot_fusion.native_bot_dock_overlay else {
             return;
         };
+        let last_commit = &mut self.bot_fusion.native_bot_dock_last_commit;
+
+        let vp = window.viewport_size();
+        let viewport_size_bits = [f32::from(vp.width).to_bits(), f32::from(vp.height).to_bits()];
+        let cluster_bits = bounds_to_bits(cluster_bounds);
+        let avatar_slot_bits = bounds_to_bits(avatar_slot_bounds);
+        let pill_bits = pill_bounds.map(bounds_to_bits);
 
         let scale = window.scale_factor().clamp(1.0, 3.0);
         let mut premul_owned: Option<(Vec<u8>, u32, u32)> = None;
         let mut image_sig: u64 = 0;
+        let mut image_dims: Option<(u32, u32)> = None;
+        let mut allow_throttle = false;
         let mut sprite_ox: f32 = 0.0;
         let mut sprite_oy: f32 = 0.0;
         let mut sprite_dw: f32 = 44.0;
         let mut sprite_dh: f32 = 44.0;
         let mut base_size: f32 = 44.0;
         let mut peer_initials_opt: Option<(&str, f32)> = None;
+        let mut pending_commit: Option<NativeBotDockOverlayCommitState> = None;
 
         if is_group_chat {
             let h_px = ((44.0 * scale).round() as u32).clamp(44, 160);
@@ -10486,6 +10536,29 @@ impl AppShell {
             } else {
                 group_member_seeds
             };
+            let mut h = DefaultHasher::new();
+            "group_dock_v1".hash(&mut h);
+            h_px.hash(&mut h);
+            mood.hash(&mut h);
+            seeds_slice.hash(&mut h);
+            let static_sig = h.finish();
+            let candidate = NativeBotDockOverlayCommitState {
+                instance_key: instance_key.to_string(),
+                image_id: static_sig,
+                width: h_px,
+                height: h_px,
+                viewport_size_bits,
+                cluster_bounds_bits: cluster_bits,
+                avatar_slot_bounds_bits: avatar_slot_bits,
+                pill_bounds_bits: pill_bits,
+                sprite_layout_bits: [0; 5],
+                peer_initials: None,
+                pill_style: pill_style.cloned(),
+                visible: true,
+            };
+            if !overlay.is_hidden() && last_commit.as_ref() == Some(&candidate) {
+                return;
+            }
             let (buf, pw, ph, sig) = rasterize_group_plush_row_bgra(seeds_slice, mood, h_px);
             let aspect = if ph > 0 {
                 (pw as f32) / (ph as f32)
@@ -10497,48 +10570,137 @@ impl AppShell {
             sprite_ox = (44.0 - sprite_dw) * 0.5;
             sprite_oy = 0.0;
             image_sig = sig;
+            image_dims = Some((pw, ph));
             premul_owned = Some((buf, pw, ph));
+            pending_commit = Some(candidate);
         } else if is_bot_chat {
             if let Some(captured) = latest_dock_avatar_frame(instance_key) {
                 let sz = captured.image.size(0);
                 let pw = sz.width.0.max(0) as u32;
                 let ph = sz.height.0.max(0) as u32;
-                if let Some(raw_bgra) = captured.image.as_bytes(0) {
-                    let premul = premultiply_bgra8_for_cg(raw_bgra, pw, ph, captured.clip_circle);
-                    if !premul.is_empty() {
-                        sprite_ox = captured.offset_x;
-                        sprite_oy = captured.offset_y;
-                        sprite_dw = captured.draw_size;
-                        sprite_dh = captured.draw_size;
-                        base_size = captured.base_size;
-                        image_sig = captured.image_id;
-                        premul_owned = Some((premul, pw, ph));
+                if pw > 0 && ph > 0 {
+                    let candidate = NativeBotDockOverlayCommitState {
+                        instance_key: instance_key.to_string(),
+                        image_id: captured.image_id,
+                        width: pw,
+                        height: ph,
+                        viewport_size_bits,
+                        cluster_bounds_bits: cluster_bits,
+                        avatar_slot_bounds_bits: avatar_slot_bits,
+                        pill_bounds_bits: pill_bits,
+                        sprite_layout_bits: [
+                            captured.offset_x.to_bits(),
+                            captured.offset_y.to_bits(),
+                            captured.draw_size.to_bits(),
+                            captured.draw_size.to_bits(),
+                            captured.base_size.to_bits(),
+                        ],
+                        peer_initials: None,
+                        pill_style: pill_style.cloned(),
+                        visible: true,
+                    };
+                    if !overlay.is_hidden() && last_commit.as_ref() == Some(&candidate) {
+                        return;
+                    }
+                    allow_throttle =
+                        crate::components::bloub_avatar::is_live_avatar_animating(instance_key);
+                    sprite_ox = captured.offset_x;
+                    sprite_oy = captured.offset_y;
+                    sprite_dw = captured.draw_size;
+                    sprite_dh = captured.draw_size;
+                    base_size = captured.base_size;
+                    image_sig = captured.image_id;
+                    if overlay.can_skip_bitmap_prep(image_sig, pw, ph, allow_throttle) {
+                        image_dims = Some((pw, ph));
+                        pending_commit = Some(candidate);
+                    } else if let Some(raw_bgra) = captured.image.as_bytes(0) {
+                        let premul =
+                            premultiply_bgra8_for_cg(raw_bgra, pw, ph, captured.clip_circle);
+                        if !premul.is_empty() {
+                            image_dims = Some((pw, ph));
+                            premul_owned = Some((premul, pw, ph));
+                            pending_commit = Some(candidate);
+                        }
                     }
                 }
             }
-            if premul_owned.is_none() {
+            if image_dims.is_none() {
                 let plush_px: f32 = 44.0_f32 * 1.28_f32 * 1.15_f32;
                 let px_sz = ((plush_px * scale).round() as u32).clamp(64, 192);
+                let mut h = DefaultHasher::new();
+                "fallback_plush_v1".hash(&mut h);
+                fallback_seed.hash(&mut h);
+                mood.hash(&mut h);
+                px_sz.hash(&mut h);
+                let static_sig = h.finish();
+                let candidate = NativeBotDockOverlayCommitState {
+                    instance_key: instance_key.to_string(),
+                    image_id: static_sig,
+                    width: px_sz,
+                    height: px_sz,
+                    viewport_size_bits,
+                    cluster_bounds_bits: cluster_bits,
+                    avatar_slot_bounds_bits: avatar_slot_bits,
+                    pill_bounds_bits: pill_bits,
+                    sprite_layout_bits: [0; 5],
+                    peer_initials: None,
+                    pill_style: pill_style.cloned(),
+                    visible: true,
+                };
+                if !overlay.is_hidden() && last_commit.as_ref() == Some(&candidate) {
+                    return;
+                }
                 let (buf, pw, ph, sig) =
                     rasterize_fallback_plush_bgra(fallback_seed, None, None, mood, px_sz);
                 let off = (44.0_f32 - plush_px) * 0.5_f32;
+                allow_throttle = false;
+                base_size = 44.0;
                 sprite_ox = off;
                 sprite_oy = off;
                 sprite_dw = plush_px;
                 sprite_dh = plush_px;
                 image_sig = sig;
+                image_dims = Some((pw, ph));
                 premul_owned = Some((buf, pw, ph));
+                pending_commit = Some(candidate);
             }
         } else {
             let px_sz = ((44.0_f32 * scale).round() as u32).clamp(44, 160);
-            let (buf, pw, ph, sig) =
-                rasterize_peer_gradient_circle_bgra(grad_top, grad_bot, px_sz);
-            image_sig = sig;
-            premul_owned = Some((buf, pw, ph));
             if !bot_initials.trim().is_empty() {
                 peer_initials_opt =
                     Some((bot_initials.trim(), (44.0_f32 * 0.44_f32).max(9.0_f32)));
             }
+            let peer_initials_key =
+                peer_initials_opt.map(|(s, f)| (s.to_string(), (f * 10.0).round() as u32));
+            let mut h = DefaultHasher::new();
+            "peer_grad_v1".hash(&mut h);
+            grad_top.hash(&mut h);
+            grad_bot.hash(&mut h);
+            px_sz.hash(&mut h);
+            let static_sig = h.finish();
+            let candidate = NativeBotDockOverlayCommitState {
+                instance_key: instance_key.to_string(),
+                image_id: static_sig,
+                width: px_sz,
+                height: px_sz,
+                viewport_size_bits,
+                cluster_bounds_bits: cluster_bits,
+                avatar_slot_bounds_bits: avatar_slot_bits,
+                pill_bounds_bits: pill_bits,
+                sprite_layout_bits: [0; 5],
+                peer_initials: peer_initials_key,
+                pill_style: pill_style.cloned(),
+                visible: true,
+            };
+            if !overlay.is_hidden() && last_commit.as_ref() == Some(&candidate) {
+                return;
+            }
+            let (buf, pw, ph, sig) =
+                rasterize_peer_gradient_circle_bgra(grad_top, grad_bot, px_sz);
+            image_sig = sig;
+            image_dims = Some((pw, ph));
+            premul_owned = Some((buf, pw, ph));
+            pending_commit = Some(candidate);
         }
 
         let Some(geom) = compute_bot_dock_overlay_geometry(
@@ -10552,12 +10714,23 @@ impl AppShell {
             base_size,
         ) else {
             overlay.set_hidden(true);
+            *last_commit = None;
             return;
         };
         let premul_ref = premul_owned
             .as_ref()
             .map(|(buf, pw, ph)| (buf.as_slice(), *pw, *ph));
-        overlay.sync(geom, image_sig, premul_ref, peer_initials_opt, pill_style);
+        if overlay.sync(
+            geom,
+            image_sig,
+            image_dims,
+            premul_ref,
+            allow_throttle,
+            peer_initials_opt,
+            pill_style,
+        ) {
+            *last_commit = pending_commit;
+        }
     }
 
     pub fn close_unified_side_panel_popovers(&mut self) -> bool {
@@ -14894,8 +15067,12 @@ impl AppShell {
             FullViewBotDockMode::MinimizedIcon => {
                 let fab_hover_key = format!("fullview-dock-fab-avatar:{bot_chat_id}");
                 let fab_hover_key_cb = fab_hover_key.clone();
-                let fab_avatar =
-                    make_live_avatar("fullview-dock-fab-bot", 44.0, Some(&fab_hover_key), true);
+                let fab_avatar = make_live_avatar(
+                    "fullview-dock-fab-bot",
+                    44.0,
+                    Some(&fab_hover_key),
+                    !need_native_bot_dock_overlay,
+                );
                 let active_status_txt = activity_label.clone();
                 let dot_rgb = match mood {
                     fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting => 0xFF9F0A,

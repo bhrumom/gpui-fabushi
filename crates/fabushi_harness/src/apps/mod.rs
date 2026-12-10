@@ -52,6 +52,7 @@ pub mod submission;
 mod submission_scaffold;
 mod submission_store;
 pub mod sync_store;
+mod sync_store_quota;
 pub mod wasm_headless;
 pub mod wasm_host_imports;
 mod wasm_interp;
@@ -66,6 +67,8 @@ mod tests;
 mod tests_auth_payments;
 #[cfg(test)]
 mod tests_ecosystem;
+#[cfg(test)]
+mod tests_perf;
 #[cfg(test)]
 mod tests_repo;
 #[cfg(test)]

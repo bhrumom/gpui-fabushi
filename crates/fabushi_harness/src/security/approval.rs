@@ -231,18 +231,43 @@ fn hash_canonical_json(root: &Value, hasher: &mut Sha256) {
     }
 }
 
-fn normalize_field_key(key: &str) -> String {
-    key.chars()
+fn normalized_ascii_alnum_eq(a: &str, b: &str) -> bool {
+    let ia = a
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+        .map(|c| c.to_ascii_lowercase());
+    let ib = b
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase());
+    ia.eq(ib)
 }
 
 fn is_untrusted_trust_field(key: &str) -> bool {
-    let normalized = normalize_field_key(key);
     UNTRUSTED_ARG_TRUST_FIELDS
         .iter()
-        .any(|forbidden| normalize_field_key(forbidden) == normalized)
+        .any(|forbidden| normalized_ascii_alnum_eq(key, forbidden))
+}
+
+/// Zero-allocation read-only scan returning `true` iff [`sanitize_tool_arguments`] would
+/// strip any untrusted trust-claim field or prune a subtree exceeding `MAX_SANITIZE_JSON_DEPTH`.
+pub fn tool_arguments_need_sanitization(args: &Value) -> bool {
+    value_needs_sanitization_rec(args, 0)
+}
+
+fn value_needs_sanitization_rec(value: &Value, depth: usize) -> bool {
+    if depth >= MAX_SANITIZE_JSON_DEPTH {
+        return true;
+    }
+    match value {
+        Value::Object(map) => map.iter().any(|(key, val)| {
+            is_untrusted_trust_field(key) || value_needs_sanitization_rec(val, depth + 1)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_needs_sanitization_rec(item, depth + 1)),
+        _ => false,
+    }
 }
 
 /// Recursively removes all trust-claim fields from untrusted LLM tool arguments.

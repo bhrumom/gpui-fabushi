@@ -4,9 +4,13 @@
 //! guest cleanup, and debounced/eager atomic persistence for `AppShell`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{App, AsyncApp, Context, WeakEntity};
+use parking_lot::Mutex;
 
 use crate::views::app_shell::shell_bot_fusion::{
     OpenBotRightSidePanelState, ShellBotFusionState, WorkspaceCustomTab, WorkspaceCustomTabKind,
@@ -22,11 +26,22 @@ use crate::views::app_shell::tab_session_store::{
     PersistedFloatingMediaKind, PersistedFloatingTabContent, PersistedFloatingWindow,
     PersistedMiniAppTab, PersistedMiniAppTabKind, PersistedMomentsState, PersistedRightSidePanel,
     WORKSPACE_TAB_SESSION_SCHEMA_VERSION, WorkspaceTabSessionV1, is_safe_http_url, now_unix_ms,
-    parse_numeric_tab_seq, save_workspace_tab_session, serialize_workspace_tab_session_canonical,
+    parse_numeric_tab_seq, serialize_workspace_tab_session_canonical,
+    write_workspace_tab_session_bytes,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 const TAB_SESSION_DEBOUNCE_MS: u64 = 250;
+
+/// Sequential background disk writer state guarded by a dedicated mutex so concurrent background
+/// tasks execute strictly in order, deduplicate unchanged snapshots off the UI thread, and never
+/// let a stale snapshot clobber a newer write or another account directory.
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundTabSessionWriterState {
+    last_written_dir: Option<PathBuf>,
+    last_written_fingerprint: Option<Vec<u8>>,
+    last_seed_fingerprint: Option<Vec<u8>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PassiveTabSessionSignature {
@@ -53,13 +68,18 @@ impl PassiveTabSessionSignature {
 }
 
 /// Shell-owned runtime state coordinating tab-session debouncing, save suppression across
-/// startup/teardown boundaries, fingerprint dedup, cold-cache active-chat restoration, and
-/// lazy per-chat restoration.
+/// startup/teardown boundaries, fingerprint dedup, off-main-thread atomic persistence,
+/// cold-cache active-chat restoration, and lazy per-chat restoration.
 #[derive(Debug, Clone)]
 pub(crate) struct ShellTabSessionState {
     pub(crate) suppress_persist: bool,
     pub(crate) debounce_generation: u64,
     pub(crate) last_saved_fingerprint: Option<Vec<u8>>,
+    /// Monotonic version counter bumped on every persist/flush/account reset so out-of-order
+    /// background writer tasks skip writing stale snapshots.
+    pub(crate) persist_write_seq: Arc<AtomicU64>,
+    /// Dedicated sequential background writer state (never locked on the UI hot path).
+    pub(crate) bg_writer: Arc<Mutex<BackgroundTabSessionWriterState>>,
     pub(crate) deferred_side_panels_by_chat: BTreeMap<u64, PersistedRightSidePanel>,
     pub(crate) deferred_floating_by_chat: BTreeMap<u64, Vec<PersistedFloatingWindow>>,
     pub(super) deferred_moments: Option<PersistedMomentsState>,
@@ -73,6 +93,8 @@ impl Default for ShellTabSessionState {
             suppress_persist: true,
             debounce_generation: 0,
             last_saved_fingerprint: None,
+            persist_write_seq: Arc::new(AtomicU64::new(0)),
+            bg_writer: Arc::new(Mutex::new(BackgroundTabSessionWriterState::default())),
             deferred_side_panels_by_chat: BTreeMap::new(),
             deferred_floating_by_chat: BTreeMap::new(),
             deferred_moments: None,
@@ -86,12 +108,59 @@ impl ShellTabSessionState {
     pub(crate) fn reset_for_account_boundary(&mut self) {
         self.suppress_persist = true;
         self.debounce_generation = self.debounce_generation.wrapping_add(1);
+        // Lock-free invalidation of any in-flight background write for the previous account.
+        self.persist_write_seq.fetch_add(1, Ordering::AcqRel);
         self.last_saved_fingerprint = None;
         self.deferred_side_panels_by_chat.clear();
         self.deferred_floating_by_chat.clear();
         self.deferred_moments = None;
         self.pending_restore_active_chat_id = None;
         self.last_observed_passive_sig = None;
+    }
+}
+
+/// Serializes (once) and atomically writes `snapshot` to `prefs_dir` if `target_seq` is still the
+/// latest version in `seq_ref` and the canonical fingerprint changed. Returns `Some(canonical)`
+/// when up-to-date/written, or `None` when skipped as superseded or on I/O error.
+fn commit_tab_session_snapshot_with_version(
+    prefs_dir: &Path,
+    snapshot: &WorkspaceTabSessionV1,
+    seed_fp: Option<&[u8]>,
+    target_seq: u64,
+    seq_ref: &AtomicU64,
+    writer_ref: &Mutex<BackgroundTabSessionWriterState>,
+) -> Option<Vec<u8>> {
+    if seq_ref.load(Ordering::Acquire) != target_seq {
+        return None;
+    }
+    let saved_at = snapshot.saved_at_unix_ms;
+    let Ok(canonical) = serialize_workspace_tab_session_canonical(snapshot) else {
+        return None;
+    };
+    let mut writer = writer_ref.lock();
+    if seq_ref.load(Ordering::Acquire) != target_seq {
+        return None;
+    }
+    if writer.last_written_dir.as_deref() != Some(prefs_dir)
+        || writer.last_seed_fingerprint.as_deref() != seed_fp
+    {
+        writer.last_written_dir = Some(prefs_dir.to_path_buf());
+        writer.last_seed_fingerprint = seed_fp.map(|b| b.to_vec());
+        writer.last_written_fingerprint = seed_fp.map(|b| b.to_vec());
+    }
+    if writer.last_written_fingerprint.as_deref() == Some(canonical.as_slice()) {
+        return Some(canonical);
+    }
+    match write_workspace_tab_session_bytes(prefs_dir, &canonical, saved_at) {
+        Ok(()) => {
+            writer.last_written_dir = Some(prefs_dir.to_path_buf());
+            writer.last_written_fingerprint = Some(canonical.clone());
+            Some(canonical)
+        }
+        Err(err) => {
+            eprintln!("[Fabushi][tab-session] failed persisting workspace tabs: {err}");
+            None
+        }
     }
 }
 
@@ -383,9 +452,9 @@ impl AppShell {
         }
     }
 
-    /// Captures a complete, versioned [`WorkspaceTabSessionV1`] snapshot across active, parked,
-    /// and still-deferred per-chat workspaces without waking unvisited chats.
-    pub fn capture_workspace_tab_session(&self, cx: &App) -> WorkspaceTabSessionV1 {
+    /// Captures a raw (unsanitized) [`WorkspaceTabSessionV1`] snapshot across active, parked, and
+    /// deferred per-chat workspaces so sanitization & JSON encoding can run off the UI thread.
+    fn capture_workspace_tab_session_unsanitized(&self, cx: &App) -> WorkspaceTabSessionV1 {
         let active_chat_id = self.effective_persisted_active_chat_id(cx);
         let active_topic_by_chat: BTreeMap<u64, i64> = self
             .session_sync
@@ -448,7 +517,7 @@ impl AppShell {
             }
         }
 
-        let mut session = WorkspaceTabSessionV1 {
+        WorkspaceTabSessionV1 {
             version: WORKSPACE_TAB_SESSION_SCHEMA_VERSION,
             saved_at_unix_ms: now_unix_ms(),
             active_panel: Some(self.active_panel.into()),
@@ -460,14 +529,44 @@ impl AppShell {
             side_panels_by_chat,
             floating_windows,
             floating_dock: capture_persisted_floating_dock(&self.overlays.floating_dock),
-        };
+        }
+    }
+
+    /// Captures a complete, versioned [`WorkspaceTabSessionV1`] snapshot across active, parked,
+    /// and still-deferred per-chat workspaces without waking unvisited chats.
+    pub fn capture_workspace_tab_session(&self, cx: &App) -> WorkspaceTabSessionV1 {
+        let mut session = self.capture_workspace_tab_session_unsanitized(cx);
         session.sanitize();
         session
     }
 
-    /// Public flush wrapper for tests and explicit lifecycle checkpoints.
+    /// Synchronous atomic flush wrapper for tests and explicit lifecycle checkpoints.
+    /// Bumps the monotonic write version so any earlier queued background writer skips.
     pub fn flush_workspace_tab_session_now(&mut self, cx: &mut Context<Self>) {
-        self.persist_workspace_tab_session_now(cx);
+        if self.tab_session.suppress_persist || !self.persist_account_stores {
+            return;
+        }
+        self.tab_session.debounce_generation =
+            self.tab_session.debounce_generation.wrapping_add(1);
+        self.tab_session.last_observed_passive_sig = Some(self.compute_passive_tab_session_sig(cx));
+        let snapshot = self.capture_workspace_tab_session_unsanitized(cx);
+        let target_seq = self
+            .tab_session
+            .persist_write_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Some(saved_canonical) = commit_tab_session_snapshot_with_version(
+            &self.preferences_dir,
+            &snapshot,
+            self.tab_session.last_saved_fingerprint.as_deref(),
+            target_seq,
+            &self.tab_session.persist_write_seq,
+            &self.tab_session.bg_writer,
+        ) {
+            let mut writer = self.tab_session.bg_writer.lock();
+            writer.last_seed_fingerprint = Some(saved_canonical.clone());
+            self.tab_session.last_saved_fingerprint = Some(saved_canonical);
+        }
     }
 
     /// Returns the pending cold-cache `active_chat_id` awaiting authoritative dialog load, if any.
@@ -489,7 +588,10 @@ impl AppShell {
         out
     }
 
-    /// Immediately persists the current workspace tab session atomically if dirty.
+    /// Captures the current workspace tab session and schedules single-pass JSON serialization +
+    /// atomic `fsync` write on GPUI's background executor (zero disk I/O or JSON encoding on the
+    /// UI main thread). Monotonic `persist_write_seq` + `bg_writer` guarantee out-of-order tasks
+    /// skip stale snapshots and never clobber newer state.
     pub(crate) fn persist_workspace_tab_session_now(&mut self, cx: &mut Context<Self>) {
         if self.tab_session.suppress_persist || !self.persist_account_stores {
             return;
@@ -497,21 +599,28 @@ impl AppShell {
         self.tab_session.debounce_generation =
             self.tab_session.debounce_generation.wrapping_add(1);
         self.tab_session.last_observed_passive_sig = Some(self.compute_passive_tab_session_sig(cx));
-        let snapshot = self.capture_workspace_tab_session(cx);
-        let Ok(canonical) = serialize_workspace_tab_session_canonical(&snapshot) else {
-            return;
-        };
-        if self.tab_session.last_saved_fingerprint.as_deref() == Some(canonical.as_slice()) {
-            return;
-        }
-        match save_workspace_tab_session(&self.preferences_dir, &snapshot) {
-            Ok(saved_canonical) => {
-                self.tab_session.last_saved_fingerprint = Some(saved_canonical);
-            }
-            Err(err) => {
-                eprintln!("[Fabushi][tab-session] failed persisting workspace tabs: {err}");
-            }
-        }
+        let snapshot = self.capture_workspace_tab_session_unsanitized(cx);
+        let prefs_dir = self.preferences_dir.clone();
+        let seed_fp = self.tab_session.last_saved_fingerprint.clone();
+        let target_seq = self
+            .tab_session
+            .persist_write_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let seq_ref = Arc::clone(&self.tab_session.persist_write_seq);
+        let writer_ref = Arc::clone(&self.tab_session.bg_writer);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = commit_tab_session_snapshot_with_version(
+                    &prefs_dir,
+                    &snapshot,
+                    seed_fp.as_deref(),
+                    target_seq,
+                    &seq_ref,
+                    &writer_ref,
+                );
+            })
+            .detach();
     }
 
     /// Coalesces frequent edits (resize drags, Page/Presentation typing) into a 250ms save.
@@ -696,5 +805,105 @@ impl AppShell {
             sb.floating_window_counts_by_chat.clear();
             sb.side_panel_tab_counts_by_chat.clear();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::app_shell::tab_session_store::{
+        WORKSPACE_TAB_SESSION_FILE, load_workspace_tab_session,
+    };
+
+    #[test]
+    fn test_background_tab_session_writer_skips_stale_versions_and_dedups_identical_snapshots() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let seq = AtomicU64::new(0);
+        let writer = Mutex::new(BackgroundTabSessionWriterState::default());
+
+        let snap_v1 = WorkspaceTabSessionV1 {
+            saved_at_unix_ms: 1_700_000_000_001,
+            active_chat_id: Some(101),
+            ..Default::default()
+        };
+        let snap_v2 = WorkspaceTabSessionV1 {
+            saved_at_unix_ms: 1_700_000_000_002,
+            active_chat_id: Some(202),
+            ..Default::default()
+        };
+
+        // Simulate v1 and v2 both queued; v2 wins first, then v1 arrives late and MUST be skipped.
+        let seq_v1 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq_v2 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let fp_v2 = commit_tab_session_snapshot_with_version(
+            dir_a.path(),
+            &snap_v2,
+            None,
+            seq_v2,
+            &seq,
+            &writer,
+        )
+        .expect("v2 writes");
+        assert!(
+            commit_tab_session_snapshot_with_version(
+                dir_a.path(),
+                &snap_v1,
+                None,
+                seq_v1,
+                &seq,
+                &writer,
+            )
+            .is_none(),
+            "stale out-of-order snapshot v1 must be skipped"
+        );
+        let loaded = load_workspace_tab_session(dir_a.path()).expect("load dir_a");
+        assert_eq!(loaded.active_chat_id, Some(202));
+        assert_eq!(loaded.saved_at_unix_ms, 1_700_000_000_002);
+
+        // Identical canonical snapshot with a newer timestamp skips disk rewrite.
+        let snap_v2_same_content = WorkspaceTabSessionV1 {
+            saved_at_unix_ms: 1_799_999_999_999,
+            active_chat_id: Some(202),
+            ..Default::default()
+        };
+        let seq_v3 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let fp_v3 = commit_tab_session_snapshot_with_version(
+            dir_a.path(),
+            &snap_v2_same_content,
+            None,
+            seq_v3,
+            &seq,
+            &writer,
+        )
+        .expect("dedup returns canonical fp");
+        assert_eq!(fp_v3, fp_v2);
+        let loaded_after_dedup = load_workspace_tab_session(dir_a.path()).expect("load dir_a");
+        assert_eq!(
+            loaded_after_dedup.saved_at_unix_ms, 1_700_000_000_002,
+            "unchanged canonical snapshot must skip writing to disk"
+        );
+
+        // Switching to a new account directory resets baseline and writes cleanly.
+        let seq_b = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(
+            commit_tab_session_snapshot_with_version(
+                dir_b.path(),
+                &snap_v2_same_content,
+                None,
+                seq_b,
+                &seq,
+                &writer,
+            )
+            .is_some()
+        );
+        assert!(dir_b.path().join(WORKSPACE_TAB_SESSION_FILE).exists());
+        assert_eq!(
+            load_workspace_tab_session(dir_b.path())
+                .expect("load dir_b")
+                .saved_at_unix_ms,
+            1_799_999_999_999
+        );
     }
 }

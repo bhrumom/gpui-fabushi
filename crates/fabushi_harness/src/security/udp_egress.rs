@@ -18,10 +18,14 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
+
+#[path = "udp_egress_os.rs"]
+mod os;
 
 /// Environment toggle allowing operators to opt out of automatic TUN bypass
 /// (`FABUSHI_UDP_BYPASS_TUN=0` or `false` forces standard OS routing).
@@ -31,9 +35,10 @@ pub const UDP_BYPASS_TUN_ENV_VAR: &str = "FABUSHI_UDP_BYPASS_TUN";
 /// handoffs are detected without spawning OS probes on every packet/country.
 const INTERFACE_REFRESH_TTL: Duration = Duration::from_secs(15);
 
-/// Maximum wait time for an OS route-table probe before falling back to unbound routing.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Best-effort kernel buffer sizing (`SO_RCVBUF` / `SO_SNDBUF`) for local UDP bursts.
+pub fn tune_udp_socket_buffers(socket: &UdpSocket, target_bytes: usize) {
+    os::tune_udp_socket_buffers(socket, target_bytes);
+}
 
 /// Resolved physical (non-VPN / non-TUN / non-loopback) egress network interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +48,7 @@ pub struct PhysicalEgressInterface {
 }
 
 /// A reusable UDP socket paired with the physical egress interface it was bound to (if any).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BoundUdpSocket {
     socket: Arc<UdpSocket>,
     egress_interface: Option<PhysicalEgressInterface>,
@@ -51,6 +56,10 @@ pub struct BoundUdpSocket {
 
 impl BoundUdpSocket {
     pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    pub fn socket_arc(&self) -> &Arc<UdpSocket> {
         &self.socket
     }
 
@@ -74,18 +83,32 @@ struct PoolEntry {
 struct PoolState {
     v4: Option<PoolEntry>,
     v6: Option<PoolEntry>,
+    v4_broadcast: Option<PoolEntry>,
 }
 
-/// Thread-safe reusable UDP egress socket pool supporting automatic TUN bypass and
-/// transparent fallback on network transitions.
+/// Thread-safe reusable UDP egress socket pool supporting automatic TUN bypass,
+/// single-flight route discovery, and transparent fallback on network transitions.
 #[derive(Debug, Default)]
 pub struct UdpEgressSocketPool {
     inner: Mutex<PoolState>,
+    probe_v4_lock: tokio::sync::Mutex<()>,
+    probe_v6_lock: tokio::sync::Mutex<()>,
+    route_probes: AtomicU64,
 }
 
 impl UdpEgressSocketPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Total number of OS physical-interface route probes executed by this pool.
+    pub fn route_probe_count(&self) -> u64 {
+        self.route_probes.load(Ordering::Relaxed)
+    }
+
+    async fn probe_physical_egress(&self, is_v6: bool) -> Option<PhysicalEgressInterface> {
+        self.route_probes.fetch_add(1, Ordering::Relaxed);
+        os::discover_physical_egress_interface(is_v6).await
     }
 
     /// Acquires a reusable UDP socket for a globally routable public destination IP.
@@ -96,6 +119,26 @@ impl UdpEgressSocketPool {
     pub async fn acquire_for_public_ip(&self, ip: IpAddr) -> Result<Arc<BoundUdpSocket>, String> {
         let is_v6 = ip.is_ipv6();
         let bypass_enabled = is_udp_tun_bypass_enabled() && browser_policy::is_public_ip(ip);
+
+        // Fast path: short mutex read, zero OS probes and zero socket allocations.
+        {
+            let guard = self.inner.lock();
+            let slot = if is_v6 { &guard.v6 } else { &guard.v4 };
+            if let Some(entry) = slot
+                && entry.bypass_enabled == bypass_enabled
+                && entry.checked_at.elapsed() < INTERFACE_REFRESH_TTL
+            {
+                return Ok(Arc::clone(&entry.bound));
+            }
+        }
+
+        // Single-flight route discovery: serialize concurrent TTL misses per address family
+        // so parallel apps never spawn duplicate `netstat` / `powershell.exe` probes.
+        let _probe_guard = if is_v6 {
+            self.probe_v6_lock.lock().await
+        } else {
+            self.probe_v4_lock.lock().await
+        };
 
         {
             let guard = self.inner.lock();
@@ -109,10 +152,11 @@ impl UdpEgressSocketPool {
         }
 
         let desired_iface = if bypass_enabled {
-            discover_physical_egress_interface(is_v6).await
+            self.probe_physical_egress(is_v6).await
         } else {
             None
         };
+        let checked_at = Instant::now();
 
         {
             let mut guard = self.inner.lock();
@@ -121,7 +165,7 @@ impl UdpEgressSocketPool {
                 && entry.bypass_enabled == bypass_enabled
                 && entry.bound.egress_interface == desired_iface
             {
-                entry.checked_at = Instant::now();
+                entry.checked_at = checked_at;
                 return Ok(Arc::clone(&entry.bound));
             }
         }
@@ -130,12 +174,26 @@ impl UdpEgressSocketPool {
 
         {
             let mut guard = self.inner.lock();
-            let slot = if is_v6 { &mut guard.v6 } else { &mut guard.v4 };
-            *slot = Some(PoolEntry {
-                bound: Arc::clone(&bound),
-                checked_at: Instant::now(),
-                bypass_enabled,
-            });
+            if is_v6 {
+                guard.v6 = Some(PoolEntry {
+                    bound: Arc::clone(&bound),
+                    checked_at,
+                    bypass_enabled,
+                });
+            } else {
+                if guard
+                    .v4_broadcast
+                    .as_ref()
+                    .is_some_and(|b| b.bound.egress_interface != bound.egress_interface)
+                {
+                    guard.v4_broadcast = None;
+                }
+                guard.v4 = Some(PoolEntry {
+                    bound: Arc::clone(&bound),
+                    checked_at,
+                    bypass_enabled,
+                });
+            }
         }
 
         Ok(bound)
@@ -149,6 +207,7 @@ impl UdpEgressSocketPool {
             guard.v6 = None;
         } else {
             guard.v4 = None;
+            guard.v4_broadcast = None;
         }
     }
 
@@ -163,40 +222,131 @@ impl UdpEgressSocketPool {
     /// automatically re-probing after the TTL expires.
     pub fn install_unbound_fallback(&self, ip: IpAddr, fallback: Arc<BoundUdpSocket>) {
         let mut guard = self.inner.lock();
-        let slot = if ip.is_ipv6() {
-            &mut guard.v6
-        } else {
-            &mut guard.v4
-        };
-        *slot = Some(PoolEntry {
+        let entry = PoolEntry {
             bound: fallback,
             checked_at: Instant::now(),
             bypass_enabled: is_udp_tun_bypass_enabled() && browser_policy::is_public_ip(ip),
-        });
+        };
+        if ip.is_ipv6() {
+            guard.v6 = Some(entry);
+        } else {
+            guard.v4 = Some(entry);
+            guard.v4_broadcast = None;
+        }
     }
 
-    /// Binds an IPv4 UDP socket pinned to the cached/active physical LAN interface for
-    /// `net.udp.fieldBroadcast` (`255.255.255.255:9999` / `239.255.108.108:9999`) so LAN
-    /// field broadcasts also exit via the physical NIC instead of a VPN `utun*` interface.
+    /// Acquires a cached, broadcast-enabled IPv4 UDP socket pinned to the active physical LAN
+    /// interface for `net.udp.fieldBroadcast` (`255.255.255.255:9999` / `239.255.108.108:9999`),
+    /// sharing the single-flight IPv4 route cache with [`Self::acquire_for_public_ip`].
     pub async fn bind_ipv4_broadcast_socket(&self) -> Result<BoundUdpSocket, String> {
         let probe_ip = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
-        let cached_iface = if is_udp_tun_bypass_enabled() {
-            let existing = {
-                let guard = self.inner.lock();
-                guard
-                    .v4
-                    .as_ref()
-                    .filter(|e| e.bypass_enabled && e.checked_at.elapsed() < INTERFACE_REFRESH_TTL)
-                    .and_then(|e| e.bound.egress_interface.clone())
-            };
-            match existing {
-                Some(iface) => Some(iface),
-                None => discover_physical_egress_interface(false).await,
+        let bypass_enabled = is_udp_tun_bypass_enabled();
+
+        // Fast path: reuse cached broadcast-enabled `Arc<UdpSocket>` (0 probes, 0 socket binds).
+        {
+            let guard = self.inner.lock();
+            if let Some(entry) = guard.v4_broadcast.as_ref()
+                && entry.bypass_enabled == bypass_enabled
+                && entry.checked_at.elapsed() < INTERFACE_REFRESH_TTL
+            {
+                return Ok((*entry.bound).clone());
             }
-        } else {
-            None
+        }
+
+        // Single-flight IPv4 route probe lock shared with `acquire_for_public_ip`.
+        let _probe_guard = self.probe_v4_lock.lock().await;
+
+        let cached_route = {
+            let guard = self.inner.lock();
+            if let Some(entry) = guard.v4_broadcast.as_ref()
+                && entry.bypass_enabled == bypass_enabled
+                && entry.checked_at.elapsed() < INTERFACE_REFRESH_TTL
+            {
+                return Ok((*entry.bound).clone());
+            }
+            guard
+                .v4
+                .as_ref()
+                .filter(|e| {
+                    e.bypass_enabled == bypass_enabled
+                        && e.checked_at.elapsed() < INTERFACE_REFRESH_TTL
+                })
+                .map(|e| (e.bound.egress_interface.clone(), e.checked_at))
         };
-        bind_udp_socket(probe_ip, cached_iface).await
+
+        let (desired_iface, checked_at, did_probe) = match cached_route {
+            Some((iface, ts)) => (iface, ts, false),
+            None => {
+                let iface = if bypass_enabled {
+                    self.probe_physical_egress(false).await
+                } else {
+                    None
+                };
+                (iface, Instant::now(), true)
+            }
+        };
+
+        // Reuse the existing broadcast socket if the resolved interface did not change.
+        {
+            let mut guard = self.inner.lock();
+            let reuse_bcast = guard
+                .v4_broadcast
+                .as_mut()
+                .filter(|entry| {
+                    entry.bypass_enabled == bypass_enabled
+                        && entry.bound.egress_interface == desired_iface
+                })
+                .map(|entry| {
+                    entry.checked_at = checked_at;
+                    Arc::clone(&entry.bound)
+                });
+            if let Some(bound_arc) = reuse_bcast {
+                if let Some(v4_entry) = guard.v4.as_mut()
+                    && v4_entry.bypass_enabled == bypass_enabled
+                    && v4_entry.bound.egress_interface == bound_arc.egress_interface
+                {
+                    v4_entry.checked_at = checked_at;
+                } else if did_probe || guard.v4.is_none() {
+                    guard.v4 = Some(PoolEntry {
+                        bound: Arc::clone(&bound_arc),
+                        checked_at,
+                        bypass_enabled,
+                    });
+                }
+                return Ok((*bound_arc).clone());
+            }
+        }
+
+        let bound = bind_udp_socket(probe_ip, desired_iface).await?;
+        let _ = bound.socket().set_broadcast(true);
+        let _ = bound.socket().set_multicast_ttl_v4(1);
+        let _ = bound.socket().set_multicast_loop_v4(true);
+        let bound_arc = Arc::new(bound);
+
+        {
+            let mut guard = self.inner.lock();
+            guard.v4_broadcast = Some(PoolEntry {
+                bound: Arc::clone(&bound_arc),
+                checked_at,
+                bypass_enabled,
+            });
+            // Write resolved IPv4 physical egress back into `guard.v4` so public UDP sends
+            // share the same TTL window without spawning duplicate OS route probes.
+            if let Some(v4_entry) = guard.v4.as_mut()
+                && v4_entry.bypass_enabled == bypass_enabled
+                && v4_entry.bound.egress_interface == bound_arc.egress_interface
+            {
+                v4_entry.checked_at = checked_at;
+            } else if did_probe || guard.v4.is_none() {
+                guard.v4 = Some(PoolEntry {
+                    bound: Arc::clone(&bound_arc),
+                    checked_at,
+                    bypass_enabled,
+                });
+            }
+        }
+
+        Ok((*bound_arc).clone())
     }
 }
 
@@ -469,7 +619,7 @@ async fn bind_udp_socket(
         .map_err(|e| format!("failed to bind local UDP socket ({bind_addr}): {e}"))?;
 
     let bound_iface = if let Some(iface) = physical_iface {
-        match apply_physical_egress_binding(&socket, target_ip, &iface) {
+        match os::apply_physical_egress_binding(&socket, target_ip, &iface) {
             Ok(()) => {
                 tracing::debug!(
                     iface = %iface.name,
@@ -497,225 +647,6 @@ async fn bind_udp_socket(
         socket: Arc::new(socket),
         egress_interface: bound_iface,
     })
-}
-
-#[cfg(target_os = "macos")]
-async fn discover_physical_egress_interface(is_ipv6: bool) -> Option<PhysicalEgressInterface> {
-    let task = tokio::task::spawn_blocking(move || {
-        let family = if is_ipv6 { "inet6" } else { "inet" };
-        let output = std::process::Command::new("/usr/sbin/netstat")
-            .args(["-rn", "-f", family])
-            .output()
-            .or_else(|_| {
-                std::process::Command::new("netstat")
-                    .args(["-rn", "-f", family])
-                    .output()
-            })
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let name = parse_macos_netstat_default_physical_iface(&stdout)?;
-        let c_name = std::ffi::CString::new(name.as_str()).ok()?;
-        // SAFETY: `c_name` is a valid NUL-terminated C string; `if_nametoindex` returns 0 on error.
-        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-        if index == 0 {
-            return None;
-        }
-        Some(PhysicalEgressInterface { name, index })
-    });
-    match tokio::time::timeout(PROBE_TIMEOUT, task).await {
-        Ok(Ok(res)) => res,
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-async fn discover_physical_egress_interface(is_ipv6: bool) -> Option<PhysicalEgressInterface> {
-    let task = tokio::task::spawn_blocking(move || {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps_script = if is_ipv6 {
-            "Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '::' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($a -and $a.Status -eq 'Up') { \"{0}`t{1}`t{2}`t{3}\" -f $_.InterfaceIndex, $a.Name, $a.InterfaceDescription, $a.Virtual } }"
-        } else {
-            "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($a -and $a.Status -eq 'Up') { \"{0}`t{1}`t{2}`t{3}\" -f $_.InterfaceIndex, $a.Name, $a.InterfaceDescription, $a.Virtual } }"
-        };
-        let output = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps_script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_windows_egress_adapter_output(&stdout)
-    });
-    match tokio::time::timeout(PROBE_TIMEOUT, task).await {
-        Ok(Ok(res)) => res,
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn discover_physical_egress_interface(is_ipv6: bool) -> Option<PhysicalEgressInterface> {
-    let task = tokio::task::spawn_blocking(move || {
-        let name = if is_ipv6 {
-            let contents = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
-            parse_linux_proc_net_ipv6_route_default_physical_iface(&contents)?
-        } else {
-            let contents = std::fs::read_to_string("/proc/net/route").ok()?;
-            parse_linux_proc_net_route_default_physical_iface(&contents)?
-        };
-        let c_name = std::ffi::CString::new(name.as_str()).ok()?;
-        // SAFETY: `c_name` is a valid NUL-terminated C string; `if_nametoindex` returns 0 on error.
-        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-        if index == 0 {
-            return None;
-        }
-        Some(PhysicalEgressInterface { name, index })
-    });
-    task.await.ok().flatten()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-async fn discover_physical_egress_interface(_is_ipv6: bool) -> Option<PhysicalEgressInterface> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn apply_physical_egress_binding(
-    socket: &UdpSocket,
-    target_ip: IpAddr,
-    iface: &PhysicalEgressInterface,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let fd = socket.as_raw_fd();
-    let idx: libc::c_uint = iface.index;
-    let (level, optname) = match target_ip {
-        IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_BOUND_IF),
-        IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
-    };
-    // SAFETY: `fd` is a live UDP socket owned by `socket`, and `idx` is a valid 4-byte
-    // `c_uint` interface index expected by Darwin `IP_BOUND_IF` / `IPV6_BOUND_IF`.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            optname,
-            (&idx as *const libc::c_uint).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn apply_physical_egress_binding(
-    socket: &UdpSocket,
-    target_ip: IpAddr,
-    iface: &PhysicalEgressInterface,
-) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
-
-    const IPPROTO_IP: i32 = 0;
-    const IPPROTO_IPV6: i32 = 41;
-    const IP_UNICAST_IF: i32 = 31;
-    const IPV6_UNICAST_IF: i32 = 31;
-
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn setsockopt(
-            s: usize,
-            level: i32,
-            optname: i32,
-            optval: *const u8,
-            optlen: i32,
-        ) -> i32;
-    }
-
-    // Per Microsoft WinSock2 documentation:
-    // - IPv4 `IP_UNICAST_IF` takes the 4-byte interface index in network byte order (`htonl`).
-    // - IPv6 `IPV6_UNICAST_IF` takes the 4-byte interface index in host byte order.
-    let (level, optname, optval): (i32, i32, u32) = match target_ip {
-        IpAddr::V4(_) => (IPPROTO_IP, IP_UNICAST_IF, iface.index.to_be()),
-        IpAddr::V6(_) => (IPPROTO_IPV6, IPV6_UNICAST_IF, iface.index),
-    };
-    // SAFETY: `socket.as_raw_socket()` is a live WinSock UDP handle and `optval` is a
-    // 4-byte `u32` expected by `IP_UNICAST_IF` / `IPV6_UNICAST_IF`.
-    let rc = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as usize,
-            level,
-            optname,
-            (&optval as *const u32).cast::<u8>(),
-            std::mem::size_of::<u32>() as i32,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn apply_physical_egress_binding(
-    socket: &UdpSocket,
-    _target_ip: IpAddr,
-    iface: &PhysicalEgressInterface,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let c_name = std::ffi::CString::new(iface.name.as_str()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "interface name contains interior NUL byte",
-        )
-    })?;
-    let bytes = c_name.as_bytes_with_nul();
-    // SAFETY: `socket.as_raw_fd()` is a live UDP socket and `bytes` is a NUL-terminated
-    // interface name slice passed to `SO_BINDTODEVICE`. Unprivileged Linux processes
-    // normally receive `EPERM`, which the caller cleanly degrades to unbound routing.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            bytes.as_ptr().cast::<libc::c_void>(),
-            bytes.len() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn apply_physical_egress_binding(
-    _socket: &UdpSocket,
-    _target_ip: IpAddr,
-    _iface: &PhysicalEgressInterface,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "physical-interface UDP egress binding is unsupported on this platform",
-    ))
 }
 
 #[cfg(test)]

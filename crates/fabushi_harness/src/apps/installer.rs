@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -13,20 +14,21 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::installer_assets::{
-    extract_verified_files, run_staging_smoke_check, verify_slot_on_disk,
+    VerifiedAssetCache, extract_verified_files, resolve_verified_asset_from_disk,
+    run_staging_smoke_check, verify_slot_on_disk,
 };
 pub use super::installer_assets::{
     build_strict_csp, build_strict_csp_with_extra_connect_origins, infer_mime_type,
     normalize_csp_connect_origin,
 };
 use super::manifest::{
-    AppPlatform, AppTrustTier, FABUSHI_HOST_API_VERSION,
-    FabushiAppManifestV1, ManifestError, PermissionDiffReport, compute_permission_diff,
-    default_host_capabilities, negotiate_capabilities, validate_safe_archive_rel_path,
+    AppPlatform, AppTrustTier, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1, ManifestError,
+    PermissionDiffReport, compute_permission_diff, default_host_capabilities,
+    negotiate_capabilities,
 };
 use super::package::{
-    FappVerificationPolicy, PackageError, PackageSecurityReport,
-    inspect_and_verify_fapp, sha256_hex, verify_bytes_sha256_ct,
+    FappVerificationPolicy, PackageError, PackageSecurityReport, inspect_and_verify_fapp,
+    sha256_hex,
 };
 use crate::atomic_io::write_file_atomic;
 use crate::brand::BrandConfigPaths;
@@ -165,6 +167,12 @@ struct AppRegistryFile {
     apps: BTreeMap<String, InstalledAppRecord>,
 }
 
+#[derive(Debug, Default)]
+struct AppRegistryState {
+    schema_version: u32,
+    apps: BTreeMap<String, Arc<InstalledAppRecord>>,
+}
+
 /// Options supplied when installing or upgrading a `.fapp` package.
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -243,7 +251,8 @@ pub struct FabushiAppInstaller {
     apps_root: PathBuf,
     circuit_breaker_threshold: usize,
     circuit_breaker_window_ms: i64,
-    registry: Mutex<AppRegistryFile>,
+    registry: Mutex<AppRegistryState>,
+    asset_cache: VerifiedAssetCache,
 }
 
 impl FabushiAppInstaller {
@@ -263,7 +272,7 @@ impl FabushiAppInstaller {
         let apps_root = apps_root.into();
         fs::create_dir_all(&apps_root)?;
         let reg_path = apps_root.join(REGISTRY_FILE_NAME);
-        let registry = if reg_path.is_file() {
+        let file_registry = if reg_path.is_file() {
             let raw = fs::read(&reg_path)?;
             serde_json::from_slice::<AppRegistryFile>(&raw)?
         } else {
@@ -272,11 +281,20 @@ impl FabushiAppInstaller {
                 apps: BTreeMap::new(),
             }
         };
+        let registry = AppRegistryState {
+            schema_version: file_registry.schema_version,
+            apps: file_registry
+                .apps
+                .into_iter()
+                .map(|(k, v)| (k, Arc::new(v)))
+                .collect(),
+        };
         Ok(Self {
             apps_root,
             circuit_breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
             circuit_breaker_window_ms: CIRCUIT_BREAKER_WINDOW_MS,
             registry: Mutex::new(registry),
+            asset_cache: VerifiedAssetCache::default(),
         })
     }
 
@@ -306,13 +324,18 @@ impl FabushiAppInstaller {
     /// Lists all installed app records sorted by `app_id`.
     pub fn list_installed(&self) -> Vec<InstalledAppRecord> {
         let reg = self.registry.lock();
-        reg.apps.values().cloned().collect()
+        reg.apps.values().map(|r| (**r).clone()).collect()
+    }
+
+    /// Looks up a single installed app record as a shared `Arc` without deep cloning.
+    pub fn get_installed_arc(&self, app_id: &str) -> Option<Arc<InstalledAppRecord>> {
+        let reg = self.registry.lock();
+        reg.apps.get(app_id).cloned()
     }
 
     /// Looks up a single installed app record.
     pub fn get_installed(&self, app_id: &str) -> Option<InstalledAppRecord> {
-        let reg = self.registry.lock();
-        reg.apps.get(app_id).cloned()
+        self.get_installed_arc(app_id).map(|r| (*r).clone())
     }
 
     /// Verifies a `.fapp` archive in memory and computes any upgrade Permission Diff without mutating disk.
@@ -452,8 +475,9 @@ impl FabushiAppInstaller {
                 || existing.as_ref().is_some_and(|e| e.pinned_nav_rail),
         };
 
-        reg.apps.insert(app_id, record.clone());
+        reg.apps.insert(app_id.clone(), Arc::new(record.clone()));
         self.persist_registry_locked(&reg)?;
+        self.asset_cache.invalidate_app(&app_id);
 
         Ok(InstallOutcome {
             record,
@@ -547,8 +571,9 @@ impl FabushiAppInstaller {
             pinned_nav_rail: current.pinned_nav_rail,
         };
 
-        reg.apps.insert(app_id.to_string(), rolled.clone());
+        reg.apps.insert(app_id.to_string(), Arc::new(rolled.clone()));
         self.persist_registry_locked(&reg)?;
+        self.asset_cache.invalidate_app(app_id);
         Ok(rolled)
     }
 
@@ -576,6 +601,7 @@ impl FabushiAppInstaller {
             }
         }
         self.persist_registry_locked(&reg)?;
+        self.asset_cache.invalidate_app(app_id);
         Ok(true)
     }
 
@@ -587,12 +613,13 @@ impl FabushiAppInstaller {
         now_ms: i64,
     ) -> Result<CrashDecision, InstallerError> {
         let mut reg = self.registry.lock();
-        let rec = reg
+        let mut rec = (**reg
             .apps
-            .get_mut(app_id)
+            .get(app_id)
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
-            })?;
+            })?)
+        .clone();
 
         let window_start = now_ms.saturating_sub(self.circuit_breaker_window_ms);
         rec.crash_timestamps_ms.retain(|&ts| ts >= window_start);
@@ -620,26 +647,49 @@ impl FabushiAppInstaller {
                 .clone()
                 .unwrap_or_else(|| reason.to_string()),
         };
+        reg.apps.insert(app_id.to_string(), Arc::new(rec));
         self.persist_registry_locked(&reg)?;
+        if quarantined {
+            self.asset_cache.invalidate_app(app_id);
+        }
         Ok(decision)
     }
 
     /// Re-enables a quarantined/disabled app and clears its crash window.
     pub fn reenable_app(&self, app_id: &str) -> Result<InstalledAppRecord, InstallerError> {
         let mut reg = self.registry.lock();
-        let rec = reg
+        let mut rec = (**reg
             .apps
-            .get_mut(app_id)
+            .get(app_id)
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
-            })?;
+            })?)
+        .clone();
         rec.status = InstalledAppStatus::Active;
         rec.crash_timestamps_ms.clear();
         rec.quarantine_reason = None;
         rec.updated_at_ms = Utc::now().timestamp_millis();
         let cloned = rec.clone();
+        reg.apps.insert(app_id.to_string(), Arc::new(rec));
         self.persist_registry_locked(&reg)?;
+        self.asset_cache.invalidate_app(app_id);
         Ok(cloned)
+    }
+
+    /// Resolves and verifies an offline asset as a shared `Arc<VerifiedAsset>` completely
+    /// outside the registry lock, reusing the metadata-checked verification cache on hits.
+    pub fn resolve_verified_asset_arc(
+        &self,
+        app_id: &str,
+        rel_path: &str,
+    ) -> Result<Arc<VerifiedAsset>, InstallerError> {
+        let rec = self
+            .get_installed_arc(app_id)
+            .ok_or_else(|| InstallerError::AppNotFound {
+                app_id: app_id.to_string(),
+            })?;
+        // Registry lock is released before filesystem metadata, disk read, and SHA-256 verification.
+        resolve_verified_asset_from_disk(&self.asset_cache, &self.apps_root, &rec, rel_path)
     }
 
     /// Resolves and constant-time SHA-256 verifies an offline asset for `fabushi-app://<app_id>/<rel_path>`.
@@ -648,112 +698,22 @@ impl FabushiAppInstaller {
         app_id: &str,
         rel_path: &str,
     ) -> Result<VerifiedAsset, InstallerError> {
-        let reg = self.registry.lock();
-        let rec = reg
-            .apps
-            .get(app_id)
-            .ok_or_else(|| InstallerError::AppNotFound {
-                app_id: app_id.to_string(),
-            })?;
-        if rec.status != InstalledAppStatus::Active {
-            return Err(InstallerError::AppQuarantined {
-                app_id: app_id.to_string(),
-                status: rec.status,
-                reason: rec
-                    .quarantine_reason
-                    .clone()
-                    .unwrap_or_else(|| "app is not active".to_string()),
-            });
-        }
-
-        let trimmed = rel_path.trim().trim_start_matches('/');
-        let default_index = rec
-            .manifest
-            .entry
-            .web_index
-            .as_deref()
-            .unwrap_or("ui/web/index.html");
-        let candidate_raw = if trimmed.is_empty() {
-            default_index.to_string()
-        } else {
-            trimmed.to_string()
-        };
-        let clean_rel = validate_safe_archive_rel_path(&candidate_raw).map_err(|reason| {
-            InstallerError::InvalidAssetPath {
-                rel_path: rel_path.to_string(),
-                reason,
-            }
-        })?;
-
-        let resolved_rel = if rec.file_hashes.contains_key(&clean_rel) {
-            clean_rel
-        } else if let Some(web_dir) = &rec.manifest.entry.web_dir {
-            let prefixed = format!("{}/{}", web_dir.trim_end_matches('/'), clean_rel);
-            let clean_prefixed =
-                validate_safe_archive_rel_path(&prefixed).map_err(|reason| {
-                    InstallerError::InvalidAssetPath {
-                        rel_path: rel_path.to_string(),
-                        reason,
-                    }
-                })?;
-            if rec.file_hashes.contains_key(&clean_prefixed) {
-                clean_prefixed
-            } else {
-                return Err(InstallerError::AssetNotFound {
-                    app_id: app_id.to_string(),
-                    rel_path: rel_path.to_string(),
-                });
-            }
-        } else {
-            return Err(InstallerError::AssetNotFound {
-                app_id: app_id.to_string(),
-                rel_path: rel_path.to_string(),
-            });
-        };
-
-        let expected_sha = rec
-            .file_hashes
-            .get(&resolved_rel)
-            .ok_or_else(|| InstallerError::AssetNotFound {
-                app_id: app_id.to_string(),
-                rel_path: resolved_rel.clone(),
-            })?
-            .clone();
-
-        let slot_dir = self.app_dir(app_id).join(rec.active_slot.dir_name());
-        let file_path = slot_dir.join(&resolved_rel);
-        let meta = fs::symlink_metadata(&file_path).map_err(|_| InstallerError::AssetNotFound {
-            app_id: app_id.to_string(),
-            rel_path: resolved_rel.clone(),
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(InstallerError::AssetIntegrityFailed {
-                app_id: app_id.to_string(),
-                rel_path: resolved_rel,
-                reason: "asset path is not a regular file".to_string(),
-            });
-        }
-        let bytes = fs::read(&file_path)?;
-        if !verify_bytes_sha256_ct(&bytes, &expected_sha) {
-            return Err(InstallerError::AssetIntegrityFailed {
-                app_id: app_id.to_string(),
-                rel_path: resolved_rel,
-                reason: "on-disk SHA-256 does not match signed integrity manifest".to_string(),
-            });
-        }
-
-        Ok(VerifiedAsset {
-            app_id: app_id.to_string(),
-            mime_type: infer_mime_type(&resolved_rel).to_string(),
-            csp_header: build_strict_csp(&rec.manifest),
-            rel_path: resolved_rel,
-            bytes,
-            sha256: expected_sha,
-        })
+        self.resolve_verified_asset_arc(app_id, rel_path)
+            .map(|asset| Arc::try_unwrap(asset).unwrap_or_else(|shared| (*shared).clone()))
     }
 
-    fn persist_registry_locked(&self, reg: &AppRegistryFile) -> Result<(), InstallerError> {
-        let bytes = serde_json::to_vec_pretty(reg)?;
+    fn persist_registry_locked(&self, reg: &AppRegistryState) -> Result<(), InstallerError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AppRegistryFileRef<'a> {
+            schema_version: u32,
+            apps: BTreeMap<&'a str, &'a InstalledAppRecord>,
+        }
+        let snapshot = AppRegistryFileRef {
+            schema_version: reg.schema_version,
+            apps: reg.apps.iter().map(|(k, v)| (k.as_str(), v.as_ref())).collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&snapshot)?;
         write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &bytes, true)?;
         Ok(())
     }

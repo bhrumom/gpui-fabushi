@@ -30,7 +30,7 @@ use super::runtime_types::{
     HostBridgeRequest, HostBridgeResponse, RPC_ERR_INTERNAL_ERROR, RPC_ERR_INVALID_PARAMS,
     RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
-use crate::security::udp_egress::UdpEgressSocketPool;
+use crate::security::udp_egress::{UdpEgressSocketPool, tune_udp_socket_buffers};
 
 pub(super) const DEFAULT_UDP_PORT: u16 = 9999;
 pub(super) const MAX_UDP_DATAGRAM_BYTES: usize = 1400;
@@ -38,11 +38,38 @@ pub(super) const MAX_UDP_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_UDP_BATCH_TARGETS: usize = 32;
 const MIN_ALLOWED_UDP_PORT: u16 = 1024;
 
+const PUBLIC_UDP_YIELD_EVERY_CHUNKS: usize = 8;
+const LOOPBACK_UDP_YIELD_EVERY_CHUNKS: usize = 16;
+const LOOPBACK_SOCKET_BUF_BYTES: usize = 1024 * 1024;
+const LOOPBACK_TOTAL_TIMEOUT: Duration = Duration::from_millis(2_000);
+const LOOPBACK_INITIAL_IDLE_TIMEOUT: Duration = Duration::from_millis(450);
+const LOOPBACK_MID_IDLE_TIMEOUT: Duration = Duration::from_millis(120);
+const LOOPBACK_TAIL_IDLE_TIMEOUT: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpSendPacing {
+    /// Public/LAN egress: cooperatively yield every 8 chunks with zero timer sleeps;
+    /// only back off exponentially on transient `ENOBUFS` / `EWOULDBLOCK`.
+    Public,
+    /// Local `127.0.0.1` loopback: cooperatively yield every 16 chunks so the co-scheduled
+    /// receiver drains kernel buffers promptly without per-chunk timer overhead.
+    Loopback,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UdpDeliveryStats {
     packets_sent: usize,
     bytes_sent: usize,
     failed_packets: usize,
+}
+
+fn udp_rpc_err(
+    req: &HostBridgeRequest,
+    code: i32,
+    kind: &str,
+    msg: impl Into<String>,
+) -> HostBridgeResponse {
+    HostBridgeResponse::err(&req.id, code, kind, msg, None)
 }
 
 fn is_disallowed_udp_port(port: u16) -> bool {
@@ -128,7 +155,20 @@ async fn send_datagrams_with_socket(
     target: SocketAddr,
     payload: &[u8],
 ) -> Result<UdpDeliveryStats, String> {
+    send_datagrams_with_pacing(socket, target, payload, UdpSendPacing::Public).await
+}
+
+async fn send_datagrams_with_pacing(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    payload: &[u8],
+    pacing: UdpSendPacing,
+) -> Result<UdpDeliveryStats, String> {
     let total_chunks = payload.len().div_ceil(MAX_UDP_DATAGRAM_BYTES);
+    let yield_stride = match pacing {
+        UdpSendPacing::Public => PUBLIC_UDP_YIELD_EVERY_CHUNKS,
+        UdpSendPacing::Loopback => LOOPBACK_UDP_YIELD_EVERY_CHUNKS,
+    };
     let mut packets_sent = 0usize;
     let mut bytes_sent = 0usize;
     let mut failed_packets = 0usize;
@@ -159,8 +199,8 @@ async fn send_datagrams_with_socket(
                 }
             }
         }
-        if delivered && idx + 1 < total_chunks {
-            tokio::time::sleep(Duration::from_micros(200)).await;
+        if delivered && idx + 1 < total_chunks && (idx + 1) % yield_stride == 0 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -248,58 +288,27 @@ impl HostBridgeDispatcher {
         params: &Value,
     ) -> HostBridgeResponse {
         if self.is_offline_mode() {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_OFFLINE_UNAVAILABLE,
                 "OFFLINE_UNAVAILABLE",
                 "host is currently offline; net.udp.send unavailable",
-                None,
             );
         }
         let Some(raw_ip) = params.get("ip").and_then(Value::as_str) else {
-            return HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                "`ip` string is required",
-                None,
-            );
+            return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", "`ip` string is required");
         };
         let port = match extract_udp_port(params) {
             Ok(p) => p,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
         let target = match parse_validated_public_udp_target(raw_ip, port) {
             Ok(addr) => addr,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_NETWORK_BLOCKED,
-                    "NETWORK_BLOCKED",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg),
         };
         let payload = match extract_udp_payload(params) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
         match send_public_udp_with_pool(&self.udp_egress_pool, target, &payload).await {
             Ok(outcome) => {
@@ -318,7 +327,7 @@ impl HostBridgeDispatcher {
                     }),
                 )
             }
-            Err((code, kind, msg)) => HostBridgeResponse::err(&req.id, code, kind, msg, None),
+            Err((code, kind, msg)) => udp_rpc_err(req, code, kind, msg),
         }
     }
 
@@ -328,80 +337,47 @@ impl HostBridgeDispatcher {
         params: &Value,
     ) -> HostBridgeResponse {
         if self.is_offline_mode() {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_OFFLINE_UNAVAILABLE,
                 "OFFLINE_UNAVAILABLE",
                 "host is currently offline; net.udp.sendBatch unavailable",
-                None,
             );
         }
         let Some(raw_targets) = params.get("targets").and_then(Value::as_array) else {
-            return HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                "`targets` array is required",
-                None,
-            );
+            return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", "`targets` array is required");
         };
         if raw_targets.is_empty() || raw_targets.len() > MAX_UDP_BATCH_TARGETS {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_INVALID_PARAMS,
                 "INVALID_PARAMS",
                 format!("`targets` must contain 1..={MAX_UDP_BATCH_TARGETS} items"),
-                None,
             );
         }
         let payload = match extract_udp_payload(params) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
 
         let mut validated_targets: Vec<(SocketAddr, Option<String>)> =
             Vec::with_capacity(raw_targets.len());
         for entry in raw_targets {
             let Some(raw_ip) = entry.get("ip").and_then(Value::as_str) else {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INVALID_PARAMS,
                     "INVALID_PARAMS",
                     "each batch target requires an `ip` string",
-                    None,
                 );
             };
             let port = match extract_udp_port(entry) {
                 Ok(p) => p,
-                Err(msg) => {
-                    return HostBridgeResponse::err(
-                        &req.id,
-                        RPC_ERR_INVALID_PARAMS,
-                        "INVALID_PARAMS",
-                        msg,
-                        None,
-                    );
-                }
+                Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
             };
             let addr = match parse_validated_public_udp_target(raw_ip, port) {
                 Ok(a) => a,
-                Err(msg) => {
-                    return HostBridgeResponse::err(
-                        &req.id,
-                        RPC_ERR_NETWORK_BLOCKED,
-                        "NETWORK_BLOCKED",
-                        msg,
-                        None,
-                    );
-                }
+                Err(msg) => return udp_rpc_err(req, RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg),
             };
             let cc = entry
                 .get("countryCode")
@@ -457,7 +433,7 @@ impl HostBridgeDispatcher {
                 }
             }
             if idx + 1 < validated_targets.len() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
             }
         }
 
@@ -489,15 +465,7 @@ impl HostBridgeDispatcher {
 
         let payload = match extract_udp_payload(params) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
         let rounds = params
             .get("rounds")
@@ -505,17 +473,16 @@ impl HostBridgeDispatcher {
             .map(|v| v as usize)
             .unwrap_or(1);
         if rounds == 0 || rounds > MAX_LOOPBACK_ROUNDS {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_INVALID_PARAMS,
                 "INVALID_PARAMS",
                 format!("`rounds` must be between 1 and {MAX_LOOPBACK_ROUNDS}"),
-                None,
             );
         }
         if payload.len().saturating_mul(rounds) > MAX_LOOPBACK_TOTAL_BYTES {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_INVALID_PARAMS,
                 "INVALID_PARAMS",
                 format!(
@@ -523,77 +490,108 @@ impl HostBridgeDispatcher {
                     payload.len().saturating_mul(rounds),
                     MAX_LOOPBACK_TOTAL_BYTES
                 ),
-                None,
             );
         }
 
         let receiver = match UdpSocket::bind("127.0.0.1:0").await {
             Ok(s) => s,
             Err(e) => {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INTERNAL_ERROR,
                     "INTERNAL_ERROR",
                     format!("failed to bind loopback receiver: {e}"),
-                    None,
                 );
             }
         };
         let recv_addr = match receiver.local_addr() {
             Ok(a) => a,
             Err(e) => {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INTERNAL_ERROR,
                     "INTERNAL_ERROR",
                     format!("failed reading loopback receiver addr: {e}"),
-                    None,
                 );
             }
         };
         let sender = match UdpSocket::bind("127.0.0.1:0").await {
             Ok(s) => s,
             Err(e) => {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INTERNAL_ERROR,
                     "INTERNAL_ERROR",
                     format!("failed to bind loopback sender: {e}"),
-                    None,
                 );
             }
         };
         let sender_addr = match sender.local_addr() {
             Ok(a) => a,
             Err(e) => {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INTERNAL_ERROR,
                     "INTERNAL_ERROR",
                     format!("failed reading loopback sender addr: {e}"),
-                    None,
                 );
             }
         };
 
+        tune_udp_socket_buffers(&receiver, LOOPBACK_SOCKET_BUF_BYTES);
+        tune_udp_socket_buffers(&sender, LOOPBACK_SOCKET_BUF_BYTES);
+
         let expected_packets = payload.len().div_ceil(MAX_UDP_DATAGRAM_BYTES) * rounds;
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<usize>();
         let recv_task = tokio::spawn(async move {
             let mut packets_received = 0usize;
             let mut bytes_received = 0usize;
             let mut buf = [0u8; MAX_UDP_DATAGRAM_BYTES + 64];
-            while packets_received < expected_packets {
-                match tokio::time::timeout(
-                    Duration::from_millis(450),
-                    receiver.recv_from(&mut buf),
-                )
-                .await
-                {
-                    Ok(Ok((n, from))) if from == sender_addr => {
-                        packets_received = packets_received.saturating_add(1);
-                        bytes_received = bytes_received.saturating_add(n);
+            let deadline = tokio::time::Instant::now() + LOOPBACK_TOTAL_TIMEOUT;
+            let mut target_packets = expected_packets;
+            let mut sender_finished = false;
+
+            while packets_received < target_packets {
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    break;
+                };
+                let wait = if sender_finished {
+                    LOOPBACK_TAIL_IDLE_TIMEOUT.min(remaining)
+                } else if packets_received > 0 {
+                    LOOPBACK_MID_IDLE_TIMEOUT.min(remaining)
+                } else {
+                    LOOPBACK_INITIAL_IDLE_TIMEOUT.min(remaining)
+                };
+                if !sender_finished {
+                    tokio::select! {
+                        biased;
+                        res = tokio::time::timeout(wait, receiver.recv_from(&mut buf)) => {
+                            match res {
+                                Ok(Ok((n, from))) if from == sender_addr => {
+                                    packets_received = packets_received.saturating_add(1);
+                                    bytes_received = bytes_received.saturating_add(n);
+                                }
+                                Ok(Ok(_)) => continue,
+                                _ => break,
+                            }
+                        }
+                        done = &mut done_rx => {
+                            sender_finished = true;
+                            if let Ok(actual_sent) = done {
+                                target_packets = target_packets.min(actual_sent);
+                            }
+                        }
                     }
-                    Ok(Ok(_)) => continue,
-                    _ => break,
+                } else {
+                    match tokio::time::timeout(wait, receiver.recv_from(&mut buf)).await {
+                        Ok(Ok((n, from))) if from == sender_addr => {
+                            packets_received = packets_received.saturating_add(1);
+                            bytes_received = bytes_received.saturating_add(n);
+                        }
+                        Ok(Ok(_)) => continue,
+                        _ => break,
+                    }
                 }
             }
             (packets_received, bytes_received)
@@ -604,7 +602,9 @@ impl HostBridgeDispatcher {
         let mut failed_packets = 0usize;
         let mut rounds_completed = 0usize;
         for _ in 0..rounds {
-            match send_datagrams_with_socket(&sender, recv_addr, &payload).await {
+            match send_datagrams_with_pacing(&sender, recv_addr, &payload, UdpSendPacing::Loopback)
+                .await
+            {
                 Ok(stats) => {
                     packets_sent = packets_sent.saturating_add(stats.packets_sent);
                     bytes_sent = bytes_sent.saturating_add(stats.bytes_sent);
@@ -616,6 +616,7 @@ impl HostBridgeDispatcher {
                 Err(_) => break,
             }
         }
+        let _ = done_tx.send(packets_sent);
         let (packets_received, bytes_received) = recv_task.await.unwrap_or((0, 0));
 
         HostBridgeResponse::ok(
@@ -645,19 +646,11 @@ impl HostBridgeDispatcher {
         const MAX_FIELD_PAYLOAD_BYTES: usize = 64 * 1024;
         let payload = match extract_udp_payload(params) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
         if payload.len() > MAX_FIELD_PAYLOAD_BYTES {
-            return HostBridgeResponse::err(
-                &req.id,
+            return udp_rpc_err(
+                req,
                 RPC_ERR_INVALID_PARAMS,
                 "INVALID_PARAMS",
                 format!(
@@ -665,19 +658,17 @@ impl HostBridgeDispatcher {
                     payload.len(),
                     MAX_FIELD_PAYLOAD_BYTES
                 ),
-                None,
             );
         }
 
         let bound_bcast = match self.udp_egress_pool.bind_ipv4_broadcast_socket().await {
             Ok(b) => b,
             Err(e) => {
-                return HostBridgeResponse::err(
-                    &req.id,
+                return udp_rpc_err(
+                    req,
                     RPC_ERR_INTERNAL_ERROR,
                     "INTERNAL_ERROR",
                     format!("failed to bind field broadcast UDP socket: {e}"),
-                    None,
                 );
             }
         };
@@ -686,12 +677,16 @@ impl HostBridgeDispatcher {
             send_field_broadcast_with_socket(bound_bcast.socket(), &payload, initial_iface).await;
         let final_outcome = match first_attempt {
             Ok(ok) => Ok(ok),
-            Err(_) if bound_bcast.bypassed_tunnel() => match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(fallback_sock) => {
-                    send_field_broadcast_with_socket(&fallback_sock, &payload, None).await
+            Err(_) if bound_bcast.bypassed_tunnel() => {
+                self.udp_egress_pool
+                    .invalidate(IpAddr::V4(Ipv4Addr::BROADCAST));
+                match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(fallback_sock) => {
+                        send_field_broadcast_with_socket(&fallback_sock, &payload, None).await
+                    }
+                    Err(e) => Err(format!("failed to bind fallback field broadcast socket: {e}")),
                 }
-                Err(e) => Err(format!("failed to bind fallback field broadcast socket: {e}")),
-            },
+            }
             Err(err) => Err(err),
         };
 
@@ -712,13 +707,7 @@ impl HostBridgeDispatcher {
                     }),
                 )
             }
-            Err(msg) => HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_NETWORK_BLOCKED,
-                "NETWORK_BLOCKED",
-                msg,
-                None,
-            ),
+            Err(msg) => udp_rpc_err(req, RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg),
         }
     }
 }

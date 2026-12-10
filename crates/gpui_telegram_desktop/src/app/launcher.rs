@@ -144,7 +144,7 @@ pub fn run_desktop_gui() {
                     shell_weak = Some(shell.downgrade());
                     window.on_window_should_close(cx, move |_window, app| {
                         let _ = weak_for_close.update(app, |shell, cx| {
-                            shell.persist_workspace_tab_session_now(cx);
+                            shell.flush_workspace_tab_session_now(cx);
                         });
                         true
                     });
@@ -155,7 +155,7 @@ pub fn run_desktop_gui() {
             if let Some(weak_for_quit) = shell_weak {
                 cx.on_app_quit(move |app| {
                     let _ = weak_for_quit.update(app, |shell, cx| {
-                        shell.persist_workspace_tab_session_now(cx);
+                        shell.flush_workspace_tab_session_now(cx);
                     });
                     async {}
                 })

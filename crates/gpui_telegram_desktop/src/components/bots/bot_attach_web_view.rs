@@ -9,7 +9,7 @@ use fabushi_harness::apps::{
     HostBridgeResponse, HostShellAction, HostedWebBridgeMode, HostedWebOwnershipMode,
     InstallerError, RPC_ERR_APPROVAL_REQUIRED, RPC_ERR_INVALID_REQUEST, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
-use gpui::{Bounds, Context, Pixels, RenderImage, Window};
+use gpui::{AsyncApp, Bounds, Context, Pixels, RenderImage, WeakEntity, Window};
 use gpui_telegram_proto::miniapp_contracts::{
     CloudStorageItem, FAMAP_MANIFEST_SCHEMA_VERSION, MiniAppActionButton, MiniAppActionRequest,
     MiniAppActionResponse, MiniAppCapabilitiesSyncPayload, MiniAppControlMode,
@@ -18,12 +18,10 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 
 use super::fapp_host::{
-    DesktopFappHost, DesktopFappLaunchSpec, DesktopHostedLaunchPlan,
+    DesktopFappHost, DesktopFappLaunchSpec, DesktopHostedLaunchPlan, FappRpcDispatchOutcome,
     extract_order_id_from_pay_token, is_fabushi_app_uri, parse_desktop_fapp_uri,
     parse_invoice_url_or_token, set_active_desktop_fapp_host,
 };
-#[cfg(target_os = "macos")]
-use gpui::{AsyncApp, WeakEntity};
 #[cfg(target_os = "macos")]
 use super::macos_wkwebview::{MacOsWkWebView, WkWebViewConfig, WkWebViewEvent};
 use crate::theme::TdesktopThemePalette;
@@ -399,6 +397,111 @@ pub const WEBMCP_READY_RECOVERY_GRACE_MS: u64 = 2_500;
 /// instead of remaining indefinitely on a blank `#0B0E14` canvas.
 pub const MINIAPP_ONLINE_LOAD_WATCHDOG_SECS: u64 = 15;
 
+/// Minimum interval between telemetry-only `CapabilitiesSynced` / local bridge snapshot refreshes
+/// when only volatile progress counters or running status text changed (structural tool, resource,
+/// origin, error, or mode transitions always sync immediately).
+pub const MINIAPP_TELEMETRY_SYNC_THROTTLE: std::time::Duration =
+    std::time::Duration::from_secs(6);
+
+fn is_dynamic_telemetry_state_key(key: &str) -> bool {
+    matches!(
+        key,
+        "status_text"
+            | "statusText"
+            | "running_status"
+            | "runningStatus"
+            | "verified_bytes_sent"
+            | "verifiedBytesSent"
+            | "bytes_sent"
+            | "bytesSent"
+            | "uploaded_bytes"
+            | "uploadedBytes"
+            | "total_transfer_bytes"
+            | "totalTransferBytes"
+            | "total_transfer_count"
+            | "totalTransferCount"
+            | "global_sent_count"
+            | "globalSentCount"
+            | "global_data_sent_formatted"
+            | "globalDataSentFormatted"
+            | "current_sending_country"
+            | "currentSendingCountry"
+            | "chunks_acked"
+            | "chunksAcked"
+            | "chant_count"
+            | "chantCount"
+            | "todayChants"
+            | "today_chants"
+            | "total_practice_chants"
+            | "totalPracticeChants"
+            | "loopback_rounds"
+            | "loopbackRounds"
+            | "field_pulses"
+            | "fieldPulses"
+            | "progress"
+            | "progress_percent"
+            | "progressPercent"
+            | "elapsed_secs"
+            | "elapsedSecs"
+            | "duration_secs"
+            | "durationSecs"
+            | "session_duration_formatted"
+            | "online_zen_room_count"
+            | "timestamp"
+            | "timestamp_ms"
+            | "updated_at"
+            | "updatedAt"
+    )
+}
+
+/// Returns a canonicalized copy of a Mini App `state_summary` with volatile high-frequency
+/// telemetry counters and running status strings stripped so callers can distinguish structural
+/// mode/status/error transitions from periodic progress ticks.
+pub(crate) fn strip_dynamic_telemetry_state_fields(
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut sorted_keys: Vec<&String> = map
+                .keys()
+                .filter(|k| !is_dynamic_telemetry_state_key(k.as_str()))
+                .collect();
+            sorted_keys.sort();
+            for k in sorted_keys {
+                if let Some(v) = map.get(k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Computes a structural fingerprint of a [`MiniAppCapabilitiesSyncPayload`] covering identity,
+/// origins, tools, resources, and non-telemetry state fields (ignoring volatile progress counters
+/// and dynamic running status text).
+pub(crate) fn capabilities_structural_fingerprint(
+    payload: &MiniAppCapabilitiesSyncPayload,
+) -> Option<String> {
+    let stripped_summary = payload
+        .state_summary
+        .as_ref()
+        .map(strip_dynamic_telemetry_state_fields);
+    let structural_view = MiniAppCapabilitiesSyncPayload {
+        bot_username: payload.bot_username.clone(),
+        short_name: payload.short_name.clone(),
+        observed_origin: payload.observed_origin.clone(),
+        iframe_origin: payload.iframe_origin.clone(),
+        tools: payload.tools.clone(),
+        resources: payload.resources.clone(),
+        state_summary: stripped_summary,
+        manifest_version: payload.manifest_version,
+    };
+    serde_json::to_string(&structural_view).ok()
+}
+
 /// Expected native `WKWebView` bridge, host-RPC, and storage-isolation posture for a
 /// [`BotAttachWebView`]. Comparing the live attached WebView posture against this contract
 /// prevents a bridgeless `hostedUrl` WebView from ever being reused for a bridge-enabled Mini App.
@@ -605,6 +708,15 @@ pub struct BotAttachWebView {
     pub host_tab_id: Option<String>,
     /// `true` while a bounded one-shot online load watchdog timer is armed for the current page.
     pub(crate) online_load_watchdog_armed: bool,
+    /// Structural-only fingerprint of the last emitted `CapabilitiesSynced` payload (stripping
+    /// high-frequency telemetry counters/status strings) so pure progress ticks can be throttled.
+    pub(crate) last_capabilities_structural_fingerprint: Option<String>,
+    /// Timestamp of the last emitted `CapabilitiesSynced` payload for telemetry-only throttling.
+    pub(crate) last_telemetry_capabilities_sync_at: Option<std::time::Instant>,
+    /// Monotonic generation fence bumped on close/reload/relaunch to drop stale async `.fapp` RPCs.
+    pub(crate) fapp_rpc_session_gen: u64,
+    #[cfg(target_os = "macos")]
+    pub(crate) deferred_fapp_rpcs: VecDeque<String>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -737,6 +849,11 @@ impl BotAttachWebView {
             online_load_watchdog_gen: 0,
             host_tab_id: None,
             online_load_watchdog_armed: false,
+            last_capabilities_structural_fingerprint: None,
+            last_telemetry_capabilities_sync_at: None,
+            fapp_rpc_session_gen: 0,
+            #[cfg(target_os = "macos")]
+            deferred_fapp_rpcs: VecDeque::new(),
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -752,6 +869,18 @@ impl BotAttachWebView {
             #[cfg(target_os = "macos")]
             last_synced_popover_passthrough: None,
         }
+    }
+
+    fn reset_capabilities_sync_tracking(&mut self) {
+        self.last_capabilities_sync_fingerprint = None;
+        self.last_capabilities_structural_fingerprint = None;
+        self.last_telemetry_capabilities_sync_at = None;
+    }
+
+    fn bump_fapp_rpc_session_gen(&mut self) {
+        self.fapp_rpc_session_gen = self.fapp_rpc_session_gen.wrapping_add(1);
+        #[cfg(target_os = "macos")]
+        self.deferred_fapp_rpcs.clear();
     }
 
     pub fn set_account_scope_slug(&mut self, scope_slug: Option<String>) {
@@ -942,7 +1071,7 @@ impl BotAttachWebView {
         self.webmcp_iframe_ready = false;
         self.webmcp_ready_probe_sent = false;
         self.webmcp_app_ready = false;
-        self.last_capabilities_sync_fingerprint = None;
+        self.reset_capabilities_sync_tracking();
         true
     }
 
@@ -1215,15 +1344,130 @@ impl BotAttachWebView {
         Ok(spec)
     }
 
+    fn bound_fapp_app_id(&self) -> Option<String> {
+        self.active_fapp_id
+            .clone()
+            .or_else(|| parse_desktop_fapp_uri(&self.url).ok().map(|(id, _)| id))
+    }
+
+    /// Applies the completed [`FappRpcDispatchOutcome`] on the GPUI main thread without re-parsing
+    /// `request_json` or re-serializing the response payload.
+    fn apply_fapp_rpc_dispatch_outcome(
+        &mut self,
+        app_id: &str,
+        outcome: FappRpcDispatchOutcome,
+    ) {
+        let FappRpcDispatchOutcome {
+            response_json,
+            response,
+            method,
+            request_params,
+            shell_actions,
+        } = outcome;
+        let mut deferred_to_native_modal = false;
+        if response.ok {
+            for action in shell_actions {
+                if action.app_id == app_id {
+                    self.apply_fapp_shell_action(action);
+                }
+            }
+            if let Some(m) = method.as_deref() {
+                if m.starts_with("ai.") {
+                    self.sync_webmcp_tools_after_fapp_rpc(
+                        app_id,
+                        m,
+                        request_params.as_ref(),
+                        &response,
+                    );
+                } else if m.starts_with("auth.") || m.starts_with("payments.") {
+                    self.emit_post_rpc_auth_payment_events(app_id, m, &response);
+                }
+            }
+        } else {
+            deferred_to_native_modal = self.maybe_enqueue_auth_payment_modal_action(
+                app_id,
+                request_params.as_ref(),
+                &response,
+            );
+        }
+        self.last_fapp_rpc_response = Some(response);
+
+        #[cfg(target_os = "macos")]
+        if !deferred_to_native_modal && !response_json.is_empty() {
+            if let Some(ref wv) = self.macos_webview {
+                wv.dispatch_fabushi_host_response(&response_json);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (deferred_to_native_modal, response_json);
+    }
+
+    /// Zero-blocking async dispatch for incoming `fabushi.host.v1` JSON-RPC requests from live
+    /// WebView bridge events: offloads JSON parsing, Tokio I/O (`net.udp.*`, `net.fetch`,
+    /// `storage.*`, `ai.*`), app-isolated shell action draining, and response serialization to
+    /// `DesktopFappHost`'s Tokio runtime and delivers the completed outcome back via `cx.spawn`.
+    pub fn spawn_fabushi_host_rpc_async(
+        &mut self,
+        request_json: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(app_id) = self.bound_fapp_app_id() else {
+            let err = HostBridgeResponse::err(
+                "unbound",
+                RPC_ERR_INVALID_REQUEST,
+                "INVALID_REQUEST",
+                "no active installed .fapp bound to this WebView container",
+                None,
+            );
+            self.deliver_fapp_rpc_response(err);
+            return false;
+        };
+        let Some(host) = self.fapp_host.clone() else {
+            let err = HostBridgeResponse::err(
+                "no_host",
+                RPC_ERR_OFFLINE_UNAVAILABLE,
+                "OFFLINE_UNAVAILABLE",
+                "DesktopFappHost is not attached to this WebView",
+                None,
+            );
+            self.deliver_fapp_rpc_response(err);
+            return false;
+        };
+
+        let expected_gen = self.fapp_rpc_session_gen;
+        let rx = host.spawn_bridge_rpc_bound(app_id.clone(), request_json);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = weak.update(app, |this, cx| {
+                if this.fapp_rpc_session_gen != expected_gen
+                    || !this.fapp_offline_mode
+                    || this.hosted_url_mode
+                    || this.bound_fapp_app_id().as_deref() != Some(app_id.as_str())
+                {
+                    return;
+                }
+                let before_fp = this.chrome_notify_fingerprint();
+                let before_actions = this.pending_actions.len();
+                this.apply_fapp_rpc_dispatch_outcome(&app_id, outcome);
+                if this.chrome_notify_fingerprint() != before_fp
+                    || this.pending_actions.len() != before_actions
+                    || !this.pending_actions.is_empty()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        false
+    }
+
     /// Dispatches an incoming `fabushi.host.v1` JSON-RPC request against the attached
     /// [`DesktopFappHost`], binding the authoritative `active_fapp_id`, applying shell UI effects,
     /// and returning the JSON-RPC response (also delivered back to macOS `WKWebView` when attached).
     pub fn handle_fabushi_host_rpc_json(&mut self, request_json: &str) -> HostBridgeResponse {
-        let bound_app_id = self
-            .active_fapp_id
-            .clone()
-            .or_else(|| parse_desktop_fapp_uri(&self.url).ok().map(|(id, _)| id));
-        let Some(app_id) = bound_app_id else {
+        let Some(app_id) = self.bound_fapp_app_id() else {
             let err = HostBridgeResponse::err(
                 "unbound",
                 RPC_ERR_INVALID_REQUEST,
@@ -1246,35 +1490,11 @@ impl BotAttachWebView {
             return err;
         };
 
-        let resp = host.dispatch_bridge_rpc_bound(&app_id, request_json);
-        // Always drain shell actions so a failed RPC never leaves stale side effects queued,
-        // but strictly gate native shell side effects on `resp.ok == true && action.app_id == app_id`.
-        let actions = host.drain_shell_actions();
-        let mut deferred_to_native_modal = false;
-        if resp.ok {
-            for action in actions {
-                if action.app_id == app_id {
-                    self.apply_fapp_shell_action(action);
-                }
-            }
-            self.sync_webmcp_tools_after_fapp_rpc(&app_id, request_json, &resp);
-            self.emit_post_rpc_auth_payment_events(&app_id, request_json, &resp);
-        } else {
-            deferred_to_native_modal =
-                self.maybe_enqueue_auth_payment_modal_action(&app_id, request_json, &resp);
-        }
-        self.last_fapp_rpc_response = Some(resp.clone());
-
-        #[cfg(target_os = "macos")]
-        if !deferred_to_native_modal {
-            if let Some(ref wv) = self.macos_webview {
-                if let Ok(resp_json) = serde_json::to_string(&resp) {
-                    wv.dispatch_fabushi_host_response(&resp_json);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = deferred_to_native_modal;
+        let outcome = super::fapp_host::run_fapp_async(
+            host.dispatch_bridge_rpc_bound_with_outcome(&app_id, request_json),
+        );
+        let resp = outcome.response.clone();
+        self.apply_fapp_rpc_dispatch_outcome(&app_id, outcome);
         resp
     }
 
@@ -1383,13 +1603,9 @@ impl BotAttachWebView {
     fn emit_post_rpc_auth_payment_events(
         &mut self,
         app_id: &str,
-        request_json: &str,
+        method: &str,
         resp: &HostBridgeResponse,
     ) {
-        let Ok(req_val) = serde_json::from_str::<serde_json::Value>(request_json) else {
-            return;
-        };
-        let method = req_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
         match method {
             "auth.requestScope" => {
                 if let Some(granted) = resp
@@ -1426,7 +1642,7 @@ impl BotAttachWebView {
     fn maybe_enqueue_auth_payment_modal_action(
         &mut self,
         app_id: &str,
-        request_json: &str,
+        request_params: Option<&serde_json::Value>,
         resp: &HostBridgeResponse,
     ) -> bool {
         let Some(ref err) = resp.error else {
@@ -1472,16 +1688,13 @@ impl BotAttachWebView {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let reason = serde_json::from_str::<serde_json::Value>(request_json)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("params")
-                            .and_then(|p| p.get("reason"))
-                            .and_then(|r| r.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    });
+                let reason = request_params.and_then(|p| {
+                    p.get("reason")
+                        .and_then(|r| r.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
                 self.pending_actions
                     .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
                         app_id: app_id.to_string(),
@@ -1544,17 +1757,13 @@ impl BotAttachWebView {
     fn sync_webmcp_tools_after_fapp_rpc(
         &mut self,
         app_id: &str,
-        request_json: &str,
+        method: &str,
+        request_params: Option<&serde_json::Value>,
         resp: &HostBridgeResponse,
     ) {
-        let Ok(req_val) = serde_json::from_str::<serde_json::Value>(request_json) else {
-            return;
-        };
-        let method = req_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
         match method {
             "ai.registerTools" => {
-                let Some(tools) = req_val
-                    .get("params")
+                let Some(tools) = request_params
                     .and_then(|p| p.get("tools"))
                     .and_then(|v| v.as_array())
                 else {
@@ -1635,16 +1844,27 @@ impl BotAttachWebView {
                 self.maybe_queue_capabilities_sync();
             }
             "ai.emitState" => {
-                if let Some(state_val) = req_val.get("params").and_then(|p| p.get("state")) {
+                if let Some(state_val) = request_params.and_then(|p| p.get("state")) {
+                    let prev_bg = self.has_active_background_work();
                     if state_val.is_object() {
-                        self.last_webmcp_state_summary = Some(state_val.clone());
-                        self.maybe_queue_capabilities_sync();
+                        if self.last_webmcp_state_summary.as_ref() != Some(state_val) {
+                            self.last_webmcp_state_summary = Some(state_val.clone());
+                            self.maybe_queue_capabilities_sync();
+                            if self.has_active_background_work() != prev_bg {
+                                self.sync_host_lifecycle_state();
+                            }
+                        }
                     } else if let Some(s) =
                         state_val.as_str().map(str::trim).filter(|s| !s.is_empty())
                     {
-                        self.last_webmcp_state_summary =
-                            Some(serde_json::json!({ "status_text": s }));
-                        self.maybe_queue_capabilities_sync();
+                        let next = serde_json::json!({ "status_text": s });
+                        if self.last_webmcp_state_summary.as_ref() != Some(&next) {
+                            self.last_webmcp_state_summary = Some(next);
+                            self.maybe_queue_capabilities_sync();
+                            if self.has_active_background_work() != prev_bg {
+                                self.sync_host_lifecycle_state();
+                            }
+                        }
                     }
                 }
             }
@@ -1930,7 +2150,7 @@ impl BotAttachWebView {
         self.observed_origin = None;
         self.iframe_origin = None;
         self.webmcp_app_ready = false;
-        self.last_capabilities_sync_fingerprint = None;
+        self.reset_capabilities_sync_tracking();
         self.last_webmcp_state_summary = None;
         self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
         self.webmcp_ready_fallback_armed = false;
@@ -1946,6 +2166,7 @@ impl BotAttachWebView {
 
     pub fn close(&mut self) {
         self.destroy_native_webview();
+        self.bump_fapp_rpc_session_gen();
         self.is_open = false;
         self.is_loading = false;
         self.native_nav_in_flight = false;
@@ -1968,7 +2189,7 @@ impl BotAttachWebView {
         self.observed_origin = None;
         self.iframe_origin = None;
         self.webmcp_app_ready = false;
-        self.last_capabilities_sync_fingerprint = None;
+        self.reset_capabilities_sync_tracking();
         self.active_bot = None;
         self.launch_context = None;
         self.bot_id = 0;
@@ -2071,7 +2292,8 @@ impl BotAttachWebView {
         self.webmcp_iframe_ready = false;
         self.webmcp_needs_rediscover = false;
         self.webmcp_ready_probe_sent = false;
-        self.last_capabilities_sync_fingerprint = None;
+        self.reset_capabilities_sync_tracking();
+        self.bump_fapp_rpc_session_gen();
         self.launching_short_name.clear();
         self.pending_actions.clear();
         self.cached_page_text_snapshot = None;
@@ -3258,7 +3480,20 @@ impl BotAttachWebView {
         if self.last_capabilities_sync_fingerprint.as_deref() == Some(fp.as_str()) {
             return;
         }
+        let structural_fp = capabilities_structural_fingerprint(&payload);
+        let is_structural_change = structural_fp.is_none()
+            || self.last_capabilities_structural_fingerprint.as_deref()
+                != structural_fp.as_deref();
+        if !is_structural_change
+            && self
+                .last_telemetry_capabilities_sync_at
+                .is_some_and(|t| t.elapsed() < MINIAPP_TELEMETRY_SYNC_THROTTLE)
+        {
+            return;
+        }
         self.last_capabilities_sync_fingerprint = Some(fp);
+        self.last_capabilities_structural_fingerprint = structural_fp;
+        self.last_telemetry_capabilities_sync_at = Some(std::time::Instant::now());
         // Coalesce any still-queued CapabilitiesSynced for the same app so bursts never spam WS.
         self.pending_actions.retain(|act| {
             !matches!(
@@ -3553,6 +3788,7 @@ impl BotAttachWebView {
     /// Detaches and releases the native child `WKWebView` (`removeFromSuperview`).
     pub fn destroy_native_webview(&mut self) {
         self.clear_occlusion_snapshot();
+        self.bump_fapp_rpc_session_gen();
         self.last_canvas_bounds = None;
         self.popover_dismiss_passthrough = false;
         self.native_keyboard_focused = false;
@@ -3584,6 +3820,7 @@ impl BotAttachWebView {
     /// Reloads the live `WKWebView` when attached, re-loads offline `.fapp` locally when in
     /// offline mode without an attached WebView, or queues an HTTP reload action otherwise.
     pub fn reload_webview(&mut self) {
+        self.bump_fapp_rpc_session_gen();
         self.last_load_error = None;
         self.webmcp_page_ready = false;
         self.webmcp_iframe_ready = false;
@@ -3600,7 +3837,7 @@ impl BotAttachWebView {
         self.observed_origin = self.authoritative_fapp_origin();
         self.iframe_origin = None;
         self.webmcp_app_ready = false;
-        self.last_capabilities_sync_fingerprint = None;
+        self.reset_capabilities_sync_tracking();
         let tore_down_mismatched = self.ensure_native_webview_posture_matches();
         #[cfg(target_os = "macos")]
         if self.macos_webview.is_some() {
@@ -3818,9 +4055,21 @@ impl BotAttachWebView {
     /// Drains queued JS->Rust bridge & lifecycle events and completed BGRA8 freeze-frame snapshots
     /// from the native `WKWebView` and dispatches them.
     pub fn drain_native_bridge_events(&mut self) -> bool {
+        self.drain_native_bridge_events_with_cx(None)
+    }
+
+    fn drain_native_bridge_events_with_cx(&mut self, mut cx: Option<&mut Context<Self>>) -> bool {
         #[cfg(target_os = "macos")]
         {
+            const MAX_DEFERRED_FAPP_RPCS: usize = 256;
             let mut changed = false;
+            if let Some(entity_cx) = cx.as_deref_mut() {
+                while let Some(req) = self.deferred_fapp_rpcs.pop_front() {
+                    if self.fapp_offline_mode && !self.hosted_url_mode {
+                        let _ = self.spawn_fabushi_host_rpc_async(req, entity_cx);
+                    }
+                }
+            }
             if let Some(snap) = self
                 .macos_webview
                 .as_ref()
@@ -3845,10 +4094,16 @@ impl BotAttachWebView {
             }
             let events = match self.macos_webview.as_ref() {
                 Some(wv) => wv.drain_miniapp_events(),
-                None => return changed || !self.pending_actions.is_empty(),
+                None => {
+                    return changed
+                        || !self.pending_actions.is_empty()
+                        || (cx.is_none() && !self.deferred_fapp_rpcs.is_empty());
+                }
             };
             if events.is_empty() {
-                return changed || !self.pending_actions.is_empty();
+                return changed
+                    || !self.pending_actions.is_empty()
+                    || (cx.is_none() && !self.deferred_fapp_rpcs.is_empty());
             }
             for ev in events {
                 match ev {
@@ -3858,6 +4113,18 @@ impl BotAttachWebView {
                     } => {
                         if event_type == "__gpui_visual_dirty" {
                             self.snapshot_dirty = true;
+                        } else if event_type.trim() == "__fabushi_host_rpc" {
+                            if self.fapp_offline_mode && !self.hosted_url_mode {
+                                if let Some(entity_cx) = cx.as_deref_mut() {
+                                    let _ = self.spawn_fabushi_host_rpc_async(event_data, entity_cx);
+                                } else {
+                                    if self.deferred_fapp_rpcs.len() >= MAX_DEFERRED_FAPP_RPCS {
+                                        self.deferred_fapp_rpcs.pop_front();
+                                    }
+                                    self.deferred_fapp_rpcs.push_back(event_data);
+                                    changed = true;
+                                }
+                            }
                         } else if self.should_inject_webview_bridge() {
                             let before_fp = self.chrome_notify_fingerprint();
                             let before_actions = self.pending_actions.len();
@@ -3930,13 +4197,13 @@ impl BotAttachWebView {
                     }
                     WkWebViewEvent::FabushiHostRpc { request_json } => {
                         if self.fapp_offline_mode && !self.hosted_url_mode {
-                            let before_fp = self.chrome_notify_fingerprint();
-                            let before_actions = self.pending_actions.len();
-                            let _ = self.handle_fabushi_host_rpc_json(&request_json);
-                            if self.chrome_notify_fingerprint() != before_fp
-                                || self.pending_actions.len() != before_actions
-                                || !self.pending_actions.is_empty()
-                            {
+                            if let Some(entity_cx) = cx.as_deref_mut() {
+                                let _ = self.spawn_fabushi_host_rpc_async(request_json, entity_cx);
+                            } else {
+                                if self.deferred_fapp_rpcs.len() >= MAX_DEFERRED_FAPP_RPCS {
+                                    self.deferred_fapp_rpcs.pop_front();
+                                }
+                                self.deferred_fapp_rpcs.push_back(request_json);
                                 changed = true;
                             }
                         }
@@ -3980,13 +4247,16 @@ impl BotAttachWebView {
                     _ => {}
                 }
             }
-            if !self.pending_actions.is_empty() {
+            if !self.pending_actions.is_empty()
+                || (cx.is_none() && !self.deferred_fapp_rpcs.is_empty())
+            {
                 changed = true;
             }
             changed
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = &mut cx;
             !self.pending_actions.is_empty()
         }
     }
@@ -4064,7 +4334,8 @@ impl BotAttachWebView {
                                 let alive = weak
                                     .update(app, |this, cx| {
                                         let was_ready = this.webmcp_page_ready;
-                                        let had_change = this.drain_native_bridge_events();
+                                        let had_change =
+                                            this.drain_native_bridge_events_with_cx(Some(cx));
                                         if !was_ready && this.webmcp_page_ready {
                                             this.schedule_post_load_snapshot_refreshes(cx);
                                         }
@@ -4103,7 +4374,7 @@ impl BotAttachWebView {
                     }
                 }
             }
-            let mut had_events = self.drain_native_bridge_events();
+            let mut had_events = self.drain_native_bridge_events_with_cx(Some(cx));
             let can_load = self.should_load_native_webview_url();
             let resolved_url_opt = can_load.then(|| self.resolved_webview_url());
             let allow_bridge_js = self.should_inject_webview_bridge();
@@ -4193,7 +4464,7 @@ impl BotAttachWebView {
                 }
             }
             if load_url_rejected {
-                had_events = self.drain_native_bridge_events() || had_events;
+                had_events = self.drain_native_bridge_events_with_cx(Some(cx)) || had_events;
             }
             self.sync_host_lifecycle_state();
             if self.should_arm_online_load_watchdog() && !self.online_load_watchdog_armed {
@@ -4683,7 +4954,7 @@ impl BotAttachWebView {
                 self.webmcp_app_ready = false;
                 self.webmcp_discovered_tools.clear();
                 self.webmcp_discovered_resources.clear();
-                self.last_capabilities_sync_fingerprint = None;
+                self.reset_capabilities_sync_tracking();
                 self.webmcp_needs_rediscover = true;
                 self.webmcp_ready_probe_sent = false;
                 self.webmcp_ready_fallback_armed = false;
@@ -5932,5 +6203,71 @@ mod tests {
             r#"{"app_id":"com.fabushi.global-dharma"}"#,
         );
         assert!(wv.take_pending_actions().is_empty());
+    }
+
+    #[test]
+    fn test_capabilities_sync_throttles_dynamic_telemetry_but_syncs_structural_changes_immediately()
+    {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+
+        // 1. First state update is structural (None -> Some) and emits immediately.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":true,"status_text":"已送达 1/249 国","running_status":"sending 1/249","verified_bytes_sent":1024}}"#,
+        );
+        assert_eq!(wv.take_pending_actions().len(), 1);
+
+        // 2. Rapid dynamic telemetry-only updates within the 6s throttle window are suppressed
+        //    while keeping `last_webmcp_state_summary` fresh in memory and chrome fingerprint stable.
+        let fp_before = wv.chrome_notify_fingerprint();
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":true,"status_text":"已送达 12/249 国","running_status":"sending 12/249","verified_bytes_sent":40960}}"#,
+        );
+        assert!(
+            wv.take_pending_actions().is_empty(),
+            "telemetry-only status_text/counter ticks within 6s must not storm CapabilitiesSynced"
+        );
+        assert_eq!(
+            wv.chrome_notify_fingerprint(),
+            fp_before,
+            "telemetry-only tick on docked MiniApp must not dirty chrome fingerprint"
+        );
+        assert_eq!(
+            wv.last_webmcp_state_summary
+                .as_ref()
+                .and_then(|s| s.get("verified_bytes_sent"))
+                .and_then(|v| v.as_u64()),
+            Some(40960)
+        );
+
+        // 3. Structural change (is_transferring false -> true / error field) bypasses throttle immediately.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false,"status_text":"已完成","running_status":"idle","verified_bytes_sent":40960}}"#,
+        );
+        assert_eq!(
+            wv.take_pending_actions().len(),
+            1,
+            "structural mode/status transition must immediately emit CapabilitiesSynced"
+        );
+
+        // 4. Once the 6s throttle window expires, a telemetry-only update emits cleanly.
+        wv.last_telemetry_capabilities_sync_at =
+            std::time::Instant::now().checked_sub(MINIAPP_TELEMETRY_SYNC_THROTTLE + std::time::Duration::from_secs(1));
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false,"status_text":"已完成 · 累计 50KB","running_status":"idle 50KB","verified_bytes_sent":51200}}"#,
+        );
+        assert_eq!(
+            wv.take_pending_actions().len(),
+            1,
+            "telemetry update after throttle window elapsed must emit CapabilitiesSynced"
+        );
     }
 }

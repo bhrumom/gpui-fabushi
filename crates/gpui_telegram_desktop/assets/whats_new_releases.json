@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.40.1",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.40.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治同时启用多个 `.fapp` 插件并运行小程序时的页面滚动卡顿与主线程冻结：全面移除 `fabushi.host.v1` RPC 在 GPUI / AppKit 主线程及绘制阶段的同步 `block_on`，改由独立多线程异步 Tokio 池零阻塞派发（单批阻塞从 180–1600ms 降至微秒级），按 `app_id` 严格隔离并发插件的 Shell 动作队列，并消除高频 UDP RPC 的重复全量 JSON 解析与 341KB 入参深拷贝。",
+            "修复 `v2.38.0` 引入的《山海经》Live2D 2.5D 头像 24 FPS 永动锁与全窗重绘退化：闲置与页面滚动期间自动稳定回落 0 FPS / 0% CPU 静态缓存，为 2.5D 骨骼合成新增 256 帧量化 LRU 缓存与 `thread_local!` 零堆分配缓冲，修复 `plush_felt` 动画帧缓存命中率并提升至 >95%，节流全局鼠标移动监听，同时消除 macOS 悬浮助手叠层每 41ms 重建 `CGImage`/`NSImage` 与重排视图层级盖在滚动 `WKWebView` 之上的合成抖动。",
+            "修复浏览器常驻 `FABUSHI_OBSERVER_BOOT_JS` 在滚动期间触发的强制同步回流（Layout Thrashing）：滚动窗口期内完全抑制自动 `getComputedStyle` / `getBoundingClientRect` 扫描并在滚动停止后空闲补扫，同时保证 AI 自动化操作即时观测不受影响。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "旗舰「全球法布施 / 禅房」小程序（`v1.6.4`）WASM 与前端渲染全面瘦身提速：新增零克隆轻量导出 `fabushi_wasm_dispatch_lite`（广播进度负载由 ~75 KB 压缩至 ~1 KB，消除每秒 1.2 MB `JSON.parse` 风暴），引入滚动感知与 `wantScene` 严格门控（后台/弹窗/滚动期 Canvas 严格 0 FPS 并于恢复时精准补绘），为 252 张国家卡片列表启用 `content-visibility: auto` 与独立滚动合成层，并将跨桥遥测同步节流去重。",
+            "全面加固 Layer-1 `fabushi_harness`、WebView 与桌面渲染热路径：修复 `net.udp.fieldBroadcast` 物理网卡零缓存风暴（复用广播 `Arc<UdpSocket>` + single-flight 防重复派生 `netstat`/`powershell`），优化 UDP 1 MiB 缓冲与本地 loopback 收敛延迟；`FabushiAppInstaller` 改用 `Arc` + 锁外读盘与有界 SHA-256 资产缓存；`HostBridgeDispatcher` 缓存 `CapabilityToken` 消除每次 RPC 的 `fs::canonicalize`；`AppStorageStore` 引入 O(1) 增量配额缓存；合并 `WKWebView` 突发唤醒与 CDP 高频滚轮事件；消除 CEF OSR 每帧 16.4 MB 主线程 BGRA 二次拷贝；Workspace Tabs 持久化移至后台线程（关窗/重启前同步刷盘防丢）；左侧长对话列表实现 O(1) 可视区裁剪。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated severe page scroll jank and main-thread stalls when running multiple `.fapp` plugins alongside an active MiniApp: removed all synchronous `block_on` calls for `fabushi.host.v1` RPCs from the GPUI/AppKit main thread and paint pass in favor of non-blocking multi-threaded Tokio dispatch (cutting burst stalls from 180–1,600ms to microseconds), isolated shell-action queues per `app_id` so concurrent plugins never swallow each other's actions, and eliminated redundant full JSON parses and 341 KB payload clones on hot UDP RPCs.",
+            "Fixed the `v2.38.0` Shanhaijing Live2D 2.5D avatar 24 FPS always-on redraw regression: avatars now settle cleanly to a 0 FPS / 0% CPU static cache while idle or scrolling, added a 256-entry quantized LRU frame cache and zero-allocation `thread_local!` scratch buffer for 2.5D compositing, fixed `plush_felt` animated cache hit rate (>95%), throttled global pointer-move notifications, and eliminated macOS native bot-dock overlay `CGImage`/`NSImage` rebuilds and subview z-order churn over scrolling `WKWebView` panes.",
+            "Eliminated forced synchronous layout thrashing during scrolling from `FABUSHI_OBSERVER_BOOT_JS`: suppressed automatic `getComputedStyle` / `getBoundingClientRect` sweeps during active scroll windows and deferred idle scans while preserving immediate AI automation flushes."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded the Global Dharma / Zen Room flagship MiniApp (`v1.6.4`) with a zero-clone `fabushi_wasm_dispatch_lite` C-ABI export (compressing progress payloads from ~75 KB to ~1 KB to eliminate the 1.2 MB/s `JSON.parse` storm), scroll-aware strict 0 FPS Canvas gating during scroll/modal/background states with automatic wake catch-up, `content-visibility: auto` for the 252-card country list, and throttled cross-bridge live metrics reporting.",
+            "Hardened Layer-1 `fabushi_harness`, WebView, and desktop rendering hot paths: cached physical-egress broadcast `Arc<UdpSocket>` with single-flight route probing (eliminating per-pulse `netstat`/`powershell` spawns), tuned 1 MiB UDP buffers and tighter loopback convergence, moved `.fapp` asset disk I/O & SHA-256 verification outside the installer registry lock with a bounded LRU cache, cached `CapabilityToken` derivation to avoid per-RPC `fs::canonicalize`, added O(1) incremental SQLite quota caching in `AppStorageStore`, coalesced `WKWebView` burst wakeups and CDP scroll-wheel events, eliminated 16.4 MB/frame main-thread CEF OSR BGRA clones, offloaded Workspace Tab session persistence to a background worker (with synchronous flush on window close/quit/relaunch), and added O(1) viewport culling for large `ChatSidebar` conversation lists."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.40.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.40.0",

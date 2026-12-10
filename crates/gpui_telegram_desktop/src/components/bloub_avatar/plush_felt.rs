@@ -1619,12 +1619,90 @@ pub fn cached_static_plush_render_image(
     rendered
 }
 
+/// Bounded periodic phase quantization for《山海经》frames routed through
+/// `cached_animated_plush_render_image`: `Winged` uses its exact `4.6s` wing cycle (`55` buckets
+/// @ 12 Hz) and other rigs use `6.0s` (`72` buckets @ 12 Hz), keeping the working set well below
+/// `MAX_ANIMATED_PLUSH_CACHE_ENTRIES` (`256`) so active animations achieve >95% steady-state hits.
+const MAX_ANIMATED_PLUSH_CACHE_ENTRIES: usize = 256;
+const SHJ_PLUSH_PHASE_STEPS_PER_SEC: f64 = 12.0;
+const SHJ_PLUSH_DEFAULT_CYCLE_SEC: f64 = 6.0;
+const SHJ_PLUSH_WINGED_CYCLE_SEC: f64 =
+    fabushi_ui_specs::avatar::shanhaijing::SHANHAIJING_WING_PERIOD_SEC;
+
+#[inline]
+fn shanhaijing_plush_reduced_motion(sample: &PlushFrameSample, t: f64) -> bool {
+    let thinking = sample.state == PlushState::Thinking;
+    t <= 1e-6
+        || ((t - sample.state.frozen_pose_time()).abs() < 1e-9
+            && (sample.breath_sy - 1.0).abs() < 1e-9
+            && !thinking)
+}
+
+#[inline]
+fn shanhaijing_plush_phase_bucket(
+    beast: fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId,
+    time_sec: f64,
+    reduced_motion: bool,
+) -> (u32, f64) {
+    if reduced_motion || !time_sec.is_finite() {
+        return (0, 0.0);
+    }
+    let cycle_sec = match beast.spec().rig_kind {
+        fabushi_ui_specs::avatar::shanhaijing::ShanhaijingRigKind::Winged => {
+            SHJ_PLUSH_WINGED_CYCLE_SEC
+        }
+        _ => SHJ_PLUSH_DEFAULT_CYCLE_SEC,
+    };
+    let max_buckets = (cycle_sec * SHJ_PLUSH_PHASE_STEPS_PER_SEC)
+        .round()
+        .max(1.0) as u32;
+    let wrapped = time_sec.max(0.0).rem_euclid(cycle_sec);
+    let bucket = ((wrapped * SHJ_PLUSH_PHASE_STEPS_PER_SEC).floor() as u32) % max_buckets;
+    // Half-step offset ensures bucket 0 stays strictly > 1e-6 so `from_plush_sample` does not
+    // misclassify an animated frame as `reduced_motion`.
+    let quantized_time = (f64::from(bucket) + 0.5) / SHJ_PLUSH_PHASE_STEPS_PER_SEC;
+    (bucket, quantized_time)
+}
+
 /// Computes a quantized visual-pose hash of `PlushFrameSample` so periodic working/breathing/sleep
 /// avatar cycles reuse cached `RenderImage` textures instead of re-compositing RGBA buffers on
 /// CPU and re-uploading Metal textures every frame.
 fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    if super::shanhaijing_renderer::shanhaijing_assets_available() {
+        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
+            sample.character,
+            sample.shape,
+        );
+        let t = if sample.time_sec.is_finite() {
+            sample.time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
+        let (phase_bucket, _) = shanhaijing_plush_phase_bucket(beast, t, reduced_motion);
+        let asleep = sample.state == PlushState::Asleep;
+        let thinking = sample.state == PlushState::Thinking;
+
+        "shj_plush_v2".hash(&mut h);
+        (beast.index() as u8).hash(&mut h);
+        pixel_size.hash(&mut h);
+        std::mem::discriminant(&sample.state).hash(&mut h);
+        sample.notif_ball.is_some().hash(&mut h);
+        reduced_motion.hash(&mut h);
+        phase_bucket.hash(&mut h);
+        if !asleep && !thinking && (sample.gaze.yaw.abs() > 1.5 || sample.gaze.pitch.abs() > 1.5) {
+            true.hash(&mut h);
+            ((((sample.gaze.yaw + 26.0) / 16.0).clamp(-1.0, 1.0) * 12.0).round() as i8)
+                .hash(&mut h);
+            ((((10.0 - sample.gaze.pitch) / 13.0).clamp(-1.0, 1.0) * 12.0).round() as i8)
+                .hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        return h.finish();
+    }
     sample
         .character
         .as_ref()
@@ -1638,9 +1716,6 @@ fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     sample.apres_body_asset.hash(&mut h);
     sample.notify_color.hash(&mut h);
     pixel_size.hash(&mut h);
-    if super::shanhaijing_renderer::shanhaijing_assets_available() {
-        (((sample.time_sec.max(0.0) % 24.0) * 20.0).round() as i32).hash(&mut h);
-    }
     ((sample.body_alpha * 32.0).round() as i32).hash(&mut h);
     ((sample.breath_sy * 120.0).round() as i32).hash(&mut h);
     ((sample.eye_scale * 50.0).round() as i32).hash(&mut h);
@@ -1706,14 +1781,10 @@ fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     h.finish()
 }
 
-/// Returns a cached animated plush `RenderImage` keyed by quantized visual pose along with any
-/// evicted cache entries that the caller should release via `window.drop_image(...)` when their
-/// `Arc::strong_count` reaches 1.
-pub fn cached_animated_plush_render_image(
+fn cached_animated_plush_render_image_with_hit(
     sample: &PlushFrameSample,
     pixel_size: u32,
-) -> (Arc<gpui::RenderImage>, Vec<Arc<gpui::RenderImage>>) {
-    const MAX_ANIMATED_PLUSH_CACHE_ENTRIES: usize = 128;
+) -> (Arc<gpui::RenderImage>, Vec<Arc<gpui::RenderImage>>, bool) {
     static ANIMATED_PLUSH_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
         OnceLock::new();
     let cache = ANIMATED_PLUSH_CACHE
@@ -1721,12 +1792,44 @@ pub fn cached_animated_plush_render_image(
     let sig = plush_pose_signature(sample, pixel_size);
     let key = format!("{sig:016x}:{pixel_size}");
     if let Some(hit) = cache.lock().get(&key) {
-        return (hit, Vec::new());
+        return (hit, Vec::new(), true);
     }
-    let rgba = composite_plush_rgba(sample, pixel_size);
+    let rgba = if super::shanhaijing_renderer::shanhaijing_assets_available() {
+        let beast = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::resolve(
+            sample.character,
+            sample.shape,
+        );
+        let t = if sample.time_sec.is_finite() {
+            sample.time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let reduced_motion = shanhaijing_plush_reduced_motion(sample, t);
+        if reduced_motion {
+            composite_plush_rgba(sample, pixel_size)
+        } else {
+            let (_, q_time) = shanhaijing_plush_phase_bucket(beast, t, false);
+            let mut quantized = sample.clone();
+            quantized.time_sec = q_time;
+            composite_plush_rgba(&quantized, pixel_size)
+        }
+    } else {
+        composite_plush_rgba(sample, pixel_size)
+    };
     let rendered = rgba_to_gpui_render_image(rgba);
     let evicted = cache.lock().insert_returning_evicted(key, rendered.clone());
-    (rendered, evicted)
+    (rendered, evicted, false)
+}
+
+/// Returns a cached animated plush `RenderImage` keyed by quantized visual pose along with any
+/// evicted cache entries that the caller should release via `window.drop_image(...)` when their
+/// `Arc::strong_count` reaches 1.
+pub fn cached_animated_plush_render_image(
+    sample: &PlushFrameSample,
+    pixel_size: u32,
+) -> (Arc<gpui::RenderImage>, Vec<Arc<gpui::RenderImage>>) {
+    let (img, evicted, _) = cached_animated_plush_render_image_with_hit(sample, pixel_size);
+    (img, evicted)
 }
 
 fn cached_plush_render_image(sample: &PlushFrameSample, pixel_size: u32) -> Arc<gpui::RenderImage> {
@@ -1801,4 +1904,106 @@ pub fn render_plush_seed_avatar(
     renderer.set_eye_scale(small_size_eye_scale(size_px));
     let sample = renderer.sample_plush_frame(now_sec, reduced_motion);
     render_plush_avatar_element(&sample, size_px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn animated_plush_cache_fits_loop_buckets_and_hits_over_95_percent() {
+        // Unconditional math guard: quantized phase buckets for both Winged (4.6s) and
+        // non-Winged (6.0s) beasts fit strictly inside `MAX_ANIMATED_PLUSH_CACHE_ENTRIES`
+        // (fixing the legacy 480-bucket > 128-cap 0% hit-rate bug).
+        for (beast, max_expected_buckets) in [
+            (
+                fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::Phoenix,
+                56usize,
+            ),
+            (
+                fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId::Dragon,
+                73usize,
+            ),
+        ] {
+            let mut buckets = HashSet::new();
+            for step in 0..480 {
+                let t = 0.05 + (step as f64) * 0.05;
+                let (bucket, q_t) = shanhaijing_plush_phase_bucket(beast, t, false);
+                assert!(q_t > 1e-6, "animated bucket time must stay > 1e-6");
+                buckets.insert(bucket);
+            }
+            assert!(
+                buckets.len() <= max_expected_buckets
+                    && buckets.len() < MAX_ANIMATED_PLUSH_CACHE_ENTRIES,
+                "{beast:?} phase buckets {} exceeded bound {}",
+                buckets.len(),
+                max_expected_buckets
+            );
+        }
+
+        if !super::super::shanhaijing_renderer::shanhaijing_assets_available() {
+            return;
+        }
+
+        // Verify unique signature cardinality across a long 24s animation fits comfortably inside
+        // `MAX_ANIMATED_PLUSH_CACHE_ENTRIES`.
+        for (character, max_expected_buckets) in [
+            (PlushCharacterId::Cloe, 56usize), // Phoenix (Winged): 4.6s * 12Hz = 55 buckets
+            (PlushCharacterId::Nexo, 73usize), // Dragon (Serpent): 6.0s * 12Hz = 72 buckets
+        ] {
+            let mut renderer = PlushFeltRenderer::for_character(character, PlushState::Thinking);
+            let mut unique_sigs = HashSet::new();
+            for step in 0..480 {
+                let t = 0.05 + (step as f64) * 0.05;
+                let sample = renderer.sample_plush_frame(t, false);
+                unique_sigs.insert(plush_pose_signature(&sample, 64));
+            }
+            assert!(
+                unique_sigs.len() <= max_expected_buckets
+                    && unique_sigs.len() < MAX_ANIMATED_PLUSH_CACHE_ENTRIES,
+                "{character:?} unique pose signatures {} exceeded bound {}",
+                unique_sigs.len(),
+                max_expected_buckets
+            );
+        }
+
+        // End-to-end cache hit test across warm-up + steady-state cycles at 20 FPS (48px).
+        let mut renderer = PlushFeltRenderer::for_character(PlushCharacterId::Cloe, PlushState::Thinking);
+        // Warm 1 full Winged cycle (4.6s @ 20 FPS = 92 frames)
+        for step in 0..96 {
+            let t = 0.05 + (step as f64) * 0.05;
+            let sample = renderer.sample_plush_frame(t, false);
+            let _ = cached_animated_plush_render_image_with_hit(&sample, 48);
+        }
+        // Measure steady-state hit rate over next 200 frames (10s)
+        let mut hits = 0usize;
+        let total = 200usize;
+        let mut prev_ref: Option<(u64, Arc<gpui::RenderImage>)> = None;
+        for step in 96..(96 + total) {
+            let t = 0.05 + (step as f64) * 0.05;
+            let sample = renderer.sample_plush_frame(t, false);
+            let sig = plush_pose_signature(&sample, 48);
+            let (img, evicted, hit) = cached_animated_plush_render_image_with_hit(&sample, 48);
+            if hit {
+                hits += 1;
+            }
+            assert!(evicted.is_empty(), "warm single-beast cycle must not thrash/evict");
+            if let Some((prev_sig, ref prev_img)) = prev_ref {
+                if prev_sig == sig {
+                    assert!(
+                        Arc::ptr_eq(prev_img, &img),
+                        "same quantized signature must return the exact cached Arc<RenderImage>"
+                    );
+                }
+            }
+            prev_ref = Some((sig, img));
+        }
+        let hit_rate = (hits as f64) / (total as f64);
+        assert!(
+            hit_rate >= 0.95,
+            "steady-state animated plush cache hit rate must be >= 95%, got {:.1}% ({hits}/{total})",
+            hit_rate * 100.0
+        );
+    }
 }

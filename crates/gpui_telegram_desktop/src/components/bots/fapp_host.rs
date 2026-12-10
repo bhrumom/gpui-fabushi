@@ -173,6 +173,23 @@ pub struct DesktopHostedLaunchPlan {
     pub theme_color: Option<String>,
 }
 
+/// Outcome of a single-parse, app-isolated `fabushi.host.v1` JSON-RPC dispatch.
+#[derive(Debug, Clone)]
+pub struct FappRpcDispatchOutcome {
+    /// Pre-serialized JSON response ready for direct delivery back to WebView JS.
+    pub response_json: String,
+    /// Structured response envelope for post-dispatch checks and deterministic test inspection.
+    pub response: HostBridgeResponse,
+    /// Parsed JSON-RPC `method` extracted during the single request parse (`None` on invalid JSON).
+    pub method: Option<String>,
+    /// Request `params` retained ONLY for small host-interpreted methods (`ai.registerTools`,
+    /// `ai.emitState`, and approval-gated `auth.requestScope`) so high-frequency `net.udp.*` /
+    /// `storage.*` payloads are never re-parsed or copied back to the UI thread.
+    pub request_params: Option<serde_json::Value>,
+    /// Host-shell actions drained strictly for `bound_app_id` (isolated across concurrent apps).
+    pub shell_actions: Vec<HostShellAction>,
+}
+
 /// Canonical Desktop `.fapp` & `hostedUrl` host coordinating installation, offline asset serving,
 /// `fabushi.host.v1` RPC dispatch, Permission Diff Gate, Circuit Breaker, hosted website apps,
 /// and Desktop extension contributions.
@@ -1020,6 +1037,44 @@ impl DesktopFappHost {
         self.dispatcher.dispatch(&req).await
     }
 
+    /// Single-parse, app-isolated async RPC dispatch returning the pre-serialized response JSON,
+    /// parsed `method`, minimal retained request params (when host-interpreted), and shell actions
+    /// drained strictly for `bound_app_id`.
+    pub async fn dispatch_bridge_rpc_bound_with_outcome(
+        &self,
+        bound_app_id: &str,
+        request_json: &str,
+    ) -> FappRpcDispatchOutcome {
+        dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
+            &self.dispatcher,
+            bound_app_id,
+            request_json,
+        )
+        .await
+    }
+
+    /// Spawns a bound `fabushi.host.v1` JSON-RPC request directly onto [`fapp_tokio_runtime`]
+    /// and returns a `futures::channel::oneshot::Receiver` that GPUI `cx.spawn` can `.await`
+    /// without blocking the UI/AppKit main thread.
+    pub fn spawn_bridge_rpc_bound(
+        &self,
+        bound_app_id: String,
+        request_json: String,
+    ) -> futures::channel::oneshot::Receiver<FappRpcDispatchOutcome> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let dispatcher = Arc::clone(&self.dispatcher);
+        fapp_tokio_runtime().spawn(async move {
+            let outcome = dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
+                &dispatcher,
+                &bound_app_id,
+                &request_json,
+            )
+            .await;
+            let _ = tx.send(outcome);
+        });
+        rx
+    }
+
     /// Drains host-shell UI/chat/workflow actions emitted by `.fapp` RPC calls.
     pub fn drain_shell_actions(&self) -> Vec<HostShellAction> {
         self.dispatcher.drain_shell_actions()
@@ -1130,6 +1185,89 @@ impl DesktopFappHost {
     }
 }
 
+async fn dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
+    dispatcher: &HostBridgeDispatcher,
+    bound_app_id: &str,
+    request_json: &str,
+) -> FappRpcDispatchOutcome {
+    let mut req: HostBridgeRequest = match serde_json::from_str(request_json) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let response = HostBridgeResponse::err(
+                "invalid",
+                RPC_ERR_INVALID_REQUEST,
+                "INVALID_REQUEST",
+                format!("invalid fabushi.host.v1 JSON-RPC request: {err}"),
+                None,
+            );
+            let response_json = serde_json::to_string(&response).unwrap_or_default();
+            return FappRpcDispatchOutcome {
+                response_json,
+                response,
+                method: None,
+                request_params: None,
+                shell_actions: Vec::new(),
+            };
+        }
+    };
+    let method = req.method.clone();
+    if !req.app_id.trim().is_empty() && req.app_id != bound_app_id {
+        let response = HostBridgeResponse::err(
+            &req.id,
+            RPC_ERR_INVALID_REQUEST,
+            "INVALID_REQUEST",
+            format!(
+                "appId `{}` does not match authoritative container `{bound_app_id}`",
+                req.app_id
+            ),
+            None,
+        );
+        let response_json = serde_json::to_string(&response).unwrap_or_default();
+        return FappRpcDispatchOutcome {
+            response_json,
+            response,
+            method: Some(method),
+            request_params: None,
+            shell_actions: Vec::new(),
+        };
+    }
+    req.app_id = bound_app_id.to_string();
+    let response = dispatcher.dispatch(&req).await;
+    // Always drain strictly this app's shell actions so a failed RPC never leaves stale side
+    // effects queued and concurrent `.fapp` instances never consume each other's actions.
+    let shell_actions = dispatcher.drain_shell_actions_for_app(bound_app_id);
+    let response_json = serde_json::to_string(&response).unwrap_or_default();
+    let retain_params = (response.ok
+        && matches!(method.as_str(), "ai.registerTools" | "ai.emitState"))
+        || (!response.ok && method == "auth.requestScope");
+    let request_params = retain_params.then_some(req.params);
+    FappRpcDispatchOutcome {
+        response_json,
+        response,
+        method: Some(method),
+        request_params,
+        shell_actions,
+    }
+}
+
+/// Shared multi-threaded Tokio runtime backing Desktop `.fapp` async RPC dispatch (`net.fetch`,
+/// `net.udp.*`, `storage.*`, `ai.*`) with active I/O and timer drivers.
+pub(super) fn fapp_tokio_runtime() -> &'static tokio::runtime::Runtime {
+    static FAPP_TOKIO_RT: std::sync::OnceLock<tokio::runtime::Runtime> =
+        std::sync::OnceLock::new();
+    FAPP_TOKIO_RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("fabushi-fapp-rpc")
+            .enable_all()
+            .build()
+            .expect("initialize Tokio runtime for DesktopFappHost")
+    })
+}
+
 /// Runs a `fabushi.host.v1` async future on a real Tokio runtime with active I/O and timer
 /// drivers so `net.fetch` (`SafeHttpClient` / `reqwest`) never panics on non-Tokio GPUI threads
 /// or inside nested Tokio `current_thread` / `multi_thread` runtimes.
@@ -1138,31 +1276,18 @@ where
     F: std::future::Future + Send,
     F::Output: Send,
 {
-    fn fallback_tokio_runtime() -> &'static tokio::runtime::Runtime {
-        static FAPP_TOKIO_RT: std::sync::OnceLock<tokio::runtime::Runtime> =
-            std::sync::OnceLock::new();
-        FAPP_TOKIO_RT.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("fabushi-fapp-rpc")
-                .enable_all()
-                .build()
-                .expect("initialize Tokio runtime for DesktopFappHost")
-        })
-    }
-
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| handle.block_on(fut))
             }
             _ => std::thread::scope(|s| {
-                s.spawn(move || fallback_tokio_runtime().block_on(fut))
+                s.spawn(move || fapp_tokio_runtime().block_on(fut))
                     .join()
                     .expect("fapp async RPC helper thread panicked")
             }),
         },
-        Err(_) => fallback_tokio_runtime().block_on(fut),
+        Err(_) => fapp_tokio_runtime().block_on(fut),
     }
 }
 

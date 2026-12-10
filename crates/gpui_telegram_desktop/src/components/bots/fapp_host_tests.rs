@@ -783,7 +783,19 @@ fn regression_42_3_webview_side_effect_gating_and_open_external_ssrf() {
     wv.load_fapp_offline(Arc::clone(&host), "com.example.alpha-app")
         .expect("load alpha");
 
-    // 1. Pre-queue a shell action from beta-app (different app_id), then invoke a FAILING RPC on alpha-app.
+    // 1. Pre-queue shell actions from both alpha-app and beta-app, then invoke a FAILING RPC on alpha-app.
+    let alpha_stale = host.dispatch_bridge_rpc_bound(
+        "com.example.alpha-app",
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "alpha-stale-1",
+            "appId": "com.example.alpha-app",
+            "method": "ui.toast",
+            "params": { "message": "STALE_ALPHA_SHOULD_DRAIN" }
+        })
+        .to_string(),
+    );
+    assert!(alpha_stale.ok);
     let beta_resp = host.dispatch_bridge_rpc_bound(
         "com.example.beta-app",
         &json!({
@@ -798,7 +810,8 @@ fn regression_42_3_webview_side_effect_gating_and_open_external_ssrf() {
     assert!(beta_resp.ok);
 
     // Trigger a failing RPC on alpha-app (missing capability `chat.sendCard`):
-    // stale action MUST be drained AND NOT applied!
+    // alpha-app's own stale action MUST be drained AND NOT applied, while beta-app's action
+    // stays isolated in the queue instead of being swallowed by another concurrent plugin.
     let fail_resp = wv.handle_fabushi_host_rpc_json(
         &json!({
             "protocol": "fabushi.host.v1",
@@ -812,8 +825,17 @@ fn regression_42_3_webview_side_effect_gating_and_open_external_ssrf() {
     assert!(!fail_resp.ok);
     assert!(wv.status_toast.is_none());
     assert!(
-        host.drain_shell_actions().is_empty(),
-        "failed RPC must still drain queued shell actions so nothing leaks"
+        host.dispatcher()
+            .drain_shell_actions_for_app("com.example.alpha-app")
+            .is_empty(),
+        "failed RPC must still drain its own app's queued shell actions so nothing leaks"
+    );
+    assert_eq!(
+        host.dispatcher()
+            .drain_shell_actions_for_app("com.example.beta-app")
+            .len(),
+        1,
+        "concurrent plugin beta-app's queued shell actions must not be swallowed by alpha-app"
     );
 
     // 2. Pre-queue a shell action from beta-app, then invoke a SUCCEEDING RPC on alpha-app:

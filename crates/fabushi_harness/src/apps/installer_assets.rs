@@ -1,11 +1,15 @@
 //! Strict CSP generation, safe MIME detection, staging extraction, smoke checks,
 //! and rollback slot on-disk integrity verification for [`super::installer::FabushiAppInstaller`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
-use super::installer::InstallerError;
+use parking_lot::Mutex;
+
+use super::installer::{InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset};
 use super::manifest::{
     FABUSHI_APP_URI_SCHEME, FabushiAppManifestV1, validate_safe_archive_rel_path,
 };
@@ -290,5 +294,266 @@ pub(super) fn verify_slot_on_disk(
     }
     super::manifest::validate_manifest(&manifest)?;
     Ok((manifest, hashes))
+}
+
+const MAX_VERIFIED_ASSET_CACHE_ENTRIES: usize = 256;
+const MAX_VERIFIED_ASSET_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SINGLE_CACHED_ASSET_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AssetFileFingerprint {
+    file_len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_metadata_fingerprint(meta: &fs::Metadata) -> Option<AssetFileFingerprint> {
+    let modified = meta.modified().ok()?;
+    let mtime_nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(AssetFileFingerprint {
+        file_len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        inode,
+    })
+}
+
+type AssetCacheKey = (String, String, String);
+
+struct CachedVerifiedAsset {
+    expected_sha256: String,
+    fingerprint: AssetFileFingerprint,
+    asset: Arc<VerifiedAsset>,
+    last_access_tick: u64,
+}
+
+#[derive(Default)]
+struct VerifiedAssetCacheInner {
+    entries: HashMap<AssetCacheKey, CachedVerifiedAsset>,
+    total_bytes: usize,
+    access_tick: u64,
+}
+
+/// Bounded LRU cache of SHA-256 verified offline `.fapp` assets keyed by
+/// `(app_id, slot_dir, rel_path)` and validated against on-disk metadata (`len`, `mtime`, `ino`)
+/// plus signed `expected_sha256` on every lookup.
+#[derive(Default)]
+pub(super) struct VerifiedAssetCache {
+    inner: Mutex<VerifiedAssetCacheInner>,
+}
+
+impl VerifiedAssetCache {
+    pub(super) fn get(
+        &self,
+        key: &AssetCacheKey,
+        expected_sha256: &str,
+        fingerprint: AssetFileFingerprint,
+    ) -> Option<Arc<VerifiedAsset>> {
+        let mut guard = self.inner.lock();
+        let next_tick = guard.access_tick.wrapping_add(1);
+        guard.access_tick = next_tick;
+        let entry = guard.entries.get_mut(key)?;
+        if entry.expected_sha256 == expected_sha256 && entry.fingerprint == fingerprint {
+            entry.last_access_tick = next_tick;
+            return Some(Arc::clone(&entry.asset));
+        }
+        None
+    }
+
+    pub(super) fn insert(
+        &self,
+        key: AssetCacheKey,
+        expected_sha256: String,
+        fingerprint: AssetFileFingerprint,
+        asset: Arc<VerifiedAsset>,
+    ) {
+        let asset_bytes = asset.bytes.len();
+        if asset_bytes > MAX_SINGLE_CACHED_ASSET_BYTES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.asset.bytes.len());
+        }
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= MAX_VERIFIED_ASSET_CACHE_ENTRIES
+                || guard.total_bytes.saturating_add(asset_bytes)
+                    > MAX_VERIFIED_ASSET_CACHE_TOTAL_BYTES)
+        {
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&oldest_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.asset.bytes.len());
+            }
+        }
+        let next_tick = guard.access_tick.wrapping_add(1);
+        guard.access_tick = next_tick;
+        guard.total_bytes = guard.total_bytes.saturating_add(asset_bytes);
+        guard.entries.insert(
+            key,
+            CachedVerifiedAsset {
+                expected_sha256,
+                fingerprint,
+                asset,
+                last_access_tick: next_tick,
+            },
+        );
+    }
+
+    pub(super) fn remove(&self, key: &AssetCacheKey) {
+        let mut guard = self.inner.lock();
+        if let Some(prev) = guard.entries.remove(key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.asset.bytes.len());
+        }
+    }
+
+    pub(super) fn invalidate_app(&self, app_id: &str) {
+        let mut guard = self.inner.lock();
+        let mut removed_bytes = 0usize;
+        guard.entries.retain(|k, v| {
+            if k.0 == app_id {
+                removed_bytes = removed_bytes.saturating_add(v.asset.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
+/// Resolves and verifies an offline `.fapp` asset completely outside the installer registry lock,
+/// serving verified hits from `cache` only when on-disk metadata (`len`, `mtime`, `ino`) and
+/// signed `expected_sha256` match.
+pub(super) fn resolve_verified_asset_from_disk(
+    cache: &VerifiedAssetCache,
+    apps_root: &Path,
+    rec: &InstalledAppRecord,
+    rel_path: &str,
+) -> Result<Arc<VerifiedAsset>, InstallerError> {
+    let app_id = rec.app_id.as_str();
+    if rec.status != InstalledAppStatus::Active {
+        return Err(InstallerError::AppQuarantined {
+            app_id: app_id.to_string(),
+            status: rec.status,
+            reason: rec
+                .quarantine_reason
+                .clone()
+                .unwrap_or_else(|| "app is not active".to_string()),
+        });
+    }
+
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let default_index = rec
+        .manifest
+        .entry
+        .web_index
+        .as_deref()
+        .unwrap_or("ui/web/index.html");
+    let candidate_raw = if trimmed.is_empty() {
+        default_index.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let clean_rel = validate_safe_archive_rel_path(&candidate_raw).map_err(|reason| {
+        InstallerError::InvalidAssetPath {
+            rel_path: rel_path.to_string(),
+            reason,
+        }
+    })?;
+
+    let resolved_rel = if rec.file_hashes.contains_key(&clean_rel) {
+        clean_rel
+    } else if let Some(web_dir) = &rec.manifest.entry.web_dir {
+        let prefixed = format!("{}/{}", web_dir.trim_end_matches('/'), clean_rel);
+        let clean_prefixed = validate_safe_archive_rel_path(&prefixed).map_err(|reason| {
+            InstallerError::InvalidAssetPath {
+                rel_path: rel_path.to_string(),
+                reason,
+            }
+        })?;
+        if rec.file_hashes.contains_key(&clean_prefixed) {
+            clean_prefixed
+        } else {
+            return Err(InstallerError::AssetNotFound {
+                app_id: app_id.to_string(),
+                rel_path: rel_path.to_string(),
+            });
+        }
+    } else {
+        return Err(InstallerError::AssetNotFound {
+            app_id: app_id.to_string(),
+            rel_path: rel_path.to_string(),
+        });
+    };
+
+    let expected_sha = rec
+        .file_hashes
+        .get(&resolved_rel)
+        .ok_or_else(|| InstallerError::AssetNotFound {
+            app_id: app_id.to_string(),
+            rel_path: resolved_rel.clone(),
+        })?;
+
+    let slot_name = rec.active_slot.dir_name();
+    let file_path = apps_root.join(app_id).join(slot_name).join(&resolved_rel);
+    let meta = fs::symlink_metadata(&file_path).map_err(|_| InstallerError::AssetNotFound {
+        app_id: app_id.to_string(),
+        rel_path: resolved_rel.clone(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(InstallerError::AssetIntegrityFailed {
+            app_id: app_id.to_string(),
+            rel_path: resolved_rel,
+            reason: "asset path is not a regular file".to_string(),
+        });
+    }
+
+    let cache_key: AssetCacheKey = (
+        app_id.to_string(),
+        slot_name.to_string(),
+        resolved_rel.clone(),
+    );
+    let fingerprint = file_metadata_fingerprint(&meta);
+    if let Some(fp) = fingerprint
+        && let Some(cached) = cache.get(&cache_key, expected_sha, fp)
+    {
+        return Ok(cached);
+    }
+
+    let bytes = fs::read(&file_path)?;
+    if !verify_bytes_sha256_ct(&bytes, expected_sha) {
+        cache.remove(&cache_key);
+        return Err(InstallerError::AssetIntegrityFailed {
+            app_id: app_id.to_string(),
+            rel_path: resolved_rel,
+            reason: "on-disk SHA-256 does not match signed integrity manifest".to_string(),
+        });
+    }
+
+    let asset = Arc::new(VerifiedAsset {
+        app_id: app_id.to_string(),
+        mime_type: infer_mime_type(&resolved_rel).to_string(),
+        csp_header: build_strict_csp(&rec.manifest),
+        rel_path: resolved_rel,
+        bytes,
+        sha256: expected_sha.clone(),
+    });
+    if let Some(fp) = fingerprint {
+        cache.insert(cache_key, expected_sha.clone(), fp, Arc::clone(&asset));
+    }
+    Ok(asset)
 }
 

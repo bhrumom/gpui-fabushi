@@ -1070,6 +1070,50 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
     })
 }
 
+/// Zero-snapshot lightweight command dispatcher (~1 KB vs ~75 KB) for high-frequency
+/// transfer progress commands (`TransferChunkAcked` / `TransferLocalProgress`).
+/// Updates counters, progress, current country, and visual beams in place and returns
+/// a compact `WasmTickLiteEnvelope`, while safely falling back to full `dispatch` +
+/// `serialize_result` for structural/non-progress commands.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_dispatch_lite(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        match read_utf8(ptr, len) {
+            Ok(raw) => match serde_json::from_str::<UiCommand>(raw) {
+                Ok(cmd) => match cmd {
+                    progress @ (UiCommand::TransferChunkAcked { .. }
+                    | UiCommand::TransferLocalProgress { .. }) => {
+                        let _ = rt.state.apply_progress_command(progress);
+                        serialize_tick_lite(&mut rt, Vec::new(), true, false)
+                    }
+                    other => {
+                        let bump = !matches!(
+                            other,
+                            UiCommand::SetComposerText { .. } | UiCommand::DragScene { .. }
+                        );
+                        let res = rt.state.dispatch(other);
+                        serialize_result(&mut rt, res, bump, None)
+                    }
+                },
+                Err(err) => {
+                    let res = current_tick(&mut rt);
+                    serialize_result(
+                        &mut rt,
+                        res,
+                        false,
+                        Some(format!("invalid UiCommand JSON: {err}")),
+                    )
+                }
+            },
+            Err(err) => {
+                let res = current_tick(&mut rt);
+                serialize_result(&mut rt, res, false, Some(err))
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_apply_http(ptr: *const u8, len: usize) -> *mut u8 {
     RUNTIME.with(|cell| {
@@ -1595,5 +1639,62 @@ mod tests {
         assert_eq!(ui_only["ok"], false);
         assert_eq!(ui_only["requiresUi"], true);
         assert_eq!(ui_only["code"], "REQUIRES_UI");
+    }
+
+    #[test]
+    fn dispatch_lite_compresses_progress_payload_over_40x_and_falls_back_cleanly() {
+        let init_ptr = fabushi_wasm_init(20_000.0, 480, 420.0, 780.0);
+        let _ = unsafe { take_result(init_ptr) };
+
+        let started = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"transfer_session_started","session_id":"lite_s1","content_title":"金刚经","content_kind":"佛典经文","target_countries":["ALL"],"total_bytes":1048576,"chunk_size_bytes":262144,"total_chunks":4}"#,
+        );
+        let rev0 = started["ui_revision"].as_u64().unwrap();
+
+        let ack_payload = r#"{"type":"transfer_chunk_acked","session_id":"lite_s1","chunk_index":0,"chunk_bytes":262144,"received_bytes":262144,"total_bytes":1048576,"throughput_bps":2097152,"country_code":"JP"}"#;
+        let p_full = wasm_alloc(ack_payload.len());
+        unsafe { std::ptr::copy_nonoverlapping(ack_payload.as_ptr(), p_full, ack_payload.len()) };
+        let full_out = fabushi_wasm_dispatch(p_full, ack_payload.len());
+        wasm_dealloc(p_full, ack_payload.len());
+        let full_json = unsafe { take_result(full_out) };
+
+        let ack_payload_2 = r#"{"type":"transfer_chunk_acked","session_id":"lite_s1","chunk_index":1,"chunk_bytes":262144,"received_bytes":524288,"total_bytes":1048576,"throughput_bps":2621440,"country_code":"US"}"#;
+        let p_lite = wasm_alloc(ack_payload_2.len());
+        unsafe { std::ptr::copy_nonoverlapping(ack_payload_2.as_ptr(), p_lite, ack_payload_2.len()) };
+        let lite_out = fabushi_wasm_dispatch_lite(p_lite, ack_payload_2.len());
+        wasm_dealloc(p_lite, ack_payload_2.len());
+        let lite_json = unsafe { take_result(lite_out) };
+
+        assert!(
+            lite_json.len() * 40 < full_json.len(),
+            "dispatch_lite ({} B) must be >40x smaller than full dispatch ({} B)",
+            lite_json.len(),
+            full_json.len()
+        );
+        let lite_val: serde_json::Value = serde_json::from_str(&lite_json).unwrap();
+        assert_eq!(lite_val["ui_revision"].as_u64().unwrap(), rev0);
+        assert!(lite_val.get("snapshot").is_none());
+        assert!(lite_val.get("draw_commands").is_none());
+        assert_eq!(lite_val["live_metrics"]["verified_bytes_sent"], 524288);
+        assert_eq!(lite_val["live_metrics"]["transfer_chunks_acked"], 2);
+        assert_eq!(lite_val["live_metrics"]["global_sent_count"], 2);
+        assert_eq!(lite_val["live_metrics"]["current_sending_country"], "美国");
+        assert!(lite_val["home_frame"].is_object());
+
+        let local_val = call_str(
+            fabushi_wasm_dispatch_lite,
+            r#"{"type":"transfer_local_progress","session_id":"lite_s1","loopback_rounds":4,"field_pulses":2,"bytes_delta":65536,"throughput_bps":3000000}"#,
+        );
+        assert_eq!(local_val["ui_revision"].as_u64().unwrap(), rev0);
+        assert!(local_val.get("snapshot").is_none());
+        assert_eq!(local_val["live_metrics"]["loopback_count"], 4);
+        assert_eq!(local_val["live_metrics"]["field_broadcast_count"], 2);
+        assert_eq!(local_val["live_metrics"]["verified_bytes_sent"], 589824);
+
+        // Non-progress commands fall back safely to full snapshot envelope.
+        let fallback_val = call_str(fabushi_wasm_dispatch_lite, r#"{"type":"toggle_looping"}"#);
+        assert_eq!(fallback_val["snapshot"]["is_looping"], true);
+        assert!(fallback_val["ui_revision"].as_u64().unwrap() > rev0);
     }
 }

@@ -56,8 +56,20 @@ fn dock_avatar_slot() -> &'static Mutex<Option<CapturedDockAvatarFrame>> {
 }
 
 /// Publishes the freshly painted live avatar frame for the fullscreen bottom-right bot dock.
-pub fn publish_dock_avatar_frame(frame: CapturedDockAvatarFrame) {
-    *dock_avatar_slot().lock() = Some(frame);
+///
+/// Returns the previously stored `RenderImage` when replaced with a different image handle so the
+/// caller can pass it to `defer_drop_exclusive_images` and prevent GPU sprite-atlas leaks.
+pub fn publish_dock_avatar_frame(frame: CapturedDockAvatarFrame) -> Option<Arc<RenderImage>> {
+    let mut slot = dock_avatar_slot().lock();
+    let new_img_id = frame.image.id;
+    let prev = slot.replace(frame);
+    prev.and_then(|old| {
+        if old.image.id != new_img_id {
+            Some(old.image)
+        } else {
+            None
+        }
+    })
 }
 
 /// Returns the latest painted live avatar frame matching `instance_key`, if available.
@@ -69,9 +81,10 @@ pub fn latest_dock_avatar_frame(instance_key: &str) -> Option<CapturedDockAvatar
         .cloned()
 }
 
-/// Clears the cached dock avatar frame so its `Arc<RenderImage>` is released promptly when hidden.
-pub fn clear_dock_avatar_frame() {
-    *dock_avatar_slot().lock() = None;
+/// Clears the cached dock avatar frame and returns its `Arc<RenderImage>` so the caller can drop
+/// its GPU sprite-atlas slot promptly when hidden.
+pub fn clear_dock_avatar_frame() -> Option<Arc<RenderImage>> {
+    dock_avatar_slot().lock().take().map(|old| old.image)
 }
 
 /// Inputs governing whether the native macOS fullscreen bot dock overlay should be shown above a

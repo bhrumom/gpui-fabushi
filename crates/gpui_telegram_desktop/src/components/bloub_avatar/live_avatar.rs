@@ -37,8 +37,8 @@ use super::clusters_and_editor::{
     compute_working_badge_layout,
 };
 use fabushi_ui_specs::avatar::shanhaijing::{
-    SHANHAIJING_EMOTE_DURATION_SEC, ShanhaijingBeastId, ShanhaijingMotionInput,
-    shanhaijing_emote_envelope,
+    SHANHAIJING_EMOTE_DURATION_SEC, SHANHAIJING_WING_PERIOD_SEC, ShanhaijingBeastId,
+    ShanhaijingMotionInput, ShanhaijingRigKind, shanhaijing_emote_envelope,
 };
 use super::plush_felt::{
     PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine, cached_animated_plush_render_image,
@@ -56,6 +56,16 @@ use super::silhouettes::{
 const MORPH_SETTLE_SEC: f64 = 0.85;
 const SHANHAIJING_INTERACTIVE_FPS: u32 = 24;
 const SHANHAIJING_WORKING_FPS: u32 = 20;
+const MAX_SHANHAIJING_LIVE_CACHE_ENTRIES: usize = 256;
+const SHANHAIJING_PHASE_STEPS_PER_SEC: f64 = 12.0;
+const SHANHAIJING_DEFAULT_LOOP_SEC: f64 = 7.2;
+const SHANHAIJING_EMOTE_STEPS: f64 = 12.0;
+const SHANHAIJING_GAZE_STEPS: f64 = 12.0;
+const POINTER_GAZE_DEADZONE: f64 = 0.025;
+const POINTER_GAZE_THROTTLE_SEC: f64 = 0.040;
+const POINTER_INTERACT_RADIUS_MIN_PX: f32 = 160.0;
+const POINTER_INTERACT_RADIUS_MAX_PX: f32 = 260.0;
+const POINTER_INTERACT_RADIUS_MULT: f32 = 3.5;
 const MAX_LIVE_AVATAR_INSTANCES: usize = 512;
 const STALE_LIVE_AVATAR_TTL_SEC: f64 = 60.0;
 /// If no live avatar has painted for longer than this gap (e.g. window was backgrounded or
@@ -117,19 +127,19 @@ fn consume_throttled_tick<K: Eq + std::hash::Hash>(
     }
 }
 
-/// Schedules at most one delayed view notification per `(window, view)` at `target_fps`,
-/// avoiding 120Hz ProMotion full-window redraws and immediately halting ticks when unfocused.
-///
-/// Captures `window.current_view()` synchronously during paint and notifies that `EntityId`
-/// inside `app.update_window(...)` instead of calling `win.request_animation_frame()`
-/// asynchronously: GPUI 0.2.2's `Window::request_animation_frame()` unconditionally calls
-/// `self.current_view()`, which panics (and aborts in release builds) outside `Window::draw()`.
-pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, target_fps: u32) {
+/// Schedules at most one delayed view notification for an explicit `(window, view_id)` at
+/// `target_fps`, safe to invoke from both paint callbacks and input event handlers (avoids
+/// calling `window.current_view()` outside `Window::draw()`).
+pub(crate) fn schedule_throttled_view_frame(
+    window: &Window,
+    view_id: EntityId,
+    cx: &mut App,
+    target_fps: u32,
+) {
     if !window.is_window_active() {
         return;
     }
     let win_handle = window.window_handle();
-    let view_id = window.current_view();
     let interval_ms = throttled_frame_interval_ms(target_fps);
     let key = (win_handle, view_id);
     let scheduled = THROTTLED_VIEW_TICKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -156,6 +166,21 @@ pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, tar
     .detach();
 }
 
+/// Schedules at most one delayed view notification per `(window, view)` at `target_fps`,
+/// avoiding 120Hz ProMotion full-window redraws and immediately halting ticks when unfocused.
+///
+/// Captures `window.current_view()` synchronously during paint and notifies that `EntityId`
+/// inside `app.update_window(...)` instead of calling `win.request_animation_frame()`
+/// asynchronously: GPUI 0.2.2's `Window::request_animation_frame()` unconditionally calls
+/// `self.current_view()`, which panics (and aborts in release builds) outside `Window::draw()`.
+pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, target_fps: u32) {
+    if !window.is_window_active() {
+        return;
+    }
+    let view_id = window.current_view();
+    schedule_throttled_view_frame(window, view_id, cx, target_fps);
+}
+
 #[inline]
 fn pointer_gaze_anim_active(
     follow_pointer: bool,
@@ -165,6 +190,292 @@ fn pointer_gaze_anim_active(
     follow_pointer
         && last_pointer_move_sec.is_finite()
         && (now_sec - last_pointer_move_sec) <= MORPH_SETTLE_SEC
+}
+
+/// Returns whether a《山海经》or plush live avatar should actively tick frames.
+///
+/// Idle `follow_pointer` avatars settle strictly to 0 FPS / 0% CPU static frames once
+/// `!resolved_animated && !settling && !interacting && !pointer_anim_active`.
+#[inline]
+fn shanhaijing_should_animate(
+    resolved_animated: bool,
+    settling: bool,
+    interacting: bool,
+    pointer_anim_active: bool,
+    reduced_motion: bool,
+    window_focused: bool,
+) -> bool {
+    !reduced_motion
+        && window_focused
+        && (resolved_animated || settling || interacting || pointer_anim_active)
+}
+
+#[inline]
+fn pointer_interact_radius_px(avatar_width_px: f32, avatar_height_px: f32) -> f32 {
+    let dim = avatar_width_px.max(avatar_height_px).max(32.0);
+    (dim * POINTER_INTERACT_RADIUS_MULT)
+        .clamp(POINTER_INTERACT_RADIUS_MIN_PX, POINTER_INTERACT_RADIUS_MAX_PX)
+}
+
+/// Evaluates a pointer-move event against a `follow_pointer` avatar's proximity radius,
+/// displacement deadzone (`0.025`), and temporal throttle (`40ms` / ≤25 Hz).
+///
+/// Returns `true` only when a coalesced view redraw should be scheduled.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pointer_move_update(
+    direct_hovered: &mut bool,
+    pointer_gaze: &mut Option<(f64, f64)>,
+    last_pointer_move_sec: &mut f64,
+    morph_settle_until_sec: &mut f64,
+    is_over: bool,
+    avatar_center_x: f32,
+    avatar_center_y: f32,
+    avatar_width: f32,
+    avatar_height: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    now_sec: f64,
+) -> bool {
+    let dx = mouse_x - avatar_center_x;
+    let dy = mouse_y - avatar_center_y;
+    let radius = pointer_interact_radius_px(avatar_width, avatar_height);
+    let in_range = is_over || (dx * dx + dy * dy) <= radius * radius;
+
+    if !in_range {
+        let mut needs_schedule = false;
+        if *direct_hovered {
+            *direct_hovered = false;
+            *morph_settle_until_sec = morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
+            needs_schedule = true;
+        }
+        if pointer_gaze.take().is_some() {
+            *morph_settle_until_sec = morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
+            needs_schedule = true;
+        }
+        return needs_schedule;
+    }
+
+    let mut hover_changed = false;
+    if *direct_hovered != is_over {
+        *direct_hovered = is_over;
+        hover_changed = true;
+    }
+
+    let nx = f64::from((dx / radius).clamp(-1.0, 1.0));
+    let ny = f64::from((dy / radius).clamp(-1.0, 1.0));
+    let changed_gaze = match *pointer_gaze {
+        Some((ox, oy)) => {
+            (ox - nx).abs() > POINTER_GAZE_DEADZONE || (oy - ny).abs() > POINTER_GAZE_DEADZONE
+        }
+        None => true,
+    };
+    let throttle_ok = !last_pointer_move_sec.is_finite()
+        || (now_sec - *last_pointer_move_sec) >= POINTER_GAZE_THROTTLE_SEC;
+
+    if changed_gaze && (hover_changed || throttle_ok) {
+        *pointer_gaze = Some((nx, ny));
+        *last_pointer_move_sec = now_sec;
+        *morph_settle_until_sec = morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
+        return true;
+    }
+    if hover_changed {
+        *morph_settle_until_sec = morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShanhaijingLiveFrameKey {
+    beast_id: u8,
+    target_pixels: u32,
+    state_bits: u8,
+    quantized_phase: u16,
+    quantized_emote: u8,
+    quantized_gaze_x: i8,
+    quantized_gaze_y: i8,
+}
+
+struct ShanhaijingLiveLruCache {
+    entries: HashMap<ShanhaijingLiveFrameKey, (Arc<RenderImage>, u64)>,
+    clock: u64,
+    limit: usize,
+}
+
+impl ShanhaijingLiveLruCache {
+    fn new(limit: usize) -> Self {
+        let cap = limit.max(1);
+        Self {
+            entries: HashMap::with_capacity(cap),
+            clock: 0,
+            limit: cap,
+        }
+    }
+
+    fn get(&mut self, key: &ShanhaijingLiveFrameKey) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.1 = self.clock;
+        Some(entry.0.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: ShanhaijingLiveFrameKey,
+        value: Arc<RenderImage>,
+    ) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((prev, _)) = self.entries.insert(key, (value, self.clock)) {
+            evicted.push(prev);
+        }
+        while self.entries.len() > self.limit {
+            let oldest_key = self
+                .entries
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest_key {
+                if let Some((old_val, _)) = self.entries.remove(&k) {
+                    evicted.push(old_val);
+                }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+}
+
+#[inline]
+fn shanhaijing_loop_period_sec(beast: ShanhaijingBeastId) -> f64 {
+    match beast.spec().rig_kind {
+        ShanhaijingRigKind::Winged => SHANHAIJING_WING_PERIOD_SEC,
+        _ => SHANHAIJING_DEFAULT_LOOP_SEC,
+    }
+}
+
+#[inline]
+fn shanhaijing_thinking_emote_k(anim_t: f64, beast: ShanhaijingBeastId) -> f64 {
+    let period = shanhaijing_loop_period_sec(beast);
+    let max_phase_buckets = (period * SHANHAIJING_PHASE_STEPS_PER_SEC)
+        .round()
+        .max(1.0) as u16;
+    let wrapped = if anim_t.is_finite() {
+        anim_t.max(0.0).rem_euclid(period)
+    } else {
+        0.0
+    };
+    let bucket = ((wrapped * SHANHAIJING_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
+    let q_phase_t = f64::from(bucket) / SHANHAIJING_PHASE_STEPS_PER_SEC;
+    0.18 + 0.16 * ((std::f64::consts::TAU * q_phase_t / period).sin().max(0.0))
+}
+
+fn quantize_shanhaijing_motion_input(
+    input: &ShanhaijingMotionInput,
+    target_pixels: u32,
+) -> (ShanhaijingLiveFrameKey, ShanhaijingMotionInput) {
+    let period = shanhaijing_loop_period_sec(input.beast);
+    let max_phase_buckets = (period * SHANHAIJING_PHASE_STEPS_PER_SEC)
+        .round()
+        .max(1.0) as u16;
+    let (quantized_phase, q_time_sec) = if input.reduced_motion || !input.time_sec.is_finite() {
+        (0u16, 0.0)
+    } else {
+        let wrapped = input.time_sec.max(0.0).rem_euclid(period);
+        let bucket = ((wrapped * SHANHAIJING_PHASE_STEPS_PER_SEC).floor() as u16) % max_phase_buckets;
+        (bucket, f64::from(bucket) / SHANHAIJING_PHASE_STEPS_PER_SEC)
+    };
+
+    let (quantized_emote, q_emote_k) =
+        if input.reduced_motion || input.asleep || !input.emote_k.is_finite() {
+            (0u8, 0.0)
+        } else {
+            let clamped = input.emote_k.clamp(0.0, 1.0);
+            let bucket = (clamped * SHANHAIJING_EMOTE_STEPS).round() as u8;
+            (bucket, f64::from(bucket) / SHANHAIJING_EMOTE_STEPS)
+        };
+
+    let (pointer_active, quantized_gaze_x, quantized_gaze_y, q_pointer_xy) =
+        if let Some((px, py)) = input.pointer_xy {
+            let cx = if px.is_finite() {
+                px.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let cy = if py.is_finite() {
+                py.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let qx = (cx * SHANHAIJING_GAZE_STEPS).round() as i8;
+            let qy = (cy * SHANHAIJING_GAZE_STEPS).round() as i8;
+            (
+                true,
+                qx,
+                qy,
+                Some((
+                    f64::from(qx) / SHANHAIJING_GAZE_STEPS,
+                    f64::from(qy) / SHANHAIJING_GAZE_STEPS,
+                )),
+            )
+        } else {
+            (false, 0i8, 0i8, None)
+        };
+
+    let state_bits: u8 = u8::from(input.is_hero)
+        | (u8::from(input.asleep) << 1)
+        | (u8::from(input.thinking) << 2)
+        | (u8::from(input.notify) << 3)
+        | (u8::from(input.failed) << 4)
+        | (u8::from(pointer_active) << 5)
+        | (u8::from(input.reduced_motion) << 6);
+
+    let key = ShanhaijingLiveFrameKey {
+        beast_id: input.beast.index() as u8,
+        target_pixels,
+        state_bits,
+        quantized_phase,
+        quantized_emote,
+        quantized_gaze_x,
+        quantized_gaze_y,
+    };
+
+    let mut quantized_input = *input;
+    quantized_input.time_sec = q_time_sec;
+    quantized_input.emote_k = q_emote_k;
+    quantized_input.pointer_xy = q_pointer_xy;
+
+    (key, quantized_input)
+}
+
+fn cached_live_shanhaijing_render_image_with_status(
+    input: &ShanhaijingMotionInput,
+    target_pixels: u32,
+) -> Option<(Arc<RenderImage>, Vec<Arc<RenderImage>>, bool)> {
+    static SHJ_LIVE_CACHE: OnceLock<Mutex<ShanhaijingLiveLruCache>> = OnceLock::new();
+    let cache = SHJ_LIVE_CACHE.get_or_init(|| {
+        Mutex::new(ShanhaijingLiveLruCache::new(
+            MAX_SHANHAIJING_LIVE_CACHE_ENTRIES,
+        ))
+    });
+    let (key, q_input) = quantize_shanhaijing_motion_input(input, target_pixels);
+    if let Some(hit) = cache.lock().get(&key) {
+        return Some((hit, Vec::new(), true));
+    }
+    let rgba = composite_shanhaijing_live(&q_input, target_pixels, 1.0)?;
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let evicted = cache.lock().insert(key, rendered.clone());
+    Some((rendered, evicted, false))
+}
+
+fn cached_live_shanhaijing_render_image(
+    input: &ShanhaijingMotionInput,
+    target_pixels: u32,
+) -> Option<(Arc<RenderImage>, Vec<Arc<RenderImage>>)> {
+    let (img, evicted, _) = cached_live_shanhaijing_render_image_with_status(input, target_pixels)?;
+    Some((img, evicted))
 }
 
 #[inline]
@@ -249,6 +560,8 @@ struct LiveAvatarRuntime {
     shj_emote_start_sec: f64,
     /// Exponentially smoothed normalized pointer coordinates for silky 2.5D parallax & eye gaze.
     shj_smooth_pointer: (f64, f64),
+    /// Whether the most recently painted frame was actively animating (false when settled at 0 FPS).
+    last_is_animating: bool,
 }
 
 impl LiveAvatarRuntime {
@@ -274,15 +587,20 @@ impl LiveAvatarRuntime {
             retired_image: None,
             shj_emote_start_sec: f64::NEG_INFINITY,
             shj_smooth_pointer: (0.0, 0.0),
+            last_is_animating: false,
         }
     }
 
     fn take_owned_images(&mut self, out: &mut Vec<Arc<RenderImage>>) {
         if let Some(img) = self.retired_image.take() {
-            out.push(img);
+            if Arc::strong_count(&img) <= 1 {
+                out.push(img);
+            }
         }
         if let Some(img) = self.current_image.take() {
-            out.push(img);
+            if Arc::strong_count(&img) <= 1 {
+                out.push(img);
+            }
         }
         self.current_image_pixels = 0;
     }
@@ -391,6 +709,19 @@ pub fn is_live_avatar_group_hovered(group_key: &str) -> bool {
         return false;
     }
     registry().lock().is_group_hovered(group_key)
+}
+
+/// Returns whether the live avatar runtime for `instance_key` was actively animating on its last
+/// painted frame (`false` once settled to a 0 FPS static frame or unknown).
+pub fn is_live_avatar_animating(instance_key: &str) -> bool {
+    if instance_key.trim().is_empty() {
+        return false;
+    }
+    registry()
+        .lock()
+        .instances
+        .get(instance_key)
+        .is_some_and(|rt| rt.last_is_animating)
 }
 
 /// Inspects a live avatar's resolved state at explicit `(now_sec, now_ms)` (primarily for tests
@@ -588,8 +919,15 @@ pub fn step_live_avatar_for_test(
         rt.direct_hovered = h;
     }
     let interacting = rt.direct_hovered || group_hovered;
+    let pointer_anim_active = pointer_gaze_anim_active(
+        spec.props.follow_pointer && spec.props.document_focused,
+        rt.last_pointer_move_sec,
+        now_sec,
+    );
+    let mut resolve_props = spec.props.clone();
+    resolve_props.follow_pointer = pointer_anim_active;
     let (resolved, interacting_changed) =
-        step_runtime_controller(rt, &spec.props, interacting, now_ms);
+        step_runtime_controller(rt, &resolve_props, interacting, now_ms);
     let base_size = if spec.props.size_px.is_finite() {
         spec.props.size_px.clamp(8.0, 512.0)
     } else {
@@ -606,7 +944,16 @@ pub fn step_live_avatar_for_test(
         base_size,
         spec.props.document_focused,
     );
-    let is_animating = !spec.props.reduced_motion && (resolved.animated || settling);
+    let settling = settling && spec.props.document_focused;
+    let is_animating = shanhaijing_should_animate(
+        resolved.animated,
+        settling,
+        interacting,
+        pointer_anim_active,
+        spec.props.reduced_motion,
+        spec.props.document_focused,
+    );
+    rt.last_is_animating = is_animating;
     let anim_t = now_sec + resolved.initial_phase;
     let sample = rt
         .plush
@@ -796,51 +1143,43 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     }
                                     let is_over =
                                         win.is_window_hovered() && move_hitbox.is_hovered(win);
-                                    let mut needs_notify = false;
-                                    {
+                                    let cx_px = f32::from(move_bounds.center().x);
+                                    let cy_px = f32::from(move_bounds.center().y);
+                                    let av_w = f32::from(move_bounds.size.width);
+                                    let av_h = f32::from(move_bounds.size.height);
+                                    let mx_px = f32::from(event.position.x);
+                                    let my_px = f32::from(event.position.y);
+                                    let move_now = avatar_clock_sec();
+                                    let needs_schedule = {
                                         let mut reg = registry().lock();
                                         if let Some(rt) =
                                             reg.instances.get_mut(&move_instance_key)
                                         {
-                                            if rt.direct_hovered != is_over {
-                                                rt.direct_hovered = is_over;
-                                                needs_notify = true;
-                                            }
-                                            let vp = win.viewport_size();
-                                            let cx_px = f32::from(move_bounds.center().x);
-                                            let cy_px = f32::from(move_bounds.center().y);
-                                            let mx_px = f32::from(event.position.x);
-                                            let my_px = f32::from(event.position.y);
-                                            let half_w =
-                                                cx_px.max(f32::from(vp.width) - cx_px).max(1.0);
-                                            let half_h =
-                                                cy_px.max(f32::from(vp.height) - cy_px).max(1.0);
-                                            let nx = f64::from(
-                                                ((mx_px - cx_px) / half_w).clamp(-1.0, 1.0),
-                                            );
-                                            let ny = f64::from(
-                                                ((my_px - cy_px) / half_h).clamp(-1.0, 1.0),
-                                            );
-                                            let changed_gaze = match rt.pointer_gaze {
-                                                Some((ox, oy)) => {
-                                                    (ox - nx).abs() > 0.015
-                                                        || (oy - ny).abs() > 0.015
-                                                }
-                                                None => true,
-                                            };
-                                            if changed_gaze {
-                                                let move_now = avatar_clock_sec();
-                                                rt.pointer_gaze = Some((nx, ny));
-                                                rt.last_pointer_move_sec = move_now;
-                                                rt.morph_settle_until_sec = rt
-                                                    .morph_settle_until_sec
-                                                    .max(move_now + MORPH_SETTLE_SEC);
-                                                needs_notify = true;
-                                            }
+                                            evaluate_pointer_move_update(
+                                                &mut rt.direct_hovered,
+                                                &mut rt.pointer_gaze,
+                                                &mut rt.last_pointer_move_sec,
+                                                &mut rt.morph_settle_until_sec,
+                                                is_over,
+                                                cx_px,
+                                                cy_px,
+                                                av_w,
+                                                av_h,
+                                                mx_px,
+                                                my_px,
+                                                move_now,
+                                            )
+                                        } else {
+                                            false
                                         }
-                                    }
-                                    if needs_notify {
-                                        app.notify(view_id);
+                                    };
+                                    if needs_schedule {
+                                        schedule_throttled_view_frame(
+                                            win,
+                                            view_id,
+                                            app,
+                                            SHANHAIJING_INTERACTIVE_FPS,
+                                        );
                                     }
                                 },
                             );
@@ -932,6 +1271,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             let breathe_active = resolved.breathe_amount > 0.0
                                 && !live_props.reduced_motion
                                 && window_focused;
+                            rt.last_is_animating = breathe_active;
                             let breathe_scale = if breathe_active {
                                 let wave = ((std::f64::consts::TAU * now_sec)
                                     / AVATAR_BREATHE_PERIOD_SEC)
@@ -1000,6 +1340,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             let is_animating = !live_props.reduced_motion
                                 && window_focused
                                 && (resolved.animated || settling);
+                            rt.last_is_animating = is_animating;
                             if is_animating {
                                 let fps = if settling || interacting || pointer_anim_active {
                                     AVATAR_FPS
@@ -1049,7 +1390,12 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             if live_props.reduced_motion || !window_focused {
                                 rt.shj_smooth_pointer = (0.0, 0.0);
                             } else {
-                                let (tpx, tpy) = if live_props.follow_pointer {
+                                let elapsed_since_ptr = now_sec - rt.last_pointer_move_sec;
+                                let gaze_returning = !interacting
+                                    && rt.pointer_gaze.is_some()
+                                    && elapsed_since_ptr.is_finite()
+                                    && elapsed_since_ptr > MORPH_SETTLE_SEC * 0.55;
+                                let (tpx, tpy) = if live_props.follow_pointer && !gaze_returning {
                                     rt.pointer_gaze.unwrap_or((0.0, 0.0))
                                 } else {
                                     (0.0, 0.0)
@@ -1059,14 +1405,21 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             }
 
                             let settling = settling && window_focused;
-                            let hero_ambient_live = shj_active
-                                && live_props.follow_pointer
-                                && window_focused
-                                && !live_props.reduced_motion
-                                && resolved.plush_state != PlushState::Asleep;
-                            let is_animating = !live_props.reduced_motion
-                                && window_focused
-                                && (resolved.animated || settling || hero_ambient_live);
+                            let is_animating = shanhaijing_should_animate(
+                                resolved.animated,
+                                settling,
+                                interacting,
+                                pointer_anim_active,
+                                live_props.reduced_motion,
+                                window_focused,
+                            );
+                            rt.last_is_animating = is_animating;
+                            if !is_animating {
+                                rt.shj_smooth_pointer = (0.0, 0.0);
+                                if !pointer_anim_active {
+                                    rt.pointer_gaze = None;
+                                }
+                            }
 
                             let anim_t = now_sec + resolved.initial_phase;
                             let sample_opt = rt.plush.as_mut().map(|renderer| {
@@ -1096,7 +1449,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
 
                                     if !is_animating {
                                         if let Some(old) = rt.retired_image.take() {
-                                            to_drop.push(old);
+                                            if Arc::strong_count(&old) <= 1 {
+                                                to_drop.push(old);
+                                            }
                                         }
                                         if let Some(prev) = rt.current_image.take() {
                                             rt.retired_image = Some(prev);
@@ -1127,7 +1482,6 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         let target_fps = if settling
                                             || interacting
                                             || pointer_anim_active
-                                            || live_props.follow_pointer
                                             || !live_props.motion.is_static()
                                         {
                                             SHANHAIJING_INTERACTIVE_FPS
@@ -1153,13 +1507,15 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                                 .clamp(0.0, 1.0);
                                             hover_env * fade
                                         } else if thinking {
-                                            0.18 + 0.16 * (anim_t * 0.65).sin().max(0.0)
+                                            shanhaijing_thinking_emote_k(anim_t, beast)
                                         } else {
                                             0.0
                                         };
+                                        let has_smooth_gaze = rt.shj_smooth_pointer.0.abs() > 0.015
+                                            || rt.shj_smooth_pointer.1.abs() > 0.015;
                                         let pointer_xy = if live_props.follow_pointer
                                             && window_focused
-                                            && rt.pointer_gaze.is_some()
+                                            && (rt.pointer_gaze.is_some() || has_smooth_gaze)
                                         {
                                             Some(rt.shj_smooth_pointer)
                                         } else {
@@ -1178,26 +1534,35 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             shj_in.thinking = thinking;
                                             shj_in.notify = notify;
                                             shj_in.failed = failed;
-                                            let fresh = composite_shanhaijing_live(
-                                                &shj_in,
-                                                target_pixels,
-                                                1.0,
-                                            )
-                                            .map(rgba_to_gpui_render_image)
-                                            .unwrap_or_else(|| {
-                                                let (fallback, ev) =
+                                            let (fresh, evicted) =
+                                                cached_live_shanhaijing_render_image(
+                                                    &shj_in,
+                                                    target_pixels,
+                                                )
+                                                .unwrap_or_else(|| {
                                                     cached_animated_plush_render_image(
                                                         &sample,
                                                         target_pixels,
-                                                    );
-                                                to_drop.extend(ev);
-                                                fallback
-                                            });
-                                            if let Some(old) = rt.retired_image.take() {
-                                                to_drop.push(old);
+                                                    )
+                                                });
+                                            for ev in evicted {
+                                                if Arc::strong_count(&ev) <= 1 {
+                                                    to_drop.push(ev);
+                                                }
                                             }
-                                            rt.retired_image =
-                                                rt.current_image.replace(fresh.clone());
+                                            let same_frame =
+                                                rt.current_image.as_ref().is_some_and(|cur| {
+                                                    cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
+                                                });
+                                            if !same_frame {
+                                                if let Some(old) = rt.retired_image.take() {
+                                                    if Arc::strong_count(&old) <= 1 {
+                                                        to_drop.push(old);
+                                                    }
+                                                }
+                                                rt.retired_image =
+                                                    rt.current_image.replace(fresh.clone());
+                                            }
                                             rt.current_image_pixels = target_pixels;
                                             rt.last_frame_sec = now_sec;
                                             fresh
@@ -1249,7 +1614,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                                     composite_plush_rgba(&sample, target_pixels);
                                                 let fresh = rgba_to_gpui_render_image(rgba);
                                                 if let Some(old) = rt.retired_image.take() {
-                                                    to_drop.push(old);
+                                                    if Arc::strong_count(&old) <= 1 {
+                                                        to_drop.push(old);
+                                                    }
                                                 }
                                                 rt.retired_image =
                                                     rt.current_image.replace(fresh.clone());
@@ -1258,7 +1625,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             }
                                         } else {
                                             if let Some(old) = rt.retired_image.take() {
-                                                to_drop.push(old);
+                                                if Arc::strong_count(&old) <= 1 {
+                                                    to_drop.push(old);
+                                                }
                                             }
                                             if let Some(prev) = rt.current_image.take() {
                                                 rt.retired_image = Some(prev);
@@ -1302,14 +1671,20 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                                     &sample,
                                                     target_pixels,
                                                 );
-                                            to_drop.extend(evicted);
-                                            let same_frame = rt
-                                                .current_image
-                                                .as_ref()
-                                                .is_some_and(|cur| Arc::ptr_eq(cur, &fresh));
+                                            for ev in evicted {
+                                                if Arc::strong_count(&ev) <= 1 {
+                                                    to_drop.push(ev);
+                                                }
+                                            }
+                                            let same_frame =
+                                                rt.current_image.as_ref().is_some_and(|cur| {
+                                                    cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
+                                                });
                                             if !same_frame {
                                                 if let Some(old) = rt.retired_image.take() {
-                                                    to_drop.push(old);
+                                                    if Arc::strong_count(&old) <= 1 {
+                                                        to_drop.push(old);
+                                                    }
                                                 }
                                                 rt.retired_image =
                                                     rt.current_image.replace(fresh.clone());
@@ -1340,6 +1715,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     }
                                 }
                             } else {
+                                rt.last_is_animating = false;
                                 PaintPlan::Empty
                             }
                         }
@@ -1356,18 +1732,22 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                     match plan {
                         PaintPlan::CustomImage { image, disp, inset } => {
                             if publish_dock_mirror {
-                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
-                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
-                                        instance_key: spec_arc.instance_key.clone(),
-                                        image_id: image.id.0 as u64,
-                                        image: image.clone(),
-                                        offset_x: inset,
-                                        offset_y: inset,
-                                        draw_size: disp,
-                                        base_size,
-                                        clip_circle: true,
-                                    },
-                                );
+                                if let Some(old_dock_img) =
+                                    crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                        crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                            instance_key: spec_arc.instance_key.clone(),
+                                            image_id: image.id.0 as u64,
+                                            image: image.clone(),
+                                            offset_x: inset,
+                                            offset_y: inset,
+                                            draw_size: disp,
+                                            base_size,
+                                            clip_circle: true,
+                                        },
+                                    )
+                                {
+                                    crate::ui::defer_drop_exclusive_images(window, [old_dock_img]);
+                                }
                             }
                             let img_bounds = Bounds::new(
                                 point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
@@ -1397,18 +1777,22 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         &ink_hex,
                                         target_px,
                                     );
-                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
-                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
-                                        instance_key: spec_arc.instance_key.clone(),
-                                        image_id: sig,
-                                        image: flat_img,
-                                        offset_x: box_left,
-                                        offset_y: box_top,
-                                        draw_size: optical_box,
-                                        base_size,
-                                        clip_circle: false,
-                                    },
-                                );
+                                if let Some(old_dock_img) =
+                                    crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                        crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                            instance_key: spec_arc.instance_key.clone(),
+                                            image_id: sig,
+                                            image: flat_img,
+                                            offset_x: box_left,
+                                            offset_y: box_top,
+                                            draw_size: optical_box,
+                                            base_size,
+                                            clip_circle: false,
+                                        },
+                                    )
+                                {
+                                    crate::ui::defer_drop_exclusive_images(window, [old_dock_img]);
+                                }
                             }
                             let flat_bounds = Bounds::new(
                                 point(
@@ -1438,18 +1822,22 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             shanhaijing_circle,
                         } => {
                             if publish_dock_mirror {
-                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
-                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
-                                        instance_key: spec_arc.instance_key.clone(),
-                                        image_id: image.id.0 as u64,
-                                        image: image.clone(),
-                                        offset_x: plush_left,
-                                        offset_y: plush_top,
-                                        draw_size: plush_px,
-                                        base_size,
-                                        clip_circle: shanhaijing_circle,
-                                    },
-                                );
+                                if let Some(old_dock_img) =
+                                    crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                        crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                            instance_key: spec_arc.instance_key.clone(),
+                                            image_id: image.id.0 as u64,
+                                            image: image.clone(),
+                                            offset_x: plush_left,
+                                            offset_y: plush_top,
+                                            draw_size: plush_px,
+                                            base_size,
+                                            clip_circle: shanhaijing_circle,
+                                        },
+                                    )
+                                {
+                                    crate::ui::defer_drop_exclusive_images(window, [old_dock_img]);
+                                }
                             }
                             let plush_bounds = Bounds::new(
                                 point(
@@ -1672,4 +2060,282 @@ pub fn render_live_working_balls_pill(
             )
             .size_full(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_follow_pointer_shanhaijing_avatar_settles_to_zero_fps() {
+        // Pure guard: idle follow_pointer avatar must NOT animate when !resolved_animated,
+        // !settling, !interacting, and !pointer_anim_active (hero_ambient_live lock removed).
+        assert!(!shanhaijing_should_animate(false, false, false, false, false, true));
+        assert!(shanhaijing_should_animate(true, false, false, false, false, true));
+        assert!(shanhaijing_should_animate(false, true, false, false, false, true));
+        assert!(shanhaijing_should_animate(false, false, true, false, false, true));
+        assert!(shanhaijing_should_animate(false, false, false, true, false, true));
+        assert!(!shanhaijing_should_animate(true, true, true, true, true, true));
+        assert!(!shanhaijing_should_animate(true, true, true, true, false, false));
+
+        // Stateful lifecycle: follow_pointer=true idle starts at 0 FPS, wakes on nearby pointer
+        // move, and cleanly settles back to 0 FPS after MORPH_SETTLE_SEC (0.85s).
+        let key = "test-follow-pointer-idle-zero-fps";
+        let mut props = AgentAvatarProps::new("shj-hero-idle-test")
+            .with_size(52.0)
+            .with_allow_hover_face(true)
+            .with_follow_pointer(true);
+        props.mood = AvatarMood::Idle;
+        let spec = LiveAvatarSpec::new(key, props.clone());
+
+        let idle0 = step_live_avatar_for_test(&spec, Some(false), 50.0, 50_000);
+        assert!(!idle0.is_animating, "idle follow_pointer avatar must start at 0 FPS");
+        assert_eq!(idle0.resolved.fps, 0);
+        assert!(!is_live_avatar_animating(key));
+
+        // Simulate a nearby pointer move waking the avatar at t = 51.0s
+        {
+            let mut reg = registry().lock();
+            let rt = reg.instances.get_mut(key).expect("runtime registered");
+            let woke = evaluate_pointer_move_update(
+                &mut rt.direct_hovered,
+                &mut rt.pointer_gaze,
+                &mut rt.last_pointer_move_sec,
+                &mut rt.morph_settle_until_sec,
+                false,
+                100.0,
+                100.0,
+                52.0,
+                52.0,
+                148.0,
+                112.0,
+                51.0,
+            );
+            assert!(woke, "nearby pointer move must wake avatar");
+        }
+        let active = step_live_avatar_for_test(&spec, None, 51.1, 51_100);
+        assert!(active.is_animating, "avatar must animate right after nearby pointer move");
+        assert!(is_live_avatar_animating(key));
+
+        // After MORPH_SETTLE_SEC + margin with stationary pointer, must return to 0 FPS.
+        let settled = step_live_avatar_for_test(
+            &spec,
+            Some(false),
+            51.0 + MORPH_SETTLE_SEC + 0.15,
+            52_000,
+        );
+        assert!(
+            !settled.is_animating,
+            "stationary pointer must settle back to 0 FPS after MORPH_SETTLE_SEC"
+        );
+        assert_eq!(settled.resolved.fps, 0);
+        assert!(!is_live_avatar_animating(key));
+
+        // Working / Thinking mood still activates animation.
+        let mut working_props = props;
+        working_props.mood = AvatarMood::Working;
+        let working_spec = LiveAvatarSpec::new(key, working_props);
+        let working = step_live_avatar_for_test(&working_spec, Some(false), 53.0, 53_000);
+        assert!(working.is_animating);
+        assert!(is_live_avatar_animating(key));
+    }
+
+    #[test]
+    fn pointer_move_respects_proximity_deadzone_and_throttle() {
+        let mut hovered = false;
+        let mut gaze: Option<(f64, f64)> = None;
+        let mut last_move = f64::NEG_INFINITY;
+        let mut settle_until = 0.0;
+
+        // 1. Far cursor (500px away from 44px avatar, radius=160px) is ignored with 0 redraws.
+        assert!(!evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            600.0,
+            600.0,
+            10.0,
+        ));
+        assert!(gaze.is_none());
+
+        // 2. Cursor enters proximity radius (40px right of center) -> updates gaze & schedules.
+        assert!(evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            140.0,
+            100.0,
+            10.0,
+        ));
+        assert!(gaze.is_some());
+
+        // 3. Sub-deadzone micro-jitter (1px => delta 0.00625 < 0.025) ignored even after 100ms.
+        assert!(!evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            141.0,
+            100.0,
+            10.10,
+        ));
+
+        // 4. Larger displacement arriving within 40ms throttle window (15ms) is coalesced/dropped.
+        assert!(!evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            180.0,
+            120.0,
+            10.015,
+        ));
+
+        // 5. Same displacement after >= 40ms throttle (50ms) updates gaze.
+        assert!(evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            180.0,
+            120.0,
+            10.050,
+        ));
+
+        // 6. Moving outside proximity clears active gaze ONCE (to settle to center), then ignores.
+        assert!(evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            700.0,
+            700.0,
+            10.20,
+        ));
+        assert!(gaze.is_none());
+        assert!(!evaluate_pointer_move_update(
+            &mut hovered,
+            &mut gaze,
+            &mut last_move,
+            &mut settle_until,
+            false,
+            100.0,
+            100.0,
+            44.0,
+            44.0,
+            720.0,
+            720.0,
+            10.30,
+        ));
+    }
+
+    #[test]
+    fn shanhaijing_live_lru_cache_hits_over_95_percent_and_evicts_lru() {
+        // Pure LRU eviction order & ImageId preservation test (no disk assets required).
+        let mut lru = ShanhaijingLiveLruCache::new(2);
+        let mk_key = |phase: u16| ShanhaijingLiveFrameKey {
+            beast_id: 0,
+            target_pixels: 64,
+            state_bits: 0,
+            quantized_phase: phase,
+            quantized_emote: 0,
+            quantized_gaze_x: 0,
+            quantized_gaze_y: 0,
+        };
+        let img1 = rgba_to_gpui_render_image(image::RgbaImage::new(2, 2));
+        let img2 = rgba_to_gpui_render_image(image::RgbaImage::new(2, 2));
+        let img3 = rgba_to_gpui_render_image(image::RgbaImage::new(2, 2));
+
+        assert!(lru.insert(mk_key(1), img1.clone()).is_empty());
+        assert!(lru.insert(mk_key(2), img2.clone()).is_empty());
+        // Touch key 1 so key 2 becomes least recently used.
+        let hit1 = lru.get(&mk_key(1)).expect("key 1 cached");
+        assert!(Arc::ptr_eq(&hit1, &img1));
+        assert_eq!(hit1.id, img1.id);
+
+        let evicted = lru.insert(mk_key(3), img3.clone());
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img2), "key 2 must be evicted as LRU");
+        assert!(lru.get(&mk_key(2)).is_none());
+        assert!(lru.get(&mk_key(1)).is_some());
+        assert!(lru.get(&mk_key(3)).is_some());
+
+        if !shanhaijing_assets_available() {
+            return;
+        }
+
+        // End-to-end quantized Shanhaijing live cache test: warm 1 cycle, measure steady state.
+        let beast = ShanhaijingBeastId::Phoenix;
+        let period = shanhaijing_loop_period_sec(beast);
+        let warm_steps = ((period * 24.0).ceil() as usize) + 4;
+        for step in 0..warm_steps {
+            let t = (step as f64) / 24.0;
+            let mut input = ShanhaijingMotionInput::calm(beast, t, false);
+            input.thinking = true;
+            input.emote_k = shanhaijing_thinking_emote_k(t, beast);
+            let _ = cached_live_shanhaijing_render_image_with_status(&input, 64);
+        }
+
+        let mut hits = 0usize;
+        let total = 200usize;
+        let mut prev: Option<(ShanhaijingLiveFrameKey, Arc<RenderImage>)> = None;
+        for step in warm_steps..(warm_steps + total) {
+            let t = (step as f64) / 24.0;
+            let mut input = ShanhaijingMotionInput::calm(beast, t, false);
+            input.thinking = true;
+            input.emote_k = shanhaijing_thinking_emote_k(t, beast);
+            let (key, _) = quantize_shanhaijing_motion_input(&input, 64);
+            let (img, evicted, hit) = cached_live_shanhaijing_render_image_with_status(&input, 64)
+                .expect("shanhaijing live frame");
+            if hit {
+                hits += 1;
+            }
+            assert!(evicted.is_empty(), "single active beast must not evict from 256-entry LRU");
+            if let Some((prev_key, ref prev_img)) = prev {
+                if prev_key == key {
+                    assert_eq!(prev_img.id, img.id, "cache hit must preserve exact ImageId");
+                    assert!(Arc::ptr_eq(prev_img, &img));
+                }
+            }
+            prev = Some((key, img));
+        }
+        let hit_rate = (hits as f64) / (total as f64);
+        assert!(
+            hit_rate >= 0.95,
+            "steady-state Shanhaijing live LRU hit rate must be >= 95%, got {:.1}% ({hits}/{total})",
+            hit_rate * 100.0
+        );
+    }
 }

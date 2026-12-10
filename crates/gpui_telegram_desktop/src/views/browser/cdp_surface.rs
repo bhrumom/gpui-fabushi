@@ -236,6 +236,77 @@ pub(crate) fn build_cdp_key_input_event(
     }
 }
 
+const SCROLL_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Coalesces high-frequency (e.g. 120Hz trackpad) wheel deltas while a CDP `mouseWheel` RPC is
+/// already in flight so at most one wheel RPC runs at a time and accumulated deltas flush cleanly
+/// on completion without building a backlog.
+#[derive(Debug, Default, Clone, Copy)]
+struct ScrollWheelCoalescer {
+    pending_dx: f64,
+    pending_dy: f64,
+    last_x: f64,
+    last_y: f64,
+    last_modifiers: u8,
+    in_flight: bool,
+}
+
+impl ScrollWheelCoalescer {
+    fn enqueue(
+        &mut self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+        modifiers: u8,
+    ) -> Option<(f64, f64, f64, f64, u8)> {
+        let dx = if delta_x.is_finite() { delta_x } else { 0.0 };
+        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        if dx == 0.0 && dy == 0.0 {
+            return None;
+        }
+        self.pending_dx += dx;
+        self.pending_dy += dy;
+        self.last_x = if x.is_finite() { x } else { 0.0 };
+        self.last_y = if y.is_finite() { y } else { 0.0 };
+        self.last_modifiers = modifiers;
+        if self.in_flight {
+            return None;
+        }
+        self.take_next_batch()
+    }
+
+    fn take_next_batch(&mut self) -> Option<(f64, f64, f64, f64, u8)> {
+        if self.pending_dx == 0.0 && self.pending_dy == 0.0 {
+            self.in_flight = false;
+            return None;
+        }
+        let dx = std::mem::take(&mut self.pending_dx);
+        let dy = std::mem::take(&mut self.pending_dy);
+        self.in_flight = true;
+        Some((self.last_x, self.last_y, dx, dy, self.last_modifiers))
+    }
+
+    fn finish_and_take_next(&mut self) -> Option<(f64, f64, f64, f64, u8)> {
+        self.in_flight = false;
+        self.take_next_batch()
+    }
+
+    /// Discards queued deltas without clearing `in_flight` so any active dispatch loop still owns
+    /// the single-flight slot until it exits.
+    fn clear_pending(&mut self) {
+        self.pending_dx = 0.0;
+        self.pending_dy = 0.0;
+    }
+
+    /// Called only when the owning dispatch loop exits on error or disable.
+    fn finish_and_clear(&mut self) {
+        self.pending_dx = 0.0;
+        self.pending_dy = 0.0;
+        self.in_flight = false;
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SurfaceErrorOrigin {
     Navigation,
@@ -266,6 +337,10 @@ pub struct CdpViewportSurface {
     auto_refresh_active: bool,
     last_png_hash: Option<u64>,
     unchanged_frame_streak: u32,
+    scroll_coalescer: ScrollWheelCoalescer,
+    last_scroll_refresh_at: Option<Instant>,
+    scroll_refresh_scheduled: bool,
+    scroll_refresh_dirty: bool,
     focus_handle: FocusHandle,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     last_sent_viewport: (u32, u32, u32),
@@ -323,6 +398,10 @@ impl CdpViewportSurface {
             auto_refresh_active: false,
             last_png_hash: None,
             unchanged_frame_streak: 0,
+            scroll_coalescer: ScrollWheelCoalescer::default(),
+            last_scroll_refresh_at: None,
+            scroll_refresh_scheduled: false,
+            scroll_refresh_dirty: false,
             focus_handle: cx.focus_handle(),
             viewport_bounds: Arc::new(Mutex::new(None)),
             last_sent_viewport: (0, 0, 0),
@@ -548,6 +627,20 @@ impl CdpViewportSurface {
 
     pub fn set_interactive_enabled(&mut self, enabled: bool) {
         self.interactive_enabled = enabled;
+        if !enabled {
+            self.scroll_coalescer.clear_pending();
+            self.scroll_refresh_dirty = false;
+        }
+    }
+
+    fn maybe_flush_dirty_scroll_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight_refreshes == 0
+            && self.in_flight_navs == 0
+            && self.scroll_refresh_dirty
+        {
+            self.scroll_refresh_dirty = false;
+            self.schedule_scroll_frame_refresh(cx);
+        }
     }
 
     fn apply_frame_outcome(
@@ -593,6 +686,7 @@ impl CdpViewportSurface {
     ) {
         self.in_flight_refreshes = self.in_flight_refreshes.saturating_sub(1);
         if seq < self.latest_applied_seq || self.latest_applied_nav_seq > spawn_nav_seq {
+            self.maybe_flush_dirty_scroll_refresh(cx);
             cx.notify();
             return;
         }
@@ -611,6 +705,7 @@ impl CdpViewportSurface {
             }
         }
         self.apply_frame_outcome(decoded, SurfaceErrorOrigin::ScreenshotCapture, true, cx);
+        self.maybe_flush_dirty_scroll_refresh(cx);
         cx.notify();
     }
 
@@ -725,6 +820,7 @@ impl CdpViewportSurface {
                                 this.unchanged_frame_streak = 0;
                                 cx.notify();
                             }
+                            this.maybe_flush_dirty_scroll_refresh(cx);
                         });
                         return;
                     }
@@ -777,6 +873,8 @@ impl CdpViewportSurface {
     pub fn navigate_and_refresh(&mut self, url: impl Into<String>, cx: &mut Context<Self>) {
         self.last_png_hash = None;
         self.unchanged_frame_streak = 0;
+        self.scroll_coalescer.clear_pending();
+        self.scroll_refresh_dirty = false;
         let target_url = url.into();
         self.next_nav_seq = self.next_nav_seq.saturating_add(1);
         let nav_seq = self.next_nav_seq;
@@ -899,6 +997,8 @@ impl CdpViewportSurface {
     }
 
     fn run_history_op_and_refresh(&mut self, op: HistoryNavOp, cx: &mut Context<Self>) {
+        self.scroll_coalescer.clear_pending();
+        self.scroll_refresh_dirty = false;
         self.next_nav_seq = self.next_nav_seq.saturating_add(1);
         let nav_seq = self.next_nav_seq;
         self.in_flight_navs = self.in_flight_navs.saturating_add(1);
@@ -1114,6 +1214,105 @@ impl CdpViewportSurface {
         .detach();
     }
 
+    fn schedule_scroll_frame_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight_navs > 0 {
+            self.scroll_refresh_dirty = false;
+            return;
+        }
+        self.unchanged_frame_streak = 0;
+        if self.is_refreshing() {
+            self.scroll_refresh_dirty = true;
+            return;
+        }
+        let elapsed_opt = self.last_scroll_refresh_at.map(|t| t.elapsed());
+        if elapsed_opt.is_none_or(|e| e >= SCROLL_REFRESH_MIN_INTERVAL) {
+            self.last_scroll_refresh_at = Some(Instant::now());
+            self.scroll_refresh_dirty = false;
+            self.refresh_frame(cx);
+            return;
+        }
+        if self.scroll_refresh_scheduled {
+            return;
+        }
+        let wait = SCROLL_REFRESH_MIN_INTERVAL
+            .saturating_sub(elapsed_opt.unwrap_or(Duration::ZERO))
+            .max(Duration::from_millis(1));
+        self.scroll_refresh_scheduled = true;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            app.background_executor().timer(wait).await;
+            let _ = weak.update(app, |this, scx| {
+                this.scroll_refresh_scheduled = false;
+                if this.in_flight_navs > 0 {
+                    this.scroll_refresh_dirty = false;
+                    return;
+                }
+                if this.is_refreshing() {
+                    this.scroll_refresh_dirty = true;
+                } else {
+                    this.last_scroll_refresh_at = Some(Instant::now());
+                    this.scroll_refresh_dirty = false;
+                    this.refresh_frame(scx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_scroll_loop(
+        &mut self,
+        initial_batch: (f64, f64, f64, f64, u8),
+        cx: &mut Context<Self>,
+    ) {
+        let backend = Arc::clone(&self.backend);
+        let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut current = initial_batch;
+            loop {
+                let (x, y, delta_x, delta_y, modifiers) = current;
+                let backend_step = Arc::clone(&backend);
+                let res = run_on_tokio(&handle, async move {
+                    backend_step
+                        .dispatch_pointer_event(PointerInputEvent {
+                            kind: PointerEventKind::Wheel,
+                            x,
+                            y,
+                            button: PointerButton::None,
+                            click_count: 0,
+                            delta_x,
+                            delta_y,
+                            modifiers,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                if let Ok(Err(err)) | Err(err) = res {
+                    let _ = weak.update(app, |this, cx| {
+                        this.scroll_coalescer.finish_and_clear();
+                        this.set_input_error(err, cx);
+                    });
+                    break;
+                }
+                let next = weak
+                    .update(app, |this, cx| {
+                        if !this.interactive_enabled {
+                            this.scroll_coalescer.finish_and_clear();
+                            return None;
+                        }
+                        this.schedule_scroll_frame_refresh(cx);
+                        this.scroll_coalescer.finish_and_take_next()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(next_batch) = next else {
+                    break;
+                };
+                current = next_batch;
+            }
+        })
+        .detach();
+    }
+
     pub fn handle_scroll(
         &mut self,
         x: f64,
@@ -1126,36 +1325,12 @@ impl CdpViewportSurface {
         if !self.interactive_enabled {
             return;
         }
-        let backend = Arc::clone(&self.backend);
-        let handle = resolve_tokio_handle(self.tokio_handle.as_ref());
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = run_on_tokio(&handle, async move {
-                backend
-                    .dispatch_pointer_event(PointerInputEvent {
-                        kind: PointerEventKind::Wheel,
-                        x,
-                        y,
-                        button: PointerButton::None,
-                        click_count: 0,
-                        delta_x,
-                        delta_y,
-                        modifiers,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-            if let Ok(Err(err)) | Err(err) = res {
-                let _ = weak.update(app, |this, cx| {
-                    this.set_input_error(err, cx);
-                });
-            } else {
-                let _ = weak.update(app, |this, cx| {
-                    this.refresh_frame(cx);
-                });
-            }
-        })
-        .detach();
+        if let Some(batch) =
+            self.scroll_coalescer
+                .enqueue(x, y, delta_x, delta_y, modifiers)
+        {
+            self.dispatch_scroll_loop(batch, cx);
+        }
     }
 
     pub fn handle_key_down(
@@ -1695,5 +1870,47 @@ mod cdp_surface_key_tests {
         assert_eq!(space.text.as_deref(), Some(" "));
         assert_eq!(space.windows_virtual_key_code, Some(32));
     }
+
+    #[test]
+    fn cdp_surface_scroll_wheel_coalescer_batches_inflight_deltas() {
+        let mut c = ScrollWheelCoalescer::default();
+        // Zero / NaN deltas are ignored without entering in-flight state.
+        assert_eq!(c.enqueue(10.0, 20.0, 0.0, 0.0, 0), None);
+        assert_eq!(c.enqueue(10.0, 20.0, f64::NAN, 0.0, 0), None);
+
+        // First wheel event dispatches immediately.
+        assert_eq!(
+            c.enqueue(100.0, 200.0, 0.0, 12.0, 0),
+            Some((100.0, 200.0, 0.0, 12.0, 0))
+        );
+
+        // Subsequent events while in flight accumulate deltas and retain latest coords/modifiers.
+        assert_eq!(c.enqueue(110.0, 210.0, 1.5, 14.0, 0), None);
+        assert_eq!(c.enqueue(120.0, 220.0, 2.5, 16.0, 8), None);
+
+        // Completion yields one coalesced hop with summed deltas and latest coords/modifiers.
+        assert_eq!(
+            c.finish_and_take_next(),
+            Some((120.0, 220.0, 4.0, 30.0, 8))
+        );
+
+        // No further pending deltas -> exits in-flight cleanly.
+        assert_eq!(c.finish_and_take_next(), None);
+
+        // New gesture starts cleanly, and clear_pending preserves single-flight ownership.
+        assert_eq!(
+            c.enqueue(50.0, 60.0, 0.0, -20.0, 0),
+            Some((50.0, 60.0, 0.0, -20.0, 0))
+        );
+        assert_eq!(c.enqueue(50.0, 60.0, 0.0, -30.0, 0), None);
+        c.clear_pending();
+        assert_eq!(c.enqueue(50.0, 60.0, 0.0, -5.0, 0), None);
+        c.finish_and_clear();
+        assert_eq!(
+            c.enqueue(50.0, 60.0, 0.0, -5.0, 0),
+            Some((50.0, 60.0, 0.0, -5.0, 0))
+        );
+    }
 }
+
 

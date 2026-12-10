@@ -90,10 +90,10 @@ pub fn defer_drop_exclusive_images(
     if candidates.is_empty() {
         return;
     }
-    window.on_next_frame(move |win, _cx| {
+    window.on_next_frame(move |_win, cx| {
         for img in candidates {
             if Arc::strong_count(&img) <= 1 {
-                let _ = win.drop_image(img);
+                cx.drop_image(img, None);
             }
         }
     });

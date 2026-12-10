@@ -7,15 +7,19 @@ use gpui::*;
 
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
-use crate::views::chat_sidebar::{ChatSidebar, DialogItemModel};
+use crate::views::chat_sidebar::{
+    ChatSidebar, DialogItemModel, OPENBOT_HIDE_TIMESTAMP_WIDTH, ROW_HEIGHT,
+};
 use crate::views::sidebar::dialogs_overlays::{
     render_dialog_context_menu, render_folder_tabs_strip, render_forum_topics_subtree,
     render_openbot_sidebar_tabs, render_openbot_tabs_edit_popover,
+    OPENBOT_THREAD_SUBROW_HEIGHT_PX,
 };
 use crate::views::sidebar::dialogs_renderer::{
-    compute_sidebar_empty_state_layout, render_archived_header_row,
-    render_guest_sidebar_empty_state, render_pinned_chats_grid_localized_with_drop,
-    render_plus_dropdown, render_stories_strip_interactive, render_suggestion_bar,
+    compute_openbot_pinned_grid_layout, compute_sidebar_empty_state_layout,
+    render_archived_header_row, render_guest_sidebar_empty_state,
+    render_pinned_chats_grid_localized_with_drop, render_plus_dropdown,
+    render_stories_strip_interactive, render_suggestion_bar,
 };
 use crate::views::sidebar::dialogs_row_view::{
     render_dialog_row_item_with_drop, SidebarDialogMeta,
@@ -33,6 +37,115 @@ use crate::views::sidebar::openbot_sidebar_chrome::{
 use crate::views::sidebar::sidebar_search_view::{
     render_apps_catalog_section_with_recent, render_search_panel, render_search_results_list,
 };
+
+const SIDEBAR_VIRTUALIZE_MIN_ROWS: usize = 32;
+const SIDEBAR_OVERSCAN_ROWS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SidebarVisibleWindow {
+    start_idx: usize,
+    end_idx: usize,
+    top_spacer_px: f32,
+    bottom_spacer_px: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SidebarVirtualSlot {
+    ArchivedDialog { archived_idx: usize },
+    PendingCreationStandin,
+    MainDialog { combined_idx: usize },
+    ForumTopicsSubtree { combined_idx: usize },
+}
+
+/// Computes the exact visible slot range plus fixed-height top/bottom spacers so large (200+)
+/// dialog lists render O(1) visible rows while preserving total scrollable height 100%.
+fn compute_sidebar_visible_window(
+    slot_heights: &[f32],
+    scroll_top_px: f32,
+    prefix_offset_px: f32,
+    viewport_height_px: f32,
+    overscan_px: f32,
+) -> SidebarVisibleWindow {
+    let count = slot_heights.len();
+    if count == 0 {
+        return SidebarVisibleWindow {
+            start_idx: 0,
+            end_idx: 0,
+            top_spacer_px: 0.0,
+            bottom_spacer_px: 0.0,
+        };
+    }
+    if count <= SIDEBAR_VIRTUALIZE_MIN_ROWS {
+        return SidebarVisibleWindow {
+            start_idx: 0,
+            end_idx: count,
+            top_spacer_px: 0.0,
+            bottom_spacer_px: 0.0,
+        };
+    }
+    let total_height: f32 = slot_heights.iter().copied().sum();
+    let vp_h = if viewport_height_px.is_finite() && viewport_height_px > 0.0 {
+        viewport_height_px
+    } else {
+        600.0
+    };
+    let safe_scroll = if scroll_top_px.is_finite() {
+        scroll_top_px.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_prefix = if prefix_offset_px.is_finite() {
+        prefix_offset_px.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_overscan = if overscan_px.is_finite() {
+        overscan_px.max(0.0)
+    } else {
+        0.0
+    };
+    let max_local_scroll = (total_height - vp_h).max(0.0);
+    let local_top = (safe_scroll - safe_prefix).clamp(0.0, max_local_scroll);
+    let view_top = (local_top - safe_overscan).max(0.0);
+    let view_bottom = local_top + vp_h + safe_overscan;
+
+    let mut y = 0.0_f32;
+    let mut start_idx = count;
+    let mut end_idx = 0usize;
+    let mut top_spacer_px = 0.0_f32;
+    let mut visible_height = 0.0_f32;
+
+    for (idx, &h) in slot_heights.iter().enumerate() {
+        let item_top = y;
+        let item_bottom = y + h;
+        y = item_bottom;
+        if item_bottom <= view_top {
+            top_spacer_px = item_bottom;
+        } else if item_top < view_bottom {
+            if start_idx == count {
+                start_idx = idx;
+            }
+            end_idx = idx + 1;
+            visible_height += h;
+        }
+    }
+
+    if start_idx >= end_idx {
+        start_idx = count.saturating_sub(1);
+        end_idx = count;
+        let tail_h = slot_heights[start_idx];
+        top_spacer_px = (total_height - tail_h).max(0.0);
+        visible_height = tail_h;
+    }
+
+    let bottom_spacer_px = (total_height - top_spacer_px - visible_height).max(0.0);
+    SidebarVisibleWindow {
+        start_idx,
+        end_idx,
+        top_spacer_px,
+        bottom_spacer_px,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_sidebar_dialog_row(
@@ -87,6 +200,12 @@ fn render_sidebar_dialog_row(
 
 impl Render for ChatSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dialogs_scroll_state = window.use_keyed_state(
+            "sidebar-dialogs-scroll-handle",
+            cx,
+            |_, _| ScrollHandle::new(),
+        );
+        let dialogs_scroll_handle = dialogs_scroll_state.read(cx).clone();
         let palette = self.palette.clone();
         let lang_id = self.language_id.clone();
         let active_folder = self.active_folder.clone();
@@ -704,6 +823,7 @@ impl Render for ChatSidebar {
                     div()
                         .id("sidebar-compose-creating-row")
                         .h(px(palette.scaled_px(54.0)))
+                        .flex_shrink_0()
                         .w_full()
                         .px(px(palette.scaled_px(10.0)))
                         .py(px(palette.scaled_px(6.0)))
@@ -756,6 +876,13 @@ impl Render for ChatSidebar {
                         .into_any_element()
                 };
 
+            let has_any_dialog = !pinned_grid_items.is_empty()
+                || !archived.is_empty()
+                || !main_pinned.is_empty()
+                || !main_regular.is_empty()
+                || pending_creation.is_some();
+            let show_chats_section_header = is_apple && has_any_dialog && query.trim().is_empty();
+
             let mut list: Vec<AnyElement> = Vec::new();
             if let Some(arch_header) = render_archived_header_row(
                 &archived,
@@ -770,95 +897,232 @@ impl Render for ChatSidebar {
             ) {
                 list.push(arch_header);
             }
-            if self.is_archived_expanded {
-                for (idx, item) in archived.iter().enumerate() {
-                    let meta = self.dialog_meta(item);
-                    list.push(render_sidebar_dialog_row(
-                        item,
-                        idx,
-                        row_active_id,
-                        sidebar_width_px,
-                        &meta,
-                        &palette,
-                        &lang_id,
-                        cx,
-                    ));
+
+            let is_narrow = sidebar_width_px <= OPENBOT_HIDE_TIMESTAMP_WIDTH;
+            let default_row_stride_px = if is_apple {
+                palette.scaled_px(ROW_HEIGHT) + 2.0
+            } else {
+                palette.scaled_px(ROW_HEIGHT)
+            };
+            let topic_subrow_h = if is_apple {
+                OPENBOT_THREAD_SUBROW_HEIGHT_PX
+            } else {
+                34.0
+            };
+            let standin_row_h = palette.scaled_px(54.0);
+            let dialog_row_stride = |chat_id: u64| -> f32 {
+                if is_apple {
+                    default_row_stride_px
+                } else {
+                    let is_forum_with_topics = self
+                        .forum_topics
+                        .get(&chat_id)
+                        .is_some_and(|t| !t.topics.is_empty());
+                    let base = if is_forum_with_topics && !is_narrow {
+                        80.0
+                    } else {
+                        ROW_HEIGHT
+                    };
+                    palette.scaled_px(base)
                 }
+            };
+
+            let main_pinned_len = main_pinned.len();
+            let total_main = main_pinned_len + main_regular.len();
+            let est_slots = total_main
+                + if self.is_archived_expanded {
+                    archived.len()
+                } else {
+                    0
+                }
+                + 2;
+            let mut slots: Vec<SidebarVirtualSlot> = Vec::with_capacity(est_slots);
+            let mut slot_heights: Vec<f32> = Vec::with_capacity(est_slots);
+
+            if self.is_archived_expanded {
+                for (archived_idx, item) in archived.iter().enumerate() {
+                    slots.push(SidebarVirtualSlot::ArchivedDialog { archived_idx });
+                    slot_heights.push(dialog_row_stride(item.id));
+                }
+            }
+
+            let mut standin_inserted = false;
+            for (combined_idx, item_cow) in main_pinned.iter().chain(main_regular.iter()).enumerate()
+            {
+                let item = item_cow.as_ref();
+                if !standin_inserted && !item.is_pinned && pending_creation.is_some() {
+                    slots.push(SidebarVirtualSlot::PendingCreationStandin);
+                    slot_heights.push(standin_row_h);
+                    standin_inserted = true;
+                }
+                slots.push(SidebarVirtualSlot::MainDialog { combined_idx });
+                slot_heights.push(dialog_row_stride(item.id));
+                if self.expanded_forum_id == Some(item.id) {
+                    let topic_count_opt = self
+                        .forum_topics
+                        .get(&item.id)
+                        .map(|t| t.topics.len())
+                        .or_else(|| self.forum_chat_ids.contains(&item.id).then_some(0));
+                    if let Some(topic_count) = topic_count_opt {
+                        let subtree_h = (topic_count + 2) as f32 * topic_subrow_h
+                            + if is_apple { 0.0 } else { 1.0 };
+                        slots.push(SidebarVirtualSlot::ForumTopicsSubtree { combined_idx });
+                        slot_heights.push(subtree_h);
+                    }
+                }
+            }
+            if !standin_inserted && pending_creation.is_some() {
+                slots.push(SidebarVirtualSlot::PendingCreationStandin);
+                slot_heights.push(standin_row_h);
+            }
+
+            let mut prefix_offset_px = 0.0_f32;
+            if is_apple && !pinned_grid_items.is_empty() {
+                let grid =
+                    compute_openbot_pinned_grid_layout(pinned_grid_items.len(), false, &palette);
+                if grid.visible {
+                    let shown_count = pinned_grid_items.len().min(9);
+                    let pinned_rows = shown_count.div_ceil(grid.columns.max(1));
+                    let tiles_h = (pinned_rows as f32) * grid.tile_h_px
+                        + (pinned_rows.saturating_sub(1) as f32) * grid.gap_px;
+                    prefix_offset_px += 32.0 + tiles_h;
+                }
+            }
+            if is_apple {
+                prefix_offset_px += palette.scaled_px(4.0);
+                if show_chats_section_header {
+                    prefix_offset_px += 26.0;
+                }
+            }
+            if !archived.is_empty() {
+                prefix_offset_px += 56.0;
+            }
+
+            let scroll_top_px = (-f32::from(dialogs_scroll_handle.offset().y)).max(0.0);
+            let measured_vp_h = f32::from(dialogs_scroll_handle.bounds().size.height);
+            let viewport_h_px = if measured_vp_h.is_finite() && measured_vp_h > 40.0 {
+                measured_vp_h
+            } else {
+                f32::from(window.viewport_size().height).max(600.0)
+            };
+            let overscan_px = default_row_stride_px * SIDEBAR_OVERSCAN_ROWS as f32;
+            let visible = compute_sidebar_visible_window(
+                &slot_heights,
+                scroll_top_px,
+                prefix_offset_px,
+                viewport_h_px,
+                overscan_px,
+            );
+
+            if visible.top_spacer_px > 0.0 {
+                list.push(
+                    div()
+                        .w_full()
+                        .h(px(visible.top_spacer_px))
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
             }
 
             let selected_topic = self.selected_topic_id;
-            let mut standin_inserted = false;
-            for (idx, item_cow) in main_pinned.iter().chain(main_regular.iter()).enumerate() {
-                let item = item_cow.as_ref();
-                let meta = self.dialog_meta(item);
-                if !standin_inserted && !item.is_pinned {
-                    if let Some(ref pending) = pending_creation {
-                        list.push(render_pending_creation_standin(pending));
-                        standin_inserted = true;
-                    }
-                }
-                list.push(render_sidebar_dialog_row(
-                    item,
-                    idx,
-                    row_active_id,
-                    sidebar_width_px,
-                    &meta,
-                    &palette,
-                    &lang_id,
-                    cx,
-                ));
-                if meta.is_topics_expanded {
-                    if let Some(ref topics_ui) = meta.topics {
-                        list.push(render_forum_topics_subtree(
-                            topics_ui,
-                            selected_topic,
+            for &slot in &slots[visible.start_idx..visible.end_idx] {
+                match slot {
+                    SidebarVirtualSlot::ArchivedDialog { archived_idx } => {
+                        let item = &archived[archived_idx];
+                        let meta = self.dialog_meta(item);
+                        list.push(render_sidebar_dialog_row(
+                            item,
+                            archived_idx,
+                            row_active_id,
+                            sidebar_width_px,
+                            &meta,
                             &palette,
                             &lang_id,
                             cx,
-                            |this, fid, tid, cx| {
-                                let topic_opt = (tid > 0).then_some(tid);
-                                this.selected_topic_id = topic_opt.map(|t| (fid, t));
-                                this.pending_forum_action = Some(
-                                    crate::views::chat_sidebar::SidebarForumAction::SelectTopic {
-                                        chat_id: fid,
-                                        topic_id: topic_opt,
-                                    },
-                                );
-                                this.select_dialog_from_user(fid);
-                                cx.notify();
-                            },
-                            |this, fid, tid, cx| {
-                                this.pending_forum_action = Some(
-                                    crate::views::chat_sidebar::SidebarForumAction::OpenEditTopic {
-                                        chat_id: fid,
-                                        topic_id: tid,
-                                    },
-                                );
-                                cx.notify();
-                            },
-                            |this, fid, cx| {
-                                this.pending_forum_action = Some(
-                                    crate::views::chat_sidebar::SidebarForumAction::OpenCreateTopic {
-                                        chat_id: fid,
-                                    },
-                                );
-                                cx.notify();
-                            },
                         ));
+                    }
+                    SidebarVirtualSlot::PendingCreationStandin => {
+                        if let Some(ref pending) = pending_creation {
+                            list.push(render_pending_creation_standin(pending));
+                        }
+                    }
+                    SidebarVirtualSlot::MainDialog { combined_idx } => {
+                        let item = if combined_idx < main_pinned_len {
+                            main_pinned[combined_idx].as_ref()
+                        } else {
+                            main_regular[combined_idx - main_pinned_len].as_ref()
+                        };
+                        let meta = self.dialog_meta(item);
+                        list.push(render_sidebar_dialog_row(
+                            item,
+                            combined_idx,
+                            row_active_id,
+                            sidebar_width_px,
+                            &meta,
+                            &palette,
+                            &lang_id,
+                            cx,
+                        ));
+                    }
+                    SidebarVirtualSlot::ForumTopicsSubtree { combined_idx } => {
+                        let item = if combined_idx < main_pinned_len {
+                            main_pinned[combined_idx].as_ref()
+                        } else {
+                            main_regular[combined_idx - main_pinned_len].as_ref()
+                        };
+                        let meta = self.dialog_meta(item);
+                        if let Some(ref topics_ui) = meta.topics {
+                            list.push(render_forum_topics_subtree(
+                                topics_ui,
+                                selected_topic,
+                                &palette,
+                                &lang_id,
+                                cx,
+                                |this, fid, tid, cx| {
+                                    let topic_opt = (tid > 0).then_some(tid);
+                                    this.selected_topic_id = topic_opt.map(|t| (fid, t));
+                                    this.pending_forum_action = Some(
+                                        crate::views::chat_sidebar::SidebarForumAction::SelectTopic {
+                                            chat_id: fid,
+                                            topic_id: topic_opt,
+                                        },
+                                    );
+                                    this.select_dialog_from_user(fid);
+                                    cx.notify();
+                                },
+                                |this, fid, tid, cx| {
+                                    this.pending_forum_action = Some(
+                                        crate::views::chat_sidebar::SidebarForumAction::OpenEditTopic {
+                                            chat_id: fid,
+                                            topic_id: tid,
+                                        },
+                                    );
+                                    cx.notify();
+                                },
+                                |this, fid, cx| {
+                                    this.pending_forum_action = Some(
+                                        crate::views::chat_sidebar::SidebarForumAction::OpenCreateTopic {
+                                            chat_id: fid,
+                                        },
+                                    );
+                                    cx.notify();
+                                },
+                            ));
+                        }
                     }
                 }
             }
-            if !standin_inserted {
-                if let Some(ref pending) = pending_creation {
-                    list.push(render_pending_creation_standin(pending));
-                }
+
+            if visible.bottom_spacer_px > 0.0 {
+                list.push(
+                    div()
+                        .w_full()
+                        .h(px(visible.bottom_spacer_px))
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
             }
 
-            let has_any_dialog = !pinned_grid_items.is_empty()
-                || !archived.is_empty()
-                || !main_pinned.is_empty()
-                || !main_regular.is_empty()
-                || pending_creation.is_some();
             if !has_any_dialog {
                 if self.is_loading_dialogs && query.trim().is_empty() {
                     let is_dark = palette.mode.is_dark();
@@ -1025,7 +1289,6 @@ impl Render for ChatSidebar {
                     let section_muted = if is_dark { rgb(0x787880) } else { rgb(0x82828B) };
                     let section_hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };
                     let section_hover_fg = if is_dark { rgb(0xECECF2) } else { rgb(0x18181A) };
-                    let show_section_header = has_any_dialog && query.trim().is_empty();
                     scroll_sections.push(
                         div()
                             .w_full()
@@ -1033,7 +1296,7 @@ impl Render for ChatSidebar {
                             .py(px(palette.scaled_px(4.0)))
                             .flex()
                             .flex_col()
-                            .when(show_section_header, |col| {
+                            .when(show_chats_section_header, |col| {
                                 col.child(
                                     div()
                                         .id("sidebar-chats-section-header")
@@ -1233,6 +1496,7 @@ impl Render for ChatSidebar {
                     .min_h(px(0.0))
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&dialogs_scroll_handle)
                     .flex()
                     .flex_col()
                     .children(scroll_children),
@@ -1246,3 +1510,48 @@ impl Render for ChatSidebar {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod sidebar_virtualization_tests {
+    use super::{
+        compute_sidebar_visible_window, ROW_HEIGHT, SIDEBAR_OVERSCAN_ROWS,
+        SIDEBAR_VIRTUALIZE_MIN_ROWS,
+    };
+
+    #[std::prelude::v1::test]
+    fn small_dialog_list_renders_all_rows_without_spacers() {
+        let heights = vec![ROW_HEIGHT; SIDEBAR_VIRTUALIZE_MIN_ROWS];
+        let w = compute_sidebar_visible_window(&heights, 200.0, 0.0, 600.0, ROW_HEIGHT * 6.0);
+        assert_eq!(w.start_idx, 0);
+        assert_eq!(w.end_idx, SIDEBAR_VIRTUALIZE_MIN_ROWS);
+        assert_eq!(w.top_spacer_px, 0.0);
+        assert_eq!(w.bottom_spacer_px, 0.0);
+    }
+
+    #[std::prelude::v1::test]
+    fn large_dialog_list_culls_to_o1_window_and_preserves_exact_total_height() {
+        let stride = ROW_HEIGHT + 2.0;
+        let heights = vec![stride; 250];
+        let total_h: f32 = heights.iter().sum();
+        let viewport_h = 720.0;
+        let overscan = stride * SIDEBAR_OVERSCAN_ROWS as f32;
+        let prefix = 250.0;
+
+        for scroll_top in [0.0, 120.0, 3200.0, 9600.0, 25000.0] {
+            let w = compute_sidebar_visible_window(&heights, scroll_top, prefix, viewport_h, overscan);
+            assert!(w.start_idx < w.end_idx);
+            let rendered_count = w.end_idx - w.start_idx;
+            assert!(
+                rendered_count <= 26,
+                "expected O(1) rendered rows at scroll_top={scroll_top}, got {rendered_count}"
+            );
+            let rendered_h: f32 = heights[w.start_idx..w.end_idx].iter().sum();
+            let reconstructed = w.top_spacer_px + rendered_h + w.bottom_spacer_px;
+            assert!(
+                (reconstructed - total_h).abs() < 0.05,
+                "height drift at scroll_top={scroll_top}: reconstructed={reconstructed} vs total={total_h}"
+            );
+        }
+    }
+}
+

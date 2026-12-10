@@ -5,6 +5,7 @@
 //! cloud veil), restrained Pokémon SIR `color-dodge` rainbow foil sheen, and a crisp
 //! anti-aliased full-bleed circular mask with directional contour glow rim.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -589,6 +590,14 @@ fn composite_rig_layers(
     }
 }
 
+/// Maximum retained scratch pixels per thread (`256×256` ≈ 1 MiB) so normal avatar renders reuse
+/// the premultiplied RGBA buffer with zero heap allocations while rare oversized renders shrink.
+const MAX_RETAINED_SCRATCH_PIXELS: usize = 256 * 256;
+
+thread_local! {
+    static SCRATCH_RGBA: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Composites one full-bleed circular《山海经》2.5D avatar frame into an `RgbaImage`.
 ///
 /// Returns `None` if the beast's core `bg.webp` asset is absent on disk so callers can fall back
@@ -603,23 +612,9 @@ pub fn composite_shanhaijing_pose(
     let bg = assets.load_part(pose.beast, Some(spec.parts.bg))?;
     let sz = pixel_size.clamp(8, 1024);
     let sz_f = sz as f32;
-    let mut buf = vec![[0.0_f32; 4]; (sz as usize).saturating_mul(sz as usize)];
-
-    let bg_xform = Affine2D::translate(pose.bg_offset_x as f32, pose.bg_offset_y as f32)
-        .then(Affine2D::scale_around(0.5, 0.5, pose.bg_scale as f32, pose.bg_scale as f32));
-    blit_affine(&mut buf, sz, &bg, bg_xform, 1.0);
-
-    let m_fg = Affine2D::translate(pose.fg_offset_x as f32, pose.fg_offset_y as f32);
-    let eye_xform = composite_rig_layers(&mut buf, sz, &spec, pose, m_fg, assets);
-    paint_live_eyes(&mut buf, sz, &spec, pose, eye_xform);
-
-    if let Some(clouds) = assets.load_layer(SHANHAIJING_CLOUD_ASSET) {
-        let m_clouds = Affine2D::translate(pose.cloud_offset_x as f32, pose.cloud_offset_y as f32)
-            .then(Affine2D::scale_around(0.5, 0.5, pose.cloud_scale as f32, pose.cloud_scale as f32));
-        blit_affine(&mut buf, sz, &clouds, m_clouds, pose.cloud_alpha as f32);
-    }
-
+    let pixel_count = (sz as usize).saturating_mul(sz as usize);
     let mut out = image::RgbaImage::new(sz, sz);
+
     let (half, inv_sz) = (sz_f * 0.5, 1.0 / sz_f);
     let r_clip = half - 0.5;
     let lw1 = (2.0_f32).max(sz_f * 0.013);
@@ -636,64 +631,90 @@ pub fn composite_shanhaijing_pose(
     let (dot_cx, dot_cy, dot_r) = (sz_f * 0.80, sz_f * 0.20, (sz_f * 0.095).max(2.5));
     let dot_halo_r = dot_r + (sz_f * 0.028).max(1.2);
 
-    for py in 0..sz {
-        let (dy, v, row) = ((py as f32 + 0.5) - half, (py as f32 + 0.5) * inv_sz, (py as usize) * (sz as usize));
-        for px in 0..sz {
-            let dx = (px as f32 + 0.5) - half;
-            let dist = dx.hypot(dy);
-            let circle_cov = (r_clip + 0.5 - dist).clamp(0.0, 1.0);
-            if circle_cov <= 1e-4 {
-                continue;
-            }
-            let p = buf[row + (px as usize)];
-            let a = p[3].clamp(0.0, 1.0);
-            let (mut r, mut g, mut b) = if a > 1e-5 {
-                ((p[0] / a).clamp(0.0, 1.0), (p[1] / a).clamp(0.0, 1.0), (p[2] / a).clamp(0.0, 1.0))
-            } else {
-                (0.08, 0.08, 0.095)
-            };
+    SCRATCH_RGBA.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.resize(pixel_count, [0.0_f32; 4]);
+        scratch[..pixel_count].fill([0.0_f32; 4]);
+        let buf = &mut scratch[..pixel_count];
 
-            if foil_alpha > 0.002 {
-                let t = (((px as f32 + 0.5) * inv_sz - (foil_cx - 0.55)) + (v - (foil_cy - 0.55))) / 2.20;
-                let fg_col = sample_sir_foil_gradient(t);
-                let fa = fg_col[3] * foil_alpha;
-                if fa > 1e-4 {
-                    r += (color_dodge_ch(r, fg_col[0]) - r) * fa;
-                    g += (color_dodge_ch(g, fg_col[1]) - g) * fa;
-                    b += (color_dodge_ch(b, fg_col[2]) - b) * fa;
-                }
-            }
-            let c1 = (lw1 * 0.5 + 0.5 - (dist - r_rim1).abs()).clamp(0.0, 1.0);
-            if c1 > 1e-4 {
-                let dir_boost = 0.88 + 0.24 * (-(dx + dy) * 0.707 / r_clip.max(1.0)).clamp(-1.0, 1.0);
-                let sa = (c1 * rim_a * dir_boost).clamp(0.0, 1.0);
-                r += (gr - r) * sa; g += (gg - g) * sa; b += (gb - b) * sa;
-            }
-            let c2 = (lw2 * 0.5 + 0.5 - (dist - r_rim2).abs()).clamp(0.0, 1.0);
-            if c2 > 1e-4 {
-                let sa = c2 * 0.30;
-                r += (1.0 - r) * sa; g += (1.0 - g) * sa; b += (1.0 - b) * sa;
-            }
-            if pose.notify {
-                let dd = ((px as f32 + 0.5) - dot_cx).hypot((py as f32 + 0.5) - dot_cy);
-                let hc = (dot_halo_r + 0.5 - dd).clamp(0.0, 1.0) * 0.92;
-                if hc > 1e-4 {
-                    r += (0.078 - r) * hc; g += (0.078 - g) * hc; b += (0.094 - b) * hc;
-                }
-                let ic = (dot_r + 0.5 - dd).clamp(0.0, 1.0);
-                if ic > 1e-4 {
-                    r += (0.141 - r) * ic; g += (0.588 - g) * ic; b += (0.910 - b) * ic;
-                }
-            }
-            let out_a = (a.max(0.995) * circle_cov).clamp(0.0, 1.0);
-            out.put_pixel(px, py, image::Rgba([
-                (r.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
-                (g.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
-                (b.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
-                (out_a * 255.0 + 0.5).floor() as u8,
-            ]));
+        let bg_xform = Affine2D::translate(pose.bg_offset_x as f32, pose.bg_offset_y as f32)
+            .then(Affine2D::scale_around(0.5, 0.5, pose.bg_scale as f32, pose.bg_scale as f32));
+        blit_affine(buf, sz, &bg, bg_xform, 1.0);
+
+        let m_fg = Affine2D::translate(pose.fg_offset_x as f32, pose.fg_offset_y as f32);
+        let eye_xform = composite_rig_layers(buf, sz, &spec, pose, m_fg, assets);
+        paint_live_eyes(buf, sz, &spec, pose, eye_xform);
+
+        if let Some(clouds) = assets.load_layer(SHANHAIJING_CLOUD_ASSET) {
+            let m_clouds = Affine2D::translate(pose.cloud_offset_x as f32, pose.cloud_offset_y as f32)
+                .then(Affine2D::scale_around(0.5, 0.5, pose.cloud_scale as f32, pose.cloud_scale as f32));
+            blit_affine(buf, sz, &clouds, m_clouds, pose.cloud_alpha as f32);
         }
-    }
+
+        for py in 0..sz {
+            let (dy, v, row) = ((py as f32 + 0.5) - half, (py as f32 + 0.5) * inv_sz, (py as usize) * (sz as usize));
+            for px in 0..sz {
+                let dx = (px as f32 + 0.5) - half;
+                let dist = dx.hypot(dy);
+                let circle_cov = (r_clip + 0.5 - dist).clamp(0.0, 1.0);
+                if circle_cov <= 1e-4 {
+                    continue;
+                }
+                let p = buf[row + (px as usize)];
+                let a = p[3].clamp(0.0, 1.0);
+                let (mut r, mut g, mut b) = if a > 1e-5 {
+                    ((p[0] / a).clamp(0.0, 1.0), (p[1] / a).clamp(0.0, 1.0), (p[2] / a).clamp(0.0, 1.0))
+                } else {
+                    (0.08, 0.08, 0.095)
+                };
+
+                if foil_alpha > 0.002 {
+                    let t = (((px as f32 + 0.5) * inv_sz - (foil_cx - 0.55)) + (v - (foil_cy - 0.55))) / 2.20;
+                    let fg_col = sample_sir_foil_gradient(t);
+                    let fa = fg_col[3] * foil_alpha;
+                    if fa > 1e-4 {
+                        r += (color_dodge_ch(r, fg_col[0]) - r) * fa;
+                        g += (color_dodge_ch(g, fg_col[1]) - g) * fa;
+                        b += (color_dodge_ch(b, fg_col[2]) - b) * fa;
+                    }
+                }
+                let c1 = (lw1 * 0.5 + 0.5 - (dist - r_rim1).abs()).clamp(0.0, 1.0);
+                if c1 > 1e-4 {
+                    let dir_boost = 0.88 + 0.24 * (-(dx + dy) * 0.707 / r_clip.max(1.0)).clamp(-1.0, 1.0);
+                    let sa = (c1 * rim_a * dir_boost).clamp(0.0, 1.0);
+                    r += (gr - r) * sa; g += (gg - g) * sa; b += (gb - b) * sa;
+                }
+                let c2 = (lw2 * 0.5 + 0.5 - (dist - r_rim2).abs()).clamp(0.0, 1.0);
+                if c2 > 1e-4 {
+                    let sa = c2 * 0.30;
+                    r += (1.0 - r) * sa; g += (1.0 - g) * sa; b += (1.0 - b) * sa;
+                }
+                if pose.notify {
+                    let dd = ((px as f32 + 0.5) - dot_cx).hypot((py as f32 + 0.5) - dot_cy);
+                    let hc = (dot_halo_r + 0.5 - dd).clamp(0.0, 1.0) * 0.92;
+                    if hc > 1e-4 {
+                        r += (0.078 - r) * hc; g += (0.078 - g) * hc; b += (0.094 - b) * hc;
+                    }
+                    let ic = (dot_r + 0.5 - dd).clamp(0.0, 1.0);
+                    if ic > 1e-4 {
+                        r += (0.141 - r) * ic; g += (0.588 - g) * ic; b += (0.910 - b) * ic;
+                    }
+                }
+                let out_a = (a.max(0.995) * circle_cov).clamp(0.0, 1.0);
+                out.put_pixel(px, py, image::Rgba([
+                    (r.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
+                    (g.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
+                    (b.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8,
+                    (out_a * 255.0 + 0.5).floor() as u8,
+                ]));
+            }
+        }
+
+        if scratch.capacity() > MAX_RETAINED_SCRATCH_PIXELS {
+            scratch.clear();
+            scratch.shrink_to(MAX_RETAINED_SCRATCH_PIXELS);
+        }
+    });
 
     let eff_sat = if pose.asleep { saturation.min(0.48) } else { saturation };
     if (eff_sat - 1.0).abs() > 1e-4 { Some(desaturate_rgba_image(&out, eff_sat)) } else { Some(out) }
@@ -748,5 +769,28 @@ mod tests {
         assert_eq!(sample_sir_foil_gradient(0.10)[3], 0.0);
         assert!(sample_sir_foil_gradient(0.50)[3] > 0.29);
         assert_eq!(sample_sir_foil_gradient(0.90)[3], 0.0);
+    }
+
+    #[test]
+    fn scratch_buffer_reuses_allocation_across_composites() {
+        if !shanhaijing_assets_available() {
+            return;
+        }
+        let input = ShanhaijingMotionInput::calm(ShanhaijingBeastId::Dragon, 1.25, false);
+        let first = composite_shanhaijing_live(&input, 64, 1.0).expect("first composite");
+        let (ptr1, cap1) = SCRATCH_RGBA.with(|c| {
+            let b = c.borrow();
+            (b.as_ptr() as usize, b.capacity())
+        });
+        assert!(cap1 >= 64 * 64);
+
+        let second = composite_shanhaijing_live(&input, 64, 1.0).expect("second composite");
+        let (ptr2, cap2) = SCRATCH_RGBA.with(|c| {
+            let b = c.borrow();
+            (b.as_ptr() as usize, b.capacity())
+        });
+        assert_eq!(ptr1, ptr2, "thread-local scratch buffer must reuse heap allocation");
+        assert_eq!(cap1, cap2);
+        assert_eq!(first.as_raw(), second.as_raw());
     }
 }

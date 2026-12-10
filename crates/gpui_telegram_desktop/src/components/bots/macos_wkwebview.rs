@@ -1126,6 +1126,7 @@ pub struct SharedWebViewState {
     pub pinned_fapp_id: RwLock<Option<String>>,
     pub allowed_nav_origins: RwLock<Vec<String>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
+    pub wakeup_pending: AtomicBool,
     pub wakeup_tx: UnboundedSender<()>,
 }
 
@@ -1165,6 +1166,7 @@ impl SharedWebViewState {
             pinned_fapp_id: RwLock::new(None),
             allowed_nav_origins: RwLock::new(config.allowed_nav_origins.clone()),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup_pending: AtomicBool::new(false),
             wakeup_tx,
         }
     }
@@ -1181,10 +1183,31 @@ impl SharedWebViewState {
     }
 
     fn push_event(&self, ev: WkWebViewEvent) {
-        if let Ok(mut q) = self.event_queue.lock() {
+        let should_wake = if let Ok(mut q) = self.event_queue.lock() {
             q.push_back(ev);
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        } else {
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        };
+        if should_wake {
+            let _ = self.wakeup_tx.send(());
         }
-        let _ = self.wakeup_tx.send(());
+    }
+
+    /// Drains all queued `WkWebViewEvent` items atomically with respect to `push_event`,
+    /// resetting `wakeup_pending` under the queue mutex so concurrent bursts coalesce into
+    /// a single wakeup without any lost-wakeup race.
+    pub fn drain_queued_events(&self) -> Vec<WkWebViewEvent> {
+        match self.event_queue.lock() {
+            Ok(mut q) => {
+                self.wakeup_pending.store(false, Ordering::Release);
+                q.drain(..).collect()
+            }
+            Err(_) => {
+                self.wakeup_pending.store(false, Ordering::Release);
+                Vec::new()
+            }
+        }
     }
 
     fn emit_navigation_failed(&self, url: &str, error: String) {
@@ -1623,9 +1646,12 @@ extern "C" fn did_receive_script_message(
         if !state.shared.alive.load(Ordering::Acquire) {
             return;
         }
-        if !state.shared.allow_first_responder.load(Ordering::Acquire)
-            || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
-                && !state.shared.keyboard_focus_granted.load(Ordering::Acquire))
+        // Host JSON-RPC messages (`ScriptHandlerMode::FabushiHost`) never steal NSWindow
+        // firstResponder; skipping the ObjC superview walk avoids hot-path AppKit overhead.
+        if state.mode != ScriptHandlerMode::FabushiHost
+            && (!state.shared.allow_first_responder.load(Ordering::Acquire)
+                || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
+                    && !state.shared.keyboard_focus_granted.load(Ordering::Acquire)))
         {
             let msg_webview: *mut Object = msg_send![message, webView];
             restore_superview_first_responder_for_webview(msg_webview);
@@ -6331,10 +6357,7 @@ impl EmbeddedWkWebView {
     }
 
     pub fn drain_webview_events(&self) -> Vec<WkWebViewEvent> {
-        let Ok(mut q) = self.shared.event_queue.lock() else {
-            return Vec::new();
-        };
-        q.drain(..).collect()
+        self.shared.drain_queued_events()
     }
 
     pub fn destroy(&mut self) {
@@ -9283,5 +9306,36 @@ mod tests {
             &events[1],
             WkWebViewEvent::LoadingChanged { is_loading: false }
         ));
+    }
+
+    #[test]
+    fn shared_state_push_event_coalesces_burst_wakeups_and_rearms_after_drain() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = SharedWebViewState::new(1001, &WkWebViewConfig::miniapp_default(), tx);
+
+        for i in 0..32 {
+            state.push_event(WkWebViewEvent::FabushiHostRpc {
+                request_json: format!(r#"{{"id":"req-{i}"}}"#),
+            });
+        }
+        assert!(rx.try_recv().is_ok(), "first burst event must trigger wakeup");
+        assert!(
+            rx.try_recv().is_err(),
+            "subsequent burst events before drain must coalesce into a single wakeup"
+        );
+        assert!(state.wakeup_pending.load(Ordering::Acquire));
+
+        let drained = state.drain_queued_events();
+        assert_eq!(drained.len(), 32);
+        assert!(!state.wakeup_pending.load(Ordering::Acquire));
+
+        state.push_event(WkWebViewEvent::FabushiHostRpc {
+            request_json: r#"{"id":"req-32"}"#.to_string(),
+        });
+        assert!(
+            rx.try_recv().is_ok(),
+            "push after drain_queued_events must re-arm wakeup"
+        );
+        assert_eq!(state.drain_queued_events().len(), 1);
     }
 }

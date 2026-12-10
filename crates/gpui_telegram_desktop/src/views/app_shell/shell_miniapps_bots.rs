@@ -1755,8 +1755,8 @@ impl AppShell {
                     }
                 }
                 BotWebViewPendingAction::CapabilitiesSynced(payload) => {
-                    self.apply_miniapp_capabilities_sync(&payload, cx);
-                    if self.is_authenticated {
+                    let synced_full = self.apply_miniapp_capabilities_sync_throttled(&payload, cx);
+                    if synced_full && self.is_authenticated {
                         self.client.send_miniapp_capabilities_sync(payload);
                     }
                 }

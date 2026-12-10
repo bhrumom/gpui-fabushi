@@ -12,8 +12,8 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 
 use crate::components::bots::bot_attach_web_view::{
-    MiniAppPresentationMode, format_miniapp_tool_display_label, peer_types,
-    peer_types_mask_from_strings,
+    MINIAPP_TELEMETRY_SYNC_THROTTLE, MiniAppPresentationMode, format_miniapp_tool_display_label,
+    peer_types, peer_types_mask_from_strings, strip_dynamic_telemetry_state_fields,
 };
 use crate::components::bots::fapp_host::{
     fapp_catalog_item_matches_miniapp, fapp_catalog_item_online_target,
@@ -1973,21 +1973,45 @@ impl AppShell {
         payload: &MiniAppCapabilitiesSyncPayload,
         cx: &gpui::App,
     ) {
+        let _ = self.apply_miniapp_capabilities_sync_throttled(payload, cx);
+    }
+
+    /// Applies a `CapabilitiesSynced` payload, distinguishing structural capability/status changes
+    /// (tools, resources, observed origins, mode/error transitions) from pure dynamic telemetry
+    /// progress updates (`status_text`, `running_status`, transfer/chant counters).
+    ///
+    /// Structural changes immediately rebuild the full `LocalDesktopMiniAppBridge` snapshot and
+    /// return `true`. Pure dynamic telemetry updates refresh `live_state_summaries` in O(1) and
+    /// throttle full bridge snapshot rebuilds / WS syncs to [`MINIAPP_TELEMETRY_SYNC_THROTTLE`].
+    pub(crate) fn apply_miniapp_capabilities_sync_throttled(
+        &mut self,
+        payload: &MiniAppCapabilitiesSyncPayload,
+        cx: &gpui::App,
+    ) -> bool {
+        static TELEMETRY_BRIDGE_SYNC_LAST_AT: std::sync::OnceLock<
+            parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+
         let clean_bot = payload.bot_username.trim().trim_start_matches('@');
         let clean_short = payload.short_name.trim();
         if clean_bot.is_empty() || clean_short.is_empty() {
-            return;
+            return false;
         }
         let key = miniapp_cache_key(clean_bot, clean_short);
         let now_ts = chrono::Utc::now().timestamp();
-        let update_list = |entries: &mut Vec<MiniAppEntry>| {
+        let mut structural_changed = false;
+        let mut update_list = |entries: &mut Vec<MiniAppEntry>| {
             for entry in entries.iter_mut() {
                 if miniapp_cache_key(&entry.bot_username, &entry.short_name) == key {
-                    if !payload.tools.is_empty() {
+                    if !payload.tools.is_empty() && entry.discovered_tools != payload.tools {
                         entry.discovered_tools = payload.tools.clone();
+                        structural_changed = true;
                     }
-                    if !payload.resources.is_empty() {
+                    if !payload.resources.is_empty()
+                        && entry.discovered_resources != payload.resources
+                    {
                         entry.discovered_resources = payload.resources.clone();
+                        structural_changed = true;
                     }
                     entry.capabilities_updated_at = now_ts;
                 }
@@ -1998,20 +2022,63 @@ impl AppShell {
         update_list(&mut self.miniapps.recent_mini_apps);
 
         if let Some(ref summary) = payload.state_summary {
+            let summary_structural_changed = match self.miniapps.live_state_summaries.get(&key) {
+                None => true,
+                Some(prev) => {
+                    strip_dynamic_telemetry_state_fields(prev)
+                        != strip_dynamic_telemetry_state_fields(summary)
+                }
+            };
+            if summary_structural_changed {
+                structural_changed = true;
+            }
             self.miniapps
                 .live_state_summaries
                 .insert(key.clone(), summary.clone());
         }
         if payload.observed_origin.is_some() || payload.iframe_origin.is_some() {
-            self.miniapps.observed_origins.insert(
-                key,
-                (
-                    payload.observed_origin.clone(),
-                    payload.iframe_origin.clone(),
-                ),
+            let next_origins = (
+                payload.observed_origin.clone(),
+                payload.iframe_origin.clone(),
             );
+            if self.miniapps.observed_origins.get(&key) != Some(&next_origins) {
+                structural_changed = true;
+                self.miniapps
+                    .observed_origins
+                    .insert(key.clone(), next_origins);
+            }
         }
-        self.sync_local_miniapp_bridge_snapshot(cx);
+
+        let now = std::time::Instant::now();
+        let cache = TELEMETRY_BRIDGE_SYNC_LAST_AT.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        let should_full_sync = {
+            let mut guard = cache.lock();
+            if guard.len() > 128 {
+                guard.retain(|_, t| now.saturating_duration_since(*t) < MINIAPP_TELEMETRY_SYNC_THROTTLE * 4);
+            }
+            let allow = structural_changed
+                || guard.get(&key).is_none_or(|prev| {
+                    now.saturating_duration_since(*prev) >= MINIAPP_TELEMETRY_SYNC_THROTTLE
+                });
+            if allow {
+                guard.insert(key.clone(), now);
+            }
+            allow
+        };
+
+        if should_full_sync {
+            self.sync_local_miniapp_bridge_snapshot(cx);
+            true
+        } else {
+            if let Some(ref summary) = payload.state_summary {
+                self.miniapps
+                    .local_bridge_state
+                    .write()
+                    .live_state_summaries
+                    .insert(key, summary.clone());
+            }
+            false
+        }
     }
 
     /// Resolves the real server-assigned `bot_user_id` of the official companion `@fabushi_bot`

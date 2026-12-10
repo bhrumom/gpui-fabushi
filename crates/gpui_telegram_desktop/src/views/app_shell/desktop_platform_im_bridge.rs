@@ -851,6 +851,8 @@ impl DesktopPlatformImBridge {
                     } else {
                         None
                     };
+                    let skip_server_bot_reply =
+                        b_arg(args, &["skip_server_bot_reply"]).unwrap_or(true);
                     let req = SendMessageHttpRequest {
                         chat_id,
                         text: (!text.is_empty()).then(|| text.to_string()),
@@ -859,6 +861,7 @@ impl DesktopPlatformImBridge {
                         topic_id,
                         silent,
                         client_nonce: Some(self.client.next_client_nonce()),
+                        skip_server_bot_reply,
                         ..Default::default()
                     };
                     let sent = self

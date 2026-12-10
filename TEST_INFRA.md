@@ -4932,3 +4932,29 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, R3 & all 9 R5 layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.44.0 Local-First Execution Boundary, Auto-Pop Always-On-Top Floating CUA PiP/Notch HUD & Full Computer Use 2.0 Parity (Append-Only Verification Record)
+
+- **Release Tag / Version**: `v2.44.0` (rebased cleanly atop `v2.43.0` `cd7a3aa9`; lockstep across `Cargo.toml`, `Cargo.lock`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`).
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2 -- --test-threads=2`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - **Stage A — Foundation Crates (`278 / 278 PASS`)**:
+    - `gpui_telegram_proto`: **91 / 91 PASS** (46 lib + 45 integration across 6 binaries, incl. `SendMessageRequest.skip_server_bot_reply`, 14 `CursorShape`s, 6 `CursorMotionStyle`s, `RichCuaAction`, and `RemoteComputerOp` tag-collision-free serde).
+    - `fabushi_remote_engine`: **54 / 54 PASS** (13 lib + 6 `cua_v2_streaming_tests` + 14 `cua_v2_tests` + 21 `engine_tests`, incl. `InputPacingConfig`, `DesktopCaptureScale`, 120Hz `cursor_motion`, `cua_rich_actions`, CJK clipboard-guarded paste, AX markdown projection/diff, and trajectory click markers/fast-forward).
+    - `fabushi_remote_daemon`: **33 / 33 PASS** (21 lib + 7 bin + 5 `guestd_integration_tests`, incl. `/media` WS protocol v1 handshake, keyframe-on-attach, `GetStats`, and immediate token-rotation revocation).
+    - `gpui_telegram_client`: **100 / 100 PASS** (74 lib incl. `window_background_raw_actions_and_capture_modes_forward_end_to_end` and `human_takeover_op_honors_active_human_lease_and_invoke_menu_acquires_ephemeral_lease` + 8 `auth_client_tests` + 10 `bluesky_atproto_client_e2e` + 8 `community_client_tests`).
+  - **Stage B — Harness, Agent & CLI (`623 / 623 PASS`)**:
+    - `fabushi_harness`: **341 / 341 PASS** (337 lib incl. `batch.rs`, `script_flow.rs`, `recovery_hint.rs`, `budget_guard.rs`, `tests_cua_v2_parity.rs`, and Windows `\\?\`-safe `apps::submission_scaffold` / `mobile_ffi` + 4 `gateway_gemini_thinking_tests`).
+    - `gpui_telegram_agent`: **225 / 225 PASS** (146 lib + 79 across all 9 integration suites incl. `hermes_engine_tests` 14/14, `mcp_cua_talk_tests` 8/8, `cua_v2_parity_batch_rich_tools_nudge_and_uniform_frame_events`, `only_n_most_recent_images=3` multimodal history, `LiveComputerUseCoordinator` wiring, and `CuaAction::Click` button forwarding).
+    - `gpui_telegram_cli`: **57 / 57 PASS** (28 lib incl. offline `fabushi computer doctor | status | permissions` + 6 `browser_cli_tests` + 10 `cli_integration_tests` + 10 `fapp_cli_tests` + 3 `openbot_cli_tests`).
+  - **Stage C — Server, Desktop & Full Workspace Check (`38 / 38 targeted tests PASS` + post-rebase `cargo check --workspace --lib --bins` EXIT `0`)**:
+    - `gpui_telegram_server` `--lib` (`ws_shutdown_tests`, `computers::`, `cloud_stream_consumer`, `cloud_enriched_prompt`): **9 / 9 PASS** (`test_ws_shutdown_while_client_connected_releases_tantivy_lock_and_allows_immediate_reboot` PASS).
+    - `gpui_telegram_server` `--test remote_control_server_security_tests`: **14 / 14 PASS**.
+    - `gpui_telegram_desktop` `--test cua_floating_window_tests`: **10 / 10 PASS** (auto-pop PiP policy, `LocalDesktop` classification, Dynamic-Notch pill sync, Retina logical coordinate mapping, `Control+Option`/`Ctrl+Alt` release chord, and 14 `CursorShape` metrics).
+    - `gpui_telegram_desktop` `--lib` (`local_device_target`, `local_host_node_id`, `execution_surface_clarity_notice`, `agent_input_to_remote_op_maps_all_wave2a`, `emit_provider_cua_events`): **5 / 5 PASS**.
+  - **Stage D — Mandatory Delivery Guardrails**:
+    - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 layout constants intact).
+    - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all files under `crates/fabushi_harness/src` `<= 800` lines).
+    - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -7395,6 +7395,55 @@ impl Render for ConversationStage {
                         this.handle_session_hud_action(action, cx);
                     },
                 ));
+                if let Some((is_amber, notice_text)) =
+                    detect_execution_surface_clarity_notice(
+                        self.session_hud.execution_location.as_ref(),
+                        &self.messages,
+                        &self.lang_id,
+                    )
+                {
+                    let is_dark = self.palette.mode.is_dark();
+                    let (dot_hex, bg_hex, fg_hex) = if is_amber {
+                        (
+                            0xF59E0Bu32,
+                            0xF59E0Bu32,
+                            if is_dark { 0xFCD34Du32 } else { 0xB45309u32 },
+                        )
+                    } else {
+                        (
+                            0x3B82F6u32,
+                            0x3B82F6u32,
+                            if is_dark { 0x93C5FDu32 } else { 0x1D4ED8u32 },
+                        )
+                    };
+                    root = root.child(
+                        div()
+                            .id("stage-execution-surface-clarity-strip")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(3.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                bg_hex,
+                                if is_dark { 0.14 } else { 0.09 },
+                            ))
+                            .border_b_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                bg_hex,
+                                if is_dark { 0.28 } else { 0.22 },
+                            ))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(dot_hex)))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg_hex))
+                                    .child(notice_text),
+                            ),
+                    );
+                }
             }
             root = root.child(transcript);
         }
@@ -7706,6 +7755,65 @@ pub(crate) fn stage_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns `Some((is_amber, label))` for the compact execution-surface clarity strip below the
+/// Session HUD:
+/// - Amber (`is_amber = true`) while a Local-First bot is waiting for startup local engine/provider
+///   hydration (explicitly never masquerading as green `• 本机` nor silently falling back to cloud).
+/// - Blue (`is_amber = false`) when the HUD is green `• 本机` yet the latest incoming bot bubble
+///   came from the cloud server (e.g. triggered from mobile/web or earlier cloud turn) so a cloud
+///   reply can never silently look like local execution.
+pub(crate) fn detect_execution_surface_clarity_notice(
+    exec_loc: Option<&ExecutionLocationHudState>,
+    messages: &[MessageItemModel],
+    lang_id: &str,
+) -> Option<(bool, String)> {
+    let loc = exec_loc?;
+    let is_zh = lang_id.starts_with("zh");
+    if !loc.is_local
+        && !loc.locked_to_cloud
+        && loc.mode == crate::app::preferences::BotExecutionMode::LocalFirst
+        && (loc.reason == crate::views::app_shell::shell_bot_browser::LOCAL_BOOTSTRAP_PENDING_REASON_ZH
+            || loc.reason.contains("本机引擎初始化中"))
+    {
+        return Some((
+            true,
+            if is_zh {
+                "本机初始化中 · 新消息将在本机就绪后直接执行（不静默回退云端）".to_string()
+            } else {
+                "Local engine initializing · turns wait for local readiness (no silent cloud fallback)"
+                    .to_string()
+            },
+        ));
+    }
+    if loc.is_local {
+        let latest_incoming_is_cloud = messages
+            .iter()
+            .rev()
+            .find(|m| !m.is_outgoing())
+            .is_some_and(|m| match &m.content {
+                MessageContent::Text { text, .. } => {
+                    !text.contains("本地 AI 执行失败")
+                        && (text.contains("· 云端)**")
+                            || text.starts_with("🔧 **执行步骤 (")
+                            || text.contains("⚠️ **执行失败 ("))
+                }
+                _ => false,
+            });
+        if latest_incoming_is_cloud {
+            return Some((
+                false,
+                if is_zh {
+                    "上一条回复来自云端服务器 · 当前已就绪，新消息将由本机直接执行".to_string()
+                } else {
+                    "Previous reply came from Cloud server · Local engine is ready for new turns"
+                        .to_string()
+                },
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod row_height_fenwick_tests {
     use super::*;
@@ -7925,6 +8033,55 @@ mod row_height_fenwick_tests {
             "expected >=100x algorithmic speedup for Fenwick RowHeightCache, got {speedup:.1}x (legacy={}us vs fenwick={}us)",
             legacy_ns / 1_000,
             fenwick_ns / 1_000
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn execution_surface_clarity_notice_flags_bootstrap_and_cloud_origin_replies() {
+        let bootstrapping = ExecutionLocationHudState {
+            bot_user_id: 777_000,
+            bot_display_name: "Fabushi".to_string(),
+            is_local: false,
+            mode: crate::app::preferences::BotExecutionMode::LocalFirst,
+            locked_to_cloud: false,
+            reason: crate::views::app_shell::shell_bot_browser::LOCAL_BOOTSTRAP_PENDING_REASON_ZH
+                .to_string(),
+            workspace_path: None,
+            credential_summary: String::new(),
+        };
+        let (is_amber, text) =
+            detect_execution_surface_clarity_notice(Some(&bootstrapping), &[], "zh-CN")
+                .expect("bootstrap notice expected");
+        assert!(is_amber);
+        assert!(text.contains("本机初始化中"));
+
+        let local_ready = ExecutionLocationHudState {
+            is_local: true,
+            reason: "本机进程内优先执行".to_string(),
+            ..bootstrapping
+        };
+        let mut cloud_msg = sample_msg(10, 1);
+        cloud_msg.direction = MessageDirection::Incoming;
+        cloud_msg.content = MessageContent::Text {
+            text: "🔧 **执行步骤 (29/29 · 云端)**\n\n⚠️ **执行失败 (PROVIDER_ERROR · 云端)**：429"
+                .to_string(),
+            is_edited: false,
+        };
+        let (is_amber2, text2) =
+            detect_execution_surface_clarity_notice(Some(&local_ready), &[cloud_msg], "zh-CN")
+                .expect("cloud reply notice expected under local HUD");
+        assert!(!is_amber2);
+        assert!(text2.contains("云端服务器"));
+
+        let mut local_msg = sample_msg(11, 1);
+        local_msg.direction = MessageDirection::Incoming;
+        local_msg.content = MessageContent::Text {
+            text: "已在本机微信向 Muse 打招呼。".to_string(),
+            is_edited: false,
+        };
+        assert!(
+            detect_execution_surface_clarity_notice(Some(&local_ready), &[local_msg], "zh-CN")
+                .is_none()
         );
     }
 }

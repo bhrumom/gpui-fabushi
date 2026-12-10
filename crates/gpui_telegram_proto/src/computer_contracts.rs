@@ -5,8 +5,8 @@
 //! server, and desktop crates.
 
 use crate::remote_control_contracts::{
-    PowerActionKind, StreamTargetKind, WindowStreamFrameDto, WindowStreamMode,
-    WindowStreamTicketDto,
+    CursorMotionStyle, CursorShape, PowerActionKind, StreamTargetKind, WindowStreamFrameDto,
+    WindowStreamMode, WindowStreamTicketDto,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -447,7 +447,7 @@ pub struct WindowInfoDto {
 }
 
 /// Session-scoped window snapshot returned by `RemoteComputerOp::GetWindowState`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WindowStateSnapshotDto {
     pub snapshot_id: String,
@@ -467,6 +467,24 @@ pub struct WindowStateSnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_data_url: Option<String>,
     pub captured_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f32>,
+    #[serde(default)]
+    pub som_marks_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_diff_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub som_legend: Option<String>,
 }
 
 /// Self-describing per-feature support status inside `HostCapabilitiesDto`.
@@ -525,6 +543,107 @@ pub struct AgentCursorPresenceDto {
     pub active_action: Option<String>,
     pub is_human: bool,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_shape: Option<CursorShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_style: Option<CursorMotionStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_combo_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window_bounds: Option<[i32; 4]>,
+}
+
+/// Single drag stroke descriptor for [`RichCuaAction::ParallelMouseDrag`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ParallelDragStrokeDto {
+    pub from_x: i32,
+    pub from_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
+/// Rich typed CUA 2.0 action payloads executed natively by `FabushiCuaRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rich_action", rename_all = "snake_case")]
+pub enum RichCuaAction {
+    InvokeMenu {
+        path: Vec<String>,
+    },
+    WindowManage {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+    LaunchApp {
+        target: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        urls: Vec<String>,
+    },
+    KillApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_id: Option<String>,
+    },
+    ClipboardRead {
+        #[serde(default)]
+        include_text: bool,
+    },
+    ClipboardWrite {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+    },
+    MouseDown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+    },
+    MouseUp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+    },
+    ParallelMouseDrag {
+        strokes: Vec<ParallelDragStrokeDto>,
+    },
+    FocusAndType {
+        x: i32,
+        y: i32,
+        text: String,
+        #[serde(default)]
+        replace: bool,
+        #[serde(default)]
+        submit_enter: bool,
+    },
 }
 
 /// Operation to execute on a target computer node.
@@ -764,6 +883,16 @@ pub enum RemoteComputerOp {
         capture_mode: Option<WindowCaptureMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crop_bounds: Option<[i32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree_format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_accessibility_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_image_dimension: Option<u32>,
     },
     TargetedAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,6 +923,67 @@ pub enum RemoteComputerOp {
         modifiers: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_frame_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        som_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coord_space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_post_screenshot: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rich_action: Option<RichCuaAction>,
+    },
+    InvokeMenu {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
+        path: Vec<String>,
+        #[serde(default)]
+        delivery: InputDeliveryMode,
+    },
+    WindowManage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        pid: u32,
+        window_id: u64,
+        #[serde(rename = "window_op", alias = "action")]
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+    LaunchApp {
+        target: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        urls: Vec<String>,
+    },
+    KillApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_id: Option<String>,
+    },
+    ClipboardRead {
+        #[serde(default)]
+        include_text: bool,
+    },
+    ClipboardWrite {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
     },
     VerifyState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -823,6 +1013,7 @@ impl RemoteComputerOp {
             | Self::CaptureFrame { .. }
             | Self::TestConnection
             | Self::ClipboardGet
+            | Self::ClipboardRead { .. }
             | Self::DisplayList
             | Self::AccessibilityTree { .. }
             | Self::TerminalStreamRead { .. }
@@ -1213,6 +1404,8 @@ pub struct TrajectoryStepDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_frame_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_marker_frame_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_summary: Option<String>,
@@ -1413,6 +1606,15 @@ mod tests {
             }),
             frame_data_url: Some("data:image/jpeg;base64,AAAA".to_string()),
             captured_at_ms: 1_765_000_000_000,
+            capture_id: Some("cap_00000001".to_string()),
+            image_width: Some(1280),
+            image_height: Some(800),
+            scale_factor: Some(2.0),
+            som_marks_count: 1,
+            observations: vec!["Status: Ready".to_string()],
+            ax_diff_markdown: Some("+ [1] AXButton \"Send\"".to_string()),
+            tree_markdown: Some("[0] AXWindow \"Fabushi Editor\"\n  [1] AXButton \"Send\"".to_string()),
+            som_legend: Some("[#1] AXButton \"Send\" token=s00000001:1".to_string()),
         };
         let snap_json = serde_json::to_string(&snapshot).expect("serialize WindowStateSnapshotDto");
         let parsed_snap: WindowStateSnapshotDto =
@@ -1582,6 +1784,12 @@ mod tests {
             active_action: Some("click s00000001:1".to_string()),
             is_human: false,
             updated_at_ms: 1_765_000_000_123,
+            cursor_shape: Some(CursorShape::Pointer),
+            motion_style: Some(CursorMotionStyle::SignatureArc),
+            key_combo_chip: Some("⌘C".to_string()),
+            delivery_chip: Some("bg".to_string()),
+            target_chip: Some("ax".to_string()),
+            target_window_bounds: Some([10, 20, 1280, 800]),
         };
         let parsed_presence: AgentCursorPresenceDto = serde_json::from_str(
             &serde_json::to_string(&presence).expect("serialize AgentCursorPresenceDto"),
@@ -1604,7 +1812,13 @@ mod tests {
                 include_screenshot: Some(true),
                 capture_mode: Some(WindowCaptureMode::Som),
                 crop_bounds: Some([10, 20, 300, 200]),
+                since: Some("latest".to_string()),
+                query: Some("Save|Submit".to_string()),
+                tree_format: Some("markdown".to_string()),
+                include_accessibility_tree: Some(true),
+                max_image_dimension: Some(1280),
             },
+            RemoteComputerOp::ClipboardRead { include_text: true },
             RemoteComputerOp::VerifyState {
                 session_id: Some("sess-a".to_string()),
                 pid: 512,
@@ -1663,6 +1877,11 @@ mod tests {
                 include_screenshot: None,
                 capture_mode: None,
                 crop_bounds: None,
+                since: None,
+                query: None,
+                tree_format: None,
+                include_accessibility_tree: None,
+                max_image_dimension: None,
             }
         );
 
@@ -1685,6 +1904,17 @@ mod tests {
             key: None,
             modifiers: vec!["cmd".to_string()],
             expected_frame_id: Some(7),
+            som_id: Some(3),
+            capture_id: Some("cap_00000001".to_string()),
+            coord_space: Some("image".to_string()),
+            include_post_screenshot: Some(true),
+            rich_action: Some(RichCuaAction::FocusAndType {
+                x: 100,
+                y: 200,
+                text: "你好 Fabushi".to_string(),
+                replace: true,
+                submit_enter: false,
+            }),
         };
         assert!(!targeted.is_read_only());
         let targeted_json =
@@ -1717,8 +1947,54 @@ mod tests {
                 key: None,
                 modifiers: Vec::new(),
                 expected_frame_id: None,
+                som_id: None,
+                capture_id: None,
+                coord_space: None,
+                include_post_screenshot: None,
+                rich_action: None,
             }
         );
+
+        let mutating_rich_ops = vec![
+            RemoteComputerOp::InvokeMenu {
+                session_id: Some("sess-a".to_string()),
+                pid: 512,
+                window_id: Some(88),
+                path: vec!["File".to_string(), "Save".to_string()],
+                delivery: InputDeliveryMode::Auto,
+            },
+            RemoteComputerOp::WindowManage {
+                session_id: Some("sess-a".to_string()),
+                pid: 512,
+                window_id: 88,
+                op: "set_frame".to_string(),
+                x: Some(100),
+                y: Some(120),
+                width: Some(1024),
+                height: Some(768),
+            },
+            RemoteComputerOp::LaunchApp {
+                target: "WeChat".to_string(),
+                args: vec![],
+                urls: vec![],
+            },
+            RemoteComputerOp::KillApp {
+                pid: Some(512),
+                bundle_id: None,
+            },
+            RemoteComputerOp::ClipboardWrite {
+                text: Some("hello".to_string()),
+                image_path: None,
+                file_path: None,
+            },
+        ];
+        for op in mutating_rich_ops {
+            assert!(!op.is_read_only());
+            let encoded = serde_json::to_string(&op).expect("serialize rich op");
+            let decoded: RemoteComputerOp =
+                serde_json::from_str(&encoded).expect("deserialize rich op");
+            assert_eq!(decoded, op);
+        }
     }
 
     #[test]
@@ -1810,6 +2086,12 @@ mod tests {
                         active_action: Some("click".to_string()),
                         is_human: false,
                         updated_at_ms: 1_765_000_001_100,
+                        cursor_shape: Some(CursorShape::Pointer),
+                        motion_style: Some(CursorMotionStyle::SignatureArc),
+                        key_combo_chip: None,
+                        delivery_chip: Some("bg".to_string()),
+                        target_chip: Some("ax".to_string()),
+                        target_window_bounds: None,
                     },
                 },
             },
@@ -1994,6 +2276,7 @@ mod tests {
                     delivery_mode: InputDeliveryMode::Background,
                     before_frame_b64: Some("YmVmb3Jl".to_string()),
                     after_frame_b64: Some("YWZ0ZXI=".to_string()),
+                    click_marker_frame_b64: Some("Y2xpY2s=".to_string()),
                     verify_passed: Some(true),
                     verify_summary: Some("status changed to Submitted".to_string()),
                     duration_ms: 180,
@@ -2008,6 +2291,7 @@ mod tests {
                     delivery_mode: InputDeliveryMode::Auto,
                     before_frame_b64: None,
                     after_frame_b64: None,
+                    click_marker_frame_b64: None,
                     verify_passed: Some(true),
                     verify_summary: None,
                     duration_ms: 45,

@@ -1913,11 +1913,13 @@ impl AppShell {
                 return;
             };
             if let Some(cid) = target_chat_id {
+                let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                 let msg_req = RichSendMessageRequest {
                     chat_id: cid as i64,
                     text: Some(card_text.clone()),
                     content: Some(MessageContent::plain_text(card_text)),
                     client_nonce: Some(fence.client.next_client_nonce()),
+                    skip_server_bot_reply,
                     ..Default::default()
                 };
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2089,11 +2091,13 @@ impl AppShell {
         }
 
         if let Some(cid) = target_chat_id {
+            let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
             let msg_req = RichSendMessageRequest {
                 chat_id: cid as i64,
                 text: Some(data_str.clone()),
                 content: Some(MessageContent::plain_text(data_str)),
                 client_nonce: Some(fence.client.next_client_nonce()),
+                skip_server_bot_reply,
                 ..Default::default()
             };
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {

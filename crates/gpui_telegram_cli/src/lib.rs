@@ -5,6 +5,7 @@ pub mod app_store_commands;
 pub mod approval;
 pub mod browser_cmd;
 pub mod cli_parser;
+pub mod computer_cmd;
 pub mod envelope;
 pub mod error;
 pub mod fabushi_harness_cmd;

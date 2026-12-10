@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-pub type WsMessageSentHandler =
-    Arc<dyn Fn(ChatId, UserId, MsgId, String, Option<MsgId>, Option<TopicId>, i64) + Send + Sync>;
+pub type WsMessageSentHandler = Arc<
+    dyn Fn(ChatId, UserId, MsgId, String, Option<MsgId>, Option<TopicId>, i64, bool) + Send + Sync,
+>;
 
 const WS_CLIENT_OUTBOUND_QUEUE_CAP: usize = 256;
 const BUS_OUTBOUND_QUEUE_CAP: usize = 1024;
@@ -1864,6 +1865,7 @@ impl GatewayHub {
                                         req.reply_to,
                                         req.topic_id,
                                         date_ms,
+                                        req.skip_server_bot_reply,
                                     );
                                 }
                             }
@@ -3135,27 +3137,29 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
     }
 
     drop(cleanup_guard);
-    if let Some(hub) = hub_weak.upgrade() {
-        hub.unregister_bounded_sender(user_id, &tx_raw);
-        if let Some((ref dev, conn_gen)) = registered_sig_device {
-            if let Some(sh) = hub.signaling_hub() {
-                sh.unregister_device_client(user_id, dev, Some(conn_gen));
-            }
-        }
-        if let Some(ref sid) = session_id {
-            if !hub.has_user_session(user_id, sid) {
-                if let Some(broker) = hub.coding_agent_broker.read().clone() {
-                    broker.mark_session_disconnected(user_id, sid);
+    if !*shutdown_rx.borrow() {
+        if let Some(hub) = hub_weak.upgrade() {
+            hub.unregister_bounded_sender(user_id, &tx_raw);
+            if let Some((ref dev, conn_gen)) = registered_sig_device {
+                if let Some(sh) = hub.signaling_hub() {
+                    sh.unregister_device_client(user_id, dev, Some(conn_gen));
                 }
             }
-        }
-        if !hub.is_shutdown() && hub.user_connection_count(user_id) == 0 {
-            if let Some(ref db) = *hub.db.read() {
-                let _ = db.update_user_last_seen(user_id, Utc::now().timestamp_millis());
+            if let Some(ref sid) = session_id {
+                if !hub.has_user_session(user_id, sid) {
+                    if let Some(broker) = hub.coding_agent_broker.read().clone() {
+                        broker.mark_session_disconnected(user_id, sid);
+                    }
+                }
             }
-            hub.broadcast_user_status(user_id, false);
-            if let Some(sh) = hub.signaling_hub() {
-                sh.unregister_client(user_id);
+            if !hub.is_shutdown() && hub.user_connection_count(user_id) == 0 {
+                if let Some(ref db) = *hub.db.read() {
+                    let _ = db.update_user_last_seen(user_id, Utc::now().timestamp_millis());
+                }
+                hub.broadcast_user_status(user_id, false);
+                if let Some(sh) = hub.signaling_hub() {
+                    sh.unregister_client(user_id);
+                }
             }
         }
     }

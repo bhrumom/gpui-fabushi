@@ -418,8 +418,16 @@ impl DesktopLocalIpcHandler {
     }
 
     fn is_remote_target(&self, node_id: &str) -> bool {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
         let local = self.local_node_id.read();
-        !node_id.is_empty() && node_id != "local" && local.as_deref() != Some(node_id)
+        if local.as_deref() == Some(trimmed) {
+            return false;
+        }
+        let local_dev = self.client().device_id();
+        !super::desktop_computer_provider::is_local_device_target(trimmed, &local_dev, None)
     }
 
     fn ipc_ok_serialized<T: serde::Serialize>(id: impl Into<String>, value: &T) -> LocalIpcResponse {
@@ -1404,12 +1412,19 @@ impl DesktopLocalIpcHandler {
                             .get("reply_to")
                             .or_else(|| p.get("reply_to_id"))
                             .and_then(|v| v.as_u64());
-                        let http_req = gpui_telegram_client::net::SendMessageHttpRequest {
-                            chat_id,
-                            text,
-                            reply_to,
+                        let skip_server_bot_reply = p
+                            .get("skip_server_bot_reply")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let rich_req = gpui_telegram_client::net::RichSendMessageRequest {
+                            chat_id: chat_id as i64,
+                            text: Some(text),
+                            reply_to: reply_to.map(|v| v as i64),
+                            client_nonce: Some(client.next_client_nonce()),
+                            skip_server_bot_reply,
+                            ..Default::default()
                         };
-                        match client.http_client.send_message(&token, &http_req).await {
+                        match client.http_client.send_message_rich(&token, &rich_req).await {
                             Ok(sent) => Self::ipc_ok_serialized(id, &sent),
                             Err(e) => LocalIpcResponse::err(id, "msg_send_failed", e.to_string()),
                         }

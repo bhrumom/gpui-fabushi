@@ -69,6 +69,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
     pub(crate) is_movable: bool,
+    pub(crate) is_popup: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) windows_version: WindowsVersion,
     pub(crate) validation_number: usize,
@@ -226,6 +227,7 @@ impl WindowsWindowInner {
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
             is_movable: context.is_movable,
+            is_popup: context.is_popup,
             executor: context.executor.clone(),
             windows_version: context.windows_version,
             validation_number: context.validation_number,
@@ -345,6 +347,7 @@ struct WindowCreateContext {
     hide_title_bar: bool,
     display: WindowsDisplay,
     is_movable: bool,
+    is_popup: bool,
     min_size: Option<Size<Pixels>>,
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
@@ -392,7 +395,10 @@ impl WindowsWindow {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW, WINDOW_STYLE(0x0))
+            (
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WINDOW_STYLE(0x0),
+            )
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -424,6 +430,7 @@ impl WindowsWindow {
             hide_title_bar,
             display,
             is_movable: params.is_movable,
+            is_popup: params.kind == WindowKind::PopUp,
             min_size: params.window_min_size,
             executor,
             current_cursor,
@@ -469,7 +476,26 @@ impl WindowsWindow {
             this.state.borrow().border_offset,
         )?;
         if params.show {
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
+            if params.kind == WindowKind::PopUp && !params.focus {
+                let mut popup_placement = placement;
+                popup_placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                unsafe { SetWindowPlacement(hwnd, &popup_placement)? };
+            } else {
+                unsafe { SetWindowPlacement(hwnd, &placement)? };
+            }
+            if params.kind == WindowKind::PopUp {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )?;
+                }
+            }
         } else {
             this.state.borrow_mut().initial_placement = Some(WindowOpenStatus {
                 placement,
@@ -538,9 +564,15 @@ impl PlatformWindow for WindowsWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let hwnd = self.0.hwnd;
+        let is_popup = self.0.is_popup;
         let bounds =
             crate::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, self.0.state.borrow().border_offset);
+        let flags = if is_popup {
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        } else {
+            SWP_NOMOVE
+        };
 
         self.0
             .executor
@@ -553,7 +585,7 @@ impl PlatformWindow for WindowsWindow {
                         bounds.origin.y.0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
-                        SWP_NOMOVE,
+                        flags,
                     )
                     .context("unable to set window content size")
                     .log_err();

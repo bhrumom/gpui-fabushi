@@ -3959,6 +3959,8 @@ pub(crate) struct HermesEngineInner {
     talk_coordinator: Arc<Mutex<TalkCoordinator>>,
     computer_broker: Arc<Mutex<ComputerLeaseBroker>>,
     computer_provider: RwLock<Option<Arc<dyn ComputerCloudProvider>>>,
+    computer_use_coordinator:
+        RwLock<Option<Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>>>,
     bot_browser: RwLock<Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>>>,
     browser_sessions: RwLock<Arc<BrowserSessionRegistry>>,
     browser_subagent_manager: RwLock<Arc<BrowserSubagentManager>>,
@@ -4103,50 +4105,174 @@ pub(crate) fn parse_image_data_url_attachment(
     })
 }
 
+pub(crate) const DEFAULT_CUA_RECENT_IMAGES: usize = 3;
+pub(crate) const ENV_CUA_RECENT_IMAGES: &str = "FABUSHI_CUA_RECENT_IMAGES";
+
+/// Resolves how many recent synthetic CUA screenshots to retain in multi-turn VLM context.
+///
+/// Defaults to `3` for multimodal models so the model can visually compare before/after across
+/// consecutive steps; returns `0` for known text-only models; honors `FABUSHI_CUA_RECENT_IMAGES`
+/// (`0..=8`) when explicitly set.
+pub(crate) fn resolve_cua_recent_images_limit(active_model: &str) -> usize {
+    if let Ok(raw) = std::env::var(ENV_CUA_RECENT_IMAGES) {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.min(8);
+        }
+    }
+    let lower = active_model.trim().to_ascii_lowercase();
+    let is_vision_explicit = lower.contains("vision")
+        || lower.contains("-vl")
+        || lower.contains("vl-")
+        || lower.contains("pixtral")
+        || lower.contains("4v")
+        || lower.contains("4.5v")
+        || lower.contains("4o")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-6")
+        || lower.contains("claude")
+        || lower.contains("gemini")
+        || lower.contains("uitars")
+        || lower.contains("qwen3vl")
+        || lower.contains("qwen2.5-vl")
+        || lower.contains("internvl");
+    if is_vision_explicit {
+        return DEFAULT_CUA_RECENT_IMAGES;
+    }
+    let is_known_text_only = lower.contains("deepseek-chat")
+        || lower.contains("deepseek-reasoner")
+        || lower.contains("deepseek-r1")
+        || lower.contains("deepseek-v3")
+        || lower.contains("coder")
+        || lower.contains("codestral")
+        || lower.contains("o1-mini")
+        || lower.contains("o3-mini")
+        || lower.contains("text-only");
+    if is_known_text_only {
+        0
+    } else {
+        DEFAULT_CUA_RECENT_IMAGES
+    }
+}
+
+/// Retains at most `keep_most_recent_images` total screenshots across existing synthetic
+/// `[COMPUTER_SCREENSHOT_OBSERVATION]` user messages, pruning oldest images first.
+pub(crate) fn prune_old_cua_observation_images(
+    llm_messages: &mut [ProviderChatMessage],
+    keep_most_recent_images: usize,
+) {
+    let mut remaining = keep_most_recent_images;
+    for msg in llm_messages.iter_mut().rev() {
+        if msg.role != ProviderMessageRole::User
+            || !msg
+                .content
+                .starts_with(COMPUTER_SCREENSHOT_OBSERVATION_MARKER)
+            || msg.images.is_empty()
+        {
+            continue;
+        }
+        if remaining == 0 {
+            msg.images.clear();
+        } else if msg.images.len() <= remaining {
+            remaining -= msg.images.len();
+        } else {
+            let drop_count = msg.images.len() - remaining;
+            msg.images.drain(0..drop_count);
+            remaining = 0;
+        }
+    }
+}
+
 pub(crate) fn extract_tool_result_vision_image(
     tool_name: &str,
     structured: Option<&Value>,
 ) -> Option<(String, ProviderImageAttachment)> {
     let val = structured?;
-    let data_url = val
-        .get("frame_data_url")
-        .and_then(Value::as_str)
+    let trailing_obs = val.get("trailing_observation");
+    let snap_obj = val
+        .get("snapshot")
+        .and_then(Value::as_object)
         .or_else(|| {
-            val.get("snapshot")
+            trailing_obs
+                .and_then(|o| o.get("snapshot"))
+                .and_then(Value::as_object)
+        })
+        .or_else(|| trailing_obs.and_then(Value::as_object));
+
+    let data_url = val
+        .get("post_frame_data_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("frame_data_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            snap_obj
                 .and_then(|s| s.get("frame_data_url"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
         })
         .or_else(|| {
             val.get("verification")
                 .and_then(|s| s.get("frame_data_url"))
                 .and_then(Value::as_str)
-        })?;
-    let ext = if data_url.starts_with("data:image/png") {
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    let owned_stdout_url: Option<String> = if data_url.is_none() {
+        val.get("stdout")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|parsed| {
+                parsed
+                    .get("post_frame_data_url")
+                    .or_else(|| parsed.get("frame_data_url"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+            })
+    } else {
+        None
+    };
+    let effective_url = data_url.or(owned_stdout_url.as_deref())?;
+    let ext = if effective_url.starts_with("data:image/png") {
         "png"
-    } else if data_url.starts_with("data:image/webp") {
+    } else if effective_url.starts_with("data:image/webp") {
         "webp"
     } else {
         "jpg"
     };
-    let attachment =
-        parse_image_data_url_attachment(data_url, Some(format!("{tool_name}_screenshot.{ext}")))?;
+    let attachment = parse_image_data_url_attachment(
+        effective_url,
+        Some(format!("{tool_name}_screenshot.{ext}")),
+    )?;
 
     let mut meta_parts = Vec::new();
-    if let Some(snap) = val.get("snapshot").and_then(Value::as_object) {
-        if let Some(pid) = snap.get("pid").and_then(Value::as_u64) {
+    let mut som_legend_block: Option<String> = None;
+    let parsed_stdout_obj = val
+        .get("stdout")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let meta_source = snap_obj
+        .or_else(|| parsed_stdout_obj.as_ref().and_then(Value::as_object))
+        .or_else(|| val.as_object());
+
+    if let Some(meta) = meta_source {
+        if let Some(pid) = meta.get("pid").and_then(Value::as_u64) {
             meta_parts.push(format!("pid={pid}"));
         }
-        if let Some(wid) = snap.get("window_id").and_then(Value::as_u64) {
+        if let Some(wid) = meta.get("window_id").and_then(Value::as_u64) {
             meta_parts.push(format!("window_id={wid}"));
         }
-        if let Some(title) = snap
+        if let Some(title) = meta
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
             meta_parts.push(format!("title={title:?}"));
         }
-        if let Some(bounds) = snap.get("bounds").and_then(Value::as_array) {
+        if let Some(bounds) = meta.get("bounds").and_then(Value::as_array) {
             if bounds.len() == 4 {
                 meta_parts.push(format!(
                     "window_bounds=[{},{},{},{}]",
@@ -4154,22 +4280,86 @@ pub(crate) fn extract_tool_result_vision_image(
                 ));
             }
         }
-        if let Some(fid) = snap.get("frame_id").and_then(Value::as_u64) {
+        if let (Some(iw), Some(ih)) = (
+            meta.get("image_width").and_then(Value::as_u64),
+            meta.get("image_height").and_then(Value::as_u64),
+        ) {
+            meta_parts.push(format!("image={iw}x{ih}"));
+        }
+        if let (Some(lw), Some(lh)) = (
+            meta.get("logical_width").and_then(Value::as_u64),
+            meta.get("logical_height").and_then(Value::as_u64),
+        ) {
+            if lw > 0 && lh > 0 {
+                meta_parts.push(format!("logical={lw}x{lh}"));
+            }
+        }
+        if let Some(sf) = meta
+            .get("scale_factor")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                meta.get("scale_factor_x100")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .map(|v| (v as f64) / 100.0)
+            })
+        {
+            meta_parts.push(format!("scale_factor={sf:.2}"));
+        }
+        if let Some(cid) = meta
+            .get("capture_id")
+            .or_else(|| meta.get("post_capture_id"))
+            .or_else(|| val.get("post_capture_id"))
+            .or_else(|| val.get("capture_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta_parts.push(format!("capture_id={cid}"));
+        }
+        if let Some(fid) = meta.get("frame_id").and_then(Value::as_u64) {
             meta_parts.push(format!("frame_id={fid}"));
         }
-    } else if let Some(stdout) = val.get("stdout").and_then(Value::as_str) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(stdout) {
-            if let Some(summary) = parsed.get("summary").and_then(Value::as_str) {
-                meta_parts.push(summary.to_string());
-            }
+        if let Some(marks) = meta
+            .get("som_marks_count")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            meta_parts.push(format!("som_marks_count={marks}"));
+        }
+        if let Some(summary) = meta
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta_parts.push(summary.to_string());
+        }
+        if let Some(legend) = meta
+            .get("som_legend")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let truncated = if legend.chars().count() > 1600 {
+                let mut s: String = legend.chars().take(1599).collect();
+                s.push('…');
+                s
+            } else {
+                legend.to_string()
+            };
+            som_legend_block = Some(truncated);
         }
     }
 
-    let caption = if meta_parts.is_empty() {
+    let mut caption = if meta_parts.is_empty() {
         format!("- Screenshot from `{tool_name}`")
     } else {
         format!("- Screenshot from `{tool_name}` ({})", meta_parts.join(", "))
     };
+    if let Some(legend) = som_legend_block {
+        caption.push_str("\n  SoM Legend:\n");
+        caption.push_str(&legend);
+    }
     Some((caption, attachment))
 }
 
@@ -4389,6 +4579,7 @@ impl HermesEngine {
             talk_coordinator: Arc::new(Mutex::new(TalkCoordinator::new())),
             computer_broker: Arc::new(Mutex::new(ComputerLeaseBroker::new())),
             computer_provider: RwLock::new(None),
+            computer_use_coordinator: RwLock::new(None),
             bot_browser: RwLock::new(None),
             browser_sessions: RwLock::new(browser_sessions),
             browser_subagent_manager: RwLock::new(Arc::clone(&browser_subagent_manager)),
@@ -4947,6 +5138,8 @@ impl HermesEngine {
         let mut working_history = history_records.to_vec();
         self.heal_session_tool_history(session_id, &mut working_history);
         let history_records = &working_history;
+        let had_actual_before = guard.last_actual_context_tokens.is_some()
+            && guard.last_actual_message_count == Some(history_records.len());
         let before_state = self.build_session_context_state(
             session_id,
             chosen_model,
@@ -4959,6 +5152,26 @@ impl HermesEngine {
             None,
         );
         let before_tokens = before_state.usage.used_tokens;
+        let before_estimated_tokens = if had_actual_before {
+            let mut est_guard = guard.clone();
+            est_guard.last_actual_context_tokens = None;
+            est_guard.last_actual_message_count = None;
+            self.build_session_context_state(
+                session_id,
+                chosen_model,
+                window_tokens,
+                assembled,
+                provider_tools,
+                history_records,
+                None,
+                &est_guard,
+                None,
+            )
+            .usage
+            .used_tokens
+        } else {
+            before_tokens
+        };
         let started_inst = std::time::Instant::now();
         let (compaction_id, started_at_ms) = match existing_compaction {
             Some((id, started)) => (id.to_string(), started),
@@ -5056,6 +5269,7 @@ impl HermesEngine {
                 text: "You compact conversation history into a concise, accurate handoff summary. Preserve exact facts, file paths, symbol names, commands, decisions, and pending tasks. Never invent information.".to_string(),
                 cache_ephemeral: false,
             }];
+            sum_req.stream = false;
             sum_req.temperature = Some(0.1);
             sum_req.max_tokens = Some(1_024);
             match tokio::time::timeout(
@@ -5124,7 +5338,15 @@ impl HermesEngine {
             &guard,
             None,
         );
-        let after_tokens = post_probe.usage.used_tokens;
+        let after_estimated_tokens = post_probe.usage.used_tokens;
+        let after_tokens = if had_actual_before && before_estimated_tokens > after_estimated_tokens {
+            let saved = before_estimated_tokens.saturating_sub(after_estimated_tokens);
+            before_tokens
+                .saturating_sub(saved)
+                .min(after_estimated_tokens)
+        } else {
+            after_estimated_tokens
+        };
         let duration_ms = started_inst.elapsed().as_millis().max(1) as u64;
         let after_share = (after_tokens as f32) / (window_tokens.max(1) as f32);
 
@@ -5648,6 +5870,25 @@ impl HermesEngine {
             .and_then(|g| g.clone())
     }
 
+    pub fn set_computer_use_coordinator(
+        &self,
+        coordinator: Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>,
+    ) {
+        if let Ok(mut guard) = self.inner.computer_use_coordinator.write() {
+            *guard = Some(coordinator);
+        }
+    }
+
+    pub fn computer_use_coordinator(
+        &self,
+    ) -> Option<Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>> {
+        self.inner
+            .computer_use_coordinator
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     pub fn set_bot_browser(
         &self,
         orchestrator: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
@@ -5861,6 +6102,12 @@ impl HermesEngine {
 
         let mut h = DefaultHasher::new();
         ts_fp.hash(&mut h);
+        effective_ctx
+            .terminal_backend
+            .local_desktop_mode
+            .hash(&mut h);
+        effective_ctx.computer_provider.is_some().hash(&mut h);
+        effective_ctx.computer_use_enabled.hash(&mut h);
         self.inner
             .browser_subagent_only_mode
             .load(Ordering::SeqCst)
@@ -6546,6 +6793,7 @@ impl HermesEngine {
         ctx.talk_coordinator = Arc::clone(&self.inner.talk_coordinator);
         ctx.computer_broker = Arc::clone(&self.inner.computer_broker);
         ctx.computer_provider = self.computer_provider();
+        ctx.computer_use_coordinator = self.computer_use_coordinator();
         ctx.bot_browser = self.bot_browser();
         ctx.browser_sessions = Some(self.browser_registry());
         ctx.browser_subagent_manager = Some(self.browser_subagent_manager());
@@ -9203,14 +9451,17 @@ impl HermesEngine {
                         }
                     }
 
-                    // Collect visual screenshots returned by computer/CUA tools so multimodal
-                    // models directly SEE the captured window/screen (critical for Qt/WeChat/custom UIs).
+                    // Collect visual screenshots returned by computer/CUA tools (including post-action
+                    // screenshots and batch trailing observations) so multimodal models directly SEE
+                    // before/after state across consecutive steps.
                     if result.success {
                         if let Some(img_item) =
                             extract_tool_result_vision_image(&tc.name, result.structured.as_ref())
                         {
+                            let batch_cap = resolve_cua_recent_images_limit(&effective_display_model)
+                                .max(1);
                             deferred_tool_images.push(img_item);
-                            if deferred_tool_images.len() > 2 {
+                            while deferred_tool_images.len() > batch_cap {
                                 deferred_tool_images.remove(0);
                             }
                         }
@@ -9262,27 +9513,35 @@ impl HermesEngine {
 
             // Inject tool-captured screenshots as a multimodal `role="user"` observation message
             // right after the contiguous tool_result block (universally supported by OpenAI
-            // ChatCompletions, CodexResponses, Anthropic Messages, and Gemini), while pruning
-            // older synthetic screenshot payloads to keep multi-step CUA loops lean.
+            // ChatCompletions, CodexResponses, Anthropic Messages, and Gemini), retaining the
+            // last `only_n_most_recent_images` screenshots (default 3, 0 for text-only models)
+            // so the VLM can visually compare before/after across consecutive steps without
+            // exploding context.
             if !deferred_tool_images.is_empty() && !short_circuit_after_batch {
-                for prev in llm_messages.iter_mut() {
-                    if prev.role == ProviderMessageRole::User
-                        && prev
-                            .content
-                            .starts_with(COMPUTER_SCREENSHOT_OBSERVATION_MARKER)
-                        && !prev.images.is_empty()
-                    {
-                        prev.images.clear();
-                    }
-                }
+                let only_n_most_recent_images =
+                    resolve_cua_recent_images_limit(&effective_display_model);
                 let mut captions = Vec::with_capacity(deferred_tool_images.len());
                 let mut images = Vec::with_capacity(deferred_tool_images.len());
                 for (caption, img) in deferred_tool_images {
                     captions.push(caption);
-                    images.push(img);
+                    if only_n_most_recent_images > 0 {
+                        images.push(img);
+                    }
                 }
+                if images.len() > only_n_most_recent_images {
+                    let drop_count = images.len() - only_n_most_recent_images;
+                    images.drain(0..drop_count);
+                }
+                let prior_keep = only_n_most_recent_images.saturating_sub(images.len());
+                prune_old_cua_observation_images(&mut llm_messages, prior_keep);
+
+                let guidance = if only_n_most_recent_images == 0 {
+                    "Text-only model mode active (image bytes omitted; rely on AX tree, SoM legend, and observations above)."
+                } else {
+                    "Inspect the attached image(s) directly (up to recent before/after frames retained). Prefer `som_id` or `element_token` first; when clicking pixel `(x, y)`, pair with `capture_id` and explicit `coord_space` (`logical` relative to window_bounds origin, `image` matching image WxH, or `normalized_1000`)."
+                };
                 let obs_text = format!(
-                    "{COMPUTER_SCREENSHOT_OBSERVATION_MARKER}\n{}\nInspect the attached image(s) directly to read on-screen text, contacts, and messages. When clicking window coordinates, use logical pixels relative to window_bounds origin (or logical display coordinates for full-screen captures).",
+                    "{COMPUTER_SCREENSHOT_OBSERVATION_MARKER}\n{}\n{guidance}",
                     captions.join("\n")
                 );
                 llm_messages.push(ProviderChatMessage {
@@ -12240,5 +12499,100 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("Browser Control Hint"))
         );
+    }
+
+    #[test]
+    fn test_cua_multi_image_retention_enriched_caption_and_coordinator_wiring() {
+        assert_eq!(resolve_cua_recent_images_limit("claude-sonnet-4"), 3);
+        assert_eq!(resolve_cua_recent_images_limit("gpt-5"), 3);
+        assert_eq!(resolve_cua_recent_images_limit("gemini-2.5-pro"), 3);
+        assert_eq!(resolve_cua_recent_images_limit("deepseek-r1"), 0);
+        assert_eq!(resolve_cua_recent_images_limit("qwen2.5-coder-32b"), 0);
+
+        let jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
+        let data_url = format!("data:image/jpeg;base64,{jpeg_b64}");
+        let post_structured = json!({
+            "post_frame_data_url": data_url,
+            "post_capture_id": "cap_post_42",
+            "stdout": json!({
+                "pid": 1234,
+                "window_id": 56,
+                "image_width": 1280,
+                "image_height": 800,
+                "logical_width": 640,
+                "logical_height": 400,
+                "scale_factor": 2.0,
+                "som_marks_count": 7,
+                "som_legend": "[#1] Search (AXTextField)"
+            }).to_string(),
+        });
+        let (cap, att) = extract_tool_result_vision_image("computer_use", Some(&post_structured))
+            .expect("must extract post_frame_data_url");
+        assert_eq!(att.mime_type, "image/jpeg");
+        assert!(cap.contains("image=1280x800"));
+        assert!(cap.contains("logical=640x400"));
+        assert!(cap.contains("scale_factor=2.00"));
+        assert!(cap.contains("capture_id=cap_post_42"));
+        assert!(cap.contains("som_marks_count=7"));
+        assert!(cap.contains("[#1] Search"));
+
+        // Prune retains exactly the last 2 prior images (total 3 when 1 new image arrives).
+        let mk_obs = |tag: &str| ProviderChatMessage {
+            role: ProviderMessageRole::User,
+            content: format!("{COMPUTER_SCREENSHOT_OBSERVATION_MARKER}\n{tag}"),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            cache_control: None,
+            images: vec![att.clone()],
+            audio: Vec::new(),
+            phase: None,
+        };
+        let mut msgs = vec![mk_obs("step1"), mk_obs("step2"), mk_obs("step3"), mk_obs("step4")];
+        prune_old_cua_observation_images(&mut msgs, 2);
+        assert!(msgs[0].images.is_empty());
+        assert!(msgs[1].images.is_empty());
+        assert_eq!(msgs[2].images.len(), 1);
+        assert_eq!(msgs[3].images.len(), 1);
+
+        // set_computer_use_coordinator propagates into build_tool_context.
+        let engine = HermesEngine::in_memory().expect("in-memory engine");
+        assert!(engine.computer_use_coordinator().is_none());
+        let gate = Arc::new(
+            fabushi_harness::computer_use::ComputerUsePolicyGate::new(
+                fabushi_harness::computer_use::ComputerUsePermissionMode::Standard,
+                Arc::new(fabushi_harness::security::approval::ApprovalLedger::new()),
+            )
+            .expect("gate"),
+        );
+        let caps = fabushi_harness::computer_use::LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            fabushi_harness::computer_use::SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = Arc::new(fabushi_harness::computer_use::LiveComputerUseCoordinator::new(
+            gate,
+            caps,
+            fabushi_harness::computer_use::CuaDriverSidecarConfig::default(),
+        ));
+        engine.set_computer_use_coordinator(Arc::clone(&coord));
+        assert!(engine.computer_use_coordinator().is_some());
+        let ctx = engine.build_tool_context_with_user(
+            "sess-coord",
+            Some(1),
+            None,
+            None,
+            1,
+            None,
+            0,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(ctx.computer_use_coordinator.is_some());
     }
 }

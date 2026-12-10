@@ -72,14 +72,16 @@ const MUTATING_SEMANTIC_TOOLS: &[&str] = &[
     "semantic_click", "semantic_action", "perform_element_action", "click_element",
     "set_element_value", "focus_window", "raise_window", "resize_window", "move_window",
     "minimize_window", "close_window", "targeted_action", "computer_targeted_action",
+    "invoke_menu", "computer_invoke_menu", "window_manage", "computer_window_manage",
 ];
 
 const MUTATING_INPUT_TOOLS: &[&str] = &[
     "click", "left_click", "right_click", "double_click", "triple_click", "middle_click",
-    "mouse_move", "mouse_down", "mouse_up", "mouse_click", "mouse_drag", "drag", "scroll",
-    "type", "type_text", "input_text", "key", "key_press", "key_down", "key_up", "hotkey",
-    "shortcut", "press_key", "computer_use", "computer_click", "computer_type", "computer_key",
-    "computer_drag", "computer_scroll", "computer_move",
+    "mouse_move", "mouse_down", "mouse_up", "mouse_click", "mouse_drag", "parallel_mouse_drag",
+    "drag", "scroll", "type", "type_text", "input_text", "focus_and_type", "key", "key_press",
+    "key_down", "key_up", "hotkey", "shortcut", "press_key", "computer_use", "computer_run_steps",
+    "computer_click", "computer_type", "computer_key", "computer_drag", "computer_scroll",
+    "computer_move",
 ];
 
 const PRIVILEGED_HOST_SUBSTRINGS: &[&str] = &[

@@ -110,8 +110,14 @@ impl CursorPresenceHub {
         } else {
             0.0
         };
-        if cursor.shape.trim().is_empty() {
-            cursor.shape = "arrow".to_string();
+        if let Some(typed_shape) = cursor.cursor_shape {
+            cursor.shape = typed_shape.as_str().to_string();
+        } else if let Some(parsed) = gpui_telegram_proto::CursorShape::parse_opt(&cursor.shape) {
+            cursor.cursor_shape = Some(parsed);
+            cursor.shape = parsed.as_str().to_string();
+        } else {
+            cursor.cursor_shape = Some(gpui_telegram_proto::CursorShape::Arrow);
+            cursor.shape = gpui_telegram_proto::CursorShape::Arrow.as_str().to_string();
         }
         if cursor.updated_at_ms <= 0 {
             cursor.updated_at_ms = now_ms;

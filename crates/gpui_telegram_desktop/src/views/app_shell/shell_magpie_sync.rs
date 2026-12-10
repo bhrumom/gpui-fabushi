@@ -1307,6 +1307,7 @@ impl AppShell {
             state.active_provider.eq_ignore_ascii_case("fabushi"),
             fabushi_active_model,
         );
+        self.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
         self.sync_local_fabushi_provider_preferences();
         if let Some(ref s) = subs {
             self.magpie_local.server_subscriptions = s.clone();
@@ -1413,6 +1414,7 @@ impl AppShell {
             stcx.notify();
         });
         self.sync_provider_recovery_progress_to_views(cx);
+        self.sync_active_bot_execution_hud_to_stage(cx);
         cx.notify();
     }
 
@@ -1525,6 +1527,8 @@ impl AppShell {
                         shell.apply_magpie_state_and_subscriptions_to_views(state, subs, cx);
                     }
                     Err(e) => {
+                        shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+                        shell.sync_active_bot_execution_hud_to_stage(cx);
                         let msg = format!("AI provider sync error: {e}");
                         shell.settings_router.update(cx, |sr, scx| {
                             if let Some(ref ap) = sr.settings_ai_providers {
@@ -1552,6 +1556,8 @@ impl AppShell {
             return;
         }
         self.magpie_local.bootstrapped_auth_generation = Some(fence.auth_generation);
+        self.bot_browser.local_subscriptions_bootstrap_in_progress = true;
+        self.sync_active_bot_execution_hud_to_stage(cx);
 
         let token = fence.token.clone();
         let expected_epoch = fence.client_epoch;
@@ -1561,13 +1567,19 @@ impl AppShell {
         let fence_pre = fence.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence_pre.preflight_ui(&weak, app).await {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.bot_browser.local_subscriptions_bootstrap_in_progress = false;
+                        shell.sync_active_bot_execution_hud_to_stage(cx);
+                    }
+                });
                 return;
             }
             let scan_base = base_url.clone();
             let base_tok = base_url.clone();
             let tok_task = token.clone();
             let client_task = client.clone();
-            let Ok(Some((outcome, subs_res))) = client
+            let bootstrap_res = client
                 .runtime()
                 .spawn(async move {
                     let mut local_items = tokio::task::spawn_blocking(move || {
@@ -1609,7 +1621,18 @@ impl AppShell {
                     Some((outcome, subs_res))
                 })
                 .await
-            else {
+                .ok()
+                .flatten();
+
+            let Some((outcome, subs_res)) = bootstrap_res else {
+                let _ = weak.update(app, |shell, cx| {
+                    if fence.is_valid(shell) {
+                        shell.bot_browser.local_subscriptions_bootstrap_in_progress = false;
+                        shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+                        shell.sync_active_bot_execution_hud_to_stage(cx);
+                        cx.notify();
+                    }
+                });
                 return;
             };
 
@@ -1617,6 +1640,7 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
+                shell.bot_browser.local_subscriptions_bootstrap_in_progress = false;
                 shell.magpie_local.discovered_items = outcome.local_items;
                 shell.magpie_local.discovered_health = outcome.local_health;
                 if let Some(state) = outcome.state {
@@ -1624,7 +1648,9 @@ impl AppShell {
                     shell.apply_magpie_state_and_subscriptions_to_views(state, subs, cx);
                 } else {
                     let _ = shell.ensure_first_party_fabushi_cloud_registered(false, None);
+                    shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
                     shell.sync_local_health_to_fabushi();
+                    shell.sync_active_bot_execution_hud_to_stage(cx);
                 }
                 // Immediately fetch real upstream rate limits + Fabushi Cloud billing/hosted models.
                 shell.refresh_live_billing_center(cx);

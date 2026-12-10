@@ -1333,6 +1333,14 @@ pub(crate) fn build_enriched_bot_turn_context(
         prompt_blocks.push(persona_body);
     }
 
+    prompt_blocks.push(
+        "## Cloud Execution Surface\n\
+         - execution_surface: `cloud_server` (you are executing on the Fabushi Cloud Linux server, NOT on the user's local macOS/Windows computer).\n\
+         - `terminal`, `read_file`, `write_file`, and `search_files` operate ONLY inside your isolated cloud Linux workspace—NEVER run `terminal(hostname; uname -a)` expecting the user's Mac/PC.\n\
+         - To inspect or control the user's local desktop apps (e.g. WeChat, Finder, Chrome, local windows/files), ALWAYS call `computer_*` tools (`computer_windows`, `computer_window_state`, `computer_use`, `computer_exec`, `computer_file`, `computer_screen`) targeting `default_computer_id` below."
+            .to_string(),
+    );
+
     if !nodes.is_empty() || default_computer_id.is_some() {
         let mut comp_lines = vec!["## Live Computer Node Inventory".to_string()];
         if let Some(ref def_id) = default_computer_id {
@@ -2364,7 +2372,7 @@ impl StreamConsumerState {
             | HermesEvent::BrowserTakeoverRequired { .. } => false,
             HermesEvent::Error { code, message } => {
                 self.saw_terminal_event = true;
-                self.terminal_error = Some(format!("⚠️ **执行失败 ({code})**：{message}"));
+                self.terminal_error = Some(format!("⚠️ **执行失败 ({code} · 云端)**：{message}"));
                 if code == "PROVIDER_ERROR" {
                     self.needs_provider_button = true;
                 }
@@ -2395,9 +2403,9 @@ impl StreamConsumerState {
             .filter(|s| s.status == StepStatus::Err)
             .count();
         let header = if failed > 0 {
-            format!("🔧 **执行步骤 ({done}/{total} · {failed} 步失败)**")
+            format!("🔧 **执行步骤 ({done}/{total} · {failed} 步失败 · 云端)**")
         } else {
-            format!("🔧 **执行步骤 ({done}/{total})**")
+            format!("🔧 **执行步骤 ({done}/{total} · 云端)**")
         };
         let mut lines = vec![header];
         let max_display = 8;
@@ -10718,5 +10726,52 @@ mod tests {
             "最终答案",
             "continuation iteration must replace round_answer_buf rather than concatenating stale draft"
         );
+    }
+
+    #[test]
+    fn cloud_stream_consumer_tags_steps_and_errors_with_cloud_origin_preserving_prefixes() {
+        let mut consumer = StreamConsumerState::new();
+        consumer.apply_event(HermesEvent::ToolStart {
+            tool_call_id: "c1".to_string(),
+            tool_name: "computer_status".to_string(),
+            arguments: serde_json::json!({}),
+        });
+        consumer.apply_event(HermesEvent::ToolResult {
+            tool_call_id: "c1".to_string(),
+            tool_name: "computer_status".to_string(),
+            success: true,
+            output: "ok".to_string(),
+            duration_ms: 14,
+            inline_buttons: Vec::new(),
+            ui_actions: Vec::new(),
+        });
+        consumer.apply_event(HermesEvent::Error {
+            code: "PROVIDER_ERROR".to_string(),
+            message: "HTTP 429 RESOURCE_EXHAUSTED".to_string(),
+        });
+        let rendered = consumer.render(true, None);
+        assert!(rendered.contains("🔧 **执行步骤 (1/1 · 云端)**"));
+        assert!(rendered.contains("⚠️ **执行失败 (PROVIDER_ERROR · 云端)**：HTTP 429"));
+    }
+
+    #[test]
+    fn cloud_enriched_prompt_explicitly_distinguishes_cloud_terminal_from_user_desktop() {
+        let (_guard, state) = test_state("cloud_surface_prompt");
+        let (sp_opt, _) = build_enriched_bot_turn_context(
+            &state,
+            100500,
+            Some(777_000),
+            Some("Fabushi AI"),
+            None,
+            None,
+            None,
+            &[],
+            false,
+        );
+        let sp = sp_opt.expect("enriched prompt");
+        assert!(sp.contains("## Cloud Execution Surface"));
+        assert!(sp.contains("cloud_server"));
+        assert!(sp.contains("NOT on the user's local macOS/Windows computer"));
+        assert!(sp.contains("computer_windows"));
     }
 }

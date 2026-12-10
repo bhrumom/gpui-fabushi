@@ -1629,6 +1629,12 @@ impl ComputerCloudProvider for ComputerControlService {
                     | RemoteComputerOp::ListWindows { .. }
                     | RemoteComputerOp::GetWindowState { .. }
                     | RemoteComputerOp::TargetedAction { .. }
+                    | RemoteComputerOp::InvokeMenu { .. }
+                    | RemoteComputerOp::WindowManage { .. }
+                    | RemoteComputerOp::LaunchApp { .. }
+                    | RemoteComputerOp::KillApp { .. }
+                    | RemoteComputerOp::ClipboardRead { .. }
+                    | RemoteComputerOp::ClipboardWrite { .. }
                     | RemoteComputerOp::VerifyState { .. }
                     | RemoteComputerOp::ListPresence
             );
@@ -1831,6 +1837,11 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
                 include_screenshot: req.include_screenshot,
                 capture_mode,
                 crop_bounds: req.crop_bounds,
+                since: req.since.clone(),
+                query: req.query.clone(),
+                tree_format: req.tree_format.clone(),
+                include_accessibility_tree: req.include_accessibility_tree,
+                max_image_dimension: req.max_image_dimension,
             })
         }
         "targeted_action" => {
@@ -1904,10 +1915,11 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
                 .or(req.command.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| req.rich_action.as_ref().map(|_| "rich_action".to_string()))
                 .ok_or_else(|| {
                     TelegramError::Validation("Missing action for targeted_action".to_string())
-                })?
-                .to_string();
+                })?;
             Ok(RemoteComputerOp::TargetedAction {
                 session_id: req.session_id.clone(),
                 target,
@@ -1924,8 +1936,123 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
                 key: req.key.clone(),
                 modifiers: req.modifiers.clone(),
                 expected_frame_id: req.expected_frame_id,
+                som_id: req.som_id,
+                capture_id: req.capture_id.clone(),
+                coord_space: req.coord_space.clone(),
+                include_post_screenshot: req.include_post_screenshot.or(req.include_screenshot),
+                rich_action: req.rich_action.clone(),
             })
         }
+        "invoke_menu" => {
+            let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
+                TelegramError::Validation("Missing positive pid for invoke_menu".to_string())
+            })?;
+            let path: Vec<String> = if !req.menu_path.is_empty() {
+                req.menu_path
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                let raw_path = req.text.as_deref().or(req.path.as_deref()).unwrap_or("");
+                raw_path
+                    .split(['>', '/'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            if path.is_empty() {
+                return Err(TelegramError::Validation(
+                    "invoke_menu requires non-empty menu path".to_string(),
+                ));
+            }
+            let delivery = match req
+                .delivery_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("background") => InputDeliveryMode::Background,
+                Some("foreground") => InputDeliveryMode::Foreground,
+                _ => InputDeliveryMode::Auto,
+            };
+            Ok(RemoteComputerOp::InvokeMenu {
+                session_id: req.session_id.clone(),
+                pid,
+                window_id: req.window_id,
+                path,
+                delivery,
+            })
+        }
+        "window_manage" => {
+            let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
+                TelegramError::Validation("Missing positive pid for window_manage".to_string())
+            })?;
+            let window_id = req.window_id.ok_or_else(|| {
+                TelegramError::Validation("Missing window_id for window_manage".to_string())
+            })?;
+            let op_name = req
+                .action
+                .as_deref()
+                .or(req.command.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation("Missing op/action for window_manage".to_string())
+                })?
+                .to_string();
+            Ok(RemoteComputerOp::WindowManage {
+                session_id: req.session_id.clone(),
+                pid,
+                window_id,
+                op: op_name,
+                x: req.x,
+                y: req.y,
+                width: req
+                    .width
+                    .or_else(|| req.end_x.and_then(|v| u32::try_from(v).ok())),
+                height: req
+                    .height
+                    .or_else(|| req.end_y.and_then(|v| u32::try_from(v).ok())),
+            })
+        }
+        "launch_app" => {
+            let target = req
+                .command
+                .as_deref()
+                .or(req.bundle_id.as_deref())
+                .or(req.text.as_deref())
+                .or(req.path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation("Missing target app for launch_app".to_string())
+                })?
+                .to_string();
+            Ok(RemoteComputerOp::LaunchApp {
+                target,
+                args: req.launch_args.clone(),
+                urls: req.launch_urls.clone(),
+            })
+        }
+        "kill_app" => Ok(RemoteComputerOp::KillApp {
+            pid: req.pid,
+            bundle_id: req.bundle_id.clone().or_else(|| {
+                req.text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            }),
+        }),
+        "clipboard_read" => Ok(RemoteComputerOp::ClipboardRead {
+            include_text: req.include_text.unwrap_or(true),
+        }),
+        "clipboard_write" => Ok(RemoteComputerOp::ClipboardWrite {
+            text: req.text.clone().or_else(|| req.content.clone()),
+            image_path: req.image_path.clone(),
+            file_path: req.file_path.clone().or_else(|| req.path.clone()),
+        }),
         "verify_state" => {
             let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
                 TelegramError::Validation("Missing positive pid for verify_state".to_string())
@@ -2162,6 +2289,12 @@ fn op_summary(op: &RemoteComputerOp) -> &'static str {
         RemoteComputerOp::ListWindows { .. } => "list_windows",
         RemoteComputerOp::GetWindowState { .. } => "get_window_state",
         RemoteComputerOp::TargetedAction { .. } => "targeted_action",
+        RemoteComputerOp::InvokeMenu { .. } => "invoke_menu",
+        RemoteComputerOp::WindowManage { .. } => "window_manage",
+        RemoteComputerOp::LaunchApp { .. } => "launch_app",
+        RemoteComputerOp::KillApp { .. } => "kill_app",
+        RemoteComputerOp::ClipboardRead { .. } => "clipboard_read",
+        RemoteComputerOp::ClipboardWrite { .. } => "clipboard_write",
         RemoteComputerOp::VerifyState { .. } => "verify_state",
         RemoteComputerOp::ListPresence => "list_presence",
         RemoteComputerOp::TestConnection => "test_connection",
@@ -3063,6 +3196,12 @@ async fn execute_local_fs_and_shell_op(
         | RemoteComputerOp::ListWindows { .. }
         | RemoteComputerOp::GetWindowState { .. }
         | RemoteComputerOp::TargetedAction { .. }
+        | RemoteComputerOp::InvokeMenu { .. }
+        | RemoteComputerOp::WindowManage { .. }
+        | RemoteComputerOp::LaunchApp { .. }
+        | RemoteComputerOp::KillApp { .. }
+        | RemoteComputerOp::ClipboardRead { .. }
+        | RemoteComputerOp::ClipboardWrite { .. }
         | RemoteComputerOp::VerifyState { .. } => RemoteComputerCommandResult {
             command_id: command_id.to_string(),
             node_id: node_id.to_string(),
@@ -4259,6 +4398,8 @@ fn enforce_assist_guest_op_permissions(
         RemoteComputerOp::ClipboardGet
         | RemoteComputerOp::ClipboardSet { .. }
         | RemoteComputerOp::SyncClipboard { .. }
+        | RemoteComputerOp::ClipboardRead { .. }
+        | RemoteComputerOp::ClipboardWrite { .. }
             if !perms.allow_clipboard =>
         {
             Err("Clipboard synchronization is disabled for this remote assist session")
@@ -5260,7 +5401,13 @@ mod tests {
                 include_screenshot: Some(false),
                 capture_mode: None,
                 crop_bounds: None,
+                since: None,
+                query: None,
+                tree_format: None,
+                include_accessibility_tree: None,
+                max_image_dimension: None,
             },
+            RemoteComputerOp::ClipboardRead { include_text: true },
             RemoteComputerOp::VerifyState {
                 session_id: Some("s1".into()),
                 pid: 42,
@@ -5281,31 +5428,72 @@ mod tests {
             );
         }
 
-        let mutating = RemoteComputerOp::TargetedAction {
-            session_id: Some("s1".into()),
-            target: ActionTarget::Window {
+        let mutating_ops = vec![
+            RemoteComputerOp::TargetedAction {
+                session_id: Some("s1".into()),
+                target: ActionTarget::Window {
+                    pid: 42,
+                    window_id: 7,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "press".into(),
+                element_token: Some("s00000001:0".into()),
+                x: None,
+                y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: Some(1),
+                som_id: None,
+                capture_id: None,
+                coord_space: None,
+                include_post_screenshot: None,
+                rich_action: None,
+            },
+            RemoteComputerOp::InvokeMenu {
+                session_id: Some("s1".into()),
+                pid: 42,
+                window_id: Some(7),
+                path: vec!["File".into(), "Save".into()],
+                delivery: InputDeliveryMode::Auto,
+            },
+            RemoteComputerOp::WindowManage {
+                session_id: Some("s1".into()),
                 pid: 42,
                 window_id: 7,
+                op: "minimize".into(),
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
-            delivery: InputDeliveryMode::Background,
-            action: "press".into(),
-            element_token: Some("s00000001:0".into()),
-            x: None,
-            y: None,
-            end_x: None,
-            end_y: None,
-            scroll_x: None,
-            scroll_y: None,
-            text: None,
-            key: None,
-            modifiers: Vec::new(),
-            expected_frame_id: Some(1),
-        };
-        assert_eq!(
-            evaluate_node_authorization(&node, None, Some(100), &mutating, false, None),
-            Ok(true),
-            "TargetedAction MUST require approval under AllowReadOnly"
-        );
+            RemoteComputerOp::LaunchApp {
+                target: "Notes".into(),
+                args: Vec::new(),
+                urls: Vec::new(),
+            },
+            RemoteComputerOp::KillApp {
+                pid: Some(42),
+                bundle_id: None,
+            },
+            RemoteComputerOp::ClipboardWrite {
+                text: Some("hello".into()),
+                image_path: None,
+                file_path: None,
+            },
+        ];
+        for mutating in &mutating_ops {
+            assert_eq!(
+                evaluate_node_authorization(&node, None, Some(100), mutating, false, None),
+                Ok(true),
+                "mutating op {} MUST require approval under AllowReadOnly",
+                op_summary(mutating)
+            );
+        }
 
         let mapped_caps = agent_input_to_remote_op(&AgentComputerExecInput {
             op: "get_capabilities".into(),

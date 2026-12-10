@@ -1196,6 +1196,7 @@ mod imp {
             None
         };
 
+        let pacing = crate::input_pacing::InputPacingConfig::from_env();
         // Step 1: leading stamped MouseMoved primer so target NSView/renderer updates cursor tracking.
         build_and_post_mouse_event(
             &source,
@@ -1212,7 +1213,7 @@ mod imp {
             group_id,
             flags,
         )?;
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(pacing.mouse_primer_duration());
 
         // Step 2 (Chromium / Electron): off-screen (-1, -1) decoy click to satisfy user-activation gate.
         if is_chromium && is_left {
@@ -1270,7 +1271,7 @@ mod imp {
                 group_id,
                 flags,
             )?;
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(pacing.click_gap_duration());
             build_and_post_mouse_event(
                 &source,
                 pid,
@@ -1287,7 +1288,7 @@ mod imp {
                 flags,
             )?;
             if idx < pairs {
-                std::thread::sleep(Duration::from_millis(75));
+                std::thread::sleep(pacing.multi_click_gap_duration());
             }
         }
 
@@ -1534,6 +1535,15 @@ mod imp {
     }
 
     fn execute_background_type(pid: u32, wid: u32, text: &str) -> Result<String, BackgroundRefusal> {
+        if crate::input_pacing::needs_clipboard_paste(text) {
+            return Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!(
+                    "non-ASCII/CJK/multi-line text in pid {pid} requires foreground clipboard-guarded paste to avoid Qt/Electron/IME silent drops; escalate with delivery='foreground' or delivery='auto'"
+                ),
+                Some("foreground"),
+            ));
+        }
         let source = private_event_source()?;
         // Prime target window as in-app key window without raising or stealing user focus.
         let _key_scope = InAppKeyScope::enter(pid, wid, true);

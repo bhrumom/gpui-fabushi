@@ -470,6 +470,7 @@ fn capabilities_and_presence_ttl_expiry() {
             active_action: Some("click".to_string()),
             is_human: false,
             updated_at_ms: t0,
+            ..Default::default()
         },
         t0,
     )
@@ -487,6 +488,7 @@ fn capabilities_and_presence_ttl_expiry() {
             active_action: None,
             is_human: true,
             updated_at_ms: t0,
+            ..Default::default()
         },
         t0,
     )
@@ -771,10 +773,9 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
         })
         .unwrap();
     assert!(snap.snapshot_id.starts_with('s'));
-    assert!(snap
-        .frame_data_url
-        .as_deref()
-        .is_some_and(|url| url.starts_with("data:image/jpeg;base64,")));
+    assert!(snap.frame_data_url.as_deref().is_some_and(|url| {
+        url.starts_with("data:image/jpeg;base64,") || url.starts_with("data:image/png;base64,")
+    }));
     let tree = snap.tree.as_ref().expect("window tree must be present");
     assert!(tree.element_token.is_some());
     let text_field = tree
@@ -1489,13 +1490,13 @@ fn cua_window_capture_modes_som_ax_vision_and_zoom_crop() {
             include_screenshot: false,
             capture_mode: Some(WindowCaptureMode::Som),
             crop_bounds: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(som.tree.is_some());
-    assert!(som
-        .frame_data_url
-        .as_deref()
-        .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+    assert!(som.frame_data_url.as_deref().is_some_and(|u| {
+        u.starts_with("data:image/jpeg;base64,") || u.starts_with("data:image/png;base64,")
+    }));
 
     // 2. Ax mode: AX tree ONLY, zero screen capture.
     let ax_only = runtime
@@ -1507,6 +1508,7 @@ fn cua_window_capture_modes_som_ax_vision_and_zoom_crop() {
             include_screenshot: true,
             capture_mode: Some(WindowCaptureMode::Ax),
             crop_bounds: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(ax_only.tree.is_some());
@@ -1522,6 +1524,7 @@ fn cua_window_capture_modes_som_ax_vision_and_zoom_crop() {
             include_screenshot: false,
             capture_mode: Some(WindowCaptureMode::Vision),
             crop_bounds: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(vision_only.tree.is_none());
@@ -1540,6 +1543,7 @@ fn cua_window_capture_modes_som_ax_vision_and_zoom_crop() {
             include_screenshot: false,
             capture_mode: Some(WindowCaptureMode::Vision),
             crop_bounds: Some([100, 80, 320, 180]),
+            ..Default::default()
         })
         .unwrap();
     assert!(zoomed.tree.is_none());
@@ -1601,4 +1605,186 @@ fn macos_cgevent_utf16_chunking_and_capabilities_v2_fields() {
         .active_cua_backend
         .as_deref()
         .is_some_and(|b| b.contains("Fabushi")));
+}
+
+#[test]
+fn cua_2_0_parity_pacing_scale_motion_diff_cjk_marker_and_shapes() {
+    use fabushi_remote_engine::cursor_motion::{
+        MotionParams, MotionTiming, MoveRequest, Pt, format_key_combo_chip, idle_float_offset,
+        plan_move,
+    };
+    use fabushi_remote_engine::desktop_capture_scale::{
+        CaptureTargetKey, CoordinateSpace, RegisterCaptureRequest, SessionCaptureScaleRegistry,
+    };
+    use fabushi_remote_engine::input_pacing::{InputPacingConfig, needs_clipboard_paste};
+    use fabushi_remote_engine::snapshot_store::{
+        compute_ax_diff_markdown, project_ax_tree_markdown,
+    };
+    use fabushi_remote_engine::trajectory::{
+        FastForwardSegmentKind, plan_recording_fast_forward, render_click_marker_rgba,
+    };
+    use gpui_telegram_proto::{
+        AccessibilityNodeDto, CursorMotionStyle, CursorShape, TrajectoryStepDto,
+    };
+    use image::{Rgba, RgbaImage};
+
+    init_headless();
+
+    // 1. InputPacingConfig bounds & CJK/Unicode clipboard-paste guard.
+    let pacing = InputPacingConfig::default().clamped();
+    assert_eq!(pacing.mouse_primer_ms, 12);
+    assert_eq!(pacing.click_gap_ms, 28);
+    assert_eq!(pacing.multi_click_gap_ms, 80);
+    assert!(needs_clipboard_paste("你好 Muse"));
+    assert!(needs_clipboard_paste("line1\nline2"));
+    assert!(!needs_clipboard_paste("ok"));
+
+    // 2. DesktopCaptureScale: image / normalized_1000 scaling & atomic one-use capture_id.
+    let scales = SessionCaptureScaleRegistry::new();
+    let win_target = ActionTarget::Window {
+        pid: 99,
+        window_id: 777,
+    };
+    let rec = scales.register_capture(RegisterCaptureRequest {
+        session_id: "scale-test".to_string(),
+        target: CaptureTargetKey::from_action_target(&win_target),
+        logical_width: 1000,
+        logical_height: 800,
+        image_width: 500,
+        image_height: 400,
+        scale_factor: 2.0,
+        window_bounds: Some([0, 0, 1000, 800]),
+        crop_bounds: None,
+    });
+    assert_eq!(rec.map_to_logical(CoordinateSpace::Image, 250, 200), (500, 400));
+    assert_eq!(
+        rec.map_to_logical(CoordinateSpace::Normalized1000, 500, 500),
+        (500, 400)
+    );
+    assert!(scales
+        .consume_capture_id("scale-test", &rec.capture_id, &win_target)
+        .is_ok());
+    assert_eq!(
+        scales
+            .consume_capture_id("scale-test", &rec.capture_id, &win_target)
+            .unwrap_err()
+            .refusal_code(),
+        Some("capture_expired")
+    );
+
+    // 3. 120Hz cursor_motion: SignatureArc + Fitts' Law + idle float easing to 0 at impact + chips.
+    let traj = plan_move(
+        &MotionParams {
+            style: CursorMotionStyle::SignatureArc,
+            timing: MotionTiming::Fitts,
+            ..Default::default()
+        },
+        &MoveRequest {
+            from: Pt::new(10.0, 20.0),
+            to: Pt::new(610.0, 420.0),
+            target_rect: Some([580.0, 400.0, 60.0, 40.0]),
+            seed: "parity".to_string(),
+            ends_with_click: true,
+        },
+    );
+    let end_sample = traj.sample_at(traj.duration());
+    assert!((end_sample.x - 610.0).abs() < 1e-6);
+    assert!((end_sample.y - 420.0).abs() < 1e-6);
+    let at_impact = idle_float_offset(1.25, 1.0);
+    assert_eq!((at_impact.dx_pt, at_impact.dy_pt, at_impact.tilt_rad), (0.0, 0.0, 0.0));
+    assert_eq!(format_key_combo_chip("c", &["cmd".to_string()]), "⌘C");
+
+    // 4. AX query="a|b" ancestor-preserving filter, observations split & incremental diff.
+    let tree = AccessibilityNodeDto {
+        element_id: "root".to_string(),
+        role: "AXWindow".to_string(),
+        name: Some("WeChat".to_string()),
+        children: vec![
+            AccessibilityNodeDto {
+                element_id: "obs".to_string(),
+                role: "AXStaticText".to_string(),
+                value: Some("Muse online".to_string()),
+                ..Default::default()
+            },
+            AccessibilityNodeDto {
+                element_id: "btn".to_string(),
+                role: "AXButton".to_string(),
+                name: Some("Send".to_string()),
+                actions: vec!["press".to_string()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let proj = project_ax_tree_markdown(&tree, Some("send|muse"), 50);
+    assert!(proj.tree_markdown.contains("AXWindow \"WeChat\""));
+    assert!(proj.tree_markdown.contains("AXButton \"Send\""));
+    assert_eq!(proj.observations, vec!["AXStaticText: Muse online"]);
+
+    let store = SnapshotStore::new();
+    let s1 = store
+        .insert_snapshot(SnapshotInsertRequest {
+            session_id: "diff-sess".to_string(),
+            pid: 10,
+            window_id: 20,
+            frame_id: Some(1),
+            scale_factor_x100: 200,
+            bounds: [0, 0, 800, 600],
+            elements: vec![SnapshotElementInput {
+                element_id: "tf".to_string(),
+                ax_path: "0/0".to_string(),
+                role: "AXTextField".to_string(),
+                value: Some("old".to_string()),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    let s2 = store
+        .insert_snapshot(SnapshotInsertRequest {
+            session_id: "diff-sess".to_string(),
+            pid: 10,
+            window_id: 20,
+            frame_id: Some(2),
+            scale_factor_x100: 200,
+            bounds: [0, 0, 800, 600],
+            elements: vec![SnapshotElementInput {
+                element_id: "tf".to_string(),
+                ax_path: "0/0".to_string(),
+                role: "AXTextField".to_string(),
+                value: Some("new".to_string()),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    assert!(compute_ax_diff_markdown(&s1, &s2).contains("~ [0] AXTextField val=\"new\""));
+
+    // 5. Red click marker & labeled recording_fast_forward plan + all 14 CursorShapes.
+    let base_img = RgbaImage::from_pixel(64, 64, Rgba([20, 20, 20, 255]));
+    let marked = render_click_marker_rgba(&base_img, 32, 32);
+    assert_eq!(marked.get_pixel(32, 32), &Rgba([239, 68, 68, 255]));
+
+    let ff_steps = vec![
+        TrajectoryStepDto {
+            step_index: 0,
+            timestamp_ms: 1_000,
+            action_name: "click".to_string(),
+            duration_ms: 200,
+            ..Default::default()
+        },
+        TrajectoryStepDto {
+            step_index: 1,
+            timestamp_ms: 8_000,
+            action_name: "type".to_string(),
+            duration_ms: 300,
+            ..Default::default()
+        },
+    ];
+    let plan = plan_recording_fast_forward(&ff_steps, 10_000.0);
+    assert!(plan.iter().any(|s| s.kind == FastForwardSegmentKind::Skip));
+    assert!(plan.iter().any(|s| s.kind == FastForwardSegmentKind::RealTime));
+
+    assert_eq!(CursorShape::ALL.len(), 14);
+    for shape in CursorShape::ALL {
+        assert_eq!(CursorShape::parse_opt(shape.as_str()), Some(shape));
+    }
 }

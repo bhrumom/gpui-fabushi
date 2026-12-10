@@ -13,10 +13,14 @@
 //!   components; optional external binaries (`cua-driver`, `lume`, `docker`, `podman`) are
 //!   probed honestly and invoked shell-free under process-group supervision.
 
+pub mod batch;
+mod budget_guard;
 pub mod live_coordinator;
 pub mod policy;
+pub mod recovery_hint;
 pub mod router;
 pub mod sandbox_guest;
+mod script_flow;
 pub mod sidecar_driver;
 pub mod stream_events;
 pub mod teleport;
@@ -28,17 +32,34 @@ mod tests;
 #[cfg(test)]
 mod tests_cua_v2;
 #[cfg(test)]
+mod tests_cua_v2_parity;
+#[cfg(test)]
 mod tests_sandbox_router;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use batch::{
+    BATCH_NUDGE_THRESHOLD, BatchNudgeTracker, CuaBatchExecutionPlan, CuaBatchInterruptReason,
+    CuaBatchObserveConfig, CuaBatchRequest, CuaBatchResult, CuaBatchStep, CuaBatchStepOutcome,
+    CuaBatchValidationError, CuaFlowOp, CuaScriptFlowRunner, MAX_BATCH_WAIT_MS,
+    MAX_CUA_BATCH_STEPS, MAX_SCRIPT_FLOW_DEPTH, MAX_SCRIPT_FLOW_STEPS, PlannedBatchStep,
+    detect_mid_batch_focus_or_dialog_shift, find_unique_stale_token_replacement,
+    is_stale_element_token_error,
+};
 pub use live_coordinator::{LiveComputerUseCoordinator, RouteError};
 pub use policy::{
     ComputerCapabilityManifest, ComputerDeliveryMode, ComputerPolicyDecision,
     ComputerToolEvalRequest, ComputerUsePolicyGate, CuaToolActionClass,
     FORBIDDEN_COMPUTER_TRUST_KEYS, MAX_VERIFY_PREDICATES, PreflightEvaluation,
     classify_computer_tool, sanitize_computer_tool_args,
+};
+pub use recovery_hint::{
+    CoordGeometryHint, CuaActionEffect, CuaBudgetConfig, CuaBudgetExceeded, CuaBudgetSnapshot,
+    CuaCommitState, CuaSessionBudgetRegistry, CuaTrajectoryBudgetGuard, ENV_CUA_MAX_IMAGE_TOKENS,
+    ENV_CUA_MAX_STEPS, ENV_CUA_MAX_USD_BUDGET, MAX_RECOVERY_HINT_CHARS, NormalizedOperatorCall,
+    OperatorNormalizer, RecoveryGuidance, RecoveryHintContext, build_recovery_hint_and_next_call,
+    clamp_recovery_hint, normalize_action_name,
 };
 pub use router::{
     ComputerExecutionBackend, ComputerUseRouter, HostComputerCapabilities, HostOs, RouteDecision,

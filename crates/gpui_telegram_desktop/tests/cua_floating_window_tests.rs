@@ -287,11 +287,23 @@ fn cua_floating_window_live_frame_decoding_cursors_and_takeover_transitions() {
                 active_action: Some("click".to_string()),
                 is_human: false,
                 updated_at_ms: 1_760_000_002_100,
+                cursor_shape: Some(gpui_telegram_proto::remote_control_contracts::CursorShape::Pointer),
+                motion_style: Some(
+                    gpui_telegram_proto::remote_control_contracts::CursorMotionStyle::SignatureArc,
+                ),
+                key_combo_chip: Some("⌘C".to_string()),
+                delivery_chip: Some("Auto".to_string()),
+                target_chip: Some("WeChat".to_string()),
+                target_window_bounds: Some([100, 80, 900, 700]),
             },
         },
     };
     let _ = tabs.apply_cua_stream_event(&cursor_ev_1);
     assert_eq!(tabs.cua_stream_state(&win_id).unwrap().agent_cursors.len(), 1);
+    assert_eq!(
+        tabs.cua_stream_state(&win_id).unwrap().target_logical_bounds,
+        Some([100, 80, 900, 700])
+    );
 
     // Takeover Watch -> Interactive -> Watch roundtrip.
     let takeover_ev = ComputerWindowStreamEventDto {
@@ -451,6 +463,7 @@ fn cua_trajectory_timeline_scrubbing_and_pip_shared_state_sync() {
                 delivery_mode: InputDeliveryMode::Background,
                 before_frame_b64: Some(png_b64.clone()),
                 after_frame_b64: Some(png_b64.clone()),
+                click_marker_frame_b64: Some(png_b64.clone()),
                 verify_passed: Some(true),
                 verify_summary: Some("Note editor opened".to_string()),
                 duration_ms: 320,
@@ -465,6 +478,7 @@ fn cua_trajectory_timeline_scrubbing_and_pip_shared_state_sync() {
                 delivery_mode: InputDeliveryMode::Background,
                 before_frame_b64: Some(png_b64.clone()),
                 after_frame_b64: Some(png_b64),
+                click_marker_frame_b64: None,
                 verify_passed: Some(false),
                 verify_summary: Some("Focus shifted before commit".to_string()),
                 duration_ms: 410,
@@ -491,9 +505,14 @@ fn cua_trajectory_timeline_scrubbing_and_pip_shared_state_sync() {
         2
     );
 
-    // System PiP shared state sync mirrors mode, status, and source badge accurately.
+    // System PiP shared state sync mirrors mode, presentation, pause, status, and source badge accurately.
     state.controller = TakeoverController::User;
     state.mode = WindowStreamMode::Interactive;
+    state.paused = true;
+    state.pip_presentation =
+        gpui_telegram_desktop::views::cua_pip_window::CuaPipPresentationMode::CompactNotchPill;
+    state.last_frame_age_ms = 420;
+    state.target_idle = true;
     state.status = FloatingCuaConnectionStatus::HumanCheckpoint {
         reason: "login".to_string(),
         message: "Sign in to workspace".to_string(),
@@ -502,6 +521,14 @@ fn cua_trajectory_timeline_scrubbing_and_pip_shared_state_sync() {
     assert_eq!(pip.window_id, "float-win-9");
     assert_eq!(pip.bound_chat_id, 303);
     assert_eq!(pip.mode, CuaPipDisplayMode::Interactive);
+    assert_eq!(
+        pip.presentation,
+        gpui_telegram_desktop::views::cua_pip_window::CuaPipPresentationMode::CompactNotchPill
+    );
+    assert!(pip.paused);
+    assert_eq!(pip.last_frame_age_ms, 420);
+    assert!(pip.target_idle);
+    assert_eq!(pip.trajectory_steps_count, 2);
     assert_eq!(pip.source_badge, "Local Window");
     assert!(matches!(pip.status, CuaPipStatus::HumanCheckpoint { .. }));
 }
@@ -538,6 +565,43 @@ fn cua_floating_source_classification_and_non_loopback_sandbox_rejection() {
     );
     assert!(matches!(local, FloatingCuaSourceKind::LocalWindow { .. }));
     assert!(!local.is_sandbox());
+    assert!(local.is_local_host());
+
+    // Local Desktop targets (including `local:{uid}:{device_id}`, `local_desktop`, and matching
+    // local device IDs) MUST classify as `LocalDesktop`, NEVER `RemoteNode`!
+    let local_desk_scoped = FloatingCuaSourceKind::from_event_with_local_device(
+        "local:100500:dev-ts-90679b1f5f70b7bc",
+        &StreamTargetKind::Desktop { display_id: Some(0) },
+        None,
+        Some("dev-ts-90679b1f5f70b7bc"),
+        None,
+    );
+    assert!(matches!(
+        local_desk_scoped,
+        FloatingCuaSourceKind::LocalDesktop { display_id: Some(0), .. }
+    ));
+    assert!(local_desk_scoped.is_local_host());
+    assert_eq!(local_desk_scoped.badge_label(false), "Local Desktop");
+
+    let local_desk_alias = FloatingCuaSourceKind::from_event(
+        "local_desktop",
+        &StreamTargetKind::Desktop { display_id: None },
+        None,
+    );
+    assert!(matches!(
+        local_desk_alias,
+        FloatingCuaSourceKind::LocalDesktop { .. }
+    ));
+
+    let genuine_remote = FloatingCuaSourceKind::from_event_with_local_device(
+        "cloud:prod-worker-01",
+        &StreamTargetKind::Desktop { display_id: None },
+        None,
+        Some("dev-ts-90679b1f5f70b7bc"),
+        Some("local:100500:dev-ts-90679b1f5f70b7bc"),
+    );
+    assert!(matches!(genuine_remote, FloatingCuaSourceKind::RemoteNode { .. }));
+    assert!(!genuine_remote.is_local_host());
 
     // Non-loopback sandbox attachment MUST fail closed with honest Unavailable status.
     let bad_attachment = SandboxStreamAttachmentDto {
@@ -557,4 +621,126 @@ fn cua_floating_source_classification_and_non_loopback_sandbox_rejection() {
     let content = FloatingTabContent::ComputerWindowStream(bad_state);
     assert_eq!(content.kind_badge(false), "Docker Sandbox");
     assert_eq!(content.display_title(false), "Evil");
+}
+
+#[test]
+fn cua_auto_pop_system_pip_policy_respects_user_dismiss_and_overrides_on_checkpoint() {
+    let mut rt = ShellCuaRuntimeState::new();
+    // Brand new stream auto-pops System PiP immediately.
+    assert!(rt.should_auto_pop_system_pip("sess-wechat-1", false));
+
+    // Explicit user close suppresses mid-session routine re-pops for that stream ID.
+    rt.mark_auto_pip_dismissed("sess-wechat-1");
+    assert!(!rt.should_auto_pop_system_pip("sess-wechat-1", false));
+
+    // HumanCheckpointTriggered ALWAYS overrides dismissal so user sees 2FA/login prompt!
+    assert!(rt.should_auto_pop_system_pip("sess-wechat-1", true));
+
+    // A brand new CUA session opens cleanly without being blocked by an older dismissed session.
+    assert!(rt.should_auto_pop_system_pip("sess-safari-2", false));
+
+    rt.clear_auto_pip_dismissed("sess-wechat-1");
+    assert!(rt.should_auto_pop_system_pip("sess-wechat-1", false));
+}
+
+#[test]
+fn cua_retina_logical_coordinate_mapping_prevents_downscale_overshoot() {
+    use gpui_telegram_desktop::views::app_shell::shell_floating_cua::map_normalized_point_to_target_logical;
+
+    // 900x700 logical WeChat window captured at 2x Retina & downscaled to 1280x995 stream frame:
+    // Clicking center (0.5, 0.5) MUST map to logical (450, 350), NOT frame pixel (640, 498)!
+    let (wx, wy) = map_normalized_point_to_target_logical(
+        0.5,
+        0.5,
+        Some([120, 80, 900, 700]),
+        1280,
+        995,
+        true,
+    );
+    assert!((wx - 450).abs() <= 1, "expected logical window x~450, got {wx}");
+    assert!((wy - 350).abs() <= 1, "expected logical window y~350, got {wy}");
+
+    // Secondary desktop monitor with non-zero origin [1440, 0, 1920, 1080] downscaled to 1280x720:
+    let (dx, dy) = map_normalized_point_to_target_logical(
+        0.5,
+        0.5,
+        Some([1440, 0, 1920, 1080]),
+        1280,
+        720,
+        false,
+    );
+    assert!((dx - 2400).abs() <= 1, "expected desktop logical x~2400, got {dx}");
+    assert!((dy - 540).abs() <= 1, "expected desktop logical y~540, got {dy}");
+}
+
+#[test]
+fn cua_keyboard_release_chord_and_14_cursor_shape_visual_metrics() {
+    use gpui::Modifiers;
+    use gpui_telegram_desktop::views::computer_workbench::{
+        cursor_shape_glyph, cursor_visual_state, is_keyboard_release_chord,
+        keyboard_release_chord_hint, resolve_cursor_normalized_xy,
+    };
+    use gpui_telegram_proto::remote_control_contracts::CursorShape;
+
+    // Control+Option (macOS) / Ctrl+Alt (Win/Linux) triggers keyboard release chord.
+    let chord_mods = Modifiers {
+        control: true,
+        alt: true,
+        shift: false,
+        platform: false,
+        function: false,
+    };
+    assert!(is_keyboard_release_chord("alt", chord_mods));
+    assert!(is_keyboard_release_chord("control", chord_mods));
+    assert!(!is_keyboard_release_chord("c", chord_mods));
+    assert!(!keyboard_release_chord_hint(true).is_empty());
+    assert!(!keyboard_release_chord_hint(false).is_empty());
+
+    // All 14 semantic CursorShapes map to non-empty glyphs.
+    for shape in CursorShape::ALL {
+        let g = cursor_shape_glyph(Some(shape), shape.as_str());
+        assert!(!g.is_empty(), "empty glyph for cursor shape {shape:?}");
+    }
+
+    // Active click zeroes idle float offset, activates click ripple & squish, and renders key combo chip.
+    let cursor = AgentCursorPresenceDto {
+        session_id: "agent-cua".to_string(),
+        label: "Fabushi".to_string(),
+        x: 300,
+        y: 220,
+        nx: 0.4,
+        ny: 0.4,
+        shape: "pointer".to_string(),
+        badge: None,
+        active_action: Some("click".to_string()),
+        is_human: false,
+        updated_at_ms: 10_000,
+        cursor_shape: Some(CursorShape::Pointer),
+        motion_style: None,
+        key_combo_chip: Some("⌘C".to_string()),
+        delivery_chip: Some("Auto".to_string()),
+        target_chip: Some("WeChat".to_string()),
+        target_window_bounds: Some([0, 0, 900, 700]),
+    };
+    let m = cursor_visual_state(&cursor, 10_150);
+    assert_eq!(m.shape, CursorShape::Pointer);
+    assert_eq!(m.idle_dx, 0.0);
+    assert_eq!(m.idle_dy, 0.0);
+    assert!(m.show_click_ripple);
+    assert!(m.key_combo_alpha > 0.5);
+    assert_eq!(resolve_cursor_normalized_xy(&cursor), (0.4, 0.4));
+
+    // When a producer leaves (nx, ny) at (0, 0) while providing real window coords + bounds,
+    // resolve_cursor_normalized_xy derives exact window-relative coords instead of pinning to (0,0).
+    let unnormalized = AgentCursorPresenceDto {
+        x: 550,
+        y: 430,
+        nx: 0.0,
+        ny: 0.0,
+        target_window_bounds: Some([100, 80, 900, 700]),
+        ..cursor
+    };
+    let (rx, ry) = resolve_cursor_normalized_xy(&unnormalized);
+    assert!((rx - 0.5).abs() < 0.01, "expected rx~0.5, got {rx}");
+    assert!((ry - 0.5).abs() < 0.01, "expected ry~0.5, got {ry}");
 }

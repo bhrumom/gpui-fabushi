@@ -598,6 +598,7 @@ pub fn trajectory_summary_json(dto: &CuaTrajectoryDto) -> Value {
                 "delivery_mode": s.delivery_mode.as_str(),
                 "has_before_frame": s.before_frame_b64.is_some(),
                 "has_after_frame": s.after_frame_b64.is_some(),
+                "has_click_marker_frame": s.click_marker_frame_b64.is_some(),
                 "verify_passed": s.verify_passed,
                 "verify_summary": s.verify_summary,
                 "duration_ms": s.duration_ms,
@@ -631,5 +632,12 @@ fn cap_step_thumbnails(step: &mut TrajectoryStepDto) {
         .is_some_and(|s| s.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES)
     {
         step.after_frame_b64 = None;
+    }
+    if step
+        .click_marker_frame_b64
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES)
+    {
+        step.click_marker_frame_b64 = None;
     }
 }

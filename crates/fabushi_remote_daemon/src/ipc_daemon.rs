@@ -22,7 +22,7 @@ use fabushi_remote_engine::terminal::{PtyMuxServer, handle_terminal_ipc_method};
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use fabushi_remote_engine::{EngineResult, RemoteEngineError};
 use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, InputDeliveryMode, StatePredicateDto, WindowCaptureMode,
+    ActionTarget, InputDeliveryMode, RichCuaAction, StatePredicateDto, WindowCaptureMode,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, PowerActionKind, RemoteSessionDto,
@@ -950,6 +950,25 @@ impl LocalIpcHandler for DaemonServices {
                     } else {
                         None
                     };
+                    let since = match optional_str(p, "since") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let query = match optional_str(p, "query") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let tree_format = match optional_str(p, "tree_format") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let include_accessibility_tree = p
+                        .get("include_accessibility_tree")
+                        .and_then(|v| v.as_bool());
+                    let max_image_dimension = match optional_u32(p, "max_image_dimension") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
                     let state_req = WindowStateRequest {
                         session_id,
                         pid,
@@ -958,6 +977,11 @@ impl LocalIpcHandler for DaemonServices {
                         include_screenshot,
                         capture_mode,
                         crop_bounds,
+                        since,
+                        query,
+                        tree_format,
+                        include_accessibility_tree,
+                        max_image_dimension,
                     };
                     match self.cua_runtime.get_window_state(&state_req) {
                         Ok(snapshot) => match serde_json::to_value(snapshot) {
@@ -988,8 +1012,31 @@ impl LocalIpcHandler for DaemonServices {
                             return LocalIpcResponse::err(req.id, "invalid_params", msg);
                         }
                     };
-                    let action = match require_non_empty_str(p, "action") {
-                        Ok(s) => s.to_string(),
+                    let rich_action = if let Some(rv) = p.get("rich_action").filter(|v| !v.is_null())
+                    {
+                        match serde_json::from_value::<RichCuaAction>(rv.clone()) {
+                            Ok(r) => Some(r),
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'rich_action': {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let action = match optional_str(p, "action") {
+                        Ok(Some(s)) if !s.trim().is_empty() => s.to_string(),
+                        Ok(_) if rich_action.is_some() => "rich_action".to_string(),
+                        Ok(_) => {
+                            return LocalIpcResponse::err(
+                                req.id,
+                                "invalid_params",
+                                "missing non-empty 'action' or 'rich_action'",
+                            );
+                        }
                         Err(msg) => {
                             return LocalIpcResponse::err(req.id, "invalid_params", msg);
                         }
@@ -1117,6 +1164,20 @@ impl LocalIpcHandler for DaemonServices {
                         Ok(v) => v,
                         Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
                     };
+                    let som_id = match optional_u32(p, "som_id") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let capture_id = match optional_str(p, "capture_id") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let coord_space = match optional_str(p, "coord_space") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let include_post_screenshot =
+                        p.get("include_post_screenshot").and_then(|v| v.as_bool());
                     let action_req = TargetedActionRequest {
                         session_id,
                         expected_override_epoch: Some(verified_epoch),
@@ -1134,6 +1195,116 @@ impl LocalIpcHandler for DaemonServices {
                         key,
                         modifiers,
                         expected_frame_id,
+                        som_id,
+                        capture_id,
+                        coord_space,
+                        include_post_screenshot,
+                        rich_action,
+                    };
+                    match self.cua_runtime.execute_targeted_action(&action_req).await {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => LocalIpcResponse::ok(req.id, val),
+                            Err(err) => LocalIpcResponse::err(
+                                req.id,
+                                "serialization_failed",
+                                err.to_string(),
+                            ),
+                        },
+                        Err(err) => {
+                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
+                        }
+                    }
+                }
+                "cua.invoke_menu"
+                | "cua.window_manage"
+                | "cua.launch_app"
+                | "cua.kill_app"
+                | "cua.clipboard_read"
+                | "cua.clipboard_write" => {
+                    let verified_epoch = match self.enforce_control_lease(&req.id, &req.method, p) {
+                        Ok(ep) => ep,
+                        Err(resp) => return resp,
+                    };
+                    let session_id = optional_str(p, "session_id")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let pid = optional_u32(p, "pid").ok().flatten();
+                    let window_id = optional_u64(p, "window_id").ok().flatten();
+                    let target = match (pid, window_id) {
+                        (Some(p_id), Some(w_id)) => ActionTarget::Window {
+                            pid: p_id,
+                            window_id: w_id,
+                        },
+                        _ => ActionTarget::default(),
+                    };
+                    let rich_action = match req.method.as_str() {
+                        "cua.invoke_menu" => RichCuaAction::InvokeMenu {
+                            path: p
+                                .get("path")
+                                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                                .unwrap_or_default(),
+                        },
+                        "cua.window_manage" => RichCuaAction::WindowManage {
+                            op: p
+                                .get("op")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            x: p.get("x").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()),
+                            y: p.get("y").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()),
+                            width: p.get("width").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
+                            height: p.get("height").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
+                        },
+                        "cua.launch_app" => RichCuaAction::LaunchApp {
+                            target: p
+                                .get("target")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            args: p
+                                .get("args")
+                                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                                .unwrap_or_default(),
+                            urls: p
+                                .get("urls")
+                                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                                .unwrap_or_default(),
+                        },
+                        "cua.kill_app" => RichCuaAction::KillApp {
+                            pid,
+                            bundle_id: p
+                                .get("bundle_id")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
+                        },
+                        "cua.clipboard_read" => RichCuaAction::ClipboardRead {
+                            include_text: p
+                                .get("include_text")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                        },
+                        _ => RichCuaAction::ClipboardWrite {
+                            text: p.get("text").and_then(|v| v.as_str()).map(ToString::to_string),
+                            image_path: p
+                                .get("image_path")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
+                            file_path: p
+                                .get("file_path")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
+                        },
+                    };
+                    let action_req = TargetedActionRequest {
+                        session_id,
+                        expected_override_epoch: Some(verified_epoch),
+                        target,
+                        delivery: InputDeliveryMode::Auto,
+                        action: req.method.trim_start_matches("cua.").to_string(),
+                        rich_action: Some(rich_action),
+                        ..TargetedActionRequest::default()
                     };
                     match self.cua_runtime.execute_targeted_action(&action_req).await {
                         Ok(res) => match serde_json::to_value(res) {

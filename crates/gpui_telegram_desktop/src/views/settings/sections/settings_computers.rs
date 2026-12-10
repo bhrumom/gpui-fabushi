@@ -1181,6 +1181,11 @@ mod tests {
                 include_screenshot: Some(true),
                 capture_mode: None,
                 crop_bounds: None,
+                since: None,
+                query: None,
+                tree_format: None,
+                include_accessibility_tree: None,
+                max_image_dimension: None,
             },
             "zh-CN",
         );
@@ -1205,6 +1210,11 @@ mod tests {
                 key: None,
                 modifiers: vec![],
                 expected_frame_id: Some(1),
+                som_id: None,
+                capture_id: None,
+                coord_space: None,
+                include_post_screenshot: None,
+                rich_action: None,
             },
             "en",
         );
@@ -1212,6 +1222,74 @@ mod tests {
             targeted_msg.contains("background")
                 && targeted_msg.contains("press")
                 && targeted_msg.contains("s00000001:3")
+        );
+        assert!(
+            format_remote_op_human_readable(
+                &RemoteComputerOp::InvokeMenu {
+                    session_id: None,
+                    pid: 42,
+                    window_id: Some(7),
+                    path: vec!["File".into(), "Save".into()],
+                    delivery: InputDeliveryMode::Auto,
+                },
+                "en",
+            )
+            .contains("File > Save")
+        );
+        assert!(
+            format_remote_op_human_readable(
+                &RemoteComputerOp::WindowManage {
+                    session_id: None,
+                    pid: 42,
+                    window_id: 7,
+                    op: "maximize".into(),
+                    x: None,
+                    y: None,
+                    width: None,
+                    height: None,
+                },
+                "en",
+            )
+            .contains("maximize")
+        );
+        assert!(
+            format_remote_op_human_readable(
+                &RemoteComputerOp::LaunchApp {
+                    target: "WeChat".into(),
+                    args: vec![],
+                    urls: vec![],
+                },
+                "zh-CN",
+            )
+            .contains("WeChat")
+        );
+        assert!(
+            format_remote_op_human_readable(
+                &RemoteComputerOp::KillApp {
+                    pid: Some(42),
+                    bundle_id: None,
+                },
+                "en",
+            )
+            .contains("42")
+        );
+        assert!(
+            !format_remote_op_human_readable(
+                &RemoteComputerOp::ClipboardRead { include_text: true },
+                "en",
+            )
+            .is_empty()
+        );
+        assert!(
+            format_remote_op_human_readable(
+                &RemoteComputerOp::ClipboardWrite {
+                    text: Some("hello".into()),
+                    image_path: None,
+                    file_path: None,
+                },
+                "en",
+            )
+            .contains("5 chars")
         );
         let verify_msg = format_remote_op_human_readable(
             &RemoteComputerOp::VerifyState {

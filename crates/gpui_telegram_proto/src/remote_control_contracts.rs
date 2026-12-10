@@ -669,6 +669,10 @@ pub struct RemoteSessionTelemetryDto {
     pub relay_mode: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_age_ms: Option<u64>,
+    #[serde(default)]
+    pub target_idle: bool,
 }
 
 /// Granular permissions granted by a host when accepting a Remote Assist session.
@@ -930,6 +934,138 @@ pub struct WindowStreamFrameDto {
     pub dirty_rect: Option<RemoteDirtyRectDto>,
 }
 
+/// Portable 14-variant semantic cursor shape vocabulary shared across presence streams,
+/// native cursor overlays, and remote desktop viewers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShape {
+    #[default]
+    Arrow,
+    #[serde(rename = "i_beam", alias = "ibeam", alias = "text")]
+    IBeam,
+    Pointer,
+    Grab,
+    Grabbing,
+    Crosshair,
+    Move,
+    #[serde(rename = "resize_ns")]
+    ResizeNs,
+    #[serde(rename = "resize_ew")]
+    ResizeEw,
+    #[serde(rename = "resize_nesw")]
+    ResizeNesw,
+    #[serde(rename = "resize_nwse")]
+    ResizeNwse,
+    Wait,
+    Progress,
+    NotAllowed,
+}
+
+impl CursorShape {
+    pub const ALL: [Self; 14] = [
+        Self::Arrow,
+        Self::IBeam,
+        Self::Pointer,
+        Self::Grab,
+        Self::Grabbing,
+        Self::Crosshair,
+        Self::Move,
+        Self::ResizeNs,
+        Self::ResizeEw,
+        Self::ResizeNesw,
+        Self::ResizeNwse,
+        Self::Wait,
+        Self::Progress,
+        Self::NotAllowed,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::IBeam => "i_beam",
+            Self::Pointer => "pointer",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::Crosshair => "crosshair",
+            Self::Move => "move",
+            Self::ResizeNs => "resize_ns",
+            Self::ResizeEw => "resize_ew",
+            Self::ResizeNesw => "resize_nesw",
+            Self::ResizeNwse => "resize_nwse",
+            Self::Wait => "wait",
+            Self::Progress => "progress",
+            Self::NotAllowed => "not_allowed",
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "arrow" | "default" => Some(Self::Arrow),
+            "i_beam" | "ibeam" | "text" | "caret" => Some(Self::IBeam),
+            "pointer" | "hand" | "pointing_hand" => Some(Self::Pointer),
+            "grab" | "open_hand" => Some(Self::Grab),
+            "grabbing" | "closed_hand" => Some(Self::Grabbing),
+            "crosshair" | "cross" => Some(Self::Crosshair),
+            "move" | "all_scroll" => Some(Self::Move),
+            "resize_ns" | "ns_resize" => Some(Self::ResizeNs),
+            "resize_ew" | "ew_resize" => Some(Self::ResizeEw),
+            "resize_nesw" | "nesw_resize" => Some(Self::ResizeNesw),
+            "resize_nwse" | "nwse_resize" => Some(Self::ResizeNwse),
+            "wait" | "busy" => Some(Self::Wait),
+            "progress" => Some(Self::Progress),
+            "not_allowed" | "forbidden" | "no_drop" => Some(Self::NotAllowed),
+            _ => None,
+        }
+    }
+}
+
+/// Physical trajectory planning style for the 120Hz living Agent cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorMotionStyle {
+    #[default]
+    SignatureArc,
+    SpringSettle,
+    Magnetic,
+    CometSwoop,
+    Adaptive,
+    Classic,
+}
+
+impl CursorMotionStyle {
+    pub const ALL: [Self; 6] = [
+        Self::SignatureArc,
+        Self::SpringSettle,
+        Self::Magnetic,
+        Self::CometSwoop,
+        Self::Adaptive,
+        Self::Classic,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SignatureArc => "signature_arc",
+            Self::SpringSettle => "spring_settle",
+            Self::Magnetic => "magnetic",
+            Self::CometSwoop => "comet_swoop",
+            Self::Adaptive => "adaptive",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "signature_arc" | "arc" => Some(Self::SignatureArc),
+            "spring_settle" | "spring" => Some(Self::SpringSettle),
+            "magnetic" => Some(Self::Magnetic),
+            "comet_swoop" | "comet" => Some(Self::CometSwoop),
+            "adaptive" => Some(Self::Adaptive),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+}
+
 /// Visual rendering style for the native click-through Agent cursor overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -946,6 +1082,14 @@ impl NativeCursorOverlayStyle {
             Self::Classic => "classic",
             Self::Magnetic => "magnetic",
             Self::Adaptive => "adaptive",
+        }
+    }
+
+    pub fn to_motion_style(self) -> CursorMotionStyle {
+        match self {
+            Self::Classic => CursorMotionStyle::Classic,
+            Self::Magnetic => CursorMotionStyle::Magnetic,
+            Self::Adaptive => CursorMotionStyle::SignatureArc,
         }
     }
 }
@@ -1032,6 +1176,13 @@ mod tests {
             serde_json::from_str(r#"{"type":"challenge","nonce_hex":"abcd"}"#)
                 .expect("DerpServerFrame::Challenge must deserialize");
         assert!(matches!(challenge, DerpServerFrame::Challenge { nonce_hex } if nonce_hex == "abcd"));
+
+        let legacy_tel: RemoteSessionTelemetryDto = serde_json::from_str(
+            r#"{"session_id":"s1","rtt_ms":10,"fps":30,"bitrate_kbps":1200,"packet_loss_pct":0.0,"encode_ms":4,"decode_ms":2,"codec":"jpeg","relay_mode":"direct","width":1280,"height":720}"#,
+        )
+        .expect("legacy RemoteSessionTelemetryDto must deserialize");
+        assert_eq!(legacy_tel.last_frame_age_ms, None);
+        assert!(!legacy_tel.target_idle);
     }
 
     #[test]
@@ -1221,6 +1372,12 @@ mod tests {
                 active_action: Some("click".to_string()),
                 is_human: false,
                 updated_at_ms: 1_765_000_000_120,
+                cursor_shape: Some(CursorShape::Pointer),
+                motion_style: Some(CursorMotionStyle::SignatureArc),
+                key_combo_chip: None,
+                delivery_chip: Some("bg".to_string()),
+                target_chip: Some("som".to_string()),
+                target_window_bounds: Some([0, 0, 1280, 800]),
             }],
             dirty_rect: Some(RemoteDirtyRectDto {
                 x: 10,
@@ -1234,6 +1391,26 @@ mod tests {
         )
         .expect("deserialize WindowStreamFrameDto");
         assert_eq!(parsed_frame, frame);
+    }
+
+    #[test]
+    fn cursor_shape_and_motion_style_all_variants_roundtrip() {
+        assert_eq!(CursorShape::ALL.len(), 14);
+        for shape in CursorShape::ALL {
+            let encoded = serde_json::to_string(&shape).expect("serialize CursorShape");
+            let decoded: CursorShape =
+                serde_json::from_str(&encoded).expect("deserialize CursorShape");
+            assert_eq!(decoded, shape);
+            assert_eq!(CursorShape::parse_opt(shape.as_str()), Some(shape));
+        }
+        assert_eq!(CursorMotionStyle::ALL.len(), 6);
+        for style in CursorMotionStyle::ALL {
+            let encoded = serde_json::to_string(&style).expect("serialize CursorMotionStyle");
+            let decoded: CursorMotionStyle =
+                serde_json::from_str(&encoded).expect("deserialize CursorMotionStyle");
+            assert_eq!(decoded, style);
+            assert_eq!(CursorMotionStyle::parse_opt(style.as_str()), Some(style));
+        }
     }
 
     #[test]

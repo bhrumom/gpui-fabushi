@@ -385,6 +385,15 @@ pub fn execute_window_background(
         }
         EventKind::TextInput => {
             let text = req.text.as_deref().unwrap_or("");
+            if crate::input_pacing::needs_clipboard_paste(text)
+                && (is_chromium_target_window(hwnd) || has_chromium_descendant(hwnd))
+            {
+                return Err(BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "non-ASCII/CJK/multi-line text on Chromium/Electron requires foreground clipboard-guarded paste (FocusGuard auto-restores prior window)".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                });
+            }
             post_type_text(hwnd, text)
         }
         EventKind::Keystroke | EventKind::KeyCombo => {

@@ -483,8 +483,9 @@ impl FabushiMobileAppCore {
                 .apps_root()
                 .parent()
                 .unwrap_or_else(|| self.installer.apps_root());
-            let canon_root = std::fs::canonicalize(sandbox_root)
-                .unwrap_or_else(|_| sandbox_root.to_path_buf());
+            let canon_root = crate::workspace::normalize_git_path(
+                std::fs::canonicalize(sandbox_root).unwrap_or_else(|_| sandbox_root.to_path_buf()),
+            );
             let mut policy = WebMcpFileResolutionPolicy::for_workspace(&canon_root);
             policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
             policy.denied_paths = [

@@ -22,12 +22,14 @@ use gpui_telegram_proto::computer_contracts::{
     TeleportTransferResultDto, TrajectoryStepDto,
 };
 use gpui_telegram_proto::remote_control_contracts::{
-    StreamTargetKind, WindowStreamMode, WindowStreamTicketDto,
+    StreamTargetKind, WindowStreamFrameDto, WindowStreamMode, WindowStreamTicketDto,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
+use super::batch::BatchNudgeTracker;
+use super::budget_guard::CuaSessionBudgetRegistry;
 use super::policy::{
     ComputerToolEvalRequest, ComputerUsePolicyGate, CuaToolActionClass, classify_computer_tool,
 };
@@ -76,6 +78,8 @@ pub struct LiveComputerUseCoordinator {
     teleport: Arc<TeleportCoordinator>,
     stream_events: Arc<ComputerStreamEventBus>,
     trajectories: Arc<TrajectoryStore>,
+    batch_nudge: BatchNudgeTracker,
+    budget_registry: CuaSessionBudgetRegistry,
     prefer_sidecar: bool,
 }
 
@@ -115,6 +119,8 @@ impl LiveComputerUseCoordinator {
             teleport,
             stream_events: Arc::new(ComputerStreamEventBus::default()),
             trajectories: Arc::new(TrajectoryStore::new()),
+            batch_nudge: BatchNudgeTracker::new(),
+            budget_registry: CuaSessionBudgetRegistry::default(),
             prefer_sidecar: false,
         }
     }
@@ -434,6 +440,16 @@ impl LiveComputerUseCoordinator {
         &self.trajectories
     }
 
+    /// Returns the shared per-session [`BatchNudgeTracker`].
+    pub fn batch_nudge_tracker(&self) -> &BatchNudgeTracker {
+        &self.batch_nudge
+    }
+
+    /// Returns the shared per-session [`CuaSessionBudgetRegistry`].
+    pub fn budget_registry(&self) -> &CuaSessionBudgetRegistry {
+        &self.budget_registry
+    }
+
     /// Subscribes to live [`ComputerWindowStreamEventDto`] broadcasts (used by Desktop UI
     /// chat-bound floating software windows and PiP pop-outs).
     pub fn subscribe_stream_events(&self) -> broadcast::Receiver<ComputerWindowStreamEventDto> {
@@ -467,6 +483,19 @@ impl LiveComputerUseCoordinator {
             mode,
             runtime_kind,
         )
+    }
+
+    /// Emits `FrameUpdated` so Desktop UI immediately renders captured screenshots/frames.
+    pub fn emit_frame_updated(
+        &self,
+        session_id: impl Into<String>,
+        bound_chat_id: Option<u64>,
+        node_id: impl Into<String>,
+        target: StreamTargetKind,
+        frame: WindowStreamFrameDto,
+    ) -> usize {
+        self.stream_events
+            .emit_frame_updated(session_id, bound_chat_id, node_id, target, frame)
     }
 
     /// Emits `AgentCursorMoved` whenever the Agent executes a pointer or semantic CUA action.

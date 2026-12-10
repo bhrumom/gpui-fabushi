@@ -711,6 +711,8 @@ impl AppShell {
                         (None, _) => return,
                     };
                     let lang = self.active_lang_id();
+                    let skip_server_bot_reply =
+                        self.should_skip_server_bot_reply(target_chat_id, cx);
                     self.show_non_chat_toast(
                         tr_str(lang, "已分享帖子到会话", "Shared post to chat"),
                         2200,
@@ -748,7 +750,7 @@ impl AppShell {
                                     scheduled_at_ms: None,
                                     inline_keyboard: None,
                                     send_as_peer_id: None,
-                                    skip_server_bot_reply: false,
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = send_client
@@ -781,6 +783,7 @@ impl AppShell {
                     return;
                 }
                 let from_chat = from_chat_u64 as i64;
+                let skip_server_bot_reply = self.should_skip_server_bot_reply(target_chat_id, cx);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     for mid in message_ids {
                         if !fence.preflight_ui(&weak, app).await {
@@ -820,7 +823,7 @@ impl AppShell {
                                     scheduled_at_ms: None,
                                     inline_keyboard: None,
                                     send_as_peer_id: None,
-                                    skip_server_bot_reply: false,
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = send_client
@@ -1923,7 +1926,9 @@ impl AppShell {
                     let t = caption.trim();
                     (!t.is_empty()).then(|| t.to_string())
                 };
-                let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+                let local_bot_target = if self.can_run_local_fabushi_turn(cx)
+                    || self.is_local_fabushi_bootstrap_pending(cx)
+                {
                     self.resolve_fabushi_bot_target(chat_id, cx)
                 } else {
                     None
@@ -1931,7 +1936,9 @@ impl AppShell {
                 let run_local_group = local_bot_target.is_none()
                     && self.is_group_chat_by_id(chat_id, cx)
                     && self.should_run_local_group_orchestration(chat_id, cx);
-                let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+                let skip_server_bot_reply = self.should_skip_server_bot_reply(chat_id, cx)
+                    || local_bot_target.is_some()
+                    || run_local_group;
                 let caption_for_bot = clean_caption.clone();
                 let target_thread_id = {
                     let st = self.stage.read(cx);
@@ -2175,7 +2182,7 @@ impl AppShell {
                                         is_zh,
                                     )
                                 });
-                                s.spawn_local_fabushi_turn_with_attachments_in_thread(
+                                s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                                     chat_id,
                                     target_thread_id,
                                     target,
@@ -2533,6 +2540,7 @@ impl AppShell {
                     scheduled_at_ms: None,
                 };
                 let comment = extra_caption.trim().to_string();
+                let skip_server_bot_reply = self.should_skip_server_bot_reply(target_chat_id, cx);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -2560,6 +2568,7 @@ impl AppShell {
                                     entities: ents,
                                     silent,
                                     client_nonce: Some(c.next_client_nonce()),
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = c.send_message_durable_with_token(&tok, ep, req).await;
@@ -2709,6 +2718,7 @@ impl AppShell {
                         let (wire_text, ents) =
                             crate::views::stage::entities::parse_composer_markup_to_entities(&text);
                         let lang = self.active_lang_id().to_string();
+                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                             if !fence.preflight_ui(&weak, app).await {
                                 return;
@@ -2756,6 +2766,7 @@ impl AppShell {
                                                 send_when_online,
                                                 schedule_repeat_period: repeat_period_seconds,
                                                 client_nonce: Some(c.next_client_nonce()),
+                                                skip_server_bot_reply,
                                                 ..Default::default()
                                             };
                                         let _ = c
@@ -2812,6 +2823,7 @@ impl AppShell {
                         return;
                     }
                     if let Some(fence) = self.capture_client_fence() {
+                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                         let (content, preview) = if let Some(period) = live_period_seconds {
                             let exp =
                                 chrono::Utc::now().timestamp_millis() + i64::from(period) * 1000;
@@ -2873,6 +2885,7 @@ impl AppShell {
                                         text: Some(preview),
                                         content: Some(content),
                                         client_nonce: Some(c.next_client_nonce()),
+                                        skip_server_bot_reply,
                                         ..Default::default()
                                     };
                                     let _ = c.send_message_durable_with_token(&tok, ep, req).await;
@@ -2906,6 +2919,7 @@ impl AppShell {
                         return;
                     }
                     if let Some(fence) = self.capture_client_fence() {
+                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                         let preview = format!("👤 {first_name}");
                         let content = gpui_telegram_proto::message::MessageContent::Contact(
                             gpui_telegram_proto::message::ContactItem {
@@ -2932,6 +2946,7 @@ impl AppShell {
                                         text: Some(preview),
                                         content: Some(content),
                                         client_nonce: Some(c.next_client_nonce()),
+                                        skip_server_bot_reply,
                                         ..Default::default()
                                     };
                                     let _ = c.send_message_durable_with_token(&tok, ep, req).await;
@@ -2960,6 +2975,7 @@ impl AppShell {
                         return;
                     }
                     if let Some(fence) = self.capture_client_fence() {
+                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                         let todo_items: Vec<gpui_telegram_proto::cards::TodoItem> = items
                             .into_iter()
                             .enumerate()
@@ -2996,6 +3012,7 @@ impl AppShell {
                                             ),
                                         ),
                                         client_nonce: Some(c.next_client_nonce()),
+                                        skip_server_bot_reply,
                                         ..Default::default()
                                     };
                                     let _ = c.send_message_durable_with_token(&tok, ep, req).await;
@@ -4159,6 +4176,7 @@ impl AppShell {
                         return;
                     }
                     if let Some(fence) = self.capture_client_fence() {
+                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                         let summary = format!(
                             "Shared {} {} (#{}, req #{})",
                             if peer_type.is_empty() {
@@ -4191,6 +4209,7 @@ impl AppShell {
                                     },
                                 ),
                             ),
+                            skip_server_bot_reply,
                             ..Default::default()
                         };
                         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {

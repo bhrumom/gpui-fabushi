@@ -71,14 +71,18 @@ impl AppShell {
                 )
             });
 
-        // 1. Compact Control Toolbar (Source Badge + Watch/Interactive + PiP + Workbench + Timeline + Spaces)
+        // 1. Compact Control Toolbar (Source Badge + Watch/Interactive + Pause + Stop + PiP + Workbench + Timeline + Spaces)
         let wid_mode = win_id.clone();
+        let wid_pause = win_id.clone();
+        let wid_stop = win_id.clone();
         let wid_pip = win_id.clone();
         let wid_wb = win_id.clone();
         let wid_tl = win_id.clone();
         let wid_launch = win_id.clone();
         let wid_tp = win_id.clone();
         let next_interactive = !is_interactive;
+        let next_paused = !state.paused;
+        let chord_hint = crate::views::computer_workbench::remote_viewer::input_codec::keyboard_release_chord_hint(is_zh);
 
         let toolbar = div()
             .h(px(30.0))
@@ -96,7 +100,7 @@ impl AppShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .px(px(5.5))
@@ -114,7 +118,7 @@ impl AppShell {
                         div()
                             .id(("cua-float-mode-btn", idx))
                             .cursor_pointer()
-                            .px(px(6.5))
+                            .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(6.0))
                             .bg(if is_interactive {
@@ -123,7 +127,7 @@ impl AppShell {
                                 rgb(pal.accent)
                             })
                             .hover(|s| s.opacity(0.9))
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
@@ -138,11 +142,85 @@ impl AppShell {
                                 }),
                             )
                             .child(if is_interactive {
-                                tr_str(lang, "交还助手", "Hand Back to Agent")
+                                tr_str(lang, "交还助手", "Hand Back")
                             } else {
-                                tr_str(lang, "观看中 · 接管", "Watch · Take Over")
+                                tr_str(lang, "接管", "Take Over")
                             }),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-pause-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if state.paused {
+                                rgb(0xF59E0B)
+                            } else {
+                                rgba(0xFFFFFF12)
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if state.paused {
+                                rgb(0x0B1120).into()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_floating_cua_paused(&wid_pause, next_paused, cx);
+                                }),
+                            )
+                            .child(if state.paused {
+                                tr_str(lang, "继续", "Resume")
+                            } else {
+                                tr_str(lang, "暂停", "Pause")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-stop-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(0xDC2626))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let cid = this
+                                        .floating_tabs
+                                        .windows
+                                        .iter()
+                                        .find(|w| w.id == wid_stop)
+                                        .map(|w| w.bound_chat_id)
+                                        .or_else(|| this.stage.read(cx).active_chat_id)
+                                        .unwrap_or(0);
+                                    this.stop_floating_cua_agent_turn(cid, &wid_stop, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "停止", "Stop")),
+                    )
+                    .when(is_interactive, |row| {
+                        row.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(rgba(0xF59E0B22))
+                                .text_size(px(8.5))
+                                .text_color(rgb(0xFDE68A))
+                                .child(chord_hint),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -940,14 +1018,29 @@ impl AppShell {
             .unwrap_or_else(|| total.saturating_sub(1))
             .min(total.saturating_sub(1));
         let selected_step = traj.steps.get(sel_idx);
-        let show_after = state.timeline_show_after;
+        let frame_view = state.timeline_frame_view;
+        let has_click_marker = selected_step
+            .and_then(|st| st.click_marker_frame_b64.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
         let ffmpeg_ok = traj.ffmpeg_render_available;
 
         let step_preview_img = selected_step.and_then(|st| {
-            let b64 = if show_after {
-                st.after_frame_b64.as_deref().or(st.before_frame_b64.as_deref())
-            } else {
-                st.before_frame_b64.as_deref().or(st.after_frame_b64.as_deref())
+            let b64 = match frame_view {
+                1 => st
+                    .click_marker_frame_b64
+                    .as_deref()
+                    .or(st.after_frame_b64.as_deref())
+                    .or(st.before_frame_b64.as_deref()),
+                2 => st
+                    .before_frame_b64
+                    .as_deref()
+                    .or(st.click_marker_frame_b64.as_deref())
+                    .or(st.after_frame_b64.as_deref()),
+                _ => st
+                    .after_frame_b64
+                    .as_deref()
+                    .or(st.click_marker_frame_b64.as_deref())
+                    .or(st.before_frame_b64.as_deref()),
             }?;
             decode_frame_payload_to_render_image("png", b64, 0, 0)
         });
@@ -1050,9 +1143,17 @@ impl AppShell {
                                     .px(px(5.5))
                                     .py(px(1.5))
                                     .rounded(px(5.0))
-                                    .bg(rgba(0xFFFFFF12))
+                                    .bg(if frame_view == 1 && has_click_marker {
+                                        rgba(0xEF444433)
+                                    } else {
+                                        rgba(0xFFFFFF12)
+                                    })
                                     .text_size(px(9.5))
-                                    .text_color(ob.text_secondary())
+                                    .text_color(if frame_view == 1 && has_click_marker {
+                                        rgb(0xFCA5A5).into()
+                                    } else {
+                                        ob.text_secondary()
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -1060,15 +1161,17 @@ impl AppShell {
                                             if let Some(s) =
                                                 this.floating_tabs.cua_stream_state_mut(&wid_ba)
                                             {
-                                                s.timeline_show_after = !s.timeline_show_after;
+                                                s.timeline_frame_view =
+                                                    (s.timeline_frame_view + 1) % 3;
+                                                s.timeline_show_after = s.timeline_frame_view != 2;
                                             }
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if show_after {
-                                        tr_str(lang, "执行后画面", "After")
-                                    } else {
-                                        tr_str(lang, "执行前画面", "Before")
+                                    .child(match frame_view {
+                                        1 => tr_str(lang, "点击标点", "Click Marker"),
+                                        2 => tr_str(lang, "执行前画面", "Before"),
+                                        _ => tr_str(lang, "执行后画面", "After"),
                                     }),
                             )
                             .child(
@@ -1097,7 +1200,7 @@ impl AppShell {
                                         }),
                                     )
                                     .child(if ffmpeg_ok {
-                                        tr_str(lang, "导出视频", "Export MP4")
+                                        tr_str(lang, "导出缩放 MP4", "Auto-Zoom MP4")
                                     } else {
                                         tr_str(lang, "无 ffmpeg", "No ffmpeg")
                                     }),

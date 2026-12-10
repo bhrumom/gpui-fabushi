@@ -290,6 +290,37 @@ impl AppShell {
         if trimmed.is_empty() || self.session_sync.session_token.is_none() {
             return;
         }
+        // Server's `/callback` handler unconditionally runs cloud `handle_ai_bot_reply` for any
+        // `data` starting with `/`. Intercept Local-First Fabushi bots locally so clicking an
+        // inline slash command button NEVER silently triggers a cloud turn behind `• 本机`.
+        if trimmed.starts_with('/') {
+            if let Some(target) = self.resolve_fabushi_bot_target(cid, cx) {
+                if self.can_run_local_fabushi_turn(cx) || self.is_local_fabushi_bootstrap_pending(cx)
+                {
+                    let lang = self.active_lang_id().to_string();
+                    if self.stage.read(cx).active_chat_id == Some(cid) {
+                        let toast = if lang.starts_with("zh") {
+                            format!("已在本机执行 {trimmed}")
+                        } else {
+                            format!("Running {trimmed} locally")
+                        };
+                        self.show_chat_toast(cid, toast, 2200, cx);
+                    }
+                    self.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
+                        cid,
+                        None,
+                        target,
+                        None,
+                        trimmed,
+                        Vec::new(),
+                        Vec::new(),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -620,6 +651,7 @@ impl AppShell {
         let result_id = item.id.clone();
         let query_for_req = query.clone();
         let bot_uname_for_task = clean_bot_uname.clone();
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -649,6 +681,7 @@ impl AppShell {
                 via_bot_id,
                 inline_result_id: Some(result_id.clone()),
                 inline_query: Some(query_for_req.clone()),
+                skip_server_bot_reply,
                 ..ExtendedSendMessageRequest::default()
             };
             let res = fence.client.send_message_extended(&req).await;

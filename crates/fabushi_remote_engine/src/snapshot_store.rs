@@ -491,6 +491,101 @@ impl SnapshotStore {
             .and_then(|queue| queue.iter().rev().find(|s| s.window_id == window_id).cloned())
     }
 
+    /// Looks up a snapshot by explicit `snapshot_id` owned by `session_id`.
+    pub fn snapshot_by_id(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+    ) -> Option<StoredWindowSnapshot> {
+        let sid = session_id.trim();
+        let target_id = snapshot_id.trim();
+        if sid.is_empty() || target_id.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read();
+        for ((bucket_sid, _), queue) in &guard.buckets {
+            if bucket_sid != sid {
+                continue;
+            }
+            if let Some(snap) = queue.iter().find(|s| s.snapshot_id == target_id) {
+                return Some(snap.clone());
+            }
+        }
+        None
+    }
+
+    /// Associates deterministic Set-of-Marks (`GroundingMark`) records with a stored snapshot so
+    /// subsequent actions can target `som_id` directly without guessing coordinates.
+    pub fn store_som_marks(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+        marks: Vec<crate::grounding::GroundingMark>,
+    ) {
+        let sid = session_id.trim().to_string();
+        let snap_id = snapshot_id.trim().to_string();
+        if sid.is_empty() || snap_id.is_empty() {
+            return;
+        }
+        let mut map = som_marks_registry().write();
+        map.insert((sid, snap_id), marks);
+        // Bound map size to prevent unbounded growth across long-lived daemons.
+        if map.len() > MAX_TRACKED_SESSIONS * 2 {
+            let active_keys: std::collections::HashSet<(String, String)> = {
+                let guard = self.inner.read();
+                guard
+                    .buckets
+                    .iter()
+                    .flat_map(|((s, _), q)| q.iter().map(move |snap| (s.clone(), snap.snapshot_id.clone())))
+                    .collect()
+            };
+            map.retain(|k, _| active_keys.contains(k));
+        }
+    }
+
+    /// Resolves a 1-based `som_id` against the latest snapshot for `(session_id, pid, window_id)`
+    /// (or against an explicit `snapshot_id` when supplied).
+    pub fn resolve_som_mark(
+        &self,
+        session_id: &str,
+        pid: u32,
+        window_id: u64,
+        som_id: u32,
+    ) -> EngineResult<(StoredWindowSnapshot, crate::grounding::GroundingMark)> {
+        if som_id == 0 {
+            return Err(RemoteEngineError::InvalidArgument(
+                "som_id must be >= 1 (1-based Set-of-Marks index)".to_string(),
+            ));
+        }
+        let sid = session_id.trim();
+        let snap = self
+            .latest_snapshot_for_window(sid, pid, window_id)
+            .ok_or_else(|| {
+                RemoteEngineError::NotFound(format!(
+                    "no active window snapshot for (pid={pid}, window_id={window_id}) in session '{sid}'; call get_window_state(capture_mode='som') first"
+                ))
+            })?;
+        let map = som_marks_registry().read();
+        let marks = map.get(&(sid.to_string(), snap.snapshot_id.clone())).ok_or_else(|| {
+            RemoteEngineError::NotFound(format!(
+                "snapshot '{}' has no Set-of-Marks grounding table; re-run get_window_state with capture_mode='som'",
+                snap.snapshot_id
+            ))
+        })?;
+        let mark = marks
+            .iter()
+            .find(|m| m.mark_id == som_id)
+            .cloned()
+            .ok_or_else(|| {
+                RemoteEngineError::NotFound(format!(
+                    "som_id #{som_id} not found in snapshot '{}' (available marks: 1..={})",
+                    snap.snapshot_id,
+                    marks.len()
+                ))
+            })?;
+        Ok((snap, mark))
+    }
+
     /// Clears all snapshots belonging to `session_id` (e.g. upon session disconnect).
     pub fn clear_session(&self, session_id: &str) -> usize {
         let sid = session_id.trim();
@@ -505,6 +600,8 @@ impl SnapshotStore {
                 true
             }
         });
+        drop(guard);
+        som_marks_registry().write().retain(|(s, _), _| s != sid);
         removed
     }
 
@@ -514,6 +611,8 @@ impl SnapshotStore {
         let removed: usize = guard.buckets.values().map(VecDeque::len).sum();
         guard.buckets.clear();
         guard.session_touched_ms.clear();
+        drop(guard);
+        som_marks_registry().write().clear();
         removed
     }
 
@@ -524,5 +623,378 @@ impl SnapshotStore {
             .buckets
             .get(&(session_id.trim().to_string(), pid))
             .map_or(0, VecDeque::len)
+    }
+}
+
+fn som_marks_registry(
+) -> &'static RwLock<HashMap<(String, String), Vec<crate::grounding::GroundingMark>>> {
+    static MARKS: std::sync::OnceLock<
+        RwLock<HashMap<(String, String), Vec<crate::grounding::GroundingMark>>>,
+    > = std::sync::OnceLock::new();
+    MARKS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Default maximum accessibility rows formatted in compact markdown view.
+pub const DEFAULT_MARKDOWN_MAX_ELEMENTS: usize = 250;
+/// Maximum static display-only observation rows retained per snapshot.
+pub const MAX_OBSERVATION_ROWS: usize = 500;
+
+/// Compact tree projection result containing markdown rows, separate read-only static
+/// display `observations`, matched counts, and truncation status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedAxTree {
+    pub tree_markdown: String,
+    pub observations: Vec<String>,
+    pub total_elements: usize,
+    pub returned_elements: usize,
+    pub truncated: bool,
+}
+
+fn is_static_observation_role(role: &str, actions: &[String]) -> bool {
+    if !actions.is_empty() {
+        return false;
+    }
+    let low = role.trim().to_ascii_lowercase();
+    low.contains("statictext")
+        || low.contains("static_text")
+        || low.contains("label")
+        || low == "text"
+        || low.contains("heading")
+}
+
+fn parse_query_terms(query: Option<&str>) -> Vec<String> {
+    query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| {
+            q.split('|')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn node_matches_terms(node: &gpui_telegram_proto::AccessibilityNodeDto, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let role = node.role.to_ascii_lowercase();
+    let name = node.name.as_deref().unwrap_or("").to_ascii_lowercase();
+    let value = node.value.as_deref().unwrap_or("").to_ascii_lowercase();
+    terms
+        .iter()
+        .any(|t| role.contains(t) || name.contains(t) || value.contains(t))
+}
+
+fn format_ax_row(
+    idx: usize,
+    depth: usize,
+    node: &gpui_telegram_proto::AccessibilityNodeDto,
+) -> String {
+    let indent = "  ".repeat(depth.min(8));
+    let mut line = format!("{indent}[{idx}] {}", node.role);
+    if let Some(name) = node.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" \"{}\"", name.replace(['\n', '\r'], " ")));
+    }
+    if let Some(val) = node.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let preview: String = val.replace(['\n', '\r'], " ").chars().take(80).collect();
+        line.push_str(&format!(" val=\"{preview}\""));
+    }
+    if node.focused == Some(true) {
+        line.push_str(" [focused]");
+    }
+    if node.selected == Some(true) {
+        line.push_str(" [selected]");
+    }
+    if node.enabled == Some(false) {
+        line.push_str(" [disabled]");
+    }
+    if !node.actions.is_empty() {
+        line.push_str(&format!(" ({})", node.actions.join(",")));
+    }
+    line
+}
+
+/// Projects an accessibility tree into compact Markdown rows with ancestor-preserving
+/// case-insensitive substring / `a|b` OR query filtering, while separating display-only
+/// static text into `observations`.
+pub fn project_ax_tree_markdown(
+    root: &gpui_telegram_proto::AccessibilityNodeDto,
+    query: Option<&str>,
+    max_elements: usize,
+) -> ProjectedAxTree {
+    let terms = parse_query_terms(query);
+    let cap = max_elements.clamp(1, 2000);
+    let mut rows: Vec<(usize, usize, String)> = Vec::new();
+    let mut observations: Vec<String> = Vec::new();
+    let mut next_idx = 0usize;
+
+    fn visit(
+        node: &gpui_telegram_proto::AccessibilityNodeDto,
+        depth: usize,
+        terms: &[String],
+        next_idx: &mut usize,
+        rows: &mut Vec<(usize, usize, String)>,
+        observations: &mut Vec<String>,
+    ) -> bool {
+        let my_idx = *next_idx;
+        *next_idx += 1;
+
+        let self_match = node_matches_terms(node, terms);
+        if is_static_observation_role(&node.role, &node.actions)
+            && self_match
+            && observations.len() < MAX_OBSERVATION_ROWS
+        {
+            let text = node
+                .value
+                .as_deref()
+                .or(node.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(t) = text {
+                observations.push(format!("{}: {}", node.role, t.replace(['\n', '\r'], " ")));
+            }
+        }
+
+        let insert_pos = rows.len();
+        let mut child_matched = false;
+        for child in &node.children {
+            if visit(child, depth + 1, terms, next_idx, rows, observations) {
+                child_matched = true;
+            }
+        }
+        if self_match || child_matched {
+            rows.insert(insert_pos, (my_idx, depth, format_ax_row(my_idx, depth, node)));
+            true
+        } else {
+            false
+        }
+    }
+
+    let _ = visit(root, 0, &terms, &mut next_idx, &mut rows, &mut observations);
+    let total_elements = next_idx;
+    let truncated = rows.len() > cap;
+    let returned_elements = rows.len().min(cap);
+    let mut markdown = if !terms.is_empty() && rows.is_empty() {
+        format!(
+            "0 of {total_elements} elements match query \"{}\"",
+            query.unwrap_or("").trim()
+        )
+    } else {
+        rows.into_iter()
+            .take(cap)
+            .map(|(_, _, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if truncated {
+        markdown.push_str(&format!(
+            "\n... Tree truncated at max_elements={cap} (total={total_elements}); narrow with query or max_depth"
+        ));
+    }
+
+    ProjectedAxTree {
+        tree_markdown: markdown,
+        observations,
+        total_elements,
+        returned_elements,
+        truncated,
+    }
+}
+
+/// Computes a compact incremental `+` / `~` / `-` diff between a previous stored snapshot
+/// and the current stored snapshot for `since: "latest" | "<snapshot_id>"`.
+pub fn compute_ax_diff_markdown(
+    prev: &StoredWindowSnapshot,
+    curr: &StoredWindowSnapshot,
+) -> String {
+    let summarize = |e: &SnapshotElementRecord| -> String {
+        let mut s = format!("[{}] {}", e.index, e.role);
+        if let Some(name) = e.name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            s.push_str(&format!(" \"{}\"", name.replace(['\n', '\r'], " ")));
+        }
+        if let Some(val) = e.value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let preview: String = val.replace(['\n', '\r'], " ").chars().take(64).collect();
+            s.push_str(&format!(" val=\"{preview}\""));
+        }
+        if e.focused == Some(true) {
+            s.push_str(" [focused]");
+        }
+        if e.selected == Some(true) {
+            s.push_str(" [selected]");
+        }
+        s
+    };
+
+    let prev_by_key: HashMap<(&str, &str), &SnapshotElementRecord> = prev
+        .elements
+        .iter()
+        .map(|e| ((e.ax_path.as_str(), e.role.as_str()), e))
+        .collect();
+    let curr_by_key: HashMap<(&str, &str), &SnapshotElementRecord> = curr
+        .elements
+        .iter()
+        .map(|e| ((e.ax_path.as_str(), e.role.as_str()), e))
+        .collect();
+
+    let mut lines: Vec<String> = Vec::new();
+    for e in &curr.elements {
+        let key = (e.ax_path.as_str(), e.role.as_str());
+        match prev_by_key.get(&key) {
+            None => lines.push(format!("+ {}", summarize(e))),
+            Some(old) => {
+                if old.name != e.name
+                    || old.value != e.value
+                    || old.enabled != e.enabled
+                    || old.selected != e.selected
+                    || old.focused != e.focused
+                    || old.bounds != e.bounds
+                {
+                    lines.push(format!("~ {}", summarize(e)));
+                }
+            }
+        }
+    }
+    for old in &prev.elements {
+        let key = (old.ax_path.as_str(), old.role.as_str());
+        if !curr_by_key.contains_key(&key) {
+            lines.push(format!("- {}", summarize(old)));
+        }
+    }
+
+    if lines.is_empty() {
+        let focused = curr
+            .elements
+            .iter()
+            .find(|e| e.focused == Some(true))
+            .map(|e| format!("; focused element is {}", summarize(e)))
+            .unwrap_or_default();
+        format!("no change since {}{}", prev.snapshot_id, focused)
+    } else {
+        format!(
+            "diff since {} -> {} ({} changes):\n{}",
+            prev.snapshot_id,
+            curr.snapshot_id,
+            lines.len(),
+            lines.join("\n")
+        )
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use gpui_telegram_proto::AccessibilityNodeDto;
+
+    #[test]
+    fn query_filter_preserves_ancestors_and_extracts_static_observations() {
+        let tree = AccessibilityNodeDto {
+            element_id: "root".into(),
+            role: "AXWindow".into(),
+            name: Some("WeChat".into()),
+            value: None,
+            bounds: Some([0, 0, 900, 700]),
+            actions: vec!["focus".into()],
+            children: vec![
+                AccessibilityNodeDto {
+                    element_id: "n1".into(),
+                    role: "AXStaticText".into(),
+                    name: Some("Online".into()),
+                    value: Some("Connected to Muse".into()),
+                    bounds: Some([10, 10, 120, 20]),
+                    actions: Vec::new(),
+                    children: Vec::new(),
+                    element_token: Some("s00000001:1".into()),
+                    ..Default::default()
+                },
+                AccessibilityNodeDto {
+                    element_id: "n2".into(),
+                    role: "AXGroup".into(),
+                    name: Some("Toolbar".into()),
+                    actions: Vec::new(),
+                    children: vec![AccessibilityNodeDto {
+                        element_id: "n3".into(),
+                        role: "AXButton".into(),
+                        name: Some("Send".into()),
+                        actions: vec!["press".into()],
+                        element_token: Some("s00000001:3".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            element_token: Some("s00000001:0".into()),
+            ..Default::default()
+        };
+
+        let proj = project_ax_tree_markdown(&tree, Some("send|connected"), 50);
+        assert!(proj.tree_markdown.contains("[0] AXWindow \"WeChat\""));
+        assert!(proj.tree_markdown.contains("[2] AXGroup \"Toolbar\""));
+        assert!(proj.tree_markdown.contains("[3] AXButton \"Send\""));
+        assert_eq!(proj.observations, vec!["AXStaticText: Connected to Muse"]);
+    }
+
+    #[test]
+    fn ax_diff_reports_added_changed_and_removed_rows() {
+        let store = SnapshotStore::new();
+        let s1 = store
+            .insert_snapshot(SnapshotInsertRequest {
+                session_id: "diff-s".into(),
+                pid: 77,
+                window_id: 88,
+                frame_id: Some(1),
+                scale_factor_x100: 200,
+                bounds: [0, 0, 800, 600],
+                elements: vec![
+                    SnapshotElementInput {
+                        element_id: "a".into(),
+                        ax_path: "0/0".into(),
+                        role: "AXTextField".into(),
+                        name: Some("Message".into()),
+                        value: Some("hi".into()),
+                        ..Default::default()
+                    },
+                    SnapshotElementInput {
+                        element_id: "b".into(),
+                        ax_path: "0/1".into(),
+                        role: "AXButton".into(),
+                        name: Some("Cancel".into()),
+                        ..Default::default()
+                    },
+                ],
+            })
+            .expect("insert s1");
+        let s2 = store
+            .insert_snapshot(SnapshotInsertRequest {
+                session_id: "diff-s".into(),
+                pid: 77,
+                window_id: 88,
+                frame_id: Some(2),
+                scale_factor_x100: 200,
+                bounds: [0, 0, 800, 600],
+                elements: vec![
+                    SnapshotElementInput {
+                        element_id: "a".into(),
+                        ax_path: "0/0".into(),
+                        role: "AXTextField".into(),
+                        name: Some("Message".into()),
+                        value: Some("hello world".into()),
+                        ..Default::default()
+                    },
+                    SnapshotElementInput {
+                        element_id: "c".into(),
+                        ax_path: "0/2".into(),
+                        role: "AXButton".into(),
+                        name: Some("Send".into()),
+                        ..Default::default()
+                    },
+                ],
+            })
+            .expect("insert s2");
+        let diff = compute_ax_diff_markdown(&s1, &s2);
+        assert!(diff.contains("~ [0] AXTextField \"Message\" val=\"hello world\""));
+        assert!(diff.contains("+ [1] AXButton \"Send\""));
+        assert!(diff.contains("- [1] AXButton \"Cancel\""));
     }
 }

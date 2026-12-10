@@ -450,6 +450,7 @@ pub(crate) fn format_remote_op_human_readable(op: &RemoteComputerOp, lang: &str)
             delivery,
             action,
             element_token,
+            som_id,
             x,
             y,
             text,
@@ -487,6 +488,8 @@ pub(crate) fn format_remote_op_human_readable(op: &RemoteComputerOp, lang: &str)
                 .filter(|s| !s.is_empty())
             {
                 tok.to_string()
+            } else if let Some(sid) = som_id {
+                format!("SoM #{sid}")
             } else if let Some(txt) = text.as_deref().filter(|s| !s.is_empty()) {
                 let preview: String = txt.chars().take(32).collect();
                 if is_zh {
@@ -515,6 +518,79 @@ pub(crate) fn format_remote_op_human_readable(op: &RemoteComputerOp, lang: &str)
                 format!("定向{delivery_lbl}操作 {action}（{detail} · {target_lbl}）")
             } else {
                 format!("Targeted {delivery_lbl} {action} ({detail} on {target_lbl})")
+            }
+        }
+        RemoteComputerOp::InvokeMenu { pid, path, .. } => {
+            let menu_path = path.join(" > ");
+            if is_zh {
+                format!("调用应用菜单：{menu_path}（PID {pid}）")
+            } else {
+                format!("Invoke menu: {menu_path} (PID {pid})")
+            }
+        }
+        RemoteComputerOp::WindowManage {
+            pid,
+            window_id,
+            op,
+            ..
+        } => {
+            if is_zh {
+                format!("管理窗口 {op}（PID {pid} #{window_id}）")
+            } else {
+                format!("Window manage {op} (PID {pid} #{window_id})")
+            }
+        }
+        RemoteComputerOp::LaunchApp { target, .. } => {
+            if is_zh {
+                format!("启动应用：{target}")
+            } else {
+                format!("Launch app: {target}")
+            }
+        }
+        RemoteComputerOp::KillApp { pid, bundle_id } => {
+            let desc = bundle_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .or_else(|| pid.map(|p| format!("PID {p}")))
+                .unwrap_or_else(|| "app".to_string());
+            if is_zh {
+                format!("结束应用进程：{desc}")
+            } else {
+                format!("Terminate app: {desc}")
+            }
+        }
+        RemoteComputerOp::ClipboardRead { include_text } => {
+            if *include_text {
+                tr_str(lang, "读取本机剪贴板文本", "Read host clipboard text").to_string()
+            } else {
+                tr_str(lang, "检查本机剪贴板格式", "Inspect host clipboard types").to_string()
+            }
+        }
+        RemoteComputerOp::ClipboardWrite {
+            text,
+            image_path,
+            file_path,
+        } => {
+            if let Some(p) = image_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if is_zh {
+                    format!("写入图片到剪贴板：{p}")
+                } else {
+                    format!("Write image to clipboard: {p}")
+                }
+            } else if let Some(p) = file_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if is_zh {
+                    format!("写入文件到剪贴板：{p}")
+                } else {
+                    format!("Write file to clipboard: {p}")
+                }
+            } else {
+                let len = text.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+                if is_zh {
+                    format!("写入文本到剪贴板（{len} 字符）")
+                } else {
+                    format!("Write text to clipboard ({len} chars)")
+                }
             }
         }
         RemoteComputerOp::VerifyState {

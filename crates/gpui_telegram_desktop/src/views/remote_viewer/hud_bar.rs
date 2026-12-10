@@ -489,6 +489,19 @@ pub(crate) fn render_floating_hud(
                         ))
                     },
                 )
+                .when(wb.is_desktop_keyboard_captured(), |bar| {
+                    let chord_hint = crate::views::computer_workbench::remote_viewer::input_codec::keyboard_release_chord_hint(is_zh);
+                    bar.child(hud_chip_dynamic(
+                        "wb-hud-kb-release-chord",
+                        chord_hint,
+                        false,
+                        0xF59E0B,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_keyboard_capture();
+                            cx.notify();
+                        }),
+                    ))
+                })
                 .when(wb.active_tab == WorkbenchTab::DesktopScreen, |bar| {
                     bar.child(hud_chip_dynamic(
                         "wb-hud-collapse-btn",

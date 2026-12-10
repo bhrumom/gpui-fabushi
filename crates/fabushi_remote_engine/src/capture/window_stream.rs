@@ -459,6 +459,10 @@ pub struct WindowStreamMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame_hash: Option<u64>,
     pub last_capture_ms: i64,
+    #[serde(default)]
+    pub last_frame_age_ms: u64,
+    #[serde(default)]
+    pub target_idle: bool,
     pub current_fps_limit: u32,
     pub current_max_dimension: u32,
     pub backend: WindowStreamBackendKind,
@@ -922,6 +926,15 @@ impl WindowStreamSession {
     /// Returns a metrics snapshot for telemetry & diagnostics.
     pub fn metrics(&self) -> WindowStreamMetrics {
         let guard = self.inner.lock();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let last_frame_age_ms = if guard.last_capture_ms > 0 {
+            now_ms.saturating_sub(guard.last_capture_ms).max(0) as u64
+        } else {
+            0
+        };
+        let target_idle = !self.is_closed()
+            && guard.frames_captured > 0
+            && (guard.frames_deduplicated > 0 || last_frame_age_ms >= 1_000);
         WindowStreamMetrics {
             session_id: self.session_id.clone(),
             target: guard.config.target.clone(),
@@ -931,6 +944,8 @@ impl WindowStreamSession {
             last_seq: self.seq.load(Ordering::Relaxed),
             last_frame_hash: guard.last_frame_hash,
             last_capture_ms: guard.last_capture_ms,
+            last_frame_age_ms,
+            target_idle,
             current_fps_limit: guard.config.max_fps,
             current_max_dimension: guard.config.max_dimension,
             backend: guard.backend,

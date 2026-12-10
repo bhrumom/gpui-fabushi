@@ -1049,11 +1049,29 @@ fn default_overlay_backend() -> Arc<dyn CursorOverlayBackend> {
 }
 
 /// Manages local click-through transparent Agent cursor overlay rendering and synchronizes
-/// automatically with [`crate::presence::CursorPresenceHub`].
+/// automatically with [`crate::presence::CursorPresenceHub`], planning 120Hz smooth living
+/// pointer trajectories via [`crate::cursor_motion`].
 pub struct NativeCursorOverlayManager {
     config: RwLock<NativeCursorOverlayConfigDto>,
     state: RwLock<CursorOverlayRenderState>,
+    last_trajectory: RwLock<Option<crate::cursor_motion::PlannedTrajectory>>,
+    chips: RwLock<CursorHudChipsSnapshot>,
     backend: Arc<dyn CursorOverlayBackend>,
+}
+
+/// Live HUD chips & target-window border glow metadata tracked alongside the native cursor overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CursorHudChipsSnapshot {
+    pub cursor_shape: gpui_telegram_proto::CursorShape,
+    pub motion_style: gpui_telegram_proto::CursorMotionStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_combo_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window_bounds: Option<[i32; 4]>,
 }
 
 impl std::fmt::Debug for NativeCursorOverlayManager {
@@ -1093,9 +1111,16 @@ impl NativeCursorOverlayManager {
             click_ripple: config.click_ripple,
             ..CursorOverlayRenderState::default()
         };
+        let initial_chips = CursorHudChipsSnapshot {
+            cursor_shape: gpui_telegram_proto::CursorShape::Arrow,
+            motion_style: config.style.to_motion_style(),
+            ..CursorHudChipsSnapshot::default()
+        };
         Self {
             config: RwLock::new(config),
             state: RwLock::new(initial_state),
+            last_trajectory: RwLock::new(None),
+            chips: RwLock::new(initial_chips),
             backend,
         }
     }
@@ -1106,6 +1131,16 @@ impl NativeCursorOverlayManager {
 
     pub fn config(&self) -> NativeCursorOverlayConfigDto {
         self.config.read().clone()
+    }
+
+    /// Returns the most recently planned 120Hz cursor trajectory for smooth UI playback.
+    pub fn last_planned_trajectory(&self) -> Option<crate::cursor_motion::PlannedTrajectory> {
+        self.last_trajectory.read().clone()
+    }
+
+    /// Returns current HUD chip badges (key-combo, delivery, target) and target window glow bounds.
+    pub fn chips_snapshot(&self) -> CursorHudChipsSnapshot {
+        self.chips.read().clone()
     }
 
     /// Updates overlay styling/enabled settings; immediately hides native overlay when disabled.
@@ -1134,6 +1169,7 @@ impl NativeCursorOverlayManager {
                 st.native_rendered = false;
             }
         }
+        self.chips.write().motion_style = config.style.to_motion_style();
         if !enabled {
             self.backend.hide();
         }
@@ -1146,7 +1182,9 @@ impl NativeCursorOverlayManager {
         let _ = self.set_config(cfg);
     }
 
-    /// Synchronizes local native cursor overlay from a [`CursorPresenceHub`] update.
+    /// Synchronizes local native cursor overlay from a [`CursorPresenceHub`] update,
+    /// planning a 120Hz living pointer trajectory from the prior cursor position and carrying
+    /// key-combo/delivery/target HUD chips and target window border glow bounds.
     ///
     /// Human cursors (`is_human == true`) are ignored so the virtual Agent overlay never shadows
     /// the local user's hardware pointer.
@@ -1162,9 +1200,64 @@ impl NativeCursorOverlayManager {
         let argb = parse_session_color_argb(&cfg.session_color_hex);
         let trigger_ripple =
             cfg.click_ripple && action_triggers_click_ripple(cursor.active_action.as_deref());
+        let motion_style = cursor
+            .motion_style
+            .unwrap_or_else(|| cfg.style.to_motion_style());
+        let cursor_shape = cursor
+            .cursor_shape
+            .or_else(|| gpui_telegram_proto::CursorShape::parse_opt(&cursor.shape))
+            .unwrap_or(gpui_telegram_proto::CursorShape::Arrow);
+
+        // Plan a 120Hz smooth trajectory from the previous position when the pointer moved.
+        let prev_pos = {
+            let st = self.state.read();
+            if st.visible {
+                crate::cursor_motion::Pt::new(f64::from(st.x), f64::from(st.y))
+            } else {
+                crate::cursor_motion::Pt::new(f64::from(cursor.x), f64::from(cursor.y))
+            }
+        };
+        let next_pos = crate::cursor_motion::Pt::new(f64::from(cursor.x), f64::from(cursor.y));
+        let motion_params = crate::cursor_motion::MotionParams {
+            style: motion_style,
+            timing: crate::cursor_motion::MotionTiming::Fitts,
+            effects: crate::cursor_motion::MotionEffectFlags {
+                halo_enabled: cfg.halo,
+                click_ripple: cfg.click_ripple,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let planned = crate::cursor_motion::plan_move(
+            &motion_params,
+            &crate::cursor_motion::MoveRequest {
+                from: prev_pos,
+                to: next_pos,
+                target_rect: cursor.target_window_bounds.map(|b| {
+                    [
+                        f64::from(b[0]),
+                        f64::from(b[1]),
+                        f64::from(b[2].max(16)),
+                        f64::from(b[3].max(16)),
+                    ]
+                }),
+                seed: format!("{}|{}", cursor.session_id, cursor.updated_at_ms),
+                ends_with_click: trigger_ripple,
+            },
+        );
+        *self.last_trajectory.write() = Some(planned);
+
+        // Compose rich HUD label carrying optional key-combo chip (e.g. `Agent · ⌘C`).
+        let mut display_label = cursor.label.clone();
+        if let Some(ref combo) = cursor.key_combo_chip {
+            if !combo.trim().is_empty() {
+                display_label = format!("{display_label} · {}", combo.trim());
+            }
+        }
+
         let cmd = CursorOverlayRenderCommand {
             session_id: cursor.session_id.clone(),
-            label: cursor.label.clone(),
+            label: display_label,
             x: cursor.x,
             y: cursor.y,
             argb_color: argb,
@@ -1178,6 +1271,15 @@ impl NativeCursorOverlayManager {
             Ok(rendered) => rendered,
             Err(RemoteEngineError::Unavailable(_)) => false,
             Err(err) => return Err(err),
+        };
+
+        *self.chips.write() = CursorHudChipsSnapshot {
+            cursor_shape,
+            motion_style,
+            key_combo_chip: cursor.key_combo_chip.clone(),
+            delivery_chip: cursor.delivery_chip.clone(),
+            target_chip: cursor.target_chip.clone(),
+            target_window_bounds: cursor.target_window_bounds,
         };
 
         let mut st = self.state.write();
@@ -1211,6 +1313,10 @@ impl NativeCursorOverlayManager {
         let mut st = self.state.write();
         st.visible = false;
         st.native_rendered = false;
+        *self.last_trajectory.write() = None;
+        let mut chips = self.chips.write();
+        chips.key_combo_chip = None;
+        chips.target_window_bounds = None;
     }
 
     pub fn state_snapshot(&self) -> CursorOverlayRenderState {

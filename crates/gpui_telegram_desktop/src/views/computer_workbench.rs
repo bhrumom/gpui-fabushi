@@ -35,17 +35,19 @@ use crate::views::remote_terminal_view::{RemoteTerminalAction, RemoteTerminalVie
 use serde::{Deserialize, Serialize};
 
 pub use self::remote_viewer::cursors::{
+    CursorVisualMetrics, cursor_session_color_hex, cursor_shape_glyph, cursor_visual_state,
     decode_data_url_to_render_image, decode_encoded_bytes_to_render_image,
     decode_frame_payload_to_render_image, raw_bgra8_to_render_image, raw_rgba8_to_render_image,
-    render_agent_cursors_overlay_layer, replace_render_image_slot,
+    render_agent_cursors_overlay_layer, replace_render_image_slot, resolve_cursor_normalized_xy,
 };
 pub use self::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, RenderedImageRect, ViewportFitMode,
     compute_rendered_image_rect, map_viewport_point_to_remote, parse_resolution_dims,
 };
 pub use self::remote_viewer::input_codec::{
-    gpui_modifiers_to_vec, is_disconnect_chord, is_special_remote_key, is_valid_unicast_wol_mac,
-    normalize_remote_key_name, pointer_button_str,
+    gpui_modifiers_to_vec, is_disconnect_chord, is_keyboard_release_chord, is_special_remote_key,
+    is_valid_unicast_wol_mac, keyboard_release_chord_hint, normalize_remote_key_name,
+    pointer_button_str,
 };
 pub use self::remote_viewer::telemetry::{
     MeasuredStreamTelemetry, StreamConnectionState, capture_params_for_quality, format_bytes,
@@ -1021,6 +1023,10 @@ impl ComputerWorkbench {
         text: Option<String>,
     ) {
         if !self.is_desktop_keyboard_captured() {
+            return;
+        }
+        if is_keyboard_release_chord(key, mods) {
+            self.toggle_keyboard_capture();
             return;
         }
         self.enqueue_command(WorkbenchCommand::SendKeyEvent {

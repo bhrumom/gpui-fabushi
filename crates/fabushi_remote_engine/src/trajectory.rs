@@ -177,8 +177,147 @@ impl FfmpegRenderOptions {
     }
 }
 
+/// Cubic-bezier easing function (CSS-style) used for smooth camera zoom-in/zoom-out curves
+/// in trajectory video exports (Newton-Raphson + bisection solver).
+pub fn cubic_bezier_ease(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    let target_x = t.clamp(0.0, 1.0);
+    let sample_x = |s: f64| {
+        let u = 1.0 - s;
+        3.0 * x1 * u * u * s + 3.0 * x2 * u * s * s + s * s * s
+    };
+    let sample_dx = |s: f64| {
+        let u = 1.0 - s;
+        3.0 * x1 * u * u + 6.0 * (x2 - x1) * u * s + 3.0 * (1.0 - x2) * s * s
+    };
+    let sample_y = |s: f64| {
+        let u = 1.0 - s;
+        3.0 * y1 * u * u * s + 3.0 * y2 * u * s * s + s * s * s
+    };
+    let mut s = target_x;
+    for _ in 0..8 {
+        let err = sample_x(s) - target_x;
+        if err.abs() < 1e-6 {
+            return sample_y(s).clamp(0.0, 1.0);
+        }
+        let d = sample_dx(s);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        s = (s - err / d).clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if sample_x(mid) < target_x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sample_y(0.5 * (lo + hi)).clamp(0.0, 1.0)
+}
+
+/// Real-speed pre-turn lead-in kept before each action turn during fast-forward planning (ms).
+pub const FAST_FORWARD_PRE_TURN_MS: f64 = 300.0;
+/// Real-speed post-turn settle window kept after each action turn (ms).
+pub const FAST_FORWARD_POST_TURN_MS: f64 = 1500.0;
+/// Output length of one squeezed idle skip stretch (ms).
+pub const FAST_FORWARD_SKIP_OUTPUT_MS: f64 = 600.0;
+/// Minimum idle stretch eligible for squeezing into a labeled fast-forward skip (ms).
+pub const FAST_FORWARD_MIN_SKIP_MS: f64 = 1000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastForwardSegmentKind {
+    RealTime,
+    Skip,
+}
+
+/// One contiguous time span in a `recording_fast_forward` export plan.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FastForwardSegment {
+    pub kind: FastForwardSegmentKind,
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub output_ms: f64,
+}
+
+/// Computes a `recording_fast_forward` timeline plan over recorded trajectory steps:
+/// keeps 300ms pre-turn lead-in + 1500ms post-turn settle at real speed and squeezes
+/// idle gaps longer than 1000ms into 600ms labeled fast-forward skips.
+pub fn plan_recording_fast_forward(
+    steps: &[TrajectoryStepDto],
+    total_duration_ms: f64,
+) -> Vec<FastForwardSegment> {
+    if steps.is_empty() || total_duration_ms <= 0.0 {
+        return Vec::new();
+    }
+    let origin_ms = steps.first().map(|s| s.timestamp_ms).unwrap_or(0);
+    let mut windows: Vec<(f64, f64)> = steps
+        .iter()
+        .map(|s| {
+            let rel = (s.timestamp_ms.saturating_sub(origin_ms)) as f64;
+            let start = (rel - FAST_FORWARD_PRE_TURN_MS).max(0.0);
+            let end = (rel + (s.duration_ms as f64) + FAST_FORWARD_POST_TURN_MS).min(total_duration_ms);
+            (start, end.max(start))
+        })
+        .collect();
+    windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in windows {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + FAST_FORWARD_MIN_SKIP_MS {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut out = Vec::new();
+    let mut cursor = 0.0f64;
+    for (s, e) in merged {
+        if s - cursor > FAST_FORWARD_MIN_SKIP_MS {
+            out.push(FastForwardSegment {
+                kind: FastForwardSegmentKind::Skip,
+                start_ms: cursor,
+                end_ms: s,
+                output_ms: FAST_FORWARD_SKIP_OUTPUT_MS,
+            });
+            cursor = s;
+        }
+        if e > cursor {
+            out.push(FastForwardSegment {
+                kind: FastForwardSegmentKind::RealTime,
+                start_ms: cursor,
+                end_ms: e,
+                output_ms: e - cursor,
+            });
+            cursor = e;
+        }
+    }
+    if total_duration_ms - cursor > FAST_FORWARD_MIN_SKIP_MS {
+        out.push(FastForwardSegment {
+            kind: FastForwardSegmentKind::Skip,
+            start_ms: cursor,
+            end_ms: total_duration_ms,
+            output_ms: FAST_FORWARD_SKIP_OUTPUT_MS,
+        });
+    } else if total_duration_ms > cursor {
+        out.push(FastForwardSegment {
+            kind: FastForwardSegmentKind::RealTime,
+            start_ms: cursor,
+            end_ms: total_duration_ms,
+            output_ms: total_duration_ms - cursor,
+        });
+    }
+    out
+}
+
 /// Builds a strictly shell-free `ffmpeg` argv vector for rendering a trajectory timeline into MP4,
-/// applying optional action-cursor zoom (`zoompan`) and idle fast-forward (`setpts`) filters.
+/// applying optional cubic-bezier action-cursor zoom (`zoompan`) and idle fast-forward (`setpts`)
+/// filters.
 ///
 /// Callers execute the returned args directly with `std::process::Command::new(ffmpeg_path).args(args)`
 /// — NEVER via `sh -c` or `cmd /C`.
@@ -201,9 +340,18 @@ pub fn build_ffmpeg_trajectory_args(
     if opts.action_zoom && opts.action_zoom_factor > 1.01 {
         let focus = compute_action_focus_anchor(steps, opts.output_width, opts.output_height);
         if let Some((fx, fy)) = focus {
-            vf_parts.push(format!(
-                "zoompan=z='{z:.2}':x='max(0,min(iw-iw/zoom,{fx}-iw/zoom/2))':y='max(0,min(ih-ih/zoom,{fy}-ih/zoom/2))':d=1:s={w}x{h}:fps={fps}",
+            // Smooth cubic-eased zoom-in ramp over the opening frames toward the action anchor.
+            let ease_mid = cubic_bezier_ease(0.22, 1.0, 0.36, 1.0, 0.5);
+            let z_delta = (f64::from(opts.action_zoom_factor) - 1.0).max(0.05);
+            let z_expr = format!(
+                "min({z:.2},1+{z_delta:.3}*min(1,on/{ramp})*{ease:.2})",
                 z = opts.action_zoom_factor,
+                z_delta = z_delta,
+                ramp = (opts.fps.max(1) / 2).max(1),
+                ease = (ease_mid / 0.5).clamp(1.0, 1.6),
+            );
+            vf_parts.push(format!(
+                "zoompan=z='{z_expr}':x='max(0,min(iw-iw/zoom,{fx}-iw/zoom/2))':y='max(0,min(ih-ih/zoom,{fy}-ih/zoom/2))':d=1:s={w}x{h}:fps={fps}",
                 fx = fx,
                 fy = fy,
                 w = opts.output_width,
@@ -469,6 +617,46 @@ impl Default for TrajectoryRecorder {
     }
 }
 
+/// Renders a high-contrast red click-target crosshair and concentric ring onto a copy of `rgba`
+/// at `(cursor_x, cursor_y)` (clamped strictly inside image dimensions so edge clicks stay visible).
+pub fn render_click_marker_rgba(rgba: &RgbaImage, cursor_x: i32, cursor_y: i32) -> RgbaImage {
+    let mut out = rgba.clone();
+    let (w, h) = (out.width() as i32, out.height() as i32);
+    if w <= 0 || h <= 0 {
+        return out;
+    }
+    let cx = cursor_x.clamp(0, w - 1);
+    let cy = cursor_y.clamp(0, h - 1);
+    let radius = 14i32;
+
+    for dy in -(radius + 2)..=(radius + 2) {
+        for dx in -(radius + 2)..=(radius + 2) {
+            let px = cx + dx;
+            let py = cy + dy;
+            if px < 0 || py < 0 || px >= w || py >= h {
+                continue;
+            }
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            let on_outer_ring = (dist - radius as f32).abs() <= 1.6;
+            let on_inner_dot = dist <= 3.2;
+            let on_crosshair =
+                (dx.abs() <= 1 && dy.abs() <= radius + 1 && dy.abs() >= 5)
+                    || (dy.abs() <= 1 && dx.abs() <= radius + 1 && dx.abs() >= 5);
+            if on_outer_ring || on_inner_dot || on_crosshair {
+                out.put_pixel(px as u32, py as u32, image::Rgba([239, 68, 68, 255]));
+            } else if (dist - (radius as f32 + 2.0)).abs() <= 1.0 {
+                out.put_pixel(px as u32, py as u32, image::Rgba([255, 255, 255, 220]));
+            }
+        }
+    }
+    out
+}
+
+fn is_click_trajectory_action(action: &str) -> bool {
+    let low = action.trim().to_ascii_lowercase();
+    low.contains("click") || low == "press" || low == "tap" || low == "focus_and_type"
+}
+
 impl TrajectoryRecorder {
     pub fn new() -> Self {
         Self::with_config(TrajectoryRecorderConfig::default())
@@ -587,6 +775,24 @@ impl TrajectoryRecorder {
                 encode_bounded_thumbnail_b64(f, cfg.thumbnail_max_dim, cfg.thumbnail_max_bytes)
             })
             .or_else(|| clamp_preencoded_b64(input.after_frame_b64, cfg.thumbnail_max_bytes));
+        let click_marker_b64 = if is_click_trajectory_action(&action_name) {
+            if let (Some(frame), Some(cx), Some(cy)) =
+                (input.before_frame.as_ref(), input.cursor_x, input.cursor_y)
+            {
+                decode_captured_frame_to_rgba(frame).and_then(|rgba| {
+                    let marked = render_click_marker_rgba(&rgba, cx, cy);
+                    encode_bounded_rgba_thumbnail_b64(
+                        &marked,
+                        cfg.thumbnail_max_dim,
+                        cfg.thumbnail_max_bytes,
+                    )
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let ts = input
             .timestamp_ms
@@ -635,6 +841,7 @@ impl TrajectoryRecorder {
             delivery_mode: input.delivery_mode,
             before_frame_b64: before_b64,
             after_frame_b64: after_b64,
+            click_marker_frame_b64: click_marker_b64,
             verify_passed: input.verify_passed,
             verify_summary: input.verify_summary,
             duration_ms: input.duration_ms,

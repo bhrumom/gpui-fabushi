@@ -255,10 +255,16 @@ impl AppShell {
             .or_else(|| self.composer.read(cx).selected_send_as_peer_id);
 
         let fabushi_target = self.resolve_fabushi_bot_target(active_chat_id, cx);
-        let run_local_fabushi = fabushi_target.is_some() && self.can_run_local_fabushi_turn(cx);
+        let local_ready = self.can_run_local_fabushi_turn(cx);
+        let local_bootstrapping =
+            fabushi_target.is_some() && !local_ready && self.is_local_fabushi_bootstrap_pending(cx);
+        let run_local_fabushi = fabushi_target.is_some() && (local_ready || local_bootstrapping);
         let run_local_group = !run_local_fabushi
             && is_group_or_channel
             && self.should_run_local_group_orchestration(active_chat_id, cx);
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(active_chat_id, cx)
+            || run_local_fabushi
+            || run_local_group;
 
         let build_bot_prompt = || {
             if let Some(ref r) = reply_ref {
@@ -306,12 +312,14 @@ impl AppShell {
                 self.persist_side_chat_threads_for_chat(active_chat_id, cx);
                 self.persist_side_chat_messages_for_thread(active_chat_id, tid, cx);
                 let bot_prompt = build_bot_prompt();
-                self.spawn_local_fabushi_turn_in_thread(
+                self.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                     active_chat_id,
                     Some(tid.clone()),
                     target,
                     None,
                     bot_prompt,
+                    Vec::new(),
+                    Vec::new(),
                     cx,
                 );
                 cx.notify();
@@ -350,12 +358,12 @@ impl AppShell {
         } else {
             active_topic_id
         };
-        let floating_tabs_base = if !(run_local_fabushi || run_local_group) {
+        let floating_tabs_base = if !skip_server_bot_reply {
             self.collect_chat_floating_tabs_context(active_chat_id, cx)
         } else {
             None
         };
-        let floating_live_backends = if !(run_local_fabushi || run_local_group) {
+        let floating_live_backends = if !skip_server_bot_reply {
             self.collect_chat_floating_tab_live_backends(active_chat_id, cx)
         } else {
             Vec::new()
@@ -379,7 +387,7 @@ impl AppShell {
                 scheduled_at_ms: None,
                 inline_keyboard: None,
                 send_as_peer_id,
-                skip_server_bot_reply: run_local_fabushi || run_local_group,
+                skip_server_bot_reply,
                 floating_tabs_context: floating_tabs_base.clone(),
                 ..Default::default()
             };
@@ -599,12 +607,14 @@ impl AppShell {
 
         if let Some(target) = fabushi_target.filter(|_| run_local_fabushi) {
             let bot_prompt = build_bot_prompt();
-            self.spawn_local_fabushi_turn_in_thread(
+            self.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                 active_chat_id,
                 target_thread_id,
                 target,
                 None,
                 bot_prompt,
+                Vec::new(),
+                Vec::new(),
                 cx,
             );
         } else if run_local_group {

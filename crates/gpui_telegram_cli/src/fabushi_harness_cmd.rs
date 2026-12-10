@@ -198,6 +198,15 @@ pub async fn execute_harness_command(
     backend: &FabushiBackendClient,
     cmd: FabushiHarnessCliCommand,
 ) -> Result<CliOutcome, CliError> {
+    if cmd.namespace == "computer" {
+        return crate::computer_cmd::execute_computer_diagnostic(
+            opts,
+            cmd.subcommand.as_str(),
+            &cmd.args,
+        )
+        .await;
+    }
+
     let http = backend.http_client()?;
     let token = backend.require_token()?;
 

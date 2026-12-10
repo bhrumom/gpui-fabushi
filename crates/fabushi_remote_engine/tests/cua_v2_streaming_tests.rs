@@ -177,6 +177,7 @@ fn window_stream_single_window_desktop_ring_dedup_clamping_and_fail_closed() {
             active_action: Some("click".to_string()),
             is_human: false,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -507,6 +508,7 @@ fn visual_grounding_ax_som_ocr_fusion_and_zoom_crop() {
         }),
         frame_data_url: None,
         captured_at_ms: 1_765_000_000_000,
+        ..WindowStateSnapshotDto::default()
     };
 
     let mock_ocr = Arc::new(MockOcrProvider {
@@ -835,4 +837,78 @@ async fn cua_runtime_wires_overlay_grounding_and_trajectory_end_to_end() {
     assert!(traj.steps[0].before_frame_b64.is_some());
     assert!(traj.steps[0].after_frame_b64.is_some());
     assert!(runtime.export_trajectory_json("cua-e2e-1").is_ok());
+}
+
+#[test]
+fn cursor_overlay_plans_120hz_trajectory_and_tracks_chips_and_stream_liveness() {
+    init_headless();
+    let presence = Arc::new(CursorPresenceHub::new());
+    let spy = Arc::new(SpyOverlayBackend::new());
+    let overlay = Arc::new(NativeCursorOverlayManager::with_backend(
+        NativeCursorOverlayConfigDto::default(),
+        spy,
+    ));
+    presence.attach_overlay(Arc::clone(&overlay));
+
+    let t0 = 9_000_000i64;
+    presence
+        .update_at(
+            AgentCursorPresenceDto {
+                session_id: "ai-motion".to_string(),
+                label: "Agent".to_string(),
+                x: 80,
+                y: 90,
+                nx: 0.1,
+                ny: 0.1,
+                active_action: Some("move".to_string()),
+                is_human: false,
+                updated_at_ms: t0,
+                cursor_shape: Some(gpui_telegram_proto::CursorShape::Arrow),
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    presence
+        .update_at(
+            AgentCursorPresenceDto {
+                session_id: "ai-motion".to_string(),
+                label: "Agent".to_string(),
+                x: 520,
+                y: 340,
+                nx: 0.5,
+                ny: 0.5,
+                active_action: Some("click".to_string()),
+                is_human: false,
+                updated_at_ms: t0 + 120,
+                cursor_shape: Some(gpui_telegram_proto::CursorShape::Pointer),
+                key_combo_chip: Some("⌘C".to_string()),
+                delivery_chip: Some("bg".to_string()),
+                target_chip: Some("som".to_string()),
+                target_window_bounds: Some([40, 40, 800, 600]),
+                ..Default::default()
+            },
+            t0 + 120,
+        )
+        .unwrap();
+
+    let traj = overlay
+        .last_planned_trajectory()
+        .expect("120Hz trajectory planned on move");
+    assert!(traj.samples.len() >= 20);
+    let chips = overlay.chips_snapshot();
+    assert_eq!(chips.cursor_shape, gpui_telegram_proto::CursorShape::Pointer);
+    assert_eq!(chips.key_combo_chip.as_deref(), Some("⌘C"));
+    assert_eq!(chips.delivery_chip.as_deref(), Some("bg"));
+    assert_eq!(chips.target_chip.as_deref(), Some("som"));
+    assert_eq!(chips.target_window_bounds, Some([40, 40, 800, 600]));
+
+    let hub = WindowStreamHub::new(Arc::new(ScreenCaptureEngine::headless()), presence);
+    let sess = hub
+        .open_session(WindowStreamConfig::for_desktop(Some(0)))
+        .expect("open desktop stream");
+    let _ = sess.capture_next_frame().expect("capture initial frame");
+    let m = sess.metrics();
+    assert_eq!(m.frames_captured, 1);
+    assert!(m.last_frame_age_ms < 5_000);
 }

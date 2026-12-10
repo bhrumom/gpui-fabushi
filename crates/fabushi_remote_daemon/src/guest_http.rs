@@ -39,8 +39,8 @@ use fabushi_remote_engine::capture::window_stream::WindowStreamHub;
 use fabushi_remote_engine::cua_runtime::{TargetedActionRequest, WindowStateRequest};
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, AgentCursorPresenceDto, CuaTrajectoryDto, InputDeliveryMode, StatePredicateDto,
-    TeleportTransferResultDto, TeleportTransferStatus, WindowCaptureMode,
+    ActionTarget, AgentCursorPresenceDto, CuaTrajectoryDto, InputDeliveryMode, RichCuaAction,
+    StatePredicateDto, TeleportTransferResultDto, TeleportTransferStatus, WindowCaptureMode,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     ClipboardPayloadDto, OpenWindowStreamRequest, RemoteControlMode, RemoteControllerKind,
@@ -549,6 +549,48 @@ pub struct GuestCuaExecRequest {
     #[serde(default)]
     pub crop_bounds: Option<[i32; 4]>,
     #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub tree_format: Option<String>,
+    #[serde(default)]
+    pub include_accessibility_tree: Option<bool>,
+    #[serde(default)]
+    pub max_image_dimension: Option<u32>,
+    #[serde(default)]
+    pub som_id: Option<u32>,
+    #[serde(default)]
+    pub capture_id: Option<String>,
+    #[serde(default)]
+    pub coord_space: Option<String>,
+    #[serde(default)]
+    pub include_post_screenshot: Option<bool>,
+    #[serde(default)]
+    pub rich_action: Option<RichCuaAction>,
+    #[serde(default)]
+    pub path: Option<Vec<String>>,
+    #[serde(default)]
+    pub window_op: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub include_text: Option<bool>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
     pub trajectory_id: Option<String>,
 }
 
@@ -699,9 +741,14 @@ async fn guest_cua_exec(
                 pid,
                 window_id: req.window_id,
                 max_depth: req.max_depth,
-                include_screenshot: req.include_screenshot.unwrap_or(false),
+                include_screenshot: req.include_screenshot.unwrap_or(true),
                 capture_mode: req.capture_mode,
                 crop_bounds: req.crop_bounds,
+                since: req.since.clone(),
+                query: req.query.clone(),
+                tree_format: req.tree_format.clone(),
+                include_accessibility_tree: req.include_accessibility_tree,
+                max_image_dimension: req.max_image_dimension,
             };
             match state.services.cua_runtime.get_window_state(&state_req) {
                 Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
@@ -745,17 +792,18 @@ async fn guest_cua_exec(
             }
         }
         "targeted_action" => {
-            let Some(action) = req
+            let action = req
                 .action
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-            else {
+                .or_else(|| req.rich_action.as_ref().map(|_| "rich_action".to_string()));
+            let Some(action) = action else {
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_params",
-                    "targeted_action requires non-empty 'action'",
+                    "targeted_action requires non-empty 'action' or 'rich_action'",
                 );
             };
             let target = match req.target {
@@ -783,6 +831,77 @@ async fn guest_cua_exec(
                 key: req.key.clone(),
                 modifiers: req.modifiers.clone(),
                 expected_frame_id: req.expected_frame_id,
+                som_id: req.som_id,
+                capture_id: req.capture_id.clone(),
+                coord_space: req.coord_space.clone(),
+                include_post_screenshot: req.include_post_screenshot,
+                rich_action: req.rich_action.clone(),
+            };
+            match state
+                .services
+                .cua_runtime
+                .execute_targeted_action(&action_req)
+                .await
+            {
+                Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+                Err(err) => map_engine_error(err),
+            }
+        }
+        "invoke_menu" | "window_manage" | "launch_app" | "kill_app" | "clipboard_read"
+        | "clipboard_write" => {
+            let rich_action = match op.as_str() {
+                "invoke_menu" => RichCuaAction::InvokeMenu {
+                    path: req.path.clone().unwrap_or_default(),
+                },
+                "window_manage" => RichCuaAction::WindowManage {
+                    op: req
+                        .window_op
+                        .clone()
+                        .or_else(|| req.action.clone())
+                        .unwrap_or_default(),
+                    x: req.x,
+                    y: req.y,
+                    width: req.width,
+                    height: req.height,
+                },
+                "launch_app" => RichCuaAction::LaunchApp {
+                    target: req
+                        .target_app
+                        .clone()
+                        .or_else(|| req.text.clone())
+                        .unwrap_or_default(),
+                    args: req.args.clone(),
+                    urls: req.urls.clone(),
+                },
+                "kill_app" => RichCuaAction::KillApp {
+                    pid: req.pid,
+                    bundle_id: req.bundle_id.clone(),
+                },
+                "clipboard_read" => RichCuaAction::ClipboardRead {
+                    include_text: req.include_text.unwrap_or(true),
+                },
+                _ => RichCuaAction::ClipboardWrite {
+                    text: req.text.clone(),
+                    image_path: req.image_path.clone(),
+                    file_path: req.file_path.clone(),
+                },
+            };
+            let target = match req.target {
+                Some(t) => t,
+                None => match (req.pid, req.window_id) {
+                    (Some(pid), Some(window_id)) => ActionTarget::Window { pid, window_id },
+                    _ => ActionTarget::default(),
+                },
+            };
+            let action_req = TargetedActionRequest {
+                session_id: req.session_id.clone(),
+                expected_override_epoch: req.override_epoch,
+                target,
+                delivery: req.delivery.unwrap_or(InputDeliveryMode::Auto),
+                action: op,
+                rich_action: Some(rich_action),
+                include_post_screenshot: req.include_post_screenshot,
+                ..TargetedActionRequest::default()
             };
             match state
                 .services
@@ -798,7 +917,7 @@ async fn guest_cua_exec(
             StatusCode::BAD_REQUEST,
             "unsupported_operation",
             format!(
-                "unsupported guest cua exec operation '{other}'; expected targeted_action|verify_state|get_window_state|acquire_lease|register_session|disconnect_session|disconnect_all"
+                "unsupported guest cua exec operation '{other}'; expected targeted_action|invoke_menu|window_manage|launch_app|kill_app|clipboard_read|clipboard_write|verify_state|get_window_state|acquire_lease|register_session|disconnect_session|disconnect_all"
             ),
         ),
     }

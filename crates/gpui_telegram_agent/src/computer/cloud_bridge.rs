@@ -1,3 +1,4 @@
+use gpui_telegram_proto::computer_contracts::RichCuaAction;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -63,14 +64,20 @@ impl Default for AgentCloudServerConfigInput {
 /// - `"write_file"` (`path`, `content`)
 /// - `"list_dir"` (`path`)
 /// - `"capture_screen"`
-/// - `"click"` / `"move"` (`x`, `y`)
+/// - `"click"` / `"right_click"` / `"middle_click"` / `"double_click"` / `"triple_click"` / `"move"` (`x`, `y`, optional `button`)
 /// - `"type"` (`text`)
 /// - `"key"` (`key`)
 /// - `"get_capabilities"`
 /// - `"list_apps"`
 /// - `"list_windows"` (optional `pid`)
-/// - `"get_window_state"` (`session_id`, `pid`, optional `window_id`, `max_depth`, `include_screenshot`, `capture_mode`, `crop_bounds`)
-/// - `"targeted_action"` (`session_id`, `target_kind`, `pid`/`window_id`/`display_id`, `delivery_mode`, `action`, `element_token`, `x`, `y`, `end_x`, `end_y`, `scroll_x`, `scroll_y`, `text`, `key`, `modifiers`, `expected_frame_id`)
+/// - `"get_window_state"` (`session_id`, `pid`, optional `window_id`, `max_depth`, `include_screenshot`, `capture_mode`, `crop_bounds`, `since`, `query`, `tree_format`, `include_accessibility_tree`, `max_image_dimension`)
+/// - `"targeted_action"` (`session_id`, `target_kind`, `pid`/`window_id`/`display_id`, `delivery_mode`, `action`, `element_token`, `x`, `y`, `end_x`, `end_y`, `scroll_x`, `scroll_y`, `text`, `key`, `modifiers`, `expected_frame_id`, `som_id`, `capture_id`, `coord_space`, `include_post_screenshot`, `rich_action`)
+/// - `"invoke_menu"` (`session_id`, `pid`, optional `window_id`, `menu_path`, `delivery_mode`)
+/// - `"window_manage"` (`session_id`, `pid`, `window_id`, `action`, optional `x`, `y`, `width`, `height`)
+/// - `"launch_app"` (`command`/`target_kind`, optional `launch_args`, `launch_urls`)
+/// - `"kill_app"` (optional `pid`, `bundle_id`)
+/// - `"clipboard_read"` (optional `include_text`)
+/// - `"clipboard_write"` (optional `text`, `image_path`, `file_path`)
 /// - `"verify_state"` (`session_id`, `pid`, `window_id`, `predicates_json`, optional `timeout_ms`, `stable_samples`, `include_screenshot`)
 /// - `"list_presence"`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -129,6 +136,46 @@ pub struct AgentComputerExecInput {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_accessibility_tree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_dimension: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub som_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_post_screenshot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_action: Option<RichCuaAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menu_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 /// Output produced by [`ComputerCloudProvider::execute_on_computer`].

@@ -1231,11 +1231,38 @@ impl AppShell {
     }
 
     fn spawn_approved_local_computer_command_execution(
-        &self,
+        &mut self,
         cmd: PendingComputerCommandDto,
+        cx: &mut Context<Self>,
     ) {
         let Some(fence) = self.computer_fence() else {
             return;
+        };
+        let should_emit_cua_hud = matches!(
+            cmd.operation,
+            RemoteComputerOp::CaptureScreen
+                | RemoteComputerOp::CaptureFrame { .. }
+                | RemoteComputerOp::GuiInput { .. }
+                | RemoteComputerOp::MouseAction { .. }
+                | RemoteComputerOp::PointerEvent { .. }
+                | RemoteComputerOp::KeyboardAction { .. }
+                | RemoteComputerOp::KeyEvent { .. }
+                | RemoteComputerOp::GetWindowState { .. }
+                | RemoteComputerOp::TargetedAction { .. }
+                | RemoteComputerOp::VerifyState { .. }
+                | RemoteComputerOp::InvokeMenu { .. }
+                | RemoteComputerOp::WindowManage { .. }
+                | RemoteComputerOp::LaunchApp { .. }
+                | RemoteComputerOp::KillApp { .. }
+        );
+        let cua_coord = if should_emit_cua_hud {
+            self.ensure_cua_stream_event_subscription(cx);
+            Some((
+                self.ensure_fabushi_harness().computer_use_coordinator(),
+                self.stage.read(cx).active_chat_id.or(Some(0)),
+            ))
+        } else {
+            None
         };
         let c = fence.client().clone();
         let rt = c.runtime().clone();
@@ -1245,6 +1272,76 @@ impl AppShell {
             if !c.is_same_session_epoch(epoch) {
                 return;
             }
+            let pre_target: Option<gpui_telegram_proto::remote_control_contracts::StreamTargetKind> =
+                match &cmd.operation {
+                    RemoteComputerOp::GetWindowState { pid, window_id, .. } => {
+                        window_id.filter(|&w| w > 0).map(|wid| {
+                            gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Window {
+                                pid: *pid,
+                                window_id: wid,
+                                app_name: String::new(),
+                                title: String::new(),
+                            }
+                        })
+                    }
+                    RemoteComputerOp::TargetedAction { target, .. } => match target {
+                        gpui_telegram_proto::computer_contracts::ActionTarget::Window {
+                            pid,
+                            window_id,
+                        } if *window_id > 0 => Some(
+                            gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Window {
+                                pid: *pid,
+                                window_id: *window_id,
+                                app_name: String::new(),
+                                title: String::new(),
+                            },
+                        ),
+                        _ => Some(
+                            gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Desktop {
+                                display_id: None,
+                            },
+                        ),
+                    },
+                    RemoteComputerOp::InvokeMenu { pid, window_id, .. } => {
+                        window_id.filter(|&w| w > 0).map(|wid| {
+                            gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Window {
+                                pid: *pid,
+                                window_id: wid,
+                                app_name: String::new(),
+                                title: String::new(),
+                            }
+                        })
+                    }
+                    RemoteComputerOp::WindowManage { pid, window_id, .. } if *window_id > 0 => {
+                        Some(
+                            gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Window {
+                                pid: *pid,
+                                window_id: *window_id,
+                                app_name: String::new(),
+                                title: String::new(),
+                            },
+                        )
+                    }
+                    _ => Some(
+                        gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Desktop {
+                            display_id: None,
+                        },
+                    ),
+                };
+            let cua_session_id = format!("pushed-local-{}", cmd.node_id);
+            let mut emitted_open = false;
+            if let (Some((coord, bound_chat_id)), Some(tgt)) = (&cua_coord, &pre_target) {
+                coord.emit_stream_opened(
+                    cua_session_id.clone(),
+                    *bound_chat_id,
+                    cmd.node_id.clone(),
+                    tgt.clone(),
+                    None,
+                    gpui_telegram_proto::remote_control_contracts::WindowStreamMode::SystemPip,
+                    None,
+                );
+                emitted_open = true;
+            }
             let Some(exec_res) = gpui_telegram_client::net::api_computers::execute_approved_local_computer_command_once(
                 &cmd,
             )
@@ -1252,6 +1349,105 @@ impl AppShell {
             else {
                 return;
             };
+            if let Some((ref coord, bound_chat_id)) = cua_coord {
+                let parsed_stdout = serde_json::from_str::<serde_json::Value>(&exec_res.stdout).ok();
+                let cua_target = pre_target.unwrap_or_else(|| {
+                    let fallback_pid = match &cmd.operation {
+                        RemoteComputerOp::GetWindowState { pid, .. }
+                        | RemoteComputerOp::InvokeMenu { pid, .. }
+                        | RemoteComputerOp::WindowManage { pid, .. } => *pid,
+                        _ => 0,
+                    };
+                    let resolved_wid = parsed_stdout
+                        .as_ref()
+                        .and_then(|v| v.get("window_id").and_then(|w| w.as_u64()))
+                        .unwrap_or(0);
+                    let resolved_pid = parsed_stdout
+                        .as_ref()
+                        .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                        .and_then(|p| u32::try_from(p).ok())
+                        .filter(|&p| p > 0)
+                        .unwrap_or(fallback_pid);
+                    if resolved_wid > 0 && resolved_pid > 0 {
+                        let app_name = parsed_stdout
+                            .as_ref()
+                            .and_then(|v| v.get("app_name").and_then(|s| s.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        let title = parsed_stdout
+                            .as_ref()
+                            .and_then(|v| v.get("title").and_then(|s| s.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Window {
+                            pid: resolved_pid,
+                            window_id: resolved_wid,
+                            app_name,
+                            title,
+                        }
+                    } else {
+                        // Never emit CGWindowID 0; fall back to Desktop stream cleanly.
+                        gpui_telegram_proto::remote_control_contracts::StreamTargetKind::Desktop {
+                            display_id: None,
+                        }
+                    }
+                });
+                if !emitted_open {
+                    coord.emit_stream_opened(
+                        cua_session_id.clone(),
+                        bound_chat_id,
+                        cmd.node_id.clone(),
+                        cua_target.clone(),
+                        None,
+                        gpui_telegram_proto::remote_control_contracts::WindowStreamMode::SystemPip,
+                        None,
+                    );
+                }
+                let ts = chrono::Utc::now().timestamp_millis();
+                if let Some(frame_url) = exec_res
+                    .frame_data_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = coord.publish_stream_event(
+                        gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventDto {
+                            session_id: cua_session_id.clone(),
+                            bound_chat_id,
+                            node_id: cmd.node_id.clone(),
+                            target: cua_target.clone(),
+                            timestamp_ms: ts,
+                            kind: gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventKind::FrameUpdated {
+                                frame: gpui_telegram_proto::remote_control_contracts::WindowStreamFrameDto {
+                                    session_id: cua_session_id.clone(),
+                                    seq: 0,
+                                    timestamp_ms: ts,
+                                    width: 0,
+                                    height: 0,
+                                    codec: "jpeg".to_string(),
+                                    is_keyframe: true,
+                                    payload_b64: frame_url.to_string(),
+                                    cursor_overlay: Vec::new(),
+                                    dirty_rect: None,
+                                },
+                            },
+                        },
+                    );
+                }
+                let live_cursors =
+                    gpui_telegram_client::net::api_computers::shared_remote_engine()
+                        .cua_runtime
+                        .list_presence();
+                for cursor in live_cursors {
+                    coord.emit_agent_cursor_moved(
+                        cua_session_id.clone(),
+                        bound_chat_id,
+                        cmd.node_id.clone(),
+                        cua_target.clone(),
+                        cursor,
+                    );
+                }
+            }
             if !c.is_same_session_epoch(epoch) {
                 return;
             }
@@ -1302,7 +1498,7 @@ impl AppShell {
             self.sync_computers_to_views(cx);
             cx.notify();
         }
-        self.spawn_approved_local_computer_command_execution(cmd);
+        self.spawn_approved_local_computer_command_execution(cmd, cx);
     }
 
     /// Removes a timed-out or cancelled pending computer command approval banner immediately.
@@ -3593,11 +3789,17 @@ impl AppShell {
                             runtime_kind: Some(display_name),
                         },
                     };
-                    let state =
-                        crate::views::app_shell::FloatingComputerStreamState::from_stream_event(&ev);
+                    let local_dev = self.client.device_id();
+                    let host_nid = self.computers.current_host_node_id.clone();
+                    let state = crate::views::app_shell::FloatingComputerStreamState::from_stream_event_with_local_device(
+                        &ev,
+                        Some(local_dev.as_str()),
+                        host_nid.as_deref(),
+                    );
                     self.floating_tabs
                         .add_cua_window_bottom_right(target_chat, state)
                 });
+                self.spawn_floating_cua_frame_loop(wid.clone(), cx);
                 self.toggle_cua_system_pip_for_window(&wid, cx);
                 self.hide_remote_computer(cx);
                 cx.notify();

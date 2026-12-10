@@ -448,6 +448,8 @@ impl AccessibilityEngine {
             tree: None,
             frame_data_url: None,
             captured_at_ms: stored.captured_at_ms,
+            scale_factor: Some(f32::from(win.scale_factor_x100.max(100) as u16) / 100.0),
+            ..WindowStateSnapshotDto::default()
         })
     }
 
@@ -497,6 +499,8 @@ impl AccessibilityEngine {
             tree: Some(minted_tree),
             frame_data_url: None,
             captured_at_ms: stored.captured_at_ms,
+            scale_factor: Some(f32::from(win.scale_factor_x100.max(100) as u16) / 100.0),
+            ..WindowStateSnapshotDto::default()
         })
     }
 

@@ -410,6 +410,8 @@ impl AbrController {
             relay_mode: relay_mode.to_string(),
             width: self.last_width,
             height: self.last_height,
+            last_frame_age_ms: None,
+            target_idle: self.measured_fps() == 0,
         }
     }
 }

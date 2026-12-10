@@ -241,6 +241,7 @@ impl ComputerCloudProvider for MockWorkflowComputerProvider {
                         }),
                         frame_data_url: Some("data:image/png;base64,iVBORw0KGgo=".into()),
                         captured_at_ms: Utc::now().timestamp_millis(),
+                        ..Default::default()
                     };
                     Ok(AgentComputerExecOutput {
                         node_id,

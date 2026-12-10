@@ -641,6 +641,7 @@ impl AppShell {
                 });
                 shell.sync_composer_and_inspector_miniapp_state(cx);
                 shell.sync_fabushi_bots_to_views(cx);
+                shell.sync_active_bot_execution_hud_to_stage(cx);
                 shell.sync_desktop_platform_im_identities(cx);
                 shell.sync_local_miniapp_bridge_snapshot(cx);
                 if shell.community_workspace.is_some() {

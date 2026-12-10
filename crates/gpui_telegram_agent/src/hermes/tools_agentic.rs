@@ -7,7 +7,8 @@ use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
 use crate::computer::cua_executor::{
-    SandboxToolRequest, TargetedCuaRequest, format_cua_refusal_for_llm,
+    SandboxToolRequest, TargetedCuaRequest, TargetedCuaV2Options, WindowStateV2Options,
+    format_cua_refusal_for_llm,
 };
 use crate::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
@@ -18,17 +19,25 @@ use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
 use crate::tasks::{CronExecutionRecord, CronRoutine};
 use fabushi_harness::computer_use::{
-    ComputerUsePermissionMode, ComputerUsePolicyGate, CuaDriverSidecarConfig,
-    LiveComputerUseCoordinator, SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
-    TeleportManifestProposalRequest,
+    ComputerUsePermissionMode, ComputerUsePolicyGate, CuaActionEffect, CuaBatchExecutionPlan,
+    CuaBatchInterruptReason, CuaBatchObserveConfig, CuaBatchRequest, CuaBatchResult, CuaBatchStep,
+    CuaBatchStepOutcome, CuaDriverSidecarConfig, CuaFlowOp, CuaScriptFlowRunner,
+    CuaTrajectoryBudgetGuard, LiveComputerUseCoordinator, OperatorNormalizer, RecoveryHintContext,
+    SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
+    TeleportManifestProposalRequest, build_recovery_hint_and_next_call,
+    detect_mid_batch_focus_or_dialog_shift, find_unique_stale_token_replacement,
+    is_stale_element_token_error,
 };
 use fabushi_harness::sanitize_tool_arguments;
 use fabushi_harness::security::approval::ApprovalLedger;
 use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, AgentCursorPresenceDto, InputDeliveryMode, StatePredicateDto, TakeoverController,
-    TeleportItemKind, TrajectoryStepDto, WindowCaptureMode,
+    ActionTarget, AgentCursorPresenceDto, InputDeliveryMode, ParallelDragStrokeDto, RichCuaAction,
+    StatePredicateDto, TakeoverController, TeleportItemKind, TrajectoryStepDto, WindowCaptureMode,
+    WindowInfoDto, WindowStateSnapshotDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{StreamTargetKind, WindowStreamMode};
+use gpui_telegram_proto::remote_control_contracts::{
+    CursorMotionStyle, CursorShape, StreamTargetKind, WindowStreamFrameDto, WindowStreamMode,
+};
 
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -206,6 +215,11 @@ pub async fn execute_agentic_tool(
         "desktop_ui_inspect" => tool_desktop_ui_inspect(ctx).await,
         "desktop_ui_act" => tool_desktop_ui_act(args, ctx).await,
         "computer_use" => tool_computer_use(args, ctx).await,
+        "computer_run_steps" => tool_computer_run_steps(args, ctx).await,
+        "computer_clipboard" => tool_computer_clipboard(args, ctx).await,
+        "computer_window_manage" => tool_computer_window_manage(args, ctx).await,
+        "computer_launch_app" => tool_computer_launch_app(args, ctx).await,
+        "computer_invoke_menu" => tool_computer_invoke_menu(args, ctx).await,
         "computer_list" => tool_computer_list(ctx).await,
         "computer_bind" => tool_computer_bind(args, ctx).await,
         "computer_configure_cloud" => tool_computer_configure_cloud(args, ctx).await,
@@ -1774,7 +1788,7 @@ fn parse_cua_target_arg(args: &Value) -> std::result::Result<ActionTarget, Strin
 
 fn parse_cua_delivery_arg(
     args: &Value,
-    target: &ActionTarget,
+    _target: &ActionTarget,
 ) -> std::result::Result<InputDeliveryMode, String> {
     let raw = args
         .get("delivery")
@@ -1782,15 +1796,11 @@ fn parse_cua_delivery_arg(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
     match raw.as_deref() {
-        None | Some("") => match target {
-            ActionTarget::Window { .. } => Ok(InputDeliveryMode::Background),
-            ActionTarget::Desktop { .. } => Ok(InputDeliveryMode::Auto),
-        },
-        Some("auto") => Ok(InputDeliveryMode::Auto),
+        None | Some("") | Some("auto") => Ok(InputDeliveryMode::Auto),
         Some("background") => Ok(InputDeliveryMode::Background),
         Some("foreground") => Ok(InputDeliveryMode::Foreground),
         Some(other) => Err(format!(
-            "Unsupported delivery mode '{other}'; expected background|foreground|auto"
+            "Unsupported delivery mode '{other}'; expected auto|background|foreground"
         )),
     }
 }
@@ -1849,19 +1859,543 @@ fn parse_crop_bounds_arg(args: &Value) -> std::result::Result<Option<[i32; 4]>, 
     Ok(Some(out))
 }
 
+fn parse_window_state_v2_options(args: &Value) -> WindowStateV2Options {
+    WindowStateV2Options {
+        since: args
+            .get("since")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        query: args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        tree_format: args
+            .get("tree_format")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        include_accessibility_tree: args
+            .get("include_accessibility_tree")
+            .and_then(Value::as_bool),
+        max_image_dimension: args
+            .get("max_image_dimension")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|d| d.clamp(256, 4096)),
+    }
+}
+
+fn format_key_combo_chip_label(key: Option<&str>, modifiers: &[String]) -> Option<String> {
+    let k = key.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut parts: Vec<String> = modifiers
+        .iter()
+        .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => "⌘".to_string(),
+            "ctrl" | "control" => "⌃".to_string(),
+            "alt" | "option" | "opt" => "⌥".to_string(),
+            "shift" => "⇧".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    parts.push(k.to_string());
+    Some(parts.join(""))
+}
+
+fn infer_cursor_shape_for_action(action: &str) -> CursorShape {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "type" | "type_string" | "focus_and_type" | "set_value" => CursorShape::IBeam,
+        "drag" | "parallel_mouse_drag" | "mouse_down" => CursorShape::Grabbing,
+        "click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "press" => {
+            CursorShape::Pointer
+        }
+        "wait" => CursorShape::Progress,
+        _ => CursorShape::Arrow,
+    }
+}
+
+fn cua_window_bounds_cache() -> &'static std::sync::Mutex<HashMap<(u32, u64), [i32; 4]>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(u32, u64), [i32; 4]>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cua_desktop_dims_cache() -> &'static std::sync::Mutex<(u32, u32)> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u32, u32)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new((1280, 720)))
+}
+
+fn remember_window_bounds(pid: u32, window_id: u64, bounds: [i32; 4]) {
+    if pid == 0 || bounds[2] <= 0 || bounds[3] <= 0 {
+        return;
+    }
+    if let Ok(mut guard) = cua_window_bounds_cache().lock() {
+        if guard.len() >= 256 && !guard.contains_key(&(pid, window_id)) {
+            if let Some(first_key) = guard.keys().next().copied() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert((pid, window_id), bounds);
+    }
+}
+
+fn lookup_window_bounds(pid: u32, window_id: u64) -> Option<[i32; 4]> {
+    let guard = cua_window_bounds_cache().lock().ok()?;
+    guard
+        .get(&(pid, window_id))
+        .copied()
+        .or_else(|| guard.iter().find(|((p, _), _)| *p == pid).map(|(_, b)| *b))
+}
+
+fn remember_desktop_dims(width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    if let Ok(mut guard) = cua_desktop_dims_cache().lock() {
+        *guard = (width, height);
+    }
+}
+
+fn lookup_desktop_dims() -> (f32, f32) {
+    cua_desktop_dims_cache()
+        .lock()
+        .ok()
+        .map(|g| (g.0.max(1) as f32, g.1.max(1) as f32))
+        .unwrap_or((1280.0, 720.0))
+}
+
+fn parse_bounds_from_args(args: &Value) -> Option<[i32; 4]> {
+    let arr = args
+        .get("target_window_bounds")
+        .or_else(|| args.get("bounds"))
+        .or_else(|| args.get("target").and_then(|t| t.get("bounds")))
+        .and_then(Value::as_array)?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let out = [
+        arr[0].as_i64().and_then(|v| i32::try_from(v).ok())?,
+        arr[1].as_i64().and_then(|v| i32::try_from(v).ok())?,
+        arr[2].as_i64().and_then(|v| i32::try_from(v).ok())?,
+        arr[3].as_i64().and_then(|v| i32::try_from(v).ok())?,
+    ];
+    (out[2] > 0 && out[3] > 0).then_some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_cursor_presence(
+    ctx: &HermesToolContext,
+    x: i32,
+    y: i32,
+    action: &str,
+    delivery: InputDeliveryMode,
+    target: &StreamTargetKind,
+    key: Option<&str>,
+    modifiers: &[String],
+    explicit_bounds: Option<[i32; 4]>,
+) -> AgentCursorPresenceDto {
+    let shape = infer_cursor_shape_for_action(action);
+    let delivery_chip = match delivery {
+        InputDeliveryMode::Background => "bg",
+        InputDeliveryMode::Foreground => "fg",
+        InputDeliveryMode::Auto => "auto",
+    };
+    let (target_chip, resolved_bounds) = match target {
+        StreamTargetKind::Window {
+            pid,
+            window_id,
+            app_name,
+            ..
+        } => {
+            let chip = if !app_name.trim().is_empty() {
+                app_name.trim().to_string()
+            } else {
+                "window".to_string()
+            };
+            let b = explicit_bounds.or_else(|| lookup_window_bounds(*pid, *window_id));
+            (chip, b)
+        }
+        StreamTargetKind::Desktop { .. } => ("desktop".to_string(), explicit_bounds),
+    };
+    let (nx, ny) = if let Some([bx, by, bw, bh]) = resolved_bounds.filter(|b| b[2] > 0 && b[3] > 0)
+    {
+        let rel_x = if matches!(target, StreamTargetKind::Window { .. }) && x > bw && x >= bx {
+            x - bx
+        } else {
+            x
+        };
+        let rel_y = if matches!(target, StreamTargetKind::Window { .. }) && y > bh && y >= by {
+            y - by
+        } else {
+            y
+        };
+        (
+            (rel_x as f32 / bw as f32).clamp(0.0, 1.0),
+            (rel_y as f32 / bh as f32).clamp(0.0, 1.0),
+        )
+    } else {
+        let (dw, dh) = lookup_desktop_dims();
+        ((x as f32 / dw).clamp(0.0, 1.0), (y as f32 / dh).clamp(0.0, 1.0))
+    };
+    AgentCursorPresenceDto {
+        session_id: ctx.session_id.clone(),
+        label: ctx
+            .bot_name
+            .clone()
+            .unwrap_or_else(|| "Fabushi Agent".to_string()),
+        x,
+        y,
+        nx,
+        ny,
+        shape: shape.as_str().to_string(),
+        badge: Some("AI".to_string()),
+        active_action: Some(action.to_string()),
+        is_human: false,
+        updated_at_ms: Utc::now().timestamp_millis(),
+        cursor_shape: Some(shape),
+        motion_style: Some(CursorMotionStyle::SignatureArc),
+        key_combo_chip: format_key_combo_chip_label(key, modifiers),
+        delivery_chip: Some(delivery_chip.to_string()),
+        target_chip: Some(target_chip),
+        target_window_bounds: resolved_bounds,
+    }
+}
+
+fn sync_structured_into_output(res: &mut HermesToolResult) {
+    let Some(ref st) = res.structured else {
+        return;
+    };
+    let (mut text_payload, has_screenshot) = strip_frame_data_url_for_text_output(st);
+    if has_screenshot {
+        if let Some(map) = text_payload.as_object_mut() {
+            map.insert("screenshot_attached".into(), json!(true));
+            map.entry("screenshot_note".to_string()).or_insert_with(|| {
+                json!("Visual screenshot attached in the following multimodal observation message; inspect it directly to read text, contacts, and UI elements.")
+            });
+        }
+    }
+    res.output = text_payload.to_string();
+}
+
+fn check_cua_session_budget(
+    tool_name: &str,
+    ctx: &HermesToolContext,
+    steps_delta: u32,
+    image_tokens_delta: u64,
+) -> std::result::Result<(), HermesToolResult> {
+    let Some(coord) = ctx.computer_use_coordinator.as_ref() else {
+        return Ok(());
+    };
+    match coord
+        .budget_registry()
+        .check_and_record(&ctx.session_id, steps_delta, image_tokens_delta, 0.0)
+    {
+        Ok(_) => Ok(()),
+        Err(exceeded) => {
+            let mut res = HermesToolResult::err(
+                tool_name,
+                format!(
+                    "CUA budget cap exceeded ({}: {} > {}). {}",
+                    exceeded.dimension, exceeded.used_display, exceeded.limit_display, exceeded.hint
+                ),
+            );
+            res.structured = Some(json!({
+                "ok": false,
+                "budget_exceeded": true,
+                "effect": "refused",
+                "dimension": exceeded.dimension,
+                "used": exceeded.used_display,
+                "limit": exceeded.limit_display,
+                "hint": exceeded.hint,
+            }));
+            sync_structured_into_output(&mut res);
+            Err(res)
+        }
+    }
+}
+
+fn parse_data_url_to_stream_frame(
+    session_id: &str,
+    data_url: &str,
+    width: u32,
+    height: u32,
+) -> Option<WindowStreamFrameDto> {
+    let trimmed = data_url.trim();
+    let rest = trimmed.strip_prefix("data:image/")?;
+    let (meta, payload) = rest.split_once(";base64,")?;
+    let clean_b64 = payload.trim();
+    if clean_b64.is_empty() {
+        return None;
+    }
+    let codec = match meta.trim().to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "webp" => "webp",
+        _ => "jpeg",
+    };
+    static FRAME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(WindowStreamFrameDto {
+        session_id: session_id.to_string(),
+        seq,
+        timestamp_ms: Utc::now().timestamp_millis(),
+        width: width.max(1),
+        height: height.max(1),
+        codec: codec.to_string(),
+        is_keyframe: true,
+        payload_b64: clean_b64.to_string(),
+        cursor_overlay: Vec::new(),
+        dirty_rect: None,
+    })
+}
+
+fn emit_cua_stream_opened_and_frame(
+    ctx: &HermesToolContext,
+    node_id: &str,
+    target: &StreamTargetKind,
+    frame_data_url: Option<&str>,
+    width_hint: Option<u32>,
+    height_hint: Option<u32>,
+) {
+    let Some(coord) = ctx.computer_use_coordinator.as_ref() else {
+        return;
+    };
+    let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+    let effective_node = if node_id.trim().is_empty() {
+        "local:desktop"
+    } else {
+        node_id.trim()
+    };
+    coord.emit_stream_opened(
+        ctx.session_id.clone(),
+        bound_chat_id,
+        effective_node.to_string(),
+        target.clone(),
+        None,
+        WindowStreamMode::Watch,
+        Some("native".to_string()),
+    );
+    if let Some(url) = frame_data_url.filter(|s| !s.trim().is_empty()) {
+        if let Some(frame) = parse_data_url_to_stream_frame(
+            &ctx.session_id,
+            url,
+            width_hint.unwrap_or(1280),
+            height_hint.unwrap_or(720),
+        ) {
+            coord.emit_frame_updated(
+                ctx.session_id.clone(),
+                bound_chat_id,
+                effective_node.to_string(),
+                target.clone(),
+                frame,
+            );
+        }
+    }
+}
+
+fn extract_frame_dims_from_stdout(stdout: &str) -> (Option<u32>, Option<u32>, Option<String>) {
+    let Ok(parsed) = serde_json::from_str::<Value>(stdout) else {
+        return (None, None, None);
+    };
+    if let (Some(pid), Some(bounds)) = (
+        parsed.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+        parsed.get("bounds").and_then(Value::as_array),
+    ) {
+        if bounds.len() == 4 {
+            if let (Some(bx), Some(by), Some(bw), Some(bh)) = (
+                bounds[0].as_i64().and_then(|v| i32::try_from(v).ok()),
+                bounds[1].as_i64().and_then(|v| i32::try_from(v).ok()),
+                bounds[2].as_i64().and_then(|v| i32::try_from(v).ok()),
+                bounds[3].as_i64().and_then(|v| i32::try_from(v).ok()),
+            ) {
+                let wid = parsed.get("window_id").and_then(Value::as_u64).unwrap_or(0);
+                remember_window_bounds(pid, wid, [bx, by, bw, bh]);
+            }
+        }
+    }
+    let lw = parsed
+        .get("logical_width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let lh = parsed
+        .get("logical_height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    if let (Some(w), Some(h)) = (lw, lh) {
+        if parsed.get("pid").is_none() {
+            remember_desktop_dims(w, h);
+        }
+    }
+    let w = parsed
+        .get("image_width")
+        .or_else(|| parsed.get("logical_width"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let h = parsed
+        .get("image_height")
+        .or_else(|| parsed.get("logical_height"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let url = parsed
+        .get("post_frame_data_url")
+        .or_else(|| parsed.get("frame_data_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    (w, h, url)
+}
+
+fn attach_recovery_guidance_if_needed(
+    tool_name: &str,
+    action: &str,
+    pid: Option<u32>,
+    window_id: Option<u64>,
+    delivery: Option<InputDeliveryMode>,
+    res: &mut HermesToolResult,
+) {
+    {
+        let Some(Value::Object(ref mut map)) = res.structured else {
+            return;
+        };
+        let owned_effect: Option<CuaActionEffect> = map
+            .get("effect")
+            .and_then(Value::as_str)
+            .and_then(CuaActionEffect::parse_opt)
+            .or_else(|| {
+                map.get("stdout")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| {
+                        v.get("effect")
+                            .and_then(Value::as_str)
+                            .and_then(CuaActionEffect::parse_opt)
+                    })
+            });
+        let effect = if !res.success {
+            CuaActionEffect::Refused
+        } else {
+            owned_effect.unwrap_or(CuaActionEffect::Confirmed)
+        };
+        if effect == CuaActionEffect::Confirmed && res.success {
+            return;
+        }
+        let refusal_code = map
+            .get("refusal_code")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let raw_error = res
+            .error
+            .clone()
+            .or_else(|| map.get("stderr").and_then(Value::as_str).map(ToString::to_string));
+        let guidance = build_recovery_hint_and_next_call(&RecoveryHintContext {
+            tool_name: tool_name.to_string(),
+            action: action.to_string(),
+            effect,
+            refusal_code,
+            raw_error,
+            pid,
+            window_id,
+            delivery,
+            ..Default::default()
+        });
+        map.entry("effect".to_string())
+            .or_insert_with(|| json!(effect.as_str()));
+        map.entry("hint".to_string())
+            .or_insert_with(|| json!(guidance.hint));
+        if let Some(nc) = guidance.next_call {
+            map.entry("next_call".to_string()).or_insert(nc);
+        }
+        if let Some(esc) = guidance.recommended_escalation {
+            map.entry("recommended_escalation".to_string())
+                .or_insert_with(|| json!(esc));
+        }
+    }
+    sync_structured_into_output(res);
+}
+
+fn build_rich_action_from_args(action: &str, args: &Value) -> Option<RichCuaAction> {
+    match action {
+        "mouse_down" => Some(RichCuaAction::MouseDown {
+            x: args.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            y: args.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            button: args
+                .get("button")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        }),
+        "mouse_up" => Some(RichCuaAction::MouseUp {
+            x: args.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            y: args.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            button: args
+                .get("button")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        }),
+        "parallel_mouse_drag" => {
+            let strokes: Vec<ParallelDragStrokeDto> = args
+                .get("strokes")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            (!strokes.is_empty()).then_some(RichCuaAction::ParallelMouseDrag { strokes })
+        }
+        "focus_and_type" => {
+            let x = args.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok())?;
+            let y = args.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok())?;
+            let text = args
+                .get("text")
+                .or_else(|| args.get("value"))
+                .and_then(Value::as_str)?
+                .to_string();
+            Some(RichCuaAction::FocusAndType {
+                x,
+                y,
+                text,
+                replace: args.get("replace").and_then(Value::as_bool).unwrap_or(false),
+                submit_enter: args
+                    .get("submit_enter")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn build_cua_error_result(tool_name: &str, raw_err: &str) -> HermesToolResult {
     let safe_err = redact_cloud_secrets(raw_err);
     let (formatted, refusal) = format_cua_refusal_for_llm(&safe_err);
     let mut res = HermesToolResult::err(tool_name, formatted);
-    if let Some(r) = refusal {
-        res.structured = Some(json!({
-            "ok": false,
-            "refusal_code": r.code,
-            "recommended_escalation": r.recommended_escalation,
-            "escalation_guidance": r.guidance,
-            "error": safe_err,
-        }));
+    let guidance = build_recovery_hint_and_next_call(&RecoveryHintContext {
+        tool_name: tool_name.to_string(),
+        action: tool_name.to_string(),
+        effect: CuaActionEffect::Refused,
+        refusal_code: refusal.as_ref().map(|r| r.code.clone()),
+        raw_error: Some(safe_err.clone()),
+        ..Default::default()
+    });
+    let mut map = serde_json::Map::new();
+    map.insert("ok".into(), json!(false));
+    map.insert("effect".into(), json!("refused"));
+    map.insert("error".into(), json!(safe_err));
+    map.insert("hint".into(), json!(guidance.hint));
+    if let Some(nc) = guidance.next_call {
+        map.insert("next_call".into(), nc);
     }
+    if let Some(r) = refusal {
+        map.insert("refusal_code".into(), json!(r.code));
+        map.insert("recommended_escalation".into(), json!(r.recommended_escalation));
+        map.insert("escalation_guidance".into(), json!(r.guidance));
+    }
+    res.structured = Some(Value::Object(map));
+    sync_structured_into_output(&mut res);
     res
 }
 
@@ -1876,10 +2410,13 @@ fn extract_node_id_arg(args: &Value) -> Option<String> {
 }
 
 async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let args = sanitize_cua_tool_args(&raw_args);
-    let Some(action_name) = args.get("action").and_then(|v| v.as_str()) else {
+    let sanitized = sanitize_cua_tool_args(&raw_args);
+    let Some(raw_action_name) = sanitized.get("action").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("computer_use", "Missing required 'action'");
     };
+    let normalized_call = OperatorNormalizer::normalize(raw_action_name, &sanitized, None);
+    let action_name = normalized_call.action.as_str();
+    let args = normalized_call.args;
 
     match action_name {
         "acquire_lease" => {
@@ -1969,6 +2506,75 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 Some(json!({ "active": active, "generation": generation, "lease": lease })),
             )
         }
+        "invoke_menu" => {
+            let mut sub_args = args.clone();
+            if let Ok(ActionTarget::Window { pid, window_id }) = parse_cua_target_arg(&args) {
+                if let Some(map) = sub_args.as_object_mut() {
+                    map.entry("pid".to_string()).or_insert_with(|| json!(pid));
+                    map.entry("window_id".to_string())
+                        .or_insert_with(|| json!(window_id));
+                }
+            }
+            if let Some(mp) = args.get("menu_path").cloned() {
+                if let Some(map) = sub_args.as_object_mut() {
+                    map.entry("path".to_string()).or_insert(mp);
+                }
+            }
+            let mut res = tool_computer_invoke_menu(sub_args, ctx).await;
+            res.tool_name = "computer_use".to_string();
+            res
+        }
+        "window_manage" => {
+            let mut sub_args = args.clone();
+            if let Ok(ActionTarget::Window { pid, window_id }) = parse_cua_target_arg(&args) {
+                if let Some(map) = sub_args.as_object_mut() {
+                    map.entry("pid".to_string()).or_insert_with(|| json!(pid));
+                    map.entry("window_id".to_string())
+                        .or_insert_with(|| json!(window_id));
+                }
+            }
+            if let Some(wop) = args.get("window_op").cloned() {
+                if let Some(map) = sub_args.as_object_mut() {
+                    map.insert("op".to_string(), wop);
+                }
+            }
+            let mut res = tool_computer_window_manage(sub_args, ctx).await;
+            res.tool_name = "computer_use".to_string();
+            res
+        }
+        "launch_app" | "kill_app" => {
+            let mut sub_args = args.clone();
+            if let Some(map) = sub_args.as_object_mut() {
+                map.insert(
+                    "action".to_string(),
+                    json!(if action_name == "kill_app" { "kill" } else { "launch" }),
+                );
+                if let Some(tapp) = args.get("target_app").cloned() {
+                    map.insert("target".to_string(), tapp);
+                }
+                if let Some(la) = args.get("launch_args").cloned() {
+                    map.entry("args".to_string()).or_insert(la);
+                }
+                if let Some(lu) = args.get("launch_urls").cloned() {
+                    map.entry("urls".to_string()).or_insert(lu);
+                }
+            }
+            let mut res = tool_computer_launch_app(sub_args, ctx).await;
+            res.tool_name = "computer_use".to_string();
+            res
+        }
+        "clipboard_read" | "clipboard_write" => {
+            let mut sub_args = args.clone();
+            if let Some(map) = sub_args.as_object_mut() {
+                map.insert(
+                    "op".to_string(),
+                    json!(if action_name == "clipboard_read" { "read" } else { "write" }),
+                );
+            }
+            let mut res = tool_computer_clipboard(sub_args, ctx).await;
+            res.tool_name = "computer_use".to_string();
+            res
+        }
         "zoom" => {
             let (provider, user_id, bot_id) =
                 match require_computer_provider_and_user("computer_use", ctx) {
@@ -2014,8 +2620,15 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 .get("include_screenshot")
                 .and_then(Value::as_bool)
                 .or(Some(true));
+            let v2_opts = parse_window_state_v2_options(&args);
             let node_id = extract_node_id_arg(&args);
-            match CuaExecutor::get_window_state_with_mode_via_provider(
+            let stream_target = StreamTargetKind::Window {
+                pid,
+                window_id: window_id.unwrap_or(0),
+                app_name: String::new(),
+                title: String::new(),
+            };
+            match CuaExecutor::get_window_state_v2_via_provider(
                 provider.as_ref(),
                 user_id,
                 bot_id,
@@ -2027,10 +2640,22 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 include_screenshot,
                 capture_mode,
                 crop_bounds,
+                v2_opts,
             )
             .await
             {
-                Ok(out) => cua_json_output_to_tool_result("computer_use", "snapshot", out),
+                Ok(out) => {
+                    let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+                    emit_cua_stream_opened_and_frame(
+                        ctx,
+                        &out.node_id,
+                        &stream_target,
+                        out.frame_data_url.as_deref().or(stdout_url.as_deref()),
+                        w,
+                        h,
+                    );
+                    cua_json_output_to_tool_result("computer_use", "snapshot", out)
+                }
                 Err(err) => build_cua_error_result("computer_use", &err.to_string()),
             }
         }
@@ -2049,13 +2674,19 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
         }
         "click"
         | "right_click"
+        | "middle_click"
         | "double_click"
+        | "triple_click"
+        | "mouse_down"
+        | "mouse_up"
         | "move"
         | "move_cursor"
         | "scroll"
         | "drag"
+        | "parallel_mouse_drag"
         | "type"
         | "type_string"
+        | "focus_and_type"
         | "key"
         | "key_press"
         | "hotkey"
@@ -2072,6 +2703,10 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 || args.get("delivery").is_some_and(|v| !v.is_null())
                 || args.get("delivery_mode").is_some_and(|v| !v.is_null())
                 || args.get("element_token").is_some_and(|v| !v.is_null())
+                || args.get("som_id").is_some_and(|v| !v.is_null())
+                || args.get("capture_id").is_some_and(|v| !v.is_null())
+                || args.get("coord_space").is_some_and(|v| !v.is_null())
+                || args.get("include_post_screenshot").is_some_and(|v| !v.is_null())
                 || args.get("expected_frame_id").is_some_and(|v| !v.is_null())
                 || args.get("pid").is_some_and(|v| !v.is_null())
                 || args.get("window_id").is_some_and(|v| !v.is_null())
@@ -2087,8 +2722,10 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     action_name,
                     "move"
                         | "type"
+                        | "focus_and_type"
                         | "key"
                         | "drag"
+                        | "parallel_mouse_drag"
                         | "hotkey"
                         | "activate"
                         | "focus_window"
@@ -2097,7 +2734,11 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                         | "focus"
                         | "set_value"
                         | "double_click"
+                        | "triple_click"
                         | "right_click"
+                        | "middle_click"
+                        | "mouse_down"
+                        | "mouse_up"
                         | "scroll"
                         | "targeted_action"
                 );
@@ -2172,7 +2813,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     else {
                         return HermesToolResult::err(
                             "computer_use",
-                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, right_click, double_click, move, scroll, drag, type, key, hotkey, focus, set_value)",
+                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, right_click, double_click, move, scroll, drag, type, focus_and_type, key, hotkey, focus, set_value)",
                         );
                     };
                     sub.to_string()
@@ -2190,6 +2831,48 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let som_id = args
+                    .get("som_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0);
+                let capture_id = args
+                    .get("capture_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let coord_space = args
+                    .get("coord_space")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let is_mutating_single =
+                    !matches!(effective_action.as_str(), "screenshot" | "wait");
+                let include_post_screenshot = args
+                    .get("include_post_screenshot")
+                    .and_then(Value::as_bool)
+                    .or(is_mutating_single.then_some(true));
+                if is_mutating_single {
+                    let est_img = if include_post_screenshot == Some(true) {
+                        CuaTrajectoryBudgetGuard::estimate_image_tokens(1280, 720)
+                    } else {
+                        0
+                    };
+                    if let Err(budget_err) =
+                        check_cua_session_budget("computer_use", ctx, 1, est_img)
+                    {
+                        return budget_err;
+                    }
+                }
+                let button = args
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let rich_action = build_rich_action_from_args(&effective_action, &args);
                 let x = args
                     .get("x")
                     .and_then(Value::as_i64)
@@ -2270,16 +2953,29 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     scroll_x,
                     scroll_y,
                     text,
-                    key,
-                    modifiers,
+                    key: key.clone(),
+                    modifiers: modifiers.clone(),
                     expected_frame_id,
+                };
+                let v2_opts = TargetedCuaV2Options {
+                    som_id,
+                    capture_id,
+                    coord_space,
+                    include_post_screenshot,
+                    rich_action,
+                    button,
                 };
                 let step_started = std::time::Instant::now();
                 let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
                 let stream_target = action_target_to_stream_target(&target, &args);
+                let explicit_bounds = parse_bounds_from_args(&args);
                 let target_node_label = resolved_node
                     .clone()
                     .unwrap_or_else(|| lease.target_device_id.clone());
+                let (target_pid, target_wid) = match target {
+                    ActionTarget::Window { pid, window_id } => (Some(pid), Some(window_id)),
+                    ActionTarget::Desktop { .. } => (None, None),
+                };
                 if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
                     coord.emit_stream_opened(
                         ctx.session_id.clone(),
@@ -2296,27 +2992,23 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                             bound_chat_id,
                             target_node_label.clone(),
                             stream_target.clone(),
-                            AgentCursorPresenceDto {
-                                session_id: ctx.session_id.clone(),
-                                label: ctx
-                                    .bot_name
-                                    .clone()
-                                    .unwrap_or_else(|| "Fabushi Agent".to_string()),
-                                x: cx,
-                                y: cy,
-                                nx: 0.0,
-                                ny: 0.0,
-                                shape: "pointer".to_string(),
-                                badge: Some("AI".to_string()),
-                                active_action: Some(targeted_req.action.clone()),
-                                is_human: false,
-                                updated_at_ms: Utc::now().timestamp_millis(),
-                            },
+                            build_agent_cursor_presence(
+                                ctx,
+                                cx,
+                                cy,
+                                &targeted_req.action,
+                                delivery,
+                                &stream_target,
+                                key.as_deref(),
+                                &modifiers,
+                                explicit_bounds,
+                            ),
                         );
                     }
                 }
-                return match CuaExecutor::execute_targeted_action_via_provider(
+                return match CuaExecutor::execute_targeted_action_with_options_via_provider(
                     &targeted_req,
+                    &v2_opts,
                     &lease,
                     generation,
                     provider.as_ref(),
@@ -2332,7 +3024,26 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                         } else {
                             out.node_id.clone()
                         };
+                        let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+                        let effective_frame_url =
+                            out.frame_data_url.as_deref().or(stdout_url.as_deref());
+                        if effective_frame_url.is_some() {
+                            emit_cua_stream_opened_and_frame(
+                                ctx,
+                                &out_node_id,
+                                &stream_target,
+                                effective_frame_url,
+                                w,
+                                h,
+                            );
+                        }
+                        let mut batch_nudge: Option<String> = None;
                         if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                            if out.ok && targeted_req.action != "screenshot" && targeted_req.action != "wait" {
+                                batch_nudge = coord
+                                    .batch_nudge_tracker()
+                                    .record_single_action(&ctx.session_id);
+                            }
                             let _ = coord.record_trajectory_step_for_scope(
                                 bound_chat_id,
                                 &out_node_id,
@@ -2347,6 +3058,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                     delivery_mode: delivery,
                                     before_frame_b64: None,
                                     after_frame_b64: out.frame_data_url.clone(),
+                                    click_marker_frame_b64: None,
                                     verify_passed: Some(out.ok),
                                     verify_summary: (!out.ok && !out.stderr.trim().is_empty())
                                         .then(|| redact_cloud_secrets(&out.stderr)),
@@ -2369,6 +3081,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                             }
                         }
                         let mut res = exec_output_to_tool_result("computer_use", out);
+                        let mut synced_structured = false;
                         if let Some(Value::Object(ref mut map)) = res.structured {
                             map.insert("generation".into(), json!(generation));
                             map.insert("lease_id".into(), json!(lease.lease_id));
@@ -2377,6 +3090,21 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                 serde_json::to_value(&target).unwrap_or(Value::Null),
                             );
                             map.insert("delivery".into(), json!(delivery.as_str()));
+                            if let Some(nudge) = batch_nudge {
+                                map.insert("batch_nudge".into(), json!(nudge));
+                                synced_structured = true;
+                            }
+                        }
+                        attach_recovery_guidance_if_needed(
+                            "computer_use",
+                            &targeted_req.action,
+                            target_pid,
+                            target_wid,
+                            Some(delivery),
+                            &mut res,
+                        );
+                        if synced_structured {
+                            sync_structured_into_output(&mut res);
                         }
                         res
                     }
@@ -2436,6 +3164,18 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
 
             // Route through real ComputerCloudProvider when available and a remote/local computer is online.
             if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
+                if !matches!(cua, CuaAction::Wait { .. }) {
+                    let est_img = if matches!(cua, CuaAction::TakeScreenshot) {
+                        CuaTrajectoryBudgetGuard::estimate_image_tokens(1280, 720)
+                    } else {
+                        0
+                    };
+                    if let Err(budget_err) =
+                        check_cua_session_budget("computer_use", ctx, 1, est_img)
+                    {
+                        return budget_err;
+                    }
+                }
                 let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
                 let explicit_node = extract_node_id_arg(&args);
 
@@ -2458,6 +3198,45 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     return HermesToolResult::err("computer_use", CUA_BACKEND_UNAVAILABLE_ERR);
                 }
 
+                let desktop_target = StreamTargetKind::Desktop { display_id: None };
+                let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+                let node_label = resolved_node
+                    .clone()
+                    .unwrap_or_else(|| lease.target_device_id.clone());
+                let step_started = std::time::Instant::now();
+                if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                    if !matches!(cua, CuaAction::Wait { .. }) {
+                        coord.emit_stream_opened(
+                            ctx.session_id.clone(),
+                            bound_chat_id,
+                            node_label.clone(),
+                            desktop_target.clone(),
+                            None,
+                            WindowStreamMode::Watch,
+                            Some("native".to_string()),
+                        );
+                    }
+                    if let CuaAction::Click { x, y, .. } | CuaAction::MoveCursor { x, y } = &cua {
+                        coord.emit_agent_cursor_moved(
+                            ctx.session_id.clone(),
+                            bound_chat_id,
+                            node_label.clone(),
+                            desktop_target.clone(),
+                            build_agent_cursor_presence(
+                                ctx,
+                                *x,
+                                *y,
+                                action_name,
+                                InputDeliveryMode::Auto,
+                                &desktop_target,
+                                None,
+                                &[],
+                                None,
+                            ),
+                        );
+                    }
+                }
+
                 match CuaExecutor::execute_action_via_provider(
                     &cua,
                     &lease,
@@ -2470,8 +3249,61 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 .await
                 {
                     Ok(out) => {
+                        let out_node = if out.node_id.trim().is_empty() {
+                            node_label.clone()
+                        } else {
+                            out.node_id.clone()
+                        };
+                        let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+                        let eff_url = out.frame_data_url.as_deref().or(stdout_url.as_deref());
+                        if eff_url.is_some() {
+                            emit_cua_stream_opened_and_frame(
+                                ctx,
+                                &out_node,
+                                &desktop_target,
+                                eff_url,
+                                w,
+                                h,
+                            );
+                        }
+                        let mut batch_nudge: Option<String> = None;
+                        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                            if out.ok && !matches!(cua, CuaAction::TakeScreenshot | CuaAction::Wait { .. }) {
+                                batch_nudge = coord
+                                    .batch_nudge_tracker()
+                                    .record_single_action(&ctx.session_id);
+                            }
+                            let (cx, cy) = match &cua {
+                                CuaAction::Click { x, y, .. } | CuaAction::MoveCursor { x, y } => {
+                                    (Some(*x), Some(*y))
+                                }
+                                _ => (None, None),
+                            };
+                            let _ = coord.record_trajectory_step_for_scope(
+                                bound_chat_id,
+                                &out_node,
+                                &desktop_target.display_label(),
+                                TrajectoryStepDto {
+                                    step_index: 0,
+                                    timestamp_ms: Utc::now().timestamp_millis(),
+                                    action_name: action_name.to_string(),
+                                    target_summary: desktop_target.display_label(),
+                                    cursor_x: cx,
+                                    cursor_y: cy,
+                                    delivery_mode: InputDeliveryMode::Auto,
+                                    before_frame_b64: None,
+                                    after_frame_b64: out.frame_data_url.clone(),
+                                    click_marker_frame_b64: None,
+                                    verify_passed: Some(out.ok),
+                                    verify_summary: (!out.ok && !out.stderr.trim().is_empty())
+                                        .then(|| redact_cloud_secrets(&out.stderr)),
+                                    duration_ms: step_started.elapsed().as_millis() as u64,
+                                },
+                            );
+                        }
                         let proto = CuaExecutor::action_to_protocol(&cua);
                         let mut res = exec_output_to_tool_result("computer_use", out);
+                        let mut synced_structured = false;
                         if let Some(Value::Object(ref mut map)) = res.structured {
                             map.insert("generation".into(), json!(generation));
                             map.insert("lease_id".into(), json!(lease.lease_id));
@@ -2479,14 +3311,26 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                 "protocol_action".into(),
                                 serde_json::to_value(&proto).unwrap_or(Value::Null),
                             );
+                            if let Some(nudge) = batch_nudge {
+                                map.insert("batch_nudge".into(), json!(nudge));
+                                synced_structured = true;
+                            }
+                        }
+                        attach_recovery_guidance_if_needed(
+                            "computer_use",
+                            action_name,
+                            None,
+                            None,
+                            Some(InputDeliveryMode::Auto),
+                            &mut res,
+                        );
+                        if synced_structured {
+                            sync_structured_into_output(&mut res);
                         }
                         return res;
                     }
                     Err(e) => {
-                        return HermesToolResult::err(
-                            "computer_use",
-                            redact_cloud_secrets(&e.to_string()),
-                        );
+                        return build_cua_error_result("computer_use", &e.to_string());
                     }
                 }
             }
@@ -2986,6 +3830,9 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
     let op = match op_raw.as_str() {
         "capture" | "capture_screen" => "capture_screen",
         "click" => "click",
+        "right_click" => "right_click",
+        "double_click" => "double_click",
+        "middle_click" => "middle_click",
         "move" => "move",
         "type" => "type",
         "key" => "key",
@@ -2993,7 +3840,7 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
             return HermesToolResult::err(
                 "computer_screen",
                 format!(
-                    "Unsupported computer_screen op '{other}'; expected capture|click|move|type|key"
+                    "Unsupported computer_screen op '{other}'; expected capture|click|right_click|double_click|middle_click|move|type|key"
                 ),
             );
         }
@@ -3013,6 +3860,11 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
         .map(ToString::to_string);
     let key = args
         .get("key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let button = args
+        .get("button")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -3036,6 +3888,50 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let est_img = if op == "capture_screen" {
+        CuaTrajectoryBudgetGuard::estimate_image_tokens(1280, 720)
+    } else {
+        0
+    };
+    if let Err(budget_err) = check_cua_session_budget("computer_screen", ctx, 1, est_img) {
+        return budget_err;
+    }
+
+    let desktop_target = StreamTargetKind::Desktop { display_id: None };
+    let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+    let node_label = node_id.clone().unwrap_or_else(|| "local:desktop".to_string());
+    let step_started = std::time::Instant::now();
+    if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+        coord.emit_stream_opened(
+            ctx.session_id.clone(),
+            bound_chat_id,
+            node_label.clone(),
+            desktop_target.clone(),
+            None,
+            WindowStreamMode::Watch,
+            Some("native".to_string()),
+        );
+        if let (Some(cx), Some(cy)) = (x, y) {
+            coord.emit_agent_cursor_moved(
+                ctx.session_id.clone(),
+                bound_chat_id,
+                node_label.clone(),
+                desktop_target.clone(),
+                build_agent_cursor_presence(
+                    ctx,
+                    cx,
+                    cy,
+                    op,
+                    InputDeliveryMode::Auto,
+                    &desktop_target,
+                    key.as_deref(),
+                    &[],
+                    None,
+                ),
+            );
+        }
+    }
+
     let req = AgentComputerExecInput {
         node_id,
         caller_bot_id: bot_id,
@@ -3044,14 +3940,77 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
         y,
         text,
         key,
+        button,
         ..Default::default()
     };
 
     match provider.execute_on_computer(user_id, req).await {
-        Ok(out) => exec_output_to_tool_result("computer_screen", out),
-        Err(err) => {
-            HermesToolResult::err("computer_screen", redact_cloud_secrets(&err.to_string()))
+        Ok(out) => {
+            let out_node = if out.node_id.trim().is_empty() {
+                node_label
+            } else {
+                out.node_id.clone()
+            };
+            let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+            emit_cua_stream_opened_and_frame(
+                ctx,
+                &out_node,
+                &desktop_target,
+                out.frame_data_url.as_deref().or(stdout_url.as_deref()),
+                w,
+                h,
+            );
+            let mut batch_nudge: Option<String> = None;
+            if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                if out.ok && op != "capture_screen" {
+                    batch_nudge = coord
+                        .batch_nudge_tracker()
+                        .record_single_action(&ctx.session_id);
+                }
+                let _ = coord.record_trajectory_step_for_scope(
+                    bound_chat_id,
+                    &out_node,
+                    &desktop_target.display_label(),
+                    TrajectoryStepDto {
+                        step_index: 0,
+                        timestamp_ms: Utc::now().timestamp_millis(),
+                        action_name: op.to_string(),
+                        target_summary: desktop_target.display_label(),
+                        cursor_x: x,
+                        cursor_y: y,
+                        delivery_mode: InputDeliveryMode::Auto,
+                        before_frame_b64: None,
+                        after_frame_b64: out.frame_data_url.clone(),
+                        click_marker_frame_b64: None,
+                        verify_passed: Some(out.ok),
+                        verify_summary: (!out.ok && !out.stderr.trim().is_empty())
+                            .then(|| redact_cloud_secrets(&out.stderr)),
+                        duration_ms: step_started.elapsed().as_millis() as u64,
+                    },
+                );
+            }
+            let mut res = exec_output_to_tool_result("computer_screen", out);
+            let mut synced_structured = false;
+            if let (Some(nudge), Some(Value::Object(map))) =
+                (batch_nudge, res.structured.as_mut())
+            {
+                map.insert("batch_nudge".into(), json!(nudge));
+                synced_structured = true;
+            }
+            attach_recovery_guidance_if_needed(
+                "computer_screen",
+                op,
+                None,
+                None,
+                Some(InputDeliveryMode::Auto),
+                &mut res,
+            );
+            if synced_structured {
+                sync_structured_into_output(&mut res);
+            }
+            res
         }
+        Err(err) => build_cua_error_result("computer_screen", &err.to_string()),
     }
 }
 
@@ -3061,7 +4020,7 @@ fn strip_frame_data_url_for_text_output(value: &Value) -> (Value, bool) {
             let mut out = serde_json::Map::with_capacity(map.len());
             let mut stripped = false;
             for (k, v) in map {
-                if k == "frame_data_url" {
+                if k == "frame_data_url" || k == "post_frame_data_url" {
                     if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
                         stripped = true;
                         out.insert("screenshot_attached".into(), json!(true));
@@ -3219,6 +4178,11 @@ async fn tool_computer_windows(raw_args: Value, ctx: &HermesToolContext) -> Herm
     let safe_win_stdout = redact_cloud_secrets(&win_out.stdout);
     let windows_val = serde_json::from_str::<Value>(&safe_win_stdout)
         .unwrap_or_else(|_| Value::Array(Vec::new()));
+    if let Ok(wins) = serde_json::from_str::<Vec<WindowInfoDto>>(&safe_win_stdout) {
+        for w in &wins {
+            remember_window_bounds(w.pid, w.window_id, w.bounds);
+        }
+    }
 
     let apps_val = if include_apps {
         match CuaExecutor::list_apps_via_provider(
@@ -3284,9 +4248,10 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
         Ok(b) => b,
         Err(msg) => return HermesToolResult::err("computer_window_state", msg),
     };
+    let v2_opts = parse_window_state_v2_options(&args);
     let node_id = extract_node_id_arg(&args);
 
-    match CuaExecutor::get_window_state_with_mode_via_provider(
+    match CuaExecutor::get_window_state_v2_via_provider(
         provider.as_ref(),
         user_id,
         bot_id,
@@ -3298,10 +4263,33 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
         include_screenshot,
         capture_mode,
         crop_bounds,
+        v2_opts,
     )
     .await
     {
-        Ok(out) => cua_json_output_to_tool_result("computer_window_state", "snapshot", out),
+        Ok(out) => {
+            let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+            let parsed_snap = serde_json::from_str::<WindowStateSnapshotDto>(&out.stdout).ok();
+            let stream_target = StreamTargetKind::Window {
+                pid,
+                window_id: parsed_snap
+                    .as_ref()
+                    .map(|s| s.window_id)
+                    .or(window_id)
+                    .unwrap_or(0),
+                app_name: String::new(),
+                title: parsed_snap.map(|s| s.title).unwrap_or_default(),
+            };
+            emit_cua_stream_opened_and_frame(
+                ctx,
+                &out.node_id,
+                &stream_target,
+                out.frame_data_url.as_deref().or(stdout_url.as_deref()),
+                w,
+                h,
+            );
+            cua_json_output_to_tool_result("computer_window_state", "snapshot", out)
+        }
         Err(err) => build_cua_error_result("computer_window_state", &err.to_string()),
     }
 }
@@ -3381,8 +4369,1249 @@ async fn tool_computer_verify_state(raw_args: Value, ctx: &HermesToolContext) ->
     )
     .await
     {
-        Ok(out) => cua_json_output_to_tool_result("computer_verify_state", "verification", out),
+        Ok(out) => {
+            let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+            let url = out.frame_data_url.as_deref().or(stdout_url.as_deref());
+            if url.is_some() {
+                emit_cua_stream_opened_and_frame(
+                    ctx,
+                    &out.node_id,
+                    &StreamTargetKind::Window {
+                        pid,
+                        window_id,
+                        app_name: String::new(),
+                        title: String::new(),
+                    },
+                    url,
+                    w,
+                    h,
+                );
+            }
+            cua_json_output_to_tool_result("computer_verify_state", "verification", out)
+        }
         Err(err) => build_cua_error_result("computer_verify_state", &err.to_string()),
+    }
+}
+
+async fn tool_computer_clipboard(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_clipboard", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let node_id = extract_node_id_arg(&args);
+
+    match op.as_str() {
+        "read" | "get" => {
+            let include_text = args
+                .get("include_text")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match CuaExecutor::clipboard_read_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                node_id,
+                include_text,
+            )
+            .await
+            {
+                Ok(out) => cua_json_output_to_tool_result("computer_clipboard", "clipboard", out),
+                Err(err) => build_cua_error_result("computer_clipboard", &err.to_string()),
+            }
+        }
+        "write" | "set" => {
+            if matches!(
+                ctx.bot_access_level,
+                Some(fabushi_harness::security::BotAccessLevel::Ask)
+            ) {
+                let detailed = super::security::DetailedRiskAssessment {
+                    assessment: super::security::RiskAssessment::Caution,
+                    rule_id: Some("caution_computer_clipboard_write".to_string()),
+                    category: Some("computer_use".to_string()),
+                    reason: Some("Writing to host clipboard requires approval in Ask mode".into()),
+                };
+                match super::approval_gate::require_live_tool_approval(
+                    "computer_clipboard",
+                    "clipboard_write",
+                    &detailed,
+                    None,
+                    ctx,
+                )
+                .await
+                {
+                    Ok(Some(prompt_res)) => return prompt_res,
+                    Ok(None) => {}
+                    Err(denied) => return HermesToolResult::err("computer_clipboard", denied),
+                }
+            }
+            let text = args.get("text").and_then(Value::as_str).map(ToString::to_string);
+            let image_path = args
+                .get("image_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let file_path = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            match CuaExecutor::clipboard_write_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                node_id,
+                text,
+                image_path,
+                file_path,
+            )
+            .await
+            {
+                Ok(out) => cua_json_output_to_tool_result("computer_clipboard", "clipboard", out),
+                Err(err) => build_cua_error_result("computer_clipboard", &err.to_string()),
+            }
+        }
+        other => HermesToolResult::err(
+            "computer_clipboard",
+            format!("Unsupported computer_clipboard op '{other}'; expected 'read' or 'write'"),
+        ),
+    }
+}
+
+async fn tool_computer_window_manage(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_window_manage", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let Some(pid) = args
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+    else {
+        return HermesToolResult::err(
+            "computer_window_manage",
+            "Missing required positive integer 'pid' parameter",
+        );
+    };
+    let Some(window_id) = args.get("window_id").and_then(Value::as_u64) else {
+        return HermesToolResult::err(
+            "computer_window_manage",
+            "Missing required integer 'window_id' parameter",
+        );
+    };
+    let Some(op) = args
+        .get("op")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "activate" | "minimize" | "maximize" | "restore" | "close" | "set_frame"
+            )
+        })
+    else {
+        return HermesToolResult::err(
+            "computer_window_manage",
+            "Missing or invalid 'op'; expected activate|minimize|maximize|restore|close|set_frame",
+        );
+    };
+    let x = args.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
+    let y = args.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
+    let width = args
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let height = args
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let node_id = extract_node_id_arg(&args);
+
+    match CuaExecutor::window_manage_via_provider(
+        provider.as_ref(),
+        user_id,
+        bot_id,
+        node_id,
+        ctx.session_id.clone(),
+        pid,
+        window_id,
+        op,
+        x,
+        y,
+        width,
+        height,
+    )
+    .await
+    {
+        Ok(out) => {
+            emit_cua_stream_opened_and_frame(
+                ctx,
+                &out.node_id,
+                &StreamTargetKind::Window {
+                    pid,
+                    window_id,
+                    app_name: String::new(),
+                    title: String::new(),
+                },
+                out.frame_data_url.as_deref(),
+                None,
+                None,
+            );
+            cua_json_output_to_tool_result("computer_window_manage", "window", out)
+        }
+        Err(err) => build_cua_error_result("computer_window_manage", &err.to_string()),
+    }
+}
+
+async fn tool_computer_launch_app(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_launch_app", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "launch".to_string());
+    let node_id = extract_node_id_arg(&args);
+
+    if matches!(
+        ctx.bot_access_level,
+        Some(fabushi_harness::security::BotAccessLevel::Ask)
+    ) {
+        let detailed = super::security::DetailedRiskAssessment {
+            assessment: super::security::RiskAssessment::Caution,
+            rule_id: Some("caution_computer_app_lifecycle".to_string()),
+            category: Some("computer_use".to_string()),
+            reason: Some(format!(
+                "Application lifecycle action '{action}' requires approval in Ask mode"
+            )),
+        };
+        match super::approval_gate::require_live_tool_approval(
+            "computer_launch_app",
+            &format!("{action}: {}", args),
+            &detailed,
+            None,
+            ctx,
+        )
+        .await
+        {
+            Ok(Some(prompt_res)) => return prompt_res,
+            Ok(None) => {}
+            Err(denied) => return HermesToolResult::err("computer_launch_app", denied),
+        }
+    }
+
+    match action.as_str() {
+        "launch" | "open" => {
+            let Some(target) = args
+                .get("target")
+                .or_else(|| args.get("app"))
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return HermesToolResult::err(
+                    "computer_launch_app",
+                    "Missing required 'target' application name or bundle ID",
+                );
+            };
+            let launch_args: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let launch_urls: Vec<String> = args
+                .get("urls")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match CuaExecutor::launch_app_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                node_id,
+                target,
+                launch_args,
+                launch_urls,
+            )
+            .await
+            {
+                Ok(out) => cua_json_output_to_tool_result("computer_launch_app", "app", out),
+                Err(err) => build_cua_error_result("computer_launch_app", &err.to_string()),
+            }
+        }
+        "kill" | "quit" | "terminate" => {
+            let pid = args
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&p| p > 0);
+            let bundle_id = args
+                .get("bundle_id")
+                .or_else(|| args.get("target"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            match CuaExecutor::kill_app_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                node_id,
+                pid,
+                bundle_id,
+            )
+            .await
+            {
+                Ok(out) => cua_json_output_to_tool_result("computer_launch_app", "app", out),
+                Err(err) => build_cua_error_result("computer_launch_app", &err.to_string()),
+            }
+        }
+        other => HermesToolResult::err(
+            "computer_launch_app",
+            format!("Unsupported action '{other}'; expected 'launch' or 'kill'"),
+        ),
+    }
+}
+
+async fn tool_computer_invoke_menu(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_invoke_menu", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let Some(pid) = args
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+    else {
+        return HermesToolResult::err(
+            "computer_invoke_menu",
+            "Missing required positive integer 'pid' parameter",
+        );
+    };
+    let window_id = args.get("window_id").and_then(Value::as_u64);
+    let path: Vec<String> = args
+        .get("path")
+        .or_else(|| args.get("menu_path"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if path.is_empty() {
+        return HermesToolResult::err(
+            "computer_invoke_menu",
+            "Missing required non-empty 'path' string array (e.g. [\"File\", \"Save\"])",
+        );
+    }
+    let delivery = match parse_cua_delivery_arg(
+        &args,
+        &ActionTarget::Window {
+            pid,
+            window_id: window_id.unwrap_or(0),
+        },
+    ) {
+        Ok(d) => d,
+        Err(msg) => return HermesToolResult::err("computer_invoke_menu", msg),
+    };
+    let node_id = extract_node_id_arg(&args);
+
+    match CuaExecutor::invoke_menu_via_provider(
+        provider.as_ref(),
+        user_id,
+        bot_id,
+        node_id,
+        ctx.session_id.clone(),
+        pid,
+        window_id,
+        path,
+        delivery,
+    )
+    .await
+    {
+        Ok(out) => {
+            emit_cua_stream_opened_and_frame(
+                ctx,
+                &out.node_id,
+                &StreamTargetKind::Window {
+                    pid,
+                    window_id: window_id.unwrap_or(0),
+                    app_name: String::new(),
+                    title: String::new(),
+                },
+                out.frame_data_url.as_deref(),
+                None,
+                None,
+            );
+            cua_json_output_to_tool_result("computer_invoke_menu", "menu", out)
+        }
+        Err(err) => build_cua_error_result("computer_invoke_menu", &err.to_string()),
+    }
+}
+
+fn flatten_flow_ops_to_steps(ops: &[CuaFlowOp], out: &mut Vec<CuaBatchStep>) {
+    for op in ops {
+        match op {
+            CuaFlowOp::Step { step } => {
+                let mut cloned = step.clone();
+                if cloned.raw_args.is_none() {
+                    cloned.raw_args = serde_json::to_value(step).ok();
+                }
+                out.push(cloned);
+            }
+            CuaFlowOp::Repeat { count, ops: inner } => {
+                for _ in 0..*count {
+                    flatten_flow_ops_to_steps(inner, out);
+                }
+            }
+            CuaFlowOp::IfLastEffect { then_ops, .. } => {
+                flatten_flow_ops_to_steps(then_ops, out);
+            }
+        }
+    }
+}
+
+async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_run_steps", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+
+    let mut parsed_steps = Vec::new();
+    if let Some(raw_steps) = args.get("steps").and_then(Value::as_array) {
+        parsed_steps.reserve(raw_steps.len());
+        for (idx, item) in raw_steps.iter().enumerate() {
+            let mut step: CuaBatchStep = match serde_json::from_value(item.clone()) {
+                Ok(s) => s,
+                Err(err) => {
+                    return HermesToolResult::err(
+                        "computer_run_steps",
+                        format!("Invalid step #{idx}: {err}"),
+                    );
+                }
+            };
+            step.raw_args = Some(item.clone());
+            parsed_steps.push(step);
+        }
+    } else if let Some(raw_flow) = args.get("flow") {
+        let flow_ops: Vec<CuaFlowOp> = match serde_json::from_value(raw_flow.clone()) {
+            Ok(ops) => ops,
+            Err(err) => {
+                return HermesToolResult::err(
+                    "computer_run_steps",
+                    format!("Invalid 'flow' operations: {err}"),
+                );
+            }
+        };
+        let runner = CuaScriptFlowRunner::default();
+        if let Err(err) = runner.validate_ops(&flow_ops) {
+            return build_cua_error_result("computer_run_steps", &err.to_string());
+        }
+        flatten_flow_ops_to_steps(&flow_ops, &mut parsed_steps);
+    } else {
+        return HermesToolResult::err(
+            "computer_run_steps",
+            "Missing required 'steps' array (1..=64 actions) or bounded 'flow' operations",
+        );
+    }
+
+    let default_target = if args.get("target").is_some_and(|v| !v.is_null())
+        || args.get("pid").is_some_and(|v| !v.is_null())
+    {
+        match parse_cua_target_arg(&args) {
+            Ok(t) => Some(t),
+            Err(msg) => return HermesToolResult::err("computer_run_steps", msg),
+        }
+    } else {
+        None
+    };
+    let default_delivery = match parse_cua_delivery_arg(
+        &args,
+        default_target
+            .as_ref()
+            .unwrap_or(&ActionTarget::default()),
+    ) {
+        Ok(d) => Some(d),
+        Err(msg) => return HermesToolResult::err("computer_run_steps", msg),
+    };
+    let observe: Option<CuaBatchObserveConfig> = match args.get("observe") {
+        None | Some(Value::Null) => None,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                return HermesToolResult::err(
+                    "computer_run_steps",
+                    format!("Invalid 'observe' config: {err}"),
+                );
+            }
+        },
+    };
+    let batch_req = CuaBatchRequest {
+        session_id: ctx.session_id.clone(),
+        target: default_target.clone(),
+        delivery: default_delivery,
+        steps: parsed_steps,
+        observe,
+        stop_on_first_failure: args
+            .get("stop_on_first_failure")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        auto_heal_stale_token: args
+            .get("auto_heal_stale_token")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        detect_focus_or_dialog_shift: args
+            .get("detect_focus_or_dialog_shift")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    let plan = match CuaBatchExecutionPlan::compile(&batch_req) {
+        Ok(p) => p,
+        Err(err) => return build_cua_error_result("computer_run_steps", &err.to_string()),
+    };
+
+    let obs_img_tokens = if plan.observe.as_ref().is_some_and(|o| {
+        o.include_screenshot != Some(false) && o.capture_mode != Some(WindowCaptureMode::Ax)
+    }) {
+        CuaTrajectoryBudgetGuard::estimate_image_tokens(1280, 720)
+    } else {
+        0
+    };
+    if let Err(budget_err) = check_cua_session_budget(
+        "computer_run_steps",
+        ctx,
+        plan.steps.len() as u32,
+        obs_img_tokens,
+    ) {
+        return budget_err;
+    }
+
+    if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+        coord.batch_nudge_tracker().record_batch_call(&ctx.session_id);
+    }
+
+    let (lease, generation) = {
+        let Ok(broker) = ctx.computer_broker.lock() else {
+            return HermesToolResult::err("computer_run_steps", "ComputerLeaseBroker lock poisoned");
+        };
+        let Some(lease) = broker.active_lease().cloned() else {
+            return HermesToolResult::err(
+                "computer_run_steps",
+                "No active ComputerControlLease; call computer_use(action='acquire_lease') first",
+            );
+        };
+        (lease, broker.current_generation())
+    };
+    if let Err(err) = CuaExecutor::validate_fenced_lease(&lease, generation) {
+        return HermesToolResult::err("computer_run_steps", err.to_string());
+    }
+
+    if matches!(
+        ctx.bot_access_level,
+        Some(fabushi_harness::security::BotAccessLevel::Ask)
+    ) {
+        let summary = format!(
+            "computer_run_steps({} steps): {}",
+            plan.steps.len(),
+            plan.steps
+                .iter()
+                .map(|s| s.action.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        );
+        let detailed = super::security::DetailedRiskAssessment {
+            assessment: super::security::RiskAssessment::Caution,
+            rule_id: Some("caution_computer_run_steps".to_string()),
+            category: Some("computer_use".to_string()),
+            reason: Some("Multi-step desktop GUI batch requires approval in Ask mode".into()),
+        };
+        match super::approval_gate::require_live_tool_approval(
+            "computer_run_steps",
+            &summary,
+            &detailed,
+            None,
+            ctx,
+        )
+        .await
+        {
+            Ok(Some(prompt_res)) => return prompt_res,
+            Ok(None) => {}
+            Err(denied) => return HermesToolResult::err("computer_run_steps", denied),
+        }
+    }
+
+    let explicit_node = extract_node_id_arg(&args);
+    let resolved_node = if explicit_node.is_some() {
+        explicit_node
+    } else {
+        provider
+            .list_computers(user_id, bot_id)
+            .await
+            .ok()
+            .and_then(|nodes| {
+                super::toolsets::select_default_computer_node(&nodes).map(|n| n.node_id.clone())
+            })
+    };
+    let node_label = resolved_node
+        .clone()
+        .unwrap_or_else(|| lease.target_device_id.clone());
+    let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+
+    let primary_window_target = plan.steps.iter().find_map(|s| match s.target {
+        ActionTarget::Window { pid, window_id } => Some((pid, window_id)),
+        ActionTarget::Desktop { .. } => None,
+    });
+    let initial_window_ids: Option<Vec<u64>> = if plan.detect_focus_or_dialog_shift {
+        if let Some((pid, _)) = primary_window_target {
+            match CuaExecutor::list_windows_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                resolved_node.clone(),
+                Some(pid),
+            )
+            .await
+            {
+                Ok(out) if out.ok => serde_json::from_str::<Vec<WindowInfoDto>>(&out.stdout)
+                    .ok()
+                    .map(|wins| wins.into_iter().map(|w| w.window_id).collect()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let explicit_bounds = parse_bounds_from_args(&args);
+    let batch_started = std::time::Instant::now();
+    let mut outcomes = Vec::with_capacity(plan.steps.len());
+    let mut interrupted_by: Option<CuaBatchInterruptReason> = None;
+
+    for (idx, planned) in plan.steps.iter().enumerate() {
+        let step_started = std::time::Instant::now();
+        let step = &planned.step;
+        let stream_target = action_target_to_stream_target(&planned.target, &args);
+
+        if planned.action == "wait" {
+            let ms = step.wait_ms.unwrap_or(200).min(10_000);
+            tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
+            outcomes.push(CuaBatchStepOutcome {
+                step_index: idx,
+                action: "wait".to_string(),
+                ok: true,
+                effect: CuaActionEffect::Confirmed,
+                healed_element_token: None,
+                refusal_code: None,
+                hint: None,
+                next_call: None,
+                error: None,
+                duration_ms: step_started.elapsed().as_millis() as u64,
+                data: Some(json!({ "waited_ms": ms })),
+            });
+            continue;
+        }
+
+        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+            coord.emit_stream_opened(
+                ctx.session_id.clone(),
+                bound_chat_id,
+                node_label.clone(),
+                stream_target.clone(),
+                None,
+                WindowStreamMode::Watch,
+                Some("native".to_string()),
+            );
+            if let (Some(cx), Some(cy)) = (step.x, step.y) {
+                coord.emit_agent_cursor_moved(
+                    ctx.session_id.clone(),
+                    bound_chat_id,
+                    node_label.clone(),
+                    stream_target.clone(),
+                    build_agent_cursor_presence(
+                        ctx,
+                        cx,
+                        cy,
+                        &planned.action,
+                        planned.delivery,
+                        &stream_target,
+                        step.key.as_deref(),
+                        &step.modifiers,
+                        explicit_bounds,
+                    ),
+                );
+            }
+        }
+
+        let active_token = step.element_token.clone();
+        let mut healed_token: Option<String> = None;
+        let rich_action = step.rich_action.clone().or_else(|| {
+            step.raw_args
+                .as_ref()
+                .and_then(|v| build_rich_action_from_args(&planned.action, v))
+        });
+
+        let attempt_exec = |token_opt: Option<String>| {
+            let targeted_req = TargetedCuaRequest {
+                session_id: ctx.session_id.clone(),
+                target: planned.target.clone(),
+                delivery: planned.delivery,
+                action: planned.action.clone(),
+                element_token: token_opt,
+                x: step.x,
+                y: step.y,
+                end_x: step.end_x,
+                end_y: step.end_y,
+                scroll_x: step.scroll_x,
+                scroll_y: step.scroll_y,
+                text: step.text.clone(),
+                key: step.key.clone(),
+                modifiers: step.modifiers.clone(),
+                expected_frame_id: step.expected_frame_id,
+            };
+            let v2_opts = TargetedCuaV2Options {
+                som_id: step.som_id,
+                capture_id: step.capture_id.clone(),
+                coord_space: step.coord_space.clone(),
+                include_post_screenshot: step.include_post_screenshot.or(Some(false)),
+                rich_action: rich_action.clone(),
+                button: step.button.clone(),
+            };
+            (targeted_req, v2_opts)
+        };
+
+        let raw_step_val = step.raw_args.as_ref();
+        let (step_pid_opt, step_wid_opt) = match planned.target {
+            ActionTarget::Window { pid, window_id } => (Some(pid), Some(window_id)),
+            ActionTarget::Desktop { .. } => (
+                raw_step_val
+                    .and_then(|v| v.get("pid"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                raw_step_val
+                    .and_then(|v| v.get("window_id"))
+                    .and_then(Value::as_u64),
+            ),
+        };
+        let mut exec_res = match planned.action.as_str() {
+            "invoke_menu" => {
+                let path: Vec<String> = raw_step_val
+                    .and_then(|v| v.get("path").or_else(|| v.get("menu_path")))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                CuaExecutor::invoke_menu_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    ctx.session_id.clone(),
+                    step_pid_opt.unwrap_or(0),
+                    step_wid_opt,
+                    path,
+                    planned.delivery,
+                )
+                .await
+            }
+            "window_manage" => {
+                let wop = raw_step_val
+                    .and_then(|v| v.get("op").or_else(|| v.get("window_op")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("activate")
+                    .to_string();
+                let w = raw_step_val
+                    .and_then(|v| v.get("width"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let h = raw_step_val
+                    .and_then(|v| v.get("height"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                CuaExecutor::window_manage_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    ctx.session_id.clone(),
+                    step_pid_opt.unwrap_or(0),
+                    step_wid_opt.unwrap_or(0),
+                    wop,
+                    step.x,
+                    step.y,
+                    w,
+                    h,
+                )
+                .await
+            }
+            "launch_app" => {
+                let target_app = raw_step_val
+                    .and_then(|v| {
+                        v.get("target_app")
+                            .or_else(|| v.get("app"))
+                            .or_else(|| v.get("target").filter(|t| t.is_string()))
+                    })
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let launch_args: Vec<String> = raw_step_val
+                    .and_then(|v| v.get("args").or_else(|| v.get("launch_args")))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                let launch_urls: Vec<String> = raw_step_val
+                    .and_then(|v| v.get("urls").or_else(|| v.get("launch_urls")))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                CuaExecutor::launch_app_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    target_app,
+                    launch_args,
+                    launch_urls,
+                )
+                .await
+            }
+            "kill_app" => {
+                let bundle_id = raw_step_val
+                    .and_then(|v| v.get("bundle_id"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                CuaExecutor::kill_app_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    step_pid_opt,
+                    bundle_id,
+                )
+                .await
+            }
+            "clipboard_read" => {
+                let include_text = raw_step_val
+                    .and_then(|v| v.get("include_text"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                CuaExecutor::clipboard_read_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    include_text,
+                )
+                .await
+            }
+            "clipboard_write" => {
+                let image_path = raw_step_val
+                    .and_then(|v| v.get("image_path"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let file_path = raw_step_val
+                    .and_then(|v| v.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                CuaExecutor::clipboard_write_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    step.text.clone(),
+                    image_path,
+                    file_path,
+                )
+                .await
+            }
+            _ => {
+                let (t_req, v2_opts) = attempt_exec(active_token.clone());
+                CuaExecutor::execute_targeted_action_with_options_via_provider(
+                    &t_req,
+                    &v2_opts,
+                    &lease,
+                    generation,
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                )
+                .await
+            }
+        };
+
+        // 1x automatic stale-`element_token` self-heal by strictly unique (role, label) re-match.
+        let is_stale_err = match &exec_res {
+            Ok(out) if !out.ok => is_stale_element_token_error(&out.stderr),
+            Err(err) => is_stale_element_token_error(&err.to_string()),
+            _ => false,
+        };
+        if is_stale_err && plan.auto_heal_stale_token {
+            if let (
+                Some(old_tok),
+                ActionTarget::Window { pid, window_id },
+            ) = (active_token.as_deref(), &planned.target)
+            {
+                if step.expected_role.is_some() || step.expected_label.is_some() {
+                    if let Ok(ax_out) = CuaExecutor::get_window_state_v2_via_provider(
+                        provider.as_ref(),
+                        user_id,
+                        bot_id,
+                        resolved_node.clone(),
+                        ctx.session_id.clone(),
+                        *pid,
+                        Some(*window_id),
+                        None,
+                        Some(false),
+                        Some(WindowCaptureMode::Ax),
+                        None,
+                        WindowStateV2Options::default(),
+                    )
+                    .await
+                    {
+                        if ax_out.ok {
+                            if let Ok(snap) =
+                                serde_json::from_str::<WindowStateSnapshotDto>(&ax_out.stdout)
+                            {
+                                if let Some(ref tree) = snap.tree {
+                                    if let Some(new_tok) = find_unique_stale_token_replacement(
+                                        tree,
+                                        step.expected_role.as_deref(),
+                                        step.expected_label.as_deref(),
+                                        old_tok,
+                                    ) {
+                                        let (retry_req, retry_opts) =
+                                            attempt_exec(Some(new_tok.clone()));
+                                        healed_token = Some(new_tok);
+                                        exec_res = CuaExecutor::execute_targeted_action_with_options_via_provider(
+                                            &retry_req,
+                                            &retry_opts,
+                                            &lease,
+                                            generation,
+                                            provider.as_ref(),
+                                            user_id,
+                                            bot_id,
+                                            resolved_node.clone(),
+                                        )
+                                        .await;
+                                    } else {
+                                        interrupted_by =
+                                            Some(CuaBatchInterruptReason::StaleTokenUnrecoverable);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (step_pid, step_wid) = match planned.target {
+            ActionTarget::Window { pid, window_id } => (Some(pid), Some(window_id)),
+            ActionTarget::Desktop { .. } => (None, None),
+        };
+
+        let outcome = match exec_res {
+            Ok(out) => {
+                let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
+                let frame_url = out.frame_data_url.as_deref().or(stdout_url.as_deref());
+                if frame_url.is_some() {
+                    emit_cua_stream_opened_and_frame(
+                        ctx,
+                        &out.node_id,
+                        &stream_target,
+                        frame_url,
+                        w,
+                        h,
+                    );
+                }
+                if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                    let _ = coord.record_trajectory_step_for_scope(
+                        bound_chat_id,
+                        if out.node_id.trim().is_empty() {
+                            &node_label
+                        } else {
+                            &out.node_id
+                        },
+                        &stream_target.display_label(),
+                        TrajectoryStepDto {
+                            step_index: 0,
+                            timestamp_ms: Utc::now().timestamp_millis(),
+                            action_name: planned.action.clone(),
+                            target_summary: stream_target.display_label(),
+                            cursor_x: step.x,
+                            cursor_y: step.y,
+                            delivery_mode: planned.delivery,
+                            before_frame_b64: None,
+                            after_frame_b64: out.frame_data_url.clone(),
+                            click_marker_frame_b64: None,
+                            verify_passed: Some(out.ok),
+                            verify_summary: (!out.ok && !out.stderr.trim().is_empty())
+                                .then(|| redact_cloud_secrets(&out.stderr)),
+                            duration_ms: step_started.elapsed().as_millis() as u64,
+                        },
+                    );
+                }
+                let parsed_data = serde_json::from_str::<Value>(&redact_cloud_secrets(&out.stdout)).ok();
+                let effect = if !out.ok {
+                    CuaActionEffect::Refused
+                } else {
+                    parsed_data
+                        .as_ref()
+                        .and_then(|v| v.get("effect").and_then(Value::as_str))
+                        .and_then(CuaActionEffect::parse_opt)
+                        .unwrap_or(CuaActionEffect::Confirmed)
+                };
+                let (refusal_code, hint, next_call, err_opt) = if !out.ok {
+                    let safe_err = redact_cloud_secrets(&out.stderr);
+                    let (_, refusal) = format_cua_refusal_for_llm(&safe_err);
+                    let guidance = build_recovery_hint_and_next_call(&RecoveryHintContext {
+                        tool_name: "computer_run_steps".to_string(),
+                        action: planned.action.clone(),
+                        effect,
+                        refusal_code: refusal.as_ref().map(|r| r.code.clone()),
+                        raw_error: Some(safe_err.clone()),
+                        pid: step_pid,
+                        window_id: step_wid,
+                        delivery: Some(planned.delivery),
+                        ..Default::default()
+                    });
+                    (
+                        refusal.map(|r| r.code),
+                        Some(guidance.hint),
+                        guidance.next_call,
+                        Some(safe_err),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+                CuaBatchStepOutcome {
+                    step_index: idx,
+                    action: planned.action.clone(),
+                    ok: out.ok,
+                    effect,
+                    healed_element_token: healed_token,
+                    refusal_code,
+                    hint,
+                    next_call,
+                    error: err_opt,
+                    duration_ms: step_started.elapsed().as_millis() as u64,
+                    data: parsed_data,
+                }
+            }
+            Err(err) => {
+                let safe_err = redact_cloud_secrets(&err.to_string());
+                let (_, refusal) = format_cua_refusal_for_llm(&safe_err);
+                let guidance = build_recovery_hint_and_next_call(&RecoveryHintContext {
+                    tool_name: "computer_run_steps".to_string(),
+                    action: planned.action.clone(),
+                    effect: CuaActionEffect::Refused,
+                    refusal_code: refusal.as_ref().map(|r| r.code.clone()),
+                    raw_error: Some(safe_err.clone()),
+                    pid: step_pid,
+                    window_id: step_wid,
+                    delivery: Some(planned.delivery),
+                    ..Default::default()
+                });
+                CuaBatchStepOutcome {
+                    step_index: idx,
+                    action: planned.action.clone(),
+                    ok: false,
+                    effect: CuaActionEffect::Refused,
+                    healed_element_token: healed_token,
+                    refusal_code: refusal.map(|r| r.code),
+                    hint: Some(guidance.hint),
+                    next_call: guidance.next_call,
+                    error: Some(safe_err),
+                    duration_ms: step_started.elapsed().as_millis() as u64,
+                    data: None,
+                }
+            }
+        };
+
+        let step_ok = outcome.ok;
+        outcomes.push(outcome);
+        if !step_ok && plan.stop_on_first_failure {
+            if interrupted_by.is_none() {
+                interrupted_by = Some(CuaBatchInterruptReason::StepFailed);
+            }
+            break;
+        }
+
+        // Mid-batch dialog or focus-shift check between consecutive mutating steps.
+        if step_ok
+            && plan.detect_focus_or_dialog_shift
+            && idx + 1 < plan.steps.len()
+        {
+            if let (Some(before_ids), Some((pid, wid))) =
+                (&initial_window_ids, step_pid.zip(step_wid))
+            {
+                if let Ok(win_out) = CuaExecutor::list_windows_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    None,
+                )
+                .await
+                {
+                    if win_out.ok {
+                        if let Ok(after_wins) =
+                            serde_json::from_str::<Vec<WindowInfoDto>>(&win_out.stdout)
+                        {
+                            if let Some(shift) = detect_mid_batch_focus_or_dialog_shift(
+                                pid,
+                                wid,
+                                before_ids,
+                                &after_wins,
+                            ) {
+                                interrupted_by = Some(shift);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional single trailing observation block executed once after batch finishes/stops.
+    let mut trailing_observation: Option<Value> = None;
+    let mut trailing_frame_url: Option<String> = None;
+    if let Some(ref obs_cfg) = plan.observe {
+        if let Some((pid, wid)) = primary_window_target {
+            let v2_obs = WindowStateV2Options {
+                since: obs_cfg.since.clone(),
+                query: obs_cfg.query.clone(),
+                tree_format: obs_cfg.tree_format.clone(),
+                include_accessibility_tree: obs_cfg.include_accessibility_tree,
+                max_image_dimension: obs_cfg.max_image_dimension,
+            };
+            if let Ok(obs_out) = CuaExecutor::get_window_state_v2_via_provider(
+                provider.as_ref(),
+                user_id,
+                bot_id,
+                resolved_node.clone(),
+                ctx.session_id.clone(),
+                pid,
+                Some(wid),
+                obs_cfg.max_depth,
+                obs_cfg.include_screenshot,
+                obs_cfg.capture_mode,
+                None,
+                v2_obs,
+            )
+            .await
+            {
+                if obs_out.ok {
+                    let (w, h, stdout_url) = extract_frame_dims_from_stdout(&obs_out.stdout);
+                    let eff_url = obs_out
+                        .frame_data_url
+                        .clone()
+                        .or(stdout_url);
+                    if let Some(ref url) = eff_url {
+                        emit_cua_stream_opened_and_frame(
+                            ctx,
+                            &obs_out.node_id,
+                            &StreamTargetKind::Window {
+                                pid,
+                                window_id: wid,
+                                app_name: String::new(),
+                                title: String::new(),
+                            },
+                            Some(url.as_str()),
+                            w,
+                            h,
+                        );
+                        trailing_frame_url = Some(url.clone());
+                    }
+                    let parsed_snap = serde_json::from_str::<Value>(&redact_cloud_secrets(&obs_out.stdout))
+                        .unwrap_or_else(|_| Value::String(redact_cloud_secrets(&obs_out.stdout)));
+                    trailing_observation = Some(json!({ "snapshot": parsed_snap }));
+                }
+            }
+        }
+    }
+
+    let (prim_pid, prim_wid) = match primary_window_target {
+        Some((p, w)) => (Some(p), Some(w)),
+        None => (None, None),
+    };
+    let batch_result = CuaBatchResult::finalize(
+        plan.steps.len(),
+        outcomes,
+        interrupted_by,
+        trailing_observation,
+        batch_started.elapsed().as_millis() as u64,
+        prim_pid,
+        prim_wid,
+    );
+    let mut structured = serde_json::to_value(&batch_result).unwrap_or_else(|_| json!({}));
+    if let (Some(url), Some(map)) = (trailing_frame_url, structured.as_object_mut()) {
+        map.insert("frame_data_url".into(), json!(url));
+    }
+    let (mut text_payload, has_screenshot) = strip_frame_data_url_for_text_output(&structured);
+    if has_screenshot {
+        if let Some(map) = text_payload.as_object_mut() {
+            map.insert("screenshot_attached".into(), json!(true));
+        }
+    }
+    if batch_result.ok {
+        HermesToolResult::ok("computer_run_steps", text_payload.to_string(), Some(structured))
+    } else {
+        let mut res = HermesToolResult::err(
+            "computer_run_steps",
+            batch_result
+                .hint
+                .clone()
+                .unwrap_or_else(|| "Batch stopped before completing all steps".to_string()),
+        );
+        res.output = text_payload.to_string();
+        res.structured = Some(structured);
+        res
     }
 }
 
@@ -5609,6 +7838,10 @@ mod cua_v2_tests {
         };
         assert_eq!(
             parse_cua_delivery_arg(&json!({}), &win_target).unwrap(),
+            InputDeliveryMode::Auto
+        );
+        assert_eq!(
+            parse_cua_delivery_arg(&json!({"delivery": "background"}), &win_target).unwrap(),
             InputDeliveryMode::Background
         );
         assert_eq!(
@@ -5635,7 +7868,7 @@ mod cua_v2_tests {
         .await;
         assert!(lease.success);
 
-        // 1. Window click omitting `delivery` MUST default to `background`.
+        // 1. Window click omitting `delivery` MUST default to `auto` (background-first with FocusGuard auto-escalation).
         let click_res = execute_agentic_tool(
             "computer_use",
             json!({
@@ -5650,7 +7883,7 @@ mod cua_v2_tests {
         assert!(click_res.success, "window click failed: {:?}", click_res.error);
         assert_eq!(
             click_res.structured.as_ref().and_then(|s| s.get("delivery")).and_then(Value::as_str),
-            Some("background")
+            Some("auto")
         );
 
         // 2. Drag + scroll forward end_x/end_y/scroll_x/scroll_y.
@@ -5722,7 +7955,7 @@ mod cua_v2_tests {
             .iter()
             .find(|c| c.action.as_deref() == Some("drag"))
             .expect("recorded drag");
-        assert_eq!(drag_call.delivery_mode.as_deref(), Some("background"));
+        assert_eq!(drag_call.delivery_mode.as_deref(), Some("auto"));
         assert_eq!(drag_call.end_x, Some(300));
         assert_eq!(drag_call.end_y, Some(240));
 
@@ -5923,5 +8156,309 @@ mod cua_v2_tests {
         assert_eq!(traj_val["count"], 1);
         assert_eq!(traj_val["trajectories"][0]["chat_id"], 888);
         assert_eq!(traj_val["trajectories"][0]["step_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn cua_v2_parity_batch_rich_tools_nudge_and_uniform_frame_events() {
+        use gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventKind;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingComputerProvider::new());
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(
+                ComputerUsePermissionMode::Standard,
+                Arc::new(ApprovalLedger::new()),
+            )
+            .expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = Arc::new(LiveComputerUseCoordinator::new(
+            gate,
+            caps,
+            CuaDriverSidecarConfig::default(),
+        ));
+        let mut rx = coord.subscribe_stream_events();
+
+        let mut ctx =
+            HermesToolContext::new(tmp.path()).with_computer_use_coordinator(Arc::clone(&coord));
+        ctx.session_id = "sess-parity".into();
+        ctx.chat_id = Some(909);
+        ctx.user_id = Some(42);
+        ctx.computer_provider = Some(provider.clone());
+
+        let lease = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "acquire_lease", "device_id": "local:mac-test" }),
+            &ctx,
+        )
+        .await;
+        assert!(lease.success);
+
+        // 1. computer_window_state forwards all Wave 2A params (`since`, `query`, `tree_format`, etc.)
+        //    and emits StreamOpened on LiveComputerUseCoordinator.
+        let ws = execute_agentic_tool(
+            "computer_window_state",
+            json!({
+                "pid": 4242,
+                "window_id": 77,
+                "capture_mode": "som",
+                "since": "latest",
+                "query": "Send|发送",
+                "tree_format": "markdown",
+                "include_accessibility_tree": true,
+                "max_image_dimension": 1280
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(ws.success, "window_state v2 failed: {:?}", ws.error);
+
+        // 2. Two consecutive single-action computer_use calls trigger `batch_nudge`.
+        let c1 = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "left_click",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "coordinate": [100, 120],
+                "som_id": 3,
+                "capture_id": "cap_1",
+                "coord_space": "logical",
+                "include_post_screenshot": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(c1.success);
+        assert!(c1.structured.as_ref().and_then(|v| v.get("batch_nudge")).is_none());
+
+        let c2 = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "type_text",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "text": "你好"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(c2.success);
+        assert!(
+            c2.structured
+                .as_ref()
+                .and_then(|v| v.get("batch_nudge"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("computer_run_steps"))
+        );
+        // #41.5: LLM sees `batch_nudge` directly in `res.output` (not just `res.structured`).
+        assert!(
+            c2.output.contains("batch_nudge") && c2.output.contains("computer_run_steps"),
+            "expected batch_nudge synced into res.output, got: {}",
+            c2.output
+        );
+
+        // #41.5: Recovery guidance (`hint` + `next_call`) is also synced into `res.output` on refusals.
+        let refused_err = build_cua_error_result(
+            "computer_use",
+            "[background_occluded] target point covered by another window",
+        );
+        assert!(!refused_err.success);
+        assert!(
+            refused_err.output.contains("hint")
+                && refused_err.output.contains("recommended_escalation"),
+            "expected recovery guidance synced into error res.output, got: {}",
+            refused_err.output
+        );
+
+        // 3. computer_run_steps executes batch + trailing observe and resets BatchNudgeTracker.
+        let batch = execute_agentic_tool(
+            "computer_run_steps",
+            json!({
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "steps": [
+                    { "action": "click", "x": 40, "y": 50 },
+                    { "action": "type", "text": "hello" },
+                    { "action": "hotkey", "key": "cmd+Return" }
+                ],
+                "observe": { "since": "latest", "query": "hello" },
+                "detect_focus_or_dialog_shift": false
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(batch.success, "computer_run_steps failed: {:?}", batch.error);
+        assert_eq!(coord.batch_nudge_tracker().consecutive_count("sess-parity"), 0);
+        let batch_st = batch.structured.expect("batch structured");
+        assert_eq!(batch_st["executed_steps"], 3);
+        assert!(batch_st["trailing_observation"].is_object());
+
+        // 3b. Bounded `flow` AST (`Repeat` + `Step`) runs cleanly via CuaScriptFlowRunner.
+        let flow_res = execute_agentic_tool(
+            "computer_run_steps",
+            json!({
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "flow": [
+                    {
+                        "op": "repeat",
+                        "count": 2,
+                        "ops": [
+                            { "op": "step", "step": { "action": "click", "x": 20, "y": 30 } }
+                        ]
+                    }
+                ],
+                "detect_focus_or_dialog_shift": false
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(flow_res.success, "flow run_steps failed: {:?}", flow_res.error);
+        assert_eq!(
+            flow_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("executed_steps"))
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+
+        // 4. All 4 new rich tools dispatch cleanly.
+        assert!(
+            execute_agentic_tool("computer_clipboard", json!({ "op": "write", "text": "abc" }), &ctx)
+                .await
+                .success
+        );
+        assert!(
+            execute_agentic_tool(
+                "computer_window_manage",
+                json!({ "pid": 4242, "window_id": 77, "op": "restore" }),
+                &ctx,
+            )
+            .await
+            .success
+        );
+        assert!(
+            execute_agentic_tool(
+                "computer_launch_app",
+                json!({ "target": "WeChat", "args": ["--minimized"] }),
+                &ctx,
+            )
+            .await
+            .success
+        );
+        assert!(
+            execute_agentic_tool(
+                "computer_invoke_menu",
+                json!({ "pid": 4242, "window_id": 77, "path": ["File", "Save"] }),
+                &ctx,
+            )
+            .await
+            .success
+        );
+
+        // 5. Verify recorded provider ops, post-screenshot defaults (#41.9), and real normalized cursors (#41.7).
+        {
+            let calls = provider.calls.lock().unwrap();
+            let ws_call = calls
+                .iter()
+                .find(|c| c.op == "get_window_state" && c.since.as_deref() == Some("latest"))
+                .expect("v2 window_state call");
+            assert_eq!(ws_call.query.as_deref(), Some("Send|发送"));
+            assert_eq!(ws_call.tree_format.as_deref(), Some("markdown"));
+            assert_eq!(ws_call.max_image_dimension, Some(1280));
+            assert!(calls.iter().any(|c| c.som_id == Some(3) && c.capture_id.as_deref() == Some("cap_1")));
+            // #41.9: single-step mutating computer_use defaults include_post_screenshot = Some(true).
+            let single_type = calls
+                .iter()
+                .find(|c| c.op == "targeted_action" && c.text.as_deref() == Some("你好"))
+                .expect("single-step type call");
+            assert_eq!(single_type.include_post_screenshot, Some(true));
+            // #41.9: intermediate computer_run_steps default include_post_screenshot = Some(false).
+            let batch_type = calls
+                .iter()
+                .find(|c| c.op == "targeted_action" && c.text.as_deref() == Some("hello"))
+                .expect("batch intermediate type call");
+            assert_eq!(batch_type.include_post_screenshot, Some(false));
+            assert!(calls.iter().any(|c| c.op == "clipboard_write" && c.text.as_deref() == Some("abc")));
+            assert!(calls.iter().any(|c| c.op == "window_manage" && c.action.as_deref() == Some("restore")));
+            assert!(calls.iter().any(|c| c.op == "launch_app" && c.command.as_deref() == Some("WeChat")));
+            assert!(calls.iter().any(|c| c.op == "invoke_menu" && c.menu_path == vec!["File", "Save"]));
+        }
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| matches!(
+            e.kind,
+            ComputerWindowStreamEventKind::StreamOpened { .. }
+        ) && e.bound_chat_id == Some(909)));
+        let cursor_events: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                ComputerWindowStreamEventKind::AgentCursorMoved { cursor } => Some(cursor),
+                _ => None,
+            })
+            .collect();
+        assert!(!cursor_events.is_empty());
+        // #41.7: every emitted cursor has real normalized coords (never hardcoded (0.0, 0.0) or bogus key-only (0,0)).
+        for cur in &cursor_events {
+            assert!(
+                cur.nx > 0.0 && cur.ny > 0.0,
+                "cursor must have real normalized coords, got ({}, {}) at ({}, {})",
+                cur.nx,
+                cur.ny,
+                cur.x,
+                cur.y
+            );
+        }
+
+        // 6. CuaSessionBudgetRegistry stops runaway loops fail-closed with `budget_exceeded` in `res.output`.
+        coord.budget_registry().set_session_config(
+            "sess-budget-cap",
+            fabushi_harness::computer_use::CuaBudgetConfig {
+                max_steps: 1,
+                max_image_tokens: 100_000,
+                max_usd_budget: 2.0,
+            },
+        );
+        let mut bctx = ctx.clone();
+        bctx.session_id = "sess-budget-cap".into();
+        let b1 = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "click",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "x": 10,
+                "y": 10
+            }),
+            &bctx,
+        )
+        .await;
+        assert!(b1.success);
+        let b2 = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "click",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "x": 10,
+                "y": 10
+            }),
+            &bctx,
+        )
+        .await;
+        assert!(!b2.success);
+        assert!(
+            b2.output.contains("budget_exceeded") && b2.output.contains("max_steps"),
+            "expected budget_exceeded in res.output, got: {}",
+            b2.output
+        );
     }
 }

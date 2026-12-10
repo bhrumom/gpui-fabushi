@@ -445,6 +445,8 @@ pub struct FabushiBotHost {
     core_engine: Arc<HermesEngine>,
     acp_runner: RwLock<Arc<AcpRunner>>,
     computer_provider: Arc<RwLock<Option<Arc<dyn ComputerCloudProvider>>>>,
+    computer_use_coordinator:
+        Arc<RwLock<Option<Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>>>>,
     bot_policies: Arc<RwLock<Option<Arc<fabushi_harness::security::BotPolicyStore>>>>,
     activity_store: Arc<RwLock<Option<Arc<fabushi_harness::BotActivityStore>>>>,
     default_workflow_user_id: Arc<RwLock<Option<String>>>,
@@ -512,6 +514,7 @@ impl FabushiBotHost {
             core_engine,
             acp_runner: RwLock::new(acp_runner),
             computer_provider: Arc::new(RwLock::new(None)),
+            computer_use_coordinator: Arc::new(RwLock::new(None)),
             bot_policies: Arc::new(RwLock::new(None)),
             activity_store: Arc::new(RwLock::new(None)),
             default_workflow_user_id: Arc::new(RwLock::new(None)),
@@ -572,6 +575,7 @@ impl FabushiBotHost {
             core_engine,
             acp_runner: RwLock::new(acp_runner),
             computer_provider: Arc::new(RwLock::new(None)),
+            computer_use_coordinator: Arc::new(RwLock::new(None)),
             bot_policies: Arc::new(RwLock::new(None)),
             activity_store: Arc::new(RwLock::new(None)),
             default_workflow_user_id: Arc::new(RwLock::new(None)),
@@ -612,6 +616,7 @@ impl FabushiBotHost {
         let browser_registry = core_engine.browser_registry();
         let watch_runtime = core_engine.watch_runtime();
         let tool_approval_gate = core_engine.tool_approval_gate();
+        let initial_cua_coord = core_engine.computer_use_coordinator();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
         let host = Self {
@@ -620,6 +625,7 @@ impl FabushiBotHost {
             core_engine,
             acp_runner: RwLock::new(acp_runner),
             computer_provider: Arc::new(RwLock::new(None)),
+            computer_use_coordinator: Arc::new(RwLock::new(initial_cua_coord)),
             bot_policies: Arc::new(RwLock::new(None)),
             activity_store: Arc::new(RwLock::new(None)),
             default_workflow_user_id: Arc::new(RwLock::new(None)),
@@ -720,6 +726,15 @@ impl FabushiBotHost {
             .or_else(|| self.core_engine.computer_provider())
         {
             engine.set_computer_provider(provider);
+        }
+        if let Some(coord) = self
+            .computer_use_coordinator
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.computer_use_coordinator())
+        {
+            engine.set_computer_use_coordinator(coord);
         }
         if let Some(orch) = self
             .bot_browser
@@ -1124,6 +1139,30 @@ impl FabushiBotHost {
         self.for_each_non_core_engine(|engine| {
             engine.set_computer_provider(Arc::clone(&provider));
         });
+    }
+
+    pub fn set_computer_use_coordinator(
+        &self,
+        coordinator: Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>,
+    ) {
+        if let Ok(mut guard) = self.computer_use_coordinator.write() {
+            *guard = Some(Arc::clone(&coordinator));
+        }
+        self.core_engine
+            .set_computer_use_coordinator(Arc::clone(&coordinator));
+        self.for_each_non_core_engine(|engine| {
+            engine.set_computer_use_coordinator(Arc::clone(&coordinator));
+        });
+    }
+
+    pub fn computer_use_coordinator(
+        &self,
+    ) -> Option<Arc<fabushi_harness::computer_use::LiveComputerUseCoordinator>> {
+        self.computer_use_coordinator
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.computer_use_coordinator())
     }
 
     pub fn set_bot_browser(
@@ -2108,7 +2147,46 @@ impl FabushiBotHost {
         .iter()
         .any(|kw| lower.contains(kw) || trimmed.contains(kw));
 
-        if is_miniapp_intent || is_generic_action || has_media_or_voice_attachment {
+        let is_computer_action = [
+            "computer",
+            "wechat",
+            "chrome",
+            "safari",
+            "qq",
+            "finder",
+            "window",
+            "screen",
+            "screenshot",
+            "clipboard",
+            "menu",
+            "电脑",
+            "桌面",
+            "操作",
+            "操控",
+            "打招呼",
+            "打个招呼",
+            "招呼",
+            "问好",
+            "发消息",
+            "打开",
+            "软件",
+            "应用",
+            "微信",
+            "窗口",
+            "点一下",
+            "截图",
+            "截屏",
+            "剪贴板",
+            "菜单",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw) || trimmed.contains(kw));
+
+        if is_miniapp_intent
+            || is_generic_action
+            || (has_online_computer && is_computer_action)
+            || has_media_or_voice_attachment
+        {
             let mut sets = vec![
                 ToolsetId::Core,
                 ToolsetId::File,
@@ -2127,11 +2205,7 @@ impl FabushiBotHost {
                 sets.push(ToolsetId::AudioStt);
                 sets.push(ToolsetId::Vision);
             }
-            if has_online_computer
-                && (lower.contains("computer")
-                    || trimmed.contains("电脑")
-                    || trimmed.contains("桌面"))
-            {
+            if has_online_computer && is_computer_action {
                 sets.push(ToolsetId::ComputerUse);
             }
             return AdaptiveTurnProfile {
@@ -3205,17 +3279,65 @@ mod user_isolation_tests {
         // Attach bridges AFTER provisioning & resolving; verify propagation to existing & user-scoped engines.
         host.set_platform_im_bridge(Arc::new(DummyPlatformImBridge));
         host.set_computer_provider(Arc::new(DummyComputerProvider));
+        let cua_gate = Arc::new(
+            fabushi_harness::computer_use::ComputerUsePolicyGate::new(
+                fabushi_harness::computer_use::ComputerUsePermissionMode::Standard,
+                Arc::new(fabushi_harness::security::approval::ApprovalLedger::new()),
+            )
+            .expect("cua gate"),
+        );
+        let cua_caps =
+            fabushi_harness::computer_use::LiveComputerUseCoordinator::build_host_capabilities(
+                true,
+                true,
+                true,
+                true,
+                fabushi_harness::computer_use::SidecarAvailability::Unavailable {
+                    reason: "test".into(),
+                    install_hint: "none".into(),
+                },
+            );
+        let cua_coord = Arc::new(
+            fabushi_harness::computer_use::LiveComputerUseCoordinator::new(
+                cua_gate,
+                cua_caps,
+                fabushi_harness::computer_use::CuaDriverSidecarConfig::default(),
+            ),
+        );
+        host.set_computer_use_coordinator(cua_coord);
         assert!(inst.hermes().platform_im_bridge().is_some());
         assert!(inst.hermes().computer_provider().is_some());
+        assert!(inst.hermes().computer_use_coordinator().is_some());
         assert!(owner_eng.platform_im_bridge().is_some());
         assert!(owner_eng.computer_provider().is_some());
+        assert!(owner_eng.computer_use_coordinator().is_some());
         assert!(guest_eng.platform_im_bridge().is_some());
         assert!(guest_eng.computer_provider().is_some());
+        assert!(guest_eng.computer_use_coordinator().is_some());
 
         // Re-sync existing bot instance and verify bridges remain attached.
         let resynced = host.provision_or_sync_bot(spec).expect("resync");
         assert!(resynced.hermes().platform_im_bridge().is_some());
         assert!(resynced.hermes().computer_provider().is_some());
+        assert!(resynced.hermes().computer_use_coordinator().is_some());
+
+        // Expanded CUA adaptive keywords enable ToolsetId::ComputerUse when a computer is online.
+        for prompt in ["给老婆打个招呼", "打开微信发消息", "点一下Chrome菜单截图"] {
+            let prof = FabushiBotHost::classify_adaptive_turn(
+                prompt,
+                "claude-sonnet-4",
+                "medium",
+                false,
+                true,
+            );
+            assert_eq!(prof.tier, "action");
+            assert!(
+                prof.toolsets
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&ToolsetId::ComputerUse)),
+                "expected ToolsetId::ComputerUse for prompt `{prompt}`"
+            );
+        }
     }
 }
 

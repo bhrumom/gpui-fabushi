@@ -44,6 +44,8 @@ pub struct SendMessageRequest {
     pub invert_caption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_server_bot_reply: bool,
 }
 
 impl SendMessageRequest {
@@ -67,6 +69,7 @@ impl SendMessageRequest {
             media_spoiler: false,
             invert_caption: false,
             ttl_seconds: None,
+            skip_server_bot_reply: false,
         }
     }
 }
@@ -216,4 +219,34 @@ pub enum WsServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_message_request_skip_server_bot_reply_defaults_and_roundtrips() {
+        let mut req = SendMessageRequest::new(
+            ChatId(42),
+            99,
+            MessageContent::Text {
+                text: "hello".to_string(),
+                entities: Vec::new(),
+            },
+        );
+        assert!(!req.skip_server_bot_reply);
+        let default_json = serde_json::to_string(&req).expect("serialize default");
+        assert!(!default_json.contains("skip_server_bot_reply"));
+        let decoded_default: SendMessageRequest =
+            serde_json::from_str(&default_json).expect("deserialize legacy without flag");
+        assert!(!decoded_default.skip_server_bot_reply);
+
+        req.skip_server_bot_reply = true;
+        let frame = WsClientFrame::SendMessage(req.clone());
+        let wire = serde_json::to_string(&frame).expect("serialize WsClientFrame::SendMessage");
+        let parsed: WsClientFrame =
+            serde_json::from_str(&wire).expect("deserialize WsClientFrame::SendMessage");
+        assert_eq!(parsed, frame);
+    }
 }

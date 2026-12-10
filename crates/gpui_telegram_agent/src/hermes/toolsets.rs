@@ -2666,48 +2666,180 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_use",
             ToolsetId::ComputerUse,
-            "Execute non-intrusive, background-first CUA 2.0 actions on the user's local desktop or bound computer (and manage ComputerControlLease). Workflow: call `computer_windows` -> `computer_window_state(pid, window_id, capture_mode=\"som\"|\"ax\"|\"vision\")` -> target `{\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"background\"` (DEFAULT for windows: never steals focus, never moves the user's cursor, works even when covered or on another macOS Space). Prefer semantic `element_token` actions (`press`/`click`/`set_value`/`focus`), then window-local background actions (`click`/`right_click`/`double_click`/`move`/`scroll`/`drag`/`type`/`key`/`hotkey`), `zoom` (`crop_bounds`), and `verify_state`. NEVER preemptively pass `delivery=\"foreground\"` or call `action=\"activate\"` just because an app is Electron/WeChat/DingTalk/Feishu/Chrome; ONLY escalate a single action to `delivery=\"foreground\"` if the driver explicitly returns a structured refusal (`background_unavailable` / `background_occluded` / `same_pid_keyboard_ambiguity`) recommending `foreground` — and the driver will automatically restore the user's prior foreground window and cursor immediately afterward. Omitting lease_id auto-acquires a lease transparently.",
+            "Execute fast, accurate CUA 2.0 actions on the user's local desktop or bound computer (and manage ComputerControlLease). Workflow: call `computer_windows` -> `computer_window_state(pid, window_id, capture_mode=\"som\")` -> target `{\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"auto\"` (DEFAULT: tries non-intrusive background AX/window input first and automatically escalates via FocusGuard with focus/cursor auto-restore on Qt/WeChat/Electron or CJK/IME typing whenever background delivery does not take effect). Prefer `som_id` or semantic `element_token` first, or pixel `(x, y)` paired with one-use `capture_id` and `coord_space` (`logical`|`image`|`normalized_1000`). For multi-step UI sequences, prefer `computer_run_steps` to batch up to 64 actions + 1 trailing `observe:{}` in one turn. Supports click/right_click/middle_click/double_click/triple_click/mouse_down/mouse_up/move/scroll/drag/parallel_mouse_drag/type/focus_and_type/key/hotkey/press/set_value/focus/zoom/verify_state/invoke_menu/window_manage/launch_app/kill_app/clipboard_read/clipboard_write. Omitting lease_id auto-acquires a lease transparently.",
+            {
+                const CUA_ACTIONS: &[&str] = &[
+                    "acquire_lease",
+                    "release_lease",
+                    "emergency_takeover",
+                    "lease_status",
+                    "click",
+                    "right_click",
+                    "middle_click",
+                    "double_click",
+                    "triple_click",
+                    "mouse_down",
+                    "mouse_up",
+                    "move",
+                    "move_cursor",
+                    "scroll",
+                    "drag",
+                    "parallel_mouse_drag",
+                    "type",
+                    "type_string",
+                    "focus_and_type",
+                    "key",
+                    "key_press",
+                    "hotkey",
+                    "press",
+                    "set_value",
+                    "focus",
+                    "zoom",
+                    "verify_state",
+                    "screenshot",
+                    "wait",
+                    "activate",
+                    "focus_window",
+                    "invoke_menu",
+                    "window_manage",
+                    "launch_app",
+                    "kill_app",
+                    "clipboard_read",
+                    "clipboard_write",
+                    "targeted_action",
+                ];
+                let mut props = serde_json::Map::new();
+                for chunk in [
+                    json!({
+                        "action": { "type": "string", "enum": CUA_ACTIONS },
+                        "device_id": {"type": "string"},
+                        "node_id": {"type": "string"},
+                        "computer_id": {"type": "string", "description": "Optional alias for device_id / node_id."},
+                        "lease_id": {"type": "string"},
+                        "target": {
+                            "type": "object",
+                            "description": "CUA 2.0 target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} (preferred — defaults to delivery='auto' background-first with FocusGuard auto-escalation) or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["window", "desktop"]},
+                                "pid": {"type": "integer"},
+                                "window_id": {"type": "integer"},
+                                "display_id": {"type": "string"}
+                            }
+                        },
+                        "delivery": {
+                            "type": "string",
+                            "enum": ["auto", "background", "foreground"],
+                            "description": "Input delivery mode. Defaults to 'auto' (background-first with transparent FocusGuard auto-escalation when a toolkit drops background input or CJK/IME paste is needed). Pass 'background' to stay strictly non-intrusive, or 'foreground' after an explicit refusal (prior focus/cursor auto-restore; never escalate on screen_locked or UIPI)."
+                        },
+                        "element_token": {
+                            "type": "string",
+                            "description": "Session-scoped anti-stale AX/UIA/AT-SPI element token (s<hex8>:<idx>) from computer_window_state."
+                        },
+                        "som_id": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Numbered Set-of-Marks (SoM) overlay ID `[#N]` from computer_window_state(capture_mode='som')."
+                        },
+                        "capture_id": {
+                            "type": "string",
+                            "description": "One-use capture freshness token from computer_window_state / computer_screen binding pixel coordinates to that exact frame geometry."
+                        },
+                        "coord_space": {
+                            "type": "string",
+                            "enum": ["logical", "image", "normalized_1000"],
+                            "description": "Coordinate space of x/y/end_x/end_y: 'logical' (default OS points), 'image' (delivered screenshot pixels), or 'normalized_1000' (0..999 normalized)."
+                        },
+                        "include_post_screenshot": {
+                            "type": "boolean",
+                            "description": "Attach a settled post-action screenshot (and fresh post_capture_id) inline to halve turn count."
+                        },
+                        "expected_frame_id": {
+                            "type": "integer",
+                            "description": "Optional snapshot frame_id drift guard."
+                        },
+                        "sub_action": {"type": "string", "description": "Required when action='targeted_action'."}
+                    }),
+                    json!({
+                        "x": {"type": "integer", "description": "X coordinate (in coord_space; logical window-relative by default)."},
+                        "y": {"type": "integer", "description": "Y coordinate (in coord_space; logical window-relative by default)."},
+                        "end_x": {"type": "integer", "description": "Destination X coordinate for action='drag'."},
+                        "end_y": {"type": "integer", "description": "Destination Y coordinate for action='drag'."},
+                        "scroll_x": {"type": "integer", "description": "Horizontal scroll delta (pixels/units) for action='scroll'."},
+                        "scroll_y": {"type": "integer", "description": "Vertical scroll delta (negative=down, positive=up) for action='scroll'."},
+                        "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Optional scroll direction alias."},
+                        "amount": {"type": "integer", "description": "Optional scroll magnitude paired with direction."},
+                        "strokes": {
+                            "type": "array",
+                            "description": "Array of drag strokes `{from_x, from_y, to_x, to_y, button?, steps?, duration_ms?}` for action='parallel_mouse_drag'.",
+                            "items": {"type": "object"}
+                        },
+                        "replace": {"type": "boolean", "description": "When action='focus_and_type', select-all and replace existing field content before typing."},
+                        "submit_enter": {"type": "boolean", "description": "When action='focus_and_type', press Return/Enter after typing."},
+                        "capture_mode": {
+                            "type": "string",
+                            "enum": ["som", "ax", "vision"],
+                            "description": "Observation capture mode for action='zoom' ('vision' default for zoom; 'som' = AX + annotated screenshot + Vision OCR, 'ax' = AX only)."
+                        },
+                        "crop_bounds": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "Window-relative crop rectangle [x, y, width, height] for action='zoom'."
+                        },
+                        "predicates": {
+                            "type": "array",
+                            "description": "1..=8 ANDed semantic postcondition predicates when action='verify_state'."
+                        },
+                        "timeout_ms": {"type": "integer", "description": "Optional verification polling timeout in ms (<= 30000) when action='verify_state'."},
+                        "stable_samples": {"type": "integer", "description": "Consecutive matching samples (1..=5) when action='verify_state'."}
+                    }),
+                    json!({
+                        "include_screenshot": {"type": "boolean", "description": "Optional screenshot attachment flag for action='zoom' or 'verify_state'."},
+                        "button": {"type": "string", "enum": ["left", "right", "middle", "double", "triple"]},
+                        "key": {"type": "string"},
+                        "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys for hotkey/key/key_press, e.g. [\"cmd\"] on macOS or [\"ctrl\"] on Windows/Linux."},
+                        "text": {"type": "string"},
+                        "value": {"type": "string"},
+                        "wait_ms": {"type": "integer"},
+                        "menu_path": {"type": "array", "items": {"type": "string"}, "description": "Menu bar path e.g. [\"File\", \"Save\"] for action='invoke_menu'."},
+                        "window_op": {"type": "string", "enum": ["activate", "minimize", "maximize", "restore", "close", "set_frame"], "description": "Window op for action='window_manage'."},
+                        "width": {"type": "integer", "description": "Target window width for window_manage(set_frame)."},
+                        "height": {"type": "integer", "description": "Target window height for window_manage(set_frame)."},
+                        "target_app": {"type": "string", "description": "App name or bundle ID for action='launch_app'."},
+                        "launch_args": {"type": "array", "items": {"type": "string"}},
+                        "launch_urls": {"type": "array", "items": {"type": "string"}},
+                        "bundle_id": {"type": "string", "description": "Bundle ID for action='kill_app'."},
+                        "include_text": {"type": "boolean", "description": "Include clipboard text for action='clipboard_read'."},
+                        "image_path": {"type": "string", "description": "Local image path for action='clipboard_write'."},
+                        "file_path": {"type": "string", "description": "Local file path for action='clipboard_write'."}
+                    }),
+                ] {
+                    if let Value::Object(m) = chunk {
+                        props.extend(m);
+                    }
+                }
+                json!({
+                    "type": "object",
+                    "properties": Value::Object(props),
+                    "required": ["action"]
+                })
+            },
+            ToolRiskLevel::High,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_run_steps",
+            ToolsetId::ComputerUse,
+            "Execute a batch of up to 64 sequential CUA 2.0 actions plus an optional single trailing `observe:{}` snapshot in ONE model turn (3x-6x faster than one action per turn). Pre-validates and normalizes every step, stops immediately on first failure or mid-batch dialog/focus shift, performs 1x automatic stale-`element_token` self-heal when `(expected_role, expected_label)` uniquely matches in a fresh AX tree, and returns per-step outcomes + trailing observation.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "acquire_lease",
-                            "release_lease",
-                            "emergency_takeover",
-                            "lease_status",
-                            "click",
-                            "right_click",
-                            "double_click",
-                            "move",
-                            "move_cursor",
-                            "scroll",
-                            "drag",
-                            "type",
-                            "type_string",
-                            "key",
-                            "key_press",
-                            "hotkey",
-                            "press",
-                            "set_value",
-                            "focus",
-                            "zoom",
-                            "verify_state",
-                            "screenshot",
-                            "wait",
-                            "activate",
-                            "focus_window",
-                            "targeted_action"
-                        ]
-                    },
-                    "device_id": {"type": "string"},
                     "node_id": {"type": "string"},
-                    "computer_id": {"type": "string", "description": "Optional alias for device_id / node_id."},
-                    "lease_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
                     "target": {
                         "type": "object",
-                        "description": "CUA 2.0 target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} (preferred — defaults to non-intrusive background delivery) or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+                        "description": "Default target inherited by steps that omit target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
                         "properties": {
                             "kind": {"type": "string", "enum": ["window", "desktop"]},
                             "pid": {"type": "integer"},
@@ -2717,51 +2849,65 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "delivery": {
                         "type": "string",
-                        "enum": ["background", "foreground", "auto"],
-                        "description": "Input delivery mode. Defaults to 'background' for target.kind='window' (never steals focus or moves cursor) and 'auto' for target.kind='desktop'. NEVER pass 'foreground' preemptively; escalate a single action to 'foreground' ONLY after a structured driver refusal (`background_unavailable`/`background_occluded`) recommends it (prior focus and cursor auto-restore)."
+                        "enum": ["auto", "background", "foreground"],
+                        "description": "Default input delivery mode for batch steps (default 'auto')."
                     },
-                    "element_token": {
-                        "type": "string",
-                        "description": "Session-scoped anti-stale AX/UIA/AT-SPI element token (s<hex8>:<idx>) from computer_window_state."
-                    },
-                    "expected_frame_id": {
-                        "type": "integer",
-                        "description": "Optional snapshot frame_id drift guard."
-                    },
-                    "sub_action": {"type": "string", "description": "Required when action='targeted_action'."},
-                    "x": {"type": "integer", "description": "Logical X coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
-                    "y": {"type": "integer", "description": "Logical Y coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
-                    "end_x": {"type": "integer", "description": "Destination logical X coordinate for action='drag'."},
-                    "end_y": {"type": "integer", "description": "Destination logical Y coordinate for action='drag'."},
-                    "scroll_x": {"type": "integer", "description": "Horizontal scroll delta (pixels/units) for action='scroll'."},
-                    "scroll_y": {"type": "integer", "description": "Vertical scroll delta (negative=down, positive=up) for action='scroll'."},
-                    "capture_mode": {
-                        "type": "string",
-                        "enum": ["som", "ax", "vision"],
-                        "description": "Observation capture mode for action='zoom' ('vision' default for zoom; 'som' = AX + screenshot, 'ax' = AX only)."
-                    },
-                    "crop_bounds": {
+                    "steps": {
                         "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 4,
-                        "maxItems": 4,
-                        "description": "Window-relative crop rectangle [x, y, width, height] for action='zoom'."
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Ordered list of 1..=64 CUA action steps to execute sequentially.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string"},
+                                "target": {"type": "object"},
+                                "delivery": {"type": "string", "enum": ["auto", "background", "foreground"]},
+                                "element_token": {"type": "string"},
+                                "expected_role": {"type": "string", "description": "Optional AX role for 1x automatic stale-token self-heal."},
+                                "expected_label": {"type": "string", "description": "Optional AX name/label for 1x automatic stale-token self-heal."},
+                                "som_id": {"type": "integer", "minimum": 1},
+                                "capture_id": {"type": "string"},
+                                "coord_space": {"type": "string", "enum": ["logical", "image", "normalized_1000"]},
+                                "x": {"type": "integer"},
+                                "y": {"type": "integer"},
+                                "end_x": {"type": "integer"},
+                                "end_y": {"type": "integer"},
+                                "scroll_x": {"type": "integer"},
+                                "scroll_y": {"type": "integer"},
+                                "text": {"type": "string"},
+                                "key": {"type": "string"},
+                                "modifiers": {"type": "array", "items": {"type": "string"}},
+                                "button": {"type": "string"},
+                                "wait_ms": {"type": "integer"},
+                                "include_post_screenshot": {"type": "boolean"}
+                            },
+                            "required": ["action"]
+                        }
                     },
-                    "predicates": {
+                    "flow": {
                         "type": "array",
-                        "description": "1..=8 ANDed semantic postcondition predicates when action='verify_state'."
+                        "description": "Optional bounded structured flow ops (`step` | `repeat` | `if_last_effect`) executed via CuaScriptFlowRunner (<= 100 steps, depth <= 4) instead of flat `steps`.",
+                        "items": {"type": "object"}
                     },
-                    "timeout_ms": {"type": "integer", "description": "Optional verification polling timeout in ms (<= 30000) when action='verify_state'."},
-                    "stable_samples": {"type": "integer", "description": "Consecutive matching samples (1..=5) when action='verify_state'."},
-                    "include_screenshot": {"type": "boolean", "description": "Optional screenshot attachment flag for action='zoom' or 'verify_state'."},
-                    "button": {"type": "string"},
-                    "key": {"type": "string"},
-                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys for hotkey/key/key_press, e.g. [\"cmd\"] on macOS or [\"ctrl\"] on Windows/Linux."},
-                    "text": {"type": "string"},
-                    "value": {"type": "string"},
-                    "wait_ms": {"type": "integer"}
-                },
-                "required": ["action"]
+                    "observe": {
+                        "type": "object",
+                        "description": "Optional single trailing window observation executed once after the batch finishes (or stops early).",
+                        "properties": {
+                            "capture_mode": {"type": "string", "enum": ["som", "ax", "vision"]},
+                            "include_screenshot": {"type": "boolean"},
+                            "include_accessibility_tree": {"type": "boolean"},
+                            "since": {"type": "string", "description": "Pass 'latest' or a prior snapshot_id for incremental +/-/~ AX diff."},
+                            "query": {"type": "string", "description": "Ancestor-preserving AX substring/OR filter, e.g. 'Send|Cancel'."},
+                            "tree_format": {"type": "string", "enum": ["markdown", "elements", "both"]},
+                            "max_image_dimension": {"type": "integer"},
+                            "max_depth": {"type": "integer"}
+                        }
+                    },
+                    "stop_on_first_failure": {"type": "boolean", "description": "Stop immediately on first failed step (default true)."},
+                    "auto_heal_stale_token": {"type": "boolean", "description": "Attempt 1x unique role+label self-heal on stale_element_token (default true)."},
+                    "detect_focus_or_dialog_shift": {"type": "boolean", "description": "Stop batch if an unexpected dialog opens or focus shifts mid-sequence (default true)."}
+                }
             }),
             ToolRiskLevel::High,
             false,
@@ -2783,7 +2929,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_windows",
             ToolsetId::ComputerUse,
-            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) on the current local computer or bound remote computer so actions can target exact windows in the background without stealing focus.",
+            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) on the current local computer or bound remote computer so actions can target exact windows cleanly.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2799,7 +2945,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_window_state",
             ToolsetId::ComputerUse,
-            "Capture a non-intrusive session-scoped snapshot of a specific window by (pid, window_id) without raising or activating it — works even when occluded or on another Space. Supports capture_mode='som' (default: AX tree with anti-stale element tokens s<hex8>:<idx> + unobstructed single-window screenshot), 'ax' (AX tree only, zero screen capture), or 'vision' (single-window screenshot only), plus optional crop_bounds=[x,y,width,height] to zoom into a sub-region.",
+            "Capture a non-intrusive session-scoped snapshot of a specific window by (pid, window_id) without raising or activating it — works even when occluded or on another Space. Defaults to capture_mode='som' (numbered Set-of-Marks `[#1]..[#N]` annotated screenshot + Vision OCR + AX tree + one-use `capture_id` + image/logical dimensions). Supports token-saving `since='latest'` incremental +/-/~ AX diffs, server-side `query='a|b'` ancestor-preserving AX projection, `tree_format='markdown'|'elements'|'both'`, `include_accessibility_tree=false` fast-look mode, `max_image_dimension`, and `crop_bounds=[x,y,width,height]` zoom.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2810,7 +2956,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "capture_mode": {
                         "type": "string",
                         "enum": ["som", "ax", "vision"],
-                        "description": "Observation mode: 'som' (default: AX tree + single-window screenshot), 'ax' (AX tree only), or 'vision' (single-window screenshot only)."
+                        "description": "Observation mode: 'som' (default: AX tree + numbered SoM annotated screenshot + Vision OCR), 'ax' (AX tree only), or 'vision' (single-window screenshot only)."
                     },
                     "crop_bounds": {
                         "type": "array",
@@ -2819,8 +2965,31 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                         "maxItems": 4,
                         "description": "Optional window-relative crop rectangle [x, y, width, height] for zooming into a region of the window screenshot."
                     },
+                    "since": {
+                        "type": "string",
+                        "description": "Pass 'latest' or a previous snapshot_id to emit a compact +/-/~ incremental AX diff instead of repeating the whole tree."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Ancestor-preserving AX substring/OR filter (e.g. 'Send|Search|发送') reducing large trees by 5x-15x."
+                    },
+                    "tree_format": {
+                        "type": "string",
+                        "enum": ["markdown", "elements", "both"],
+                        "description": "Compact AX tree serialization format ('markdown' default for lowest token count)."
+                    },
+                    "include_accessibility_tree": {
+                        "type": "boolean",
+                        "description": "Set false for fast visual-only screenshot capture while preserving previously issued element_tokens."
+                    },
+                    "max_image_dimension": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 4096,
+                        "description": "Maximum screenshot pixel dimension (auto-tracked for transparent image->logical coordinate scaling)."
+                    },
                     "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=24)."},
-                    "include_screenshot": {"type": "boolean", "description": "Explicitly override whether a single-window screenshot is attached (inferred from capture_mode when omitted)."}
+                    "include_screenshot": {"type": "boolean", "description": "Explicitly override whether a single-window screenshot is attached (inferred from capture_mode when omitted; default true for 'som'/'vision')."}
                 },
                 "required": ["pid"]
             }),
@@ -2828,6 +2997,92 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             true,
         )
         .with_parallel_safe(false),
+        HermesToolSpec::new(
+            "computer_clipboard",
+            ToolsetId::ComputerUse,
+            "Read clipboard MIME types/text (`op='read'`) or write text, image file, or file reference (`op='write'`) on the local desktop or bound computer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "op": {"type": "string", "enum": ["read", "write"], "description": "Clipboard operation ('read' or 'write')."},
+                    "include_text": {"type": "boolean", "description": "When op='read', whether to include UTF-8 clipboard text (default true)."},
+                    "text": {"type": "string", "description": "UTF-8 text to write when op='write'."},
+                    "image_path": {"type": "string", "description": "Local image path to copy into clipboard when op='write'."},
+                    "file_path": {"type": "string", "description": "Local file path to copy into clipboard when op='write'."}
+                },
+                "required": ["op"]
+            }),
+            ToolRiskLevel::High,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_window_manage",
+            ToolsetId::ComputerUse,
+            "Manage a specific top-level window's state or geometry (`activate`, `minimize`, `maximize`, `restore`, `close`, `set_frame`) on the local desktop or bound computer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer", "description": "Target process ID from computer_windows."},
+                    "window_id": {"type": "integer", "description": "Target window ID from computer_windows."},
+                    "op": {"type": "string", "enum": ["activate", "minimize", "maximize", "restore", "close", "set_frame"]},
+                    "x": {"type": "integer", "description": "Logical X position for op='set_frame'."},
+                    "y": {"type": "integer", "description": "Logical Y position for op='set_frame'."},
+                    "width": {"type": "integer", "minimum": 1, "description": "Logical width for op='set_frame'."},
+                    "height": {"type": "integer", "minimum": 1, "description": "Logical height for op='set_frame'."}
+                },
+                "required": ["pid", "window_id", "op"]
+            }),
+            ToolRiskLevel::High,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_launch_app",
+            ToolsetId::ComputerUse,
+            "Launch a desktop application by name or bundle ID (with optional CLI args or URLs) or terminate an app (`action='kill'`) on the local desktop or bound computer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["launch", "kill"], "description": "Defaults to 'launch'."},
+                    "target": {"type": "string", "description": "Application display name, executable path, or macOS bundle ID (e.g. 'WeChat', 'com.tencent.xinWeChat', 'Google Chrome')."},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "Optional launch arguments."},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URLs/files to open with the application."},
+                    "pid": {"type": "integer", "description": "Target PID when action='kill'."},
+                    "bundle_id": {"type": "string", "description": "Target bundle ID when action='kill'."}
+                }
+            }),
+            ToolRiskLevel::High,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_invoke_menu",
+            ToolsetId::ComputerUse,
+            "Invoke a native application menu bar command by path (e.g. `[\"File\", \"Export as PDF...\"]` or `[\"Edit\", \"Select All\"]`) via OS accessibility without brittle coordinate clicking.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer", "description": "Target process ID from computer_windows."},
+                    "window_id": {"type": "integer", "description": "Optional target window ID."},
+                    "path": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Ordered menu bar item titles from top-level menu down to leaf command."
+                    },
+                    "delivery": {"type": "string", "enum": ["auto", "background", "foreground"]}
+                },
+                "required": ["pid", "path"]
+            }),
+            ToolRiskLevel::High,
+            false,
+        ),
         HermesToolSpec::new(
             "computer_verify_state",
             ToolsetId::ComputerUse,
@@ -3870,6 +4125,11 @@ impl HermesToolExecutor {
             "computer_file",
             "computer_screen",
             "computer_use",
+            "computer_run_steps",
+            "computer_clipboard",
+            "computer_window_manage",
+            "computer_launch_app",
+            "computer_invoke_menu",
             "computer_capabilities",
             "computer_windows",
             "computer_window_state",
@@ -4004,6 +4264,11 @@ impl HermesToolExecutor {
         let trace_args_opt = (matches!(
             effective_name,
             "computer_use"
+                | "computer_run_steps"
+                | "computer_window_manage"
+                | "computer_launch_app"
+                | "computer_invoke_menu"
+                | "computer_clipboard"
                 | "computer_exec"
                 | "computer_windows"
                 | "computer_window_state"
@@ -4289,6 +4554,16 @@ pub const PROGRESSIVE_MINIAPP_SCENE_TOOLS: &[&str] = &[
     "miniapp_request_takeover",
 ];
 
+/// Core CUA tools promoted directly into Tier-1 `DirectCore` when running on Local Desktop
+/// with Computer Use enabled so local bots operate immediately without `tool_describe` ceremony.
+pub const PROGRESSIVE_LOCAL_DESKTOP_CUA_TOOLS: &[&str] = &[
+    "computer_windows",
+    "computer_window_state",
+    "computer_use",
+    "computer_run_steps",
+    "computer_screen",
+];
+
 const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_list",
     "computer_status",
@@ -4299,6 +4574,11 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_file",
     "computer_screen",
     "computer_use",
+    "computer_run_steps",
+    "computer_clipboard",
+    "computer_window_manage",
+    "computer_launch_app",
+    "computer_invoke_menu",
     "computer_capabilities",
     "computer_windows",
     "computer_window_state",
@@ -4795,6 +5075,9 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             || lower.contains("ssh")
             || lower.contains("node")
             || lower.contains("wechat")
+            || lower.contains("chrome")
+            || lower.contains("safari")
+            || lower.contains("qq")
             || lower.contains("desktop")
             || lower.contains("window")
             || lower.contains("screen")
@@ -4802,6 +5085,7 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             || lower.contains("click")
             || lower.contains("hotkey")
             || lower.contains("clipboard")
+            || lower.contains("menu")
             || lower.contains("accessibility")
             || lower.contains("finder")
             || lower.contains("macos")
@@ -4810,6 +5094,18 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             || lower.contains("system info")
             || prompt.contains("电脑")
             || prompt.contains("本机")
+            || prompt.contains("操作")
+            || prompt.contains("操控")
+            || prompt.contains("打招呼")
+            || prompt.contains("打个招呼")
+            || prompt.contains("招呼")
+            || prompt.contains("问好")
+            || prompt.contains("发消息")
+            || prompt.contains("打开")
+            || prompt.contains("软件")
+            || prompt.contains("应用")
+            || prompt.contains("点一下")
+            || prompt.contains("菜单")
             || prompt.contains("服务器")
             || prompt.contains("云主机")
             || prompt.contains("远程")
@@ -4831,7 +5127,9 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             || prompt.contains("打开应用")
             || prompt.contains("打开软件")
             || prompt.contains("辅助功能");
-        if has_hydrated_computer || mentions_computer {
+        let local_desktop_ready =
+            ctx.terminal_backend.local_desktop_mode && ctx.computer_use_enabled;
+        if has_hydrated_computer || mentions_computer || local_desktop_ready {
             scenes.push("computer_use");
         }
     }
@@ -5201,13 +5499,22 @@ pub fn build_progressive_tool_catalog(
                 spec.parallel_safe,
             );
         } else {
+            let local_cua_promoted = ctx.terminal_backend.local_desktop_mode
+                && ctx.computer_provider.is_some()
+                && ctx.computer_use_enabled
+                && PROGRESSIVE_LOCAL_DESKTOP_CUA_TOOLS.contains(&spec.name.as_str());
+            let tier = if local_cua_promoted {
+                ToolExposureTier::DirectCore
+            } else {
+                classify_tool_exposure_tier(spec)
+            };
             let _ = catalog.register(ToolDefinition {
                 name: spec.name.clone(),
                 short_summary,
                 description: spec.description.clone(),
                 parameters_schema: spec.parameters_schema.clone(),
                 tags,
-                tier: classify_tool_exposure_tier(spec),
+                tier,
                 source: ToolSource::Builtin,
                 concurrency_safe: spec.parallel_safe,
             });
@@ -5989,6 +6296,10 @@ async fn execute_computer_use_tool(
     let is_fenced_cua = matches!(
         cua_action.as_str(),
         "click"
+            | "middle_click"
+            | "triple_click"
+            | "mouse_down"
+            | "mouse_up"
             | "move"
             | "move_cursor"
             | "key"
@@ -5996,7 +6307,9 @@ async fn execute_computer_use_tool(
             | "hotkey"
             | "type"
             | "type_string"
+            | "focus_and_type"
             | "drag"
+            | "parallel_mouse_drag"
             | "screenshot"
             | "wait"
             | "activate"
@@ -6008,13 +6321,33 @@ async fn execute_computer_use_tool(
             | "double_click"
             | "right_click"
             | "scroll"
+            | "invoke_menu"
+            | "window_manage"
+            | "launch_app"
+            | "kill_app"
+            | "clipboard_write"
             | "targeted_action"
     );
+    let is_clipboard_read = spec_name == "computer_clipboard"
+        && args
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op.trim().eq_ignore_ascii_case("read"));
     let is_lease_or_exec_tool = matches!(
         spec_name,
-        "computer_exec" | "computer_file" | "computer_screen" | "computer_lease_acquire"
-    ) || (spec_name == "computer_use"
-        && (is_fenced_cua || cua_action == "acquire_lease" || cua_action == "emergency_takeover"));
+        "computer_exec"
+            | "computer_file"
+            | "computer_screen"
+            | "computer_lease_acquire"
+            | "computer_run_steps"
+            | "computer_window_manage"
+            | "computer_launch_app"
+            | "computer_invoke_menu"
+    ) || (spec_name == "computer_clipboard" && !is_clipboard_read)
+        || (spec_name == "computer_use"
+            && (is_fenced_cua
+                || cua_action == "acquire_lease"
+                || cua_action == "emergency_takeover"));
 
     if approval_mode == ApprovalMode::Deny && is_lease_or_exec_tool {
         return HermesToolResult::err(
@@ -6051,7 +6384,12 @@ async fn execute_computer_use_tool(
 
     let needs_execution_lease = matches!(
         spec_name,
-        "computer_exec" | "computer_file" | "computer_screen"
+        "computer_exec"
+            | "computer_file"
+            | "computer_screen"
+            | "computer_run_steps"
+            | "computer_window_manage"
+            | "computer_invoke_menu"
     ) || (spec_name == "computer_use" && is_fenced_cua);
 
     let mut resolved_target = explicit_raw.clone();
@@ -7888,6 +8226,53 @@ mod tests {
             .expect("computer_window_state properties");
         assert!(ws_props.contains_key("capture_mode"));
         assert!(ws_props.contains_key("crop_bounds"));
+        for v2_prop in [
+            "since",
+            "query",
+            "tree_format",
+            "include_accessibility_tree",
+            "max_image_dimension",
+        ] {
+            assert!(ws_props.contains_key(v2_prop), "missing computer_window_state prop `{v2_prop}`");
+        }
+        for new_tool in [
+            "computer_run_steps",
+            "computer_clipboard",
+            "computer_window_manage",
+            "computer_launch_app",
+            "computer_invoke_menu",
+        ] {
+            assert!(
+                find_tool_spec_ref(new_tool).is_some(),
+                "missing new CUA tool spec `{new_tool}`"
+            );
+            assert!(
+                PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&new_tool),
+                "new CUA tool `{new_tool}` must be in computer_use scene"
+            );
+        }
+        for expanded_prompt in ["给老婆打个招呼", "打开Chrome发消息", "点一下菜单"] {
+            let scenes = active_progressive_scenes(expanded_prompt, &ctx);
+            assert!(
+                scenes.contains(&"computer_use"),
+                "expected expanded computer_use scene for `{expanded_prompt}`, got {:?}",
+                scenes
+            );
+        }
+        // In local_desktop_mode with computer_use enabled, core CUA tools are promoted directly to DirectCore.
+        ctx.terminal_backend.local_desktop_mode = true;
+        let specs = HermesToolExecutor::list_specs(&ctx);
+        let cat = build_progressive_tool_catalog(&specs, &ctx);
+        for core_cua in PROGRESSIVE_LOCAL_DESKTOP_CUA_TOOLS {
+            let def = cat
+                .resolve_call_target(core_cua)
+                .unwrap_or_else(|| panic!("expected `{core_cua}` registered in catalog"));
+            assert_eq!(
+                def.tier,
+                ToolExposureTier::DirectCore,
+                "expected `{core_cua}` promoted to Tier-1 DirectCore on local desktop mode"
+            );
+        }
     }
 
     #[tokio::test]

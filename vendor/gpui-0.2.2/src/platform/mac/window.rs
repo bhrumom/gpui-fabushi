@@ -961,14 +961,16 @@ impl MacWindow {
                     let _: () =
                         msg_send![native_view, addTrackingArea: tracking_area.autorelease()];
 
+                    let _: () = msg_send![native_window, setHidesOnDeactivate: NO];
                     native_window.setLevel_(NSPopUpWindowLevel);
                     let _: () = msg_send![
                         native_window,
                         setAnimationBehavior: NSWindowAnimationBehaviorUtilityWindow
                     ];
                     native_window.setCollectionBehavior_(
-                        NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces |
-                        NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary
+                        NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces
+                            | NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary
+                            | NSWindowCollectionBehavior::NSWindowCollectionBehaviorStationary,
                     );
                 }
             }
@@ -1008,7 +1010,11 @@ impl MacWindow {
             if focus && show {
                 native_window.makeKeyAndOrderFront_(nil);
             } else if show {
-                native_window.orderFront_(nil);
+                if kind == WindowKind::PopUp {
+                    let _: () = msg_send![native_window, orderFrontRegardless];
+                } else {
+                    native_window.orderFront_(nil);
+                }
             }
 
             // Set the initial position of the window to the specified origin.

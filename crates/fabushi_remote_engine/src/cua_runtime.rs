@@ -10,24 +10,37 @@ use crate::accessibility::AccessibilityEngine;
 use crate::capabilities::{current_display_server, probe_host_capabilities};
 use crate::capture::window_stream::WindowStreamHub;
 use crate::capture::{CaptureFormat, ScreenCaptureEngine};
+use crate::clipboard::ClipboardSyncEngine;
+use crate::codec::compute_frame_hash;
 use crate::control_lease::RemoteControlHub;
+use crate::cua_rich_actions;
+use crate::cursor_motion::format_key_combo_chip;
 use crate::cursor_overlay::NativeCursorOverlayManager;
+use crate::desktop_capture_scale::{
+    CaptureGeometryRecord, CaptureTargetKey, CoordinateSpace, RegisterCaptureRequest,
+    SessionCaptureScaleRegistry,
+};
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::focus_guard::{FocusGuard, PerPidMutationLock};
 use crate::grounding::{GroundedWindowView, GroundingOptions, VisualGrounder};
 use crate::input::{
     BackgroundRefusal, KeyboardActionParams, MouseActionParams, NativeInputEngine,
-    WindowBackgroundRequest,
+    WindowBackgroundRequest, effective_logical_dimensions,
 };
+use crate::input_pacing::{DamageSample, InputPacingConfig, wait_for_damage_settle};
 use crate::presence::CursorPresenceHub;
-use crate::snapshot_store::SnapshotStore;
+use crate::snapshot_store::{
+    DEFAULT_MARKDOWN_MAX_ELEMENTS, SnapshotStore, compute_ax_diff_markdown,
+    project_ax_tree_markdown,
+};
 use crate::trajectory::{RecordStepInput, TrajectoryRecorder};
 use crate::verify_state::{VerifyStateEngine, VerifyStateRequest};
 use gpui_telegram_proto::{
-    ActionTarget, AgentCursorPresenceDto, AppInfoDto, CuaTrajectoryDto, HostCapabilitiesDto,
-    InputDeliveryMode, NativeCursorOverlayConfigDto, VerifyStateResultDto, WindowCaptureMode,
-    WindowInfoDto, WindowStateSnapshotDto,
+    ActionTarget, AgentCursorPresenceDto, AppInfoDto, CuaTrajectoryDto, CursorShape,
+    HostCapabilitiesDto, InputDeliveryMode, NativeCursorOverlayConfigDto, RichCuaAction,
+    VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
 };
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,6 +60,16 @@ pub struct WindowStateRequest {
     pub capture_mode: Option<WindowCaptureMode>,
     #[serde(default)]
     pub crop_bounds: Option<[i32; 4]>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub tree_format: Option<String>,
+    #[serde(default)]
+    pub include_accessibility_tree: Option<bool>,
+    #[serde(default)]
+    pub max_image_dimension: Option<u32>,
 }
 
 /// Request payload for [`FabushiCuaRuntime::execute_targeted_action`].
@@ -83,6 +106,20 @@ pub struct TargetedActionRequest {
     pub modifiers: Vec<String>,
     #[serde(default)]
     pub expected_frame_id: Option<u64>,
+    #[serde(default)]
+    pub som_id: Option<u32>,
+    #[serde(default)]
+    pub capture_id: Option<String>,
+    #[serde(default)]
+    pub coord_space: Option<String>,
+    #[serde(default)]
+    pub include_post_screenshot: Option<bool>,
+    #[serde(default)]
+    pub rich_action: Option<RichCuaAction>,
+}
+
+fn default_effect_confirmed() -> String {
+    "confirmed".to_string()
 }
 
 /// Structured result returned by [`FabushiCuaRuntime::execute_targeted_action`].
@@ -101,12 +138,49 @@ pub struct TargetedActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_route: Option<String>,
     pub detail: String,
+    #[serde(default = "default_effect_confirmed")]
+    pub effect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_call: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_frame_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_capture_id: Option<String>,
+}
+
+impl Default for TargetedActionResult {
+    fn default() -> Self {
+        Self {
+            delivered_mode: InputDeliveryMode::Auto,
+            action: String::new(),
+            override_epoch: 0,
+            element_token: None,
+            window_id: None,
+            pid: None,
+            focus_restored: false,
+            delivery_route: None,
+            detail: String::new(),
+            effect: default_effect_confirmed(),
+            committed: None,
+            hint: None,
+            next_call: None,
+            post_frame_data_url: None,
+            post_capture_id: None,
+        }
+    }
 }
 
 /// Unified native Computer-Use 2.0 execution runtime shared by the local daemon and desktop host.
 pub struct FabushiCuaRuntime {
     control_hub: Arc<RemoteControlHub>,
     snapshot_store: Arc<SnapshotStore>,
+    capture_scales: Arc<SessionCaptureScaleRegistry>,
+    pacing: Arc<RwLock<InputPacingConfig>>,
+    clipboard: Arc<ClipboardSyncEngine>,
     pid_lock: Arc<PerPidMutationLock>,
     focus_guard: Arc<FocusGuard>,
     accessibility: Arc<AccessibilityEngine>,
@@ -185,9 +259,19 @@ impl FabushiCuaRuntime {
         let grounder = Arc::new(VisualGrounder::new());
         let trajectory = Arc::new(TrajectoryRecorder::new());
         let verify_engine = VerifyStateEngine::new(Arc::clone(&accessibility));
+        let capture_scales = Arc::new(SessionCaptureScaleRegistry::new());
+        let pacing = Arc::new(RwLock::new(InputPacingConfig::from_env()));
+        let clipboard = Arc::new(if crate::is_headless_test_env() {
+            ClipboardSyncEngine::headless("fabushi-cua")
+        } else {
+            ClipboardSyncEngine::new("fabushi-cua")
+        });
         Self {
             control_hub,
             snapshot_store,
+            capture_scales,
+            pacing,
+            clipboard,
             pid_lock,
             focus_guard,
             accessibility,
@@ -219,6 +303,22 @@ impl FabushiCuaRuntime {
 
     pub fn snapshot_store(&self) -> &Arc<SnapshotStore> {
         &self.snapshot_store
+    }
+
+    pub fn capture_scales(&self) -> &Arc<SessionCaptureScaleRegistry> {
+        &self.capture_scales
+    }
+
+    pub fn pacing_config(&self) -> InputPacingConfig {
+        *self.pacing.read()
+    }
+
+    pub fn set_pacing_config(&self, cfg: InputPacingConfig) {
+        *self.pacing.write() = cfg.clamped();
+    }
+
+    pub fn clipboard(&self) -> &Arc<ClipboardSyncEngine> {
+        &self.clipboard
     }
 
     pub fn pid_lock(&self) -> &Arc<PerPidMutationLock> {
@@ -331,93 +431,311 @@ impl FabushiCuaRuntime {
     }
 
     /// Captures a session-scoped window state snapshot honoring `capture_mode`
-    /// (`som` = AX tree + single-window screenshot, `ax` = AX tree only with zero screen capture,
-    /// `vision` = single-window screenshot only with zero AX traversal) and optional `crop_bounds`
-    /// for high-detail `zoom` inspection.
+    /// (`som` [default] = AX tree + annotated Set-of-Marks/OCR single-window screenshot,
+    /// `ax` = AX tree only with zero screen capture, `vision` = single-window screenshot only),
+    /// plus `include_accessibility_tree: Some(false)` fast-look mode (preserving prior AX tokens),
+    /// `since: "latest" | "<snapshot_id>"` incremental AX diffs, `query: "a|b"` ancestor-preserving
+    /// filter, compact `tree_format: "markdown"`, separate `observations`, and transparent
+    /// `capture_id` HiDPI geometry registration.
     pub fn get_window_state(
         &self,
         req: &WindowStateRequest,
     ) -> EngineResult<WindowStateSnapshotDto> {
+        let fast_look_no_ax = req.include_accessibility_tree == Some(false)
+            && !matches!(req.capture_mode, Some(WindowCaptureMode::Ax));
         let mode = match req.capture_mode {
             Some(m) => m,
             None => {
-                if req.include_screenshot || req.crop_bounds.is_some() {
-                    WindowCaptureMode::Som
+                if fast_look_no_ax {
+                    WindowCaptureMode::Vision
                 } else {
-                    WindowCaptureMode::Ax
+                    WindowCaptureMode::Som
                 }
             }
         };
 
-        let mut snapshot = match mode {
-            WindowCaptureMode::Vision => self.accessibility.capture_window_metadata_snapshot(
-                &req.session_id,
-                req.pid,
-                req.window_id,
-                &self.snapshot_store,
-            )?,
-            WindowCaptureMode::Ax => self.accessibility.capture_window_state(
-                &req.session_id,
-                req.pid,
-                req.window_id,
-                req.max_depth,
-                &self.snapshot_store,
-            )?,
-            WindowCaptureMode::Som => match self.accessibility.capture_window_state(
-                &req.session_id,
-                req.pid,
-                req.window_id,
-                req.max_depth,
-                &self.snapshot_store,
-            ) {
-                Ok(snap) => snap,
-                Err(RemoteEngineError::Unavailable(reason)) => {
-                    tracing::debug!(
-                        pid = req.pid,
-                        window_id = ?req.window_id,
-                        reason = %reason,
-                        "AX tree unavailable during SoM window state capture; returning window metadata + single-window screenshot"
-                    );
-                    self.accessibility.capture_window_metadata_snapshot(
-                        &req.session_id,
-                        req.pid,
-                        req.window_id,
-                        &self.snapshot_store,
-                    )?
+        // Resolve target window record ahead of insertion so we can look up the previous
+        // snapshot for `since: "latest"` before `insert_snapshot` retires it.
+        let win_record = self
+            .accessibility
+            .find_window_record(req.pid, req.window_id)
+            .ok();
+        let resolved_wid = req
+            .window_id
+            .or_else(|| win_record.as_ref().map(|w| w.window_id));
+
+        let prev_snapshot = req
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|since_arg| {
+                if since_arg.eq_ignore_ascii_case("latest") {
+                    resolved_wid.and_then(|wid| {
+                        self.snapshot_store
+                            .latest_snapshot_for_window(&req.session_id, req.pid, wid)
+                    })
+                } else {
+                    self.snapshot_store.snapshot_by_id(&req.session_id, since_arg)
                 }
-                Err(err) => return Err(err),
-            },
+            });
+
+        let mut snapshot = if fast_look_no_ax {
+            // Fast-look mode: skip AX traversal AND preserve the session's existing live
+            // AX element tokens instead of retiring them in SnapshotStore.
+            let win = win_record.clone().ok_or_else(|| {
+                RemoteEngineError::NotFound(format!(
+                    "window not found for pid={} window_id={:?}",
+                    req.pid, req.window_id
+                ))
+            })?;
+            let existing = self.snapshot_store.latest_snapshot_for_window(
+                &req.session_id,
+                win.pid,
+                win.window_id,
+            );
+            WindowStateSnapshotDto {
+                snapshot_id: existing
+                    .as_ref()
+                    .map(|s| s.snapshot_id.clone())
+                    .unwrap_or_else(|| "fast_look".to_string()),
+                frame_id: existing.as_ref().map(|s| s.frame_id).unwrap_or(0),
+                session_id: req.session_id.clone(),
+                pid: win.pid,
+                window_id: win.window_id,
+                title: win.title,
+                bounds: win.bounds,
+                scale_factor_x100: win.scale_factor_x100,
+                logical_width: win.bounds[2].max(0) as u32,
+                logical_height: win.bounds[3].max(0) as u32,
+                focused: win.is_focused,
+                minimized: win.is_minimized,
+                tree: None,
+                frame_data_url: None,
+                captured_at_ms: chrono::Utc::now().timestamp_millis(),
+                scale_factor: Some(f32::from(win.scale_factor_x100.max(100) as u16) / 100.0),
+                ..WindowStateSnapshotDto::default()
+            }
+        } else {
+            match mode {
+                WindowCaptureMode::Vision => self.accessibility.capture_window_metadata_snapshot(
+                    &req.session_id,
+                    req.pid,
+                    req.window_id,
+                    &self.snapshot_store,
+                )?,
+                WindowCaptureMode::Ax => self.accessibility.capture_window_state(
+                    &req.session_id,
+                    req.pid,
+                    req.window_id,
+                    req.max_depth,
+                    &self.snapshot_store,
+                )?,
+                WindowCaptureMode::Som => match self.accessibility.capture_window_state(
+                    &req.session_id,
+                    req.pid,
+                    req.window_id,
+                    req.max_depth,
+                    &self.snapshot_store,
+                ) {
+                    Ok(snap) => snap,
+                    Err(RemoteEngineError::Unavailable(reason)) => {
+                        tracing::debug!(
+                            pid = req.pid,
+                            window_id = ?req.window_id,
+                            reason = %reason,
+                            "AX tree unavailable during SoM window state capture; returning window metadata + single-window screenshot"
+                        );
+                        self.accessibility.capture_window_metadata_snapshot(
+                            &req.session_id,
+                            req.pid,
+                            req.window_id,
+                            &self.snapshot_store,
+                        )?
+                    }
+                    Err(err) => return Err(err),
+                },
+            }
         };
 
-        let want_screenshot = matches!(mode, WindowCaptureMode::Som | WindowCaptureMode::Vision);
+        let logical_w = snapshot
+            .logical_width
+            .max(snapshot.bounds[2].max(0) as u32)
+            .max(1);
+        let logical_h = snapshot
+            .logical_height
+            .max(snapshot.bounds[3].max(0) as u32)
+            .max(1);
+        snapshot.logical_width = logical_w;
+        snapshot.logical_height = logical_h;
+        let scale_f = f32::from(snapshot.scale_factor_x100.max(100) as u16) / 100.0;
+        snapshot.scale_factor = Some(scale_f);
+
+        let want_screenshot =
+            fast_look_no_ax || matches!(mode, WindowCaptureMode::Som | WindowCaptureMode::Vision);
         if want_screenshot {
-            let display_id = self
-                .accessibility
-                .find_window_record(snapshot.pid, Some(snapshot.window_id))
-                .ok()
+            let display_id = win_record
+                .as_ref()
                 .and_then(|w| w.display_id)
                 .unwrap_or(0);
             let fallback_bounds = (snapshot.bounds[2] > 0 && snapshot.bounds[3] > 0)
                 .then_some(snapshot.bounds);
-            let frame = if let Some(crop) = req.crop_bounds {
-                self.capture.capture_window_crop(
-                    snapshot.window_id,
-                    display_id,
-                    fallback_bounds,
-                    crop,
-                    Some(1280),
-                    CaptureFormat::Jpeg { quality: 82 },
-                )?
+            let max_dim = req.max_image_dimension.unwrap_or(1280).clamp(256, 2560);
+
+            if mode == WindowCaptureMode::Som && !fast_look_no_ax {
+                let raw_frame = if let Some(crop) = req.crop_bounds {
+                    self.capture.capture_window_crop(
+                        snapshot.window_id,
+                        display_id,
+                        fallback_bounds,
+                        crop,
+                        Some(max_dim),
+                        CaptureFormat::Png,
+                    )?
+                } else {
+                    self.capture.capture_window_by_id(
+                        snapshot.window_id,
+                        display_id,
+                        fallback_bounds,
+                        Some(max_dim),
+                        CaptureFormat::Png,
+                    )?
+                };
+                let decoded_rgba = image::load_from_memory(&raw_frame.data)
+                    .ok()
+                    .map(|img| img.to_rgba8());
+                let grounding_opts = GroundingOptions {
+                    max_marks: 128,
+                    include_ocr: true,
+                    only_interactive_ax: false,
+                    crop_bounds: if req.crop_bounds.is_some() {
+                        None
+                    } else {
+                        req.crop_bounds
+                    },
+                    zoom_factor: 1.0,
+                    annotate_som_image: true,
+                    max_image_dimension: Some(max_dim),
+                };
+                if let Ok(grounded) =
+                    self.grounder
+                        .ground_window(&snapshot, decoded_rgba.as_ref(), &grounding_opts)
+                {
+                    let marks_count = grounded.marks.len() as u32;
+                    if !grounded.marks.is_empty() {
+                        self.snapshot_store.store_som_marks(
+                            &req.session_id,
+                            &snapshot.snapshot_id,
+                            grounded.marks.clone(),
+                        );
+                        snapshot.som_legend = Some(grounded.format_legend());
+                    }
+                    snapshot.som_marks_count = marks_count;
+                    if let Some(annotated_url) = grounded.annotated_frame_data_url {
+                        snapshot.frame_data_url = Some(annotated_url);
+                        snapshot.image_width = Some(grounded.annotated_width.max(1));
+                        snapshot.image_height = Some(grounded.annotated_height.max(1));
+                    } else {
+                        let jpeg_frame = self.capture.capture_window_by_id(
+                            snapshot.window_id,
+                            display_id,
+                            fallback_bounds,
+                            Some(max_dim),
+                            CaptureFormat::Jpeg { quality: 82 },
+                        )?;
+                        snapshot.image_width = Some(jpeg_frame.width.max(1));
+                        snapshot.image_height = Some(jpeg_frame.height.max(1));
+                        snapshot.frame_data_url = Some(jpeg_frame.to_data_url());
+                    }
+                } else {
+                    let jpeg_frame = if let Some(crop) = req.crop_bounds {
+                        self.capture.capture_window_crop(
+                            snapshot.window_id,
+                            display_id,
+                            fallback_bounds,
+                            crop,
+                            Some(max_dim),
+                            CaptureFormat::Jpeg { quality: 82 },
+                        )?
+                    } else {
+                        self.capture.capture_window_by_id(
+                            snapshot.window_id,
+                            display_id,
+                            fallback_bounds,
+                            Some(max_dim),
+                            CaptureFormat::Jpeg { quality: 82 },
+                        )?
+                    };
+                    snapshot.image_width = Some(jpeg_frame.width.max(1));
+                    snapshot.image_height = Some(jpeg_frame.height.max(1));
+                    snapshot.frame_data_url = Some(jpeg_frame.to_data_url());
+                }
             } else {
-                self.capture.capture_window_by_id(
-                    snapshot.window_id,
-                    display_id,
-                    fallback_bounds,
-                    Some(1280),
-                    CaptureFormat::Jpeg { quality: 82 },
-                )?
-            };
-            snapshot.frame_data_url = Some(frame.to_data_url());
+                let frame = if let Some(crop) = req.crop_bounds {
+                    self.capture.capture_window_crop(
+                        snapshot.window_id,
+                        display_id,
+                        fallback_bounds,
+                        crop,
+                        Some(max_dim),
+                        CaptureFormat::Jpeg { quality: 82 },
+                    )?
+                } else {
+                    self.capture.capture_window_by_id(
+                        snapshot.window_id,
+                        display_id,
+                        fallback_bounds,
+                        Some(max_dim),
+                        CaptureFormat::Jpeg { quality: 82 },
+                    )?
+                };
+                snapshot.image_width = Some(frame.width.max(1));
+                snapshot.image_height = Some(frame.height.max(1));
+                snapshot.frame_data_url = Some(frame.to_data_url());
+            }
+
+            let cap = self.capture_scales.register_capture(RegisterCaptureRequest {
+                session_id: req.session_id.clone(),
+                target: CaptureTargetKey::Window {
+                    pid: snapshot.pid,
+                    window_id: snapshot.window_id,
+                },
+                logical_width: logical_w,
+                logical_height: logical_h,
+                image_width: snapshot.image_width.unwrap_or(logical_w),
+                image_height: snapshot.image_height.unwrap_or(logical_h),
+                scale_factor: scale_f,
+                window_bounds: Some(snapshot.bounds),
+                crop_bounds: req.crop_bounds,
+            });
+            snapshot.capture_id = Some(cap.capture_id);
+        }
+
+        // Compact markdown projection, query filtering, observations split, and `since` diff.
+        if let Some(ref tree) = snapshot.tree {
+            let projected = project_ax_tree_markdown(
+                tree,
+                req.query.as_deref(),
+                DEFAULT_MARKDOWN_MAX_ELEMENTS,
+            );
+            snapshot.observations = projected.observations;
+            snapshot.tree_markdown = Some(projected.tree_markdown);
+        }
+        if let Some(prev) = prev_snapshot {
+            if let Some(curr) = self.snapshot_store.latest_snapshot_for_window(
+                &req.session_id,
+                snapshot.pid,
+                snapshot.window_id,
+            ) {
+                snapshot.ax_diff_markdown = Some(compute_ax_diff_markdown(&prev, &curr));
+            }
+        }
+        if req
+            .tree_format
+            .as_deref()
+            .is_some_and(|fmt| fmt.trim().eq_ignore_ascii_case("markdown"))
+        {
+            snapshot.tree = None;
         }
 
         Ok(snapshot)
@@ -464,16 +782,18 @@ impl FabushiCuaRuntime {
         self.presence.update(cursor)
     }
 
-    /// Removes a session from cursor presence and clears its session-scoped snapshots.
+    /// Removes a session from cursor presence and clears its session-scoped snapshots & captures.
     pub fn leave_session(&self, session_id: &str) {
         self.presence.leave(session_id);
         self.snapshot_store.clear_session(session_id);
+        self.capture_scales.clear_session(session_id);
     }
 
     /// Clears all active cursor presence entries and cached snapshots (e.g. on global disconnect).
     pub fn clear_all_sessions(&self) {
         self.presence.clear();
         let _ = self.snapshot_store.clear_all();
+        self.capture_scales.clear_all();
     }
 
     /// Executes a targeted semantic or pixel/HID action while enforcing:
@@ -587,20 +907,401 @@ impl FabushiCuaRuntime {
         &self,
         req: &TargetedActionRequest,
     ) -> EngineResult<TargetedActionResult> {
+        let mut res = self.execute_targeted_action_core(req).await?;
+
+        // Attach optional post-action screenshot + capture_id after settling.
+        if req.include_post_screenshot == Some(true) {
+            let sid = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            if let Some((frame_url, cap_id)) = self.capture_post_action_frame(sid, &req.target) {
+                res.post_frame_data_url = Some(frame_url);
+                res.post_capture_id = Some(cap_id);
+            }
+        }
+        Ok(res)
+    }
+
+    fn capture_post_action_frame(
+        &self,
+        session_id: &str,
+        target: &ActionTarget,
+    ) -> Option<(String, String)> {
+        match target {
+            ActionTarget::Window { pid, window_id } => {
+                let win_bounds = self.resolve_window_bounds(Some(session_id), *pid, *window_id);
+                let frame = self
+                    .capture
+                    .capture_window_by_id(
+                        *window_id,
+                        0,
+                        win_bounds,
+                        Some(1280),
+                        CaptureFormat::Jpeg { quality: 82 },
+                    )
+                    .ok()?;
+                let (lw, lh) = win_bounds
+                    .map(|b| (b[2].max(1) as u32, b[3].max(1) as u32))
+                    .unwrap_or((frame.width.max(1), frame.height.max(1)));
+                let cap = self.capture_scales.register_capture(RegisterCaptureRequest {
+                    session_id: session_id.to_string(),
+                    target: CaptureTargetKey::Window {
+                        pid: *pid,
+                        window_id: *window_id,
+                    },
+                    logical_width: lw,
+                    logical_height: lh,
+                    image_width: frame.width.max(1),
+                    image_height: frame.height.max(1),
+                    scale_factor: 1.0,
+                    window_bounds: win_bounds,
+                    crop_bounds: None,
+                });
+                Some((frame.to_data_url(), cap.capture_id))
+            }
+            ActionTarget::Desktop { display_id } => {
+                let idx = display_id.parse::<u32>().unwrap_or(0);
+                let frame = self
+                    .capture
+                    .capture_screen_scaled(
+                        idx,
+                        CaptureFormat::Jpeg { quality: 82 },
+                        Some(1280),
+                        Some(1280),
+                    )
+                    .ok()?;
+                let (lw, lh) = self
+                    .capture
+                    .list_displays()
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|d| d.display_id == idx || (idx == 0 && d.is_primary))
+                    })
+                    .map(|d| effective_logical_dimensions(&d))
+                    .unwrap_or((frame.width.max(1), frame.height.max(1)));
+                let cap = self.capture_scales.register_capture(RegisterCaptureRequest {
+                    session_id: session_id.to_string(),
+                    target: CaptureTargetKey::Desktop {
+                        display_id: display_id.trim().to_ascii_lowercase(),
+                    },
+                    logical_width: lw,
+                    logical_height: lh,
+                    image_width: frame.width.max(1),
+                    image_height: frame.height.max(1),
+                    scale_factor: 1.0,
+                    window_bounds: None,
+                    crop_bounds: None,
+                });
+                Some((frame.to_data_url(), cap.capture_id))
+            }
+        }
+    }
+
+    fn sample_window_damage(&self, pid: u32, window_id: u64, session_id: Option<&str>) -> Option<DamageSample> {
+        let win_bounds = self.resolve_window_bounds(session_id, pid, window_id);
+        let frame = self
+            .capture
+            .capture_window_by_id(
+                window_id,
+                0,
+                win_bounds,
+                Some(480),
+                CaptureFormat::Jpeg { quality: 60 },
+            )
+            .ok()?;
+        let hash = compute_frame_hash(&frame.data);
+        Some(DamageSample {
+            frame_hash: hash,
+            frame: Some(frame),
+        })
+    }
+
+    fn resolve_target_geometry_for_scaling(
+        &self,
+        session_id: &str,
+        target: &ActionTarget,
+    ) -> Option<CaptureGeometryRecord> {
+        if let Some(geom) = self.capture_scales.latest_geometry(session_id, target) {
+            return Some(geom);
+        }
+        match target {
+            ActionTarget::Window { pid, window_id } => {
+                let bounds = self.resolve_window_bounds(Some(session_id), *pid, *window_id)?;
+                Some(CaptureGeometryRecord {
+                    capture_id: String::new(),
+                    session_id: session_id.to_string(),
+                    target: CaptureTargetKey::Window {
+                        pid: *pid,
+                        window_id: *window_id,
+                    },
+                    logical_width: bounds[2].max(1) as u32,
+                    logical_height: bounds[3].max(1) as u32,
+                    image_width: bounds[2].max(1) as u32,
+                    image_height: bounds[3].max(1) as u32,
+                    scale_factor: 1.0,
+                    window_bounds: Some(bounds),
+                    crop_bounds: None,
+                    captured_at_ms: 0,
+                    consumed: false,
+                })
+            }
+            ActionTarget::Desktop { display_id } => {
+                let idx = display_id.parse::<u32>().unwrap_or(0);
+                let (lw, lh) = self
+                    .capture
+                    .list_displays()
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|d| d.display_id == idx || (idx == 0 && d.is_primary))
+                    })
+                    .map(|d| effective_logical_dimensions(&d))
+                    .unwrap_or((1920, 1080));
+                Some(CaptureGeometryRecord {
+                    capture_id: String::new(),
+                    session_id: session_id.to_string(),
+                    target: CaptureTargetKey::Desktop {
+                        display_id: display_id.trim().to_ascii_lowercase(),
+                    },
+                    logical_width: lw,
+                    logical_height: lh,
+                    image_width: lw,
+                    image_height: lh,
+                    scale_factor: 1.0,
+                    window_bounds: None,
+                    crop_bounds: None,
+                    captured_at_ms: 0,
+                    consumed: false,
+                })
+            }
+        }
+    }
+
+    async fn execute_targeted_action_core(
+        &self,
+        raw_req: &TargetedActionRequest,
+    ) -> EngineResult<TargetedActionResult> {
         // 1. Always enforce active control lease and Kill-Switch override epoch BEFORE any mutation.
         let override_epoch = self.control_hub.verify_control_lease(
-            req.session_id.as_deref(),
-            req.expected_override_epoch,
+            raw_req.session_id.as_deref(),
+            raw_req.expected_override_epoch,
         )?;
         let preemption = self.control_hub.preemption_token();
 
-        let action = req.action.trim();
+        let mut req = raw_req.clone();
+        let sid_owned = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+
+        // 1a. Rich typed action dispatch (InvokeMenu, WindowManage, LaunchApp, KillApp,
+        //     ClipboardRead, ClipboardWrite, MouseDown, MouseUp, ParallelMouseDrag, FocusAndType).
+        if let Some(rich) = req.rich_action.clone() {
+            return self
+                .execute_rich_cua_action(&req, rich, &sid_owned, override_epoch)
+                .await;
+        }
+
+        let action = req.action.trim().to_string();
         if action.is_empty() {
             return Err(RemoteEngineError::InvalidArgument(
                 "targeted action name must not be empty".to_string(),
             ));
         }
         let action_low = action.to_ascii_lowercase();
+
+        // Support string-based invocation of rich actions when callers omit `rich_action`.
+        match action_low.as_str() {
+            "clipboard_read" | "clipboard_get" => {
+                let out = cua_rich_actions::execute_clipboard_read(&self.clipboard, true)?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action,
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    hint: out.hint,
+                    next_call: out.next_call,
+                    ..TargetedActionResult::default()
+                });
+            }
+            "clipboard_write" | "clipboard_set" => {
+                let out = cua_rich_actions::execute_clipboard_write(
+                    &self.clipboard,
+                    req.text.as_deref(),
+                    None,
+                    None,
+                )?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action,
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    hint: out.hint,
+                    next_call: out.next_call,
+                    ..TargetedActionResult::default()
+                });
+            }
+            "launch_app" | "open_app" => {
+                let target = req.text.as_deref().unwrap_or("");
+                let out = cua_rich_actions::execute_launch_app(target, &[], &[])?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Foreground,
+                    action,
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                });
+            }
+            "kill_app" => {
+                let pid = match &req.target {
+                    ActionTarget::Window { pid, .. } => Some(*pid),
+                    _ => None,
+                };
+                let out = cua_rich_actions::execute_kill_app(pid, req.text.as_deref())?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action,
+                    override_epoch,
+                    pid,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                });
+            }
+            "invoke_menu" => {
+                let (pid, wid) = match &req.target {
+                    ActionTarget::Window { pid, window_id } => (*pid, Some(*window_id)),
+                    _ => {
+                        return Err(RemoteEngineError::InvalidArgument(
+                            "invoke_menu requires a Window target with pid".to_string(),
+                        ));
+                    }
+                };
+                let path: Vec<String> = req
+                    .text
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(['>', '/'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let out = cua_rich_actions::execute_invoke_menu(pid, wid, &path)?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action,
+                    override_epoch,
+                    pid: Some(pid),
+                    window_id: wid,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                });
+            }
+            "focus_and_type" => {
+                let (Some(x), Some(y)) = (req.x, req.y) else {
+                    return Err(RemoteEngineError::InvalidArgument(
+                        "focus_and_type requires x and y coordinates".to_string(),
+                    ));
+                };
+                let rich = RichCuaAction::FocusAndType {
+                    x,
+                    y,
+                    text: req.text.clone().unwrap_or_default(),
+                    replace: false,
+                    submit_enter: false,
+                };
+                return self
+                    .execute_rich_cua_action(&req, rich, &sid_owned, override_epoch)
+                    .await;
+            }
+            _ => {}
+        }
+
+        // 1b. Resolve Set-of-Marks (`som_id`) directly to window-local center coordinates & optional AX token.
+        let mut target_chip_override: Option<&'static str> = None;
+        if let Some(som_id) = req.som_id {
+            let ActionTarget::Window { pid, window_id } = &req.target else {
+                return Err(RemoteEngineError::InvalidArgument(
+                    "som_id targeting requires an ActionTarget::Window { pid, window_id }".to_string(),
+                ));
+            };
+            let (_snap, mark) =
+                self.snapshot_store
+                    .resolve_som_mark(&sid_owned, *pid, *window_id, som_id)?;
+            req.x = Some(mark.center[0]);
+            req.y = Some(mark.center[1]);
+            if req.element_token.is_none()
+                && mark.element_token.is_some()
+                && is_clickable_semantic_action(&action_low)
+            {
+                req.element_token = mark.element_token.clone();
+            }
+            target_chip_override = Some("som");
+        }
+
+        // 1c. Validate atomic one-use `capture_id` & apply transparent HiDPI / downscale /
+        //     `normalized_1000` coordinate inversion when coordinates are supplied.
+        let requested_space = CoordinateSpace::parse_opt(req.coord_space.as_deref())?;
+        let consumed_geom = if let Some(cid) = req
+            .capture_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(
+                self.capture_scales
+                    .consume_capture_id(&sid_owned, cid, &req.target)?,
+            )
+        } else {
+            None
+        };
+        if req.som_id.is_none() && (req.x.is_some() || req.end_x.is_some()) {
+            let effective_space = match (requested_space, consumed_geom.as_ref()) {
+                (Some(s), _) => Some(s),
+                (None, Some(geom))
+                    if geom.image_width != geom.logical_width
+                        || geom.image_height != geom.logical_height
+                        || geom.crop_bounds.is_some() =>
+                {
+                    Some(CoordinateSpace::Image)
+                }
+                _ => None,
+            };
+            if let Some(space) = effective_space {
+                if space != CoordinateSpace::Logical {
+                    if let Some(geom) = consumed_geom
+                        .clone()
+                        .or_else(|| self.resolve_target_geometry_for_scaling(&sid_owned, &req.target))
+                    {
+                        if let (Some(x), Some(y)) = (req.x, req.y) {
+                            let (lx, ly) = geom.map_to_logical(space, x, y);
+                            req.x = Some(lx);
+                            req.y = Some(ly);
+                        }
+                        if let (Some(ex), Some(ey)) = (req.end_x, req.end_y) {
+                            let (lex, ley) = geom.map_to_logical(space, ex, ey);
+                            req.end_x = Some(lex);
+                            req.end_y = Some(ley);
+                        }
+                    }
+                }
+            }
+        }
 
         // Explicit window activation / focus request (intentionally leaves target in foreground).
         if matches!(action_low.as_str(), "activate" | "focus_window" | "raise")
@@ -632,7 +1333,7 @@ impl FabushiCuaRuntime {
                     .await?;
                 return Ok(TargetedActionResult {
                     delivered_mode: InputDeliveryMode::Foreground,
-                    action: action.to_string(),
+                    action: action.clone(),
                     override_epoch,
                     element_token: None,
                     window_id: Some(target_wid),
@@ -642,6 +1343,8 @@ impl FabushiCuaRuntime {
                     detail: format!(
                         "activated target application window (pid={target_pid}, window_id={target_wid})"
                     ),
+                    committed: Some("committed".to_string()),
+                    ..TargetedActionResult::default()
                 });
             }
             return Err(RemoteEngineError::InvalidArgument(
@@ -692,7 +1395,7 @@ impl FabushiCuaRuntime {
                         record.pid,
                         record.window_id,
                         record.bounds,
-                        action,
+                        &action,
                         req.text.as_deref(),
                     )
                     .await;
@@ -703,7 +1406,7 @@ impl FabushiCuaRuntime {
                 .perform_token_action(
                     sid,
                     token,
-                    action,
+                    &action,
                     req.text.as_deref(),
                     &self.snapshot_store,
                     &self.pid_lock,
@@ -712,14 +1415,39 @@ impl FabushiCuaRuntime {
                 .await
             {
                 Ok(outcome) => {
+                    let target_bounds = self.resolve_window_bounds(
+                        Some(sid),
+                        outcome.record.pid,
+                        outcome.record.window_id,
+                    );
                     if let Some(bounds) = outcome.record.bounds {
                         let cx = bounds[0] + bounds[2] / 2;
                         let cy = bounds[1] + bounds[3] / 2;
-                        self.record_agent_cursor(sid, cx, cy, action);
+                        self.record_agent_cursor_rich(
+                            sid,
+                            cx,
+                            cy,
+                            &action,
+                            None,
+                            "bg",
+                            target_chip_override.unwrap_or("ax"),
+                            target_bounds,
+                        );
                     }
+                    let committed = if matches!(action_low.as_str(), "set_value") {
+                        Some(self.verify_set_value_readback(
+                            sid,
+                            outcome.record.pid,
+                            outcome.record.window_id,
+                            &outcome.record.ax_path,
+                            req.text.as_deref().unwrap_or(""),
+                        ))
+                    } else {
+                        Some("committed".to_string())
+                    };
                     return Ok(TargetedActionResult {
                         delivered_mode: InputDeliveryMode::Background,
-                        action: action.to_string(),
+                        action: action.clone(),
                         override_epoch,
                         element_token: Some(outcome.record.token),
                         window_id: Some(outcome.record.window_id),
@@ -730,6 +1458,8 @@ impl FabushiCuaRuntime {
                             "executed semantic action '{action}' on element '{}' (pid={}, window_id={})",
                             token, outcome.record.pid, outcome.record.window_id
                         ),
+                        committed,
+                        ..TargetedActionResult::default()
                     });
                 }
                 Err(
@@ -739,7 +1469,7 @@ impl FabushiCuaRuntime {
                 ) => {
                     // Before giving up or escalating, try OS-native per-window background input
                     // at the element's center if the action is clickable/input and bounds exist.
-                    if is_clickable_semantic_action(action) && record.bounds.is_some() {
+                    if is_clickable_semantic_action(&action) && record.bounds.is_some() {
                         match self
                             .execute_background_element_fallback(
                                 sid,
@@ -748,7 +1478,7 @@ impl FabushiCuaRuntime {
                                 record.pid,
                                 record.window_id,
                                 record.bounds,
-                                action,
+                                &action,
                                 req.text.as_deref(),
                             )
                             .await?
@@ -775,7 +1505,7 @@ impl FabushiCuaRuntime {
                                             record.pid,
                                             record.window_id,
                                             record.bounds,
-                                            action,
+                                            &action,
                                             req.text.as_deref(),
                                         )
                                         .await;
@@ -827,6 +1557,12 @@ impl FabushiCuaRuntime {
             }
         }
 
+        let key_chip = req
+            .key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| format_key_combo_chip(k, &req.modifiers));
+
         // Preserve Desktop-scope honesty invariant: raw actions targeting the whole Desktop
         // cannot be routed to a single background window and MUST refuse `Background`.
         if matches!(&req.target, ActionTarget::Desktop { .. }) {
@@ -845,13 +1581,23 @@ impl FabushiCuaRuntime {
             let (_, _, origin_offset) =
                 self.resolve_target_origin(req.session_id.as_deref(), &req.target);
             preemption.check()?;
-            let (cursor_pos, detail) = self.dispatch_raw_hid_action(req, origin_offset)?;
-            if let (Some(sid), Some((cx, cy))) = (req.session_id.as_deref(), cursor_pos) {
-                self.record_agent_cursor(sid, cx, cy, action);
+            let (cursor_pos, detail) = self.dispatch_raw_hid_action(&req, origin_offset)?;
+            if let Some(sid) = req.session_id.as_deref() {
+                let (cx, cy) = cursor_pos.unwrap_or((origin_offset.0 + 40, origin_offset.1 + 40));
+                self.record_agent_cursor_rich(
+                    sid,
+                    cx,
+                    cy,
+                    &action,
+                    key_chip.clone(),
+                    "fg",
+                    "desktop",
+                    None,
+                );
             }
             return Ok(TargetedActionResult {
                 delivered_mode: InputDeliveryMode::Foreground,
-                action: action.to_string(),
+                action: action.clone(),
                 override_epoch,
                 element_token: None,
                 window_id: None,
@@ -859,6 +1605,7 @@ impl FabushiCuaRuntime {
                 focus_restored: false,
                 delivery_route: Some("foreground_desktop_hid".to_string()),
                 detail,
+                ..TargetedActionResult::default()
             });
         }
 
@@ -870,6 +1617,9 @@ impl FabushiCuaRuntime {
         let target_wid = *window_id;
         let window_bounds = self.resolve_window_bounds(req.session_id.as_deref(), target_pid, target_wid);
         let origin_offset = window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
+        let window_center = window_bounds
+            .map(|b| (b[0] + b[2] / 2, b[1] + b[3] / 2))
+            .unwrap_or(origin_offset);
 
         // 3a. Background & Auto try true non-intrusive background delivery FIRST!
         if matches!(
@@ -889,7 +1639,7 @@ impl FabushiCuaRuntime {
                             target_wid,
                             screen_x,
                             screen_y,
-                            action,
+                            &action,
                             req.text.as_deref(),
                             &self.pid_lock,
                             &self.focus_guard,
@@ -897,11 +1647,20 @@ impl FabushiCuaRuntime {
                         .await
                     {
                         if let Some(sid) = req.session_id.as_deref() {
-                            self.record_agent_cursor(sid, screen_x, screen_y, action);
+                            self.record_agent_cursor_rich(
+                                sid,
+                                screen_x,
+                                screen_y,
+                                &action,
+                                None,
+                                "bg",
+                                target_chip_override.unwrap_or("ax"),
+                                window_bounds,
+                            );
                         }
                         return Ok(TargetedActionResult {
                             delivered_mode: InputDeliveryMode::Background,
-                            action: action.to_string(),
+                            action: action.clone(),
                             override_epoch,
                             element_token: None,
                             window_id: Some(target_wid),
@@ -911,16 +1670,30 @@ impl FabushiCuaRuntime {
                             detail: format!(
                                 "promoted raw '{action}' at ({screen_x}, {screen_y}) to background semantic AX/UIA/AT-SPI execution (pid={target_pid}, window_id={target_wid})"
                             ),
+                            ..TargetedActionResult::default()
                         });
                     }
                 }
             }
 
+            // Capture lightweight baseline frame hash before background mutation on live hosts
+            // so silent background drops (e.g. Qt/WeChat/Electron/Canvas) can be detected cleanly.
+            let is_mutating_bg = !matches!(
+                action_low.as_str(),
+                "move" | "hover" | "move_cursor" | "mouse_move"
+            );
+            let pre_hash = if !crate::is_headless_test_env() && is_mutating_bg {
+                self.sample_window_damage(target_pid, target_wid, req.session_id.as_deref())
+                    .map(|s| s.frame_hash)
+            } else {
+                None
+            };
+
             // Step 2: OS-native single-window background input (SkyLight / PostMessageW+Pen / XSendEvent).
             let bg_req = WindowBackgroundRequest {
                 pid: target_pid,
                 window_id: target_wid,
-                action: action.to_string(),
+                action: action.clone(),
                 x: req.x,
                 y: req.y,
                 end_x: req.end_x,
@@ -947,14 +1720,82 @@ impl FabushiCuaRuntime {
 
             match bg_res? {
                 Ok(outcome) => {
-                    if let (Some(sid), Some((cx, cy))) =
-                        (req.session_id.as_deref(), outcome.cursor_pos)
-                    {
-                        self.record_agent_cursor(sid, cx, cy, action);
+                    let mut effect = "confirmed".to_string();
+                    let mut hint: Option<String> = None;
+                    let mut next_call: Option<serde_json::Value> = None;
+
+                    // Event-driven post-action damage settle on live hosts (prevents silent drops!).
+                    if !crate::is_headless_test_env() && is_mutating_bg && pre_hash.is_some() {
+                        let pacing = self.pacing_config();
+                        let settle = wait_for_damage_settle(pre_hash, pacing, || {
+                            self.sample_window_damage(
+                                target_pid,
+                                target_wid,
+                                req.session_id.as_deref(),
+                            )
+                        })
+                        .await;
+                        if !settle.changed {
+                            if req.delivery == InputDeliveryMode::Auto && self.input.is_available() {
+                                tracing::debug!(
+                                    pid = target_pid,
+                                    window_id = target_wid,
+                                    action = %action,
+                                    "background window action produced zero visual delta under Auto delivery; escalating once to FocusGuard foreground with restore"
+                                );
+                                // Fall through to 3b FocusGuard-restored foreground delivery!
+                                return self
+                                    .execute_foreground_window_fallback(
+                                        &req,
+                                        target_pid,
+                                        target_wid,
+                                        origin_offset,
+                                        window_bounds,
+                                        window_center,
+                                        key_chip,
+                                        target_chip_override,
+                                        override_epoch,
+                                        "foreground_auto_escalated_after_noop",
+                                        Some(
+                                            "Background event produced no visual change; auto-escalated via FocusGuard foreground with focus+cursor restore."
+                                                .to_string(),
+                                        ),
+                                    )
+                                    .await;
+                            } else {
+                                effect = "suspected_noop".to_string();
+                                hint = Some(format!(
+                                    "Background '{action}' produced no visual change in window {target_wid}. Re-observe state or retry with delivery='foreground' (focus auto-restores)."
+                                ));
+                                next_call = Some(serde_json::json!({
+                                    "tool": "computer_window_state",
+                                    "arguments": {
+                                        "pid": target_pid,
+                                        "window_id": target_wid,
+                                        "capture_mode": "som",
+                                        "since": "latest"
+                                    }
+                                }));
+                            }
+                        }
+                    }
+
+                    if let Some(sid) = req.session_id.as_deref() {
+                        let (cx, cy) = outcome.cursor_pos.unwrap_or(window_center);
+                        self.record_agent_cursor_rich(
+                            sid,
+                            cx,
+                            cy,
+                            &action,
+                            key_chip.clone(),
+                            "bg",
+                            target_chip_override.unwrap_or("px"),
+                            window_bounds,
+                        );
                     }
                     return Ok(TargetedActionResult {
                         delivered_mode: InputDeliveryMode::Background,
-                        action: action.to_string(),
+                        action: action.clone(),
                         override_epoch,
                         element_token: None,
                         window_id: Some(target_wid),
@@ -962,6 +1803,10 @@ impl FabushiCuaRuntime {
                         focus_restored: focus_outcome.restored_focus || outcome.focus_restored,
                         delivery_route: Some(outcome.route),
                         detail: outcome.detail,
+                        effect,
+                        hint,
+                        next_call,
+                        ..TargetedActionResult::default()
                     });
                 }
                 Err(refusal) => {
@@ -985,6 +1830,38 @@ impl FabushiCuaRuntime {
 
         // 3b. Explicit Foreground (or Auto escalation after structured foreground recommendation):
         // ALWAYS restore prior foreground app/window AND prior cursor position immediately afterward!
+        self.execute_foreground_window_fallback(
+            &req,
+            target_pid,
+            target_wid,
+            origin_offset,
+            window_bounds,
+            window_center,
+            key_chip,
+            target_chip_override,
+            override_epoch,
+            "foreground_hid_restored",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_foreground_window_fallback(
+        &self,
+        req: &TargetedActionRequest,
+        target_pid: u32,
+        target_wid: u64,
+        origin_offset: (i32, i32),
+        window_bounds: Option<[i32; 4]>,
+        window_center: (i32, i32),
+        key_chip: Option<String>,
+        target_chip_override: Option<&'static str>,
+        override_epoch: u64,
+        route: &'static str,
+        hint: Option<String>,
+    ) -> EngineResult<TargetedActionResult> {
+        let preemption = self.control_hub.preemption_token();
         let (fg_res, focus_outcome) = self
             .pid_lock
             .run_serialized(target_pid, || async {
@@ -998,21 +1875,320 @@ impl FabushiCuaRuntime {
             .await;
 
         let (cursor_pos, detail) = fg_res?;
-        if let (Some(sid), Some((cx, cy))) = (req.session_id.as_deref(), cursor_pos) {
-            self.record_agent_cursor(sid, cx, cy, action);
+        if let Some(sid) = req.session_id.as_deref() {
+            let (cx, cy) = cursor_pos.unwrap_or(window_center);
+            self.record_agent_cursor_rich(
+                sid,
+                cx,
+                cy,
+                req.action.trim(),
+                key_chip,
+                "fg",
+                target_chip_override.unwrap_or("px"),
+                window_bounds,
+            );
         }
 
         Ok(TargetedActionResult {
             delivered_mode: InputDeliveryMode::Foreground,
-            action: action.to_string(),
+            action: req.action.trim().to_string(),
             override_epoch,
             element_token: None,
             window_id: Some(target_wid),
             pid: Some(target_pid),
             focus_restored: focus_outcome.restored_focus,
-            delivery_route: Some("foreground_hid_restored".to_string()),
+            delivery_route: Some(route.to_string()),
             detail,
+            hint,
+            ..TargetedActionResult::default()
         })
+    }
+
+    fn verify_set_value_readback(
+        &self,
+        session_id: &str,
+        pid: u32,
+        window_id: u64,
+        ax_path: &str,
+        expected: &str,
+    ) -> String {
+        let Ok(fresh) = self.accessibility.capture_window_state(
+            &format!("{session_id}__readback"),
+            pid,
+            Some(window_id),
+            Some(8),
+            &self.snapshot_store,
+        ) else {
+            return "unproven".to_string();
+        };
+        let found = self
+            .snapshot_store
+            .latest_snapshot_for_window(&format!("{session_id}__readback"), pid, window_id)
+            .and_then(|snap| {
+                snap.elements
+                    .into_iter()
+                    .find(|e| e.ax_path == ax_path)
+                    .and_then(|e| e.value)
+            });
+        self.snapshot_store
+            .clear_session(&format!("{session_id}__readback"));
+        let _ = fresh;
+        match found {
+            Some(actual) if actual == expected => "committed".to_string(),
+            Some(_) => "not_committed".to_string(),
+            None => "unproven".to_string(),
+        }
+    }
+
+    async fn execute_rich_cua_action(
+        &self,
+        req: &TargetedActionRequest,
+        rich: RichCuaAction,
+        sid: &str,
+        override_epoch: u64,
+    ) -> EngineResult<TargetedActionResult> {
+        let (target_pid, target_wid) = match &req.target {
+            ActionTarget::Window { pid, window_id } => (Some(*pid), Some(*window_id)),
+            ActionTarget::Desktop { .. } => (None, None),
+        };
+        match rich {
+            RichCuaAction::InvokeMenu { path } => {
+                let pid = target_pid.ok_or_else(|| {
+                    RemoteEngineError::InvalidArgument(
+                        "InvokeMenu requires a Window target with pid".to_string(),
+                    )
+                })?;
+                let out = cua_rich_actions::execute_invoke_menu(pid, target_wid, &path)?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action: "invoke_menu".to_string(),
+                    override_epoch,
+                    pid: Some(pid),
+                    window_id: target_wid,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    hint: out.hint,
+                    next_call: out.next_call,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::WindowManage {
+                op,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let (Some(pid), Some(wid)) = (target_pid, target_wid) else {
+                    return Err(RemoteEngineError::InvalidArgument(
+                        "WindowManage requires a Window target with pid and window_id".to_string(),
+                    ));
+                };
+                let out =
+                    cua_rich_actions::execute_window_manage(pid, wid, &op, x, y, width, height)?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action: format!("window_manage:{op}"),
+                    override_epoch,
+                    pid: Some(pid),
+                    window_id: Some(wid),
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    hint: out.hint,
+                    next_call: out.next_call,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::LaunchApp { target, args, urls } => {
+                let out = cua_rich_actions::execute_launch_app(&target, &args, &urls)?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Foreground,
+                    action: "launch_app".to_string(),
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::KillApp { pid, bundle_id } => {
+                let eff_pid = pid.or(target_pid);
+                let out = cua_rich_actions::execute_kill_app(eff_pid, bundle_id.as_deref())?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action: "kill_app".to_string(),
+                    override_epoch,
+                    pid: eff_pid,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::ClipboardRead { include_text } => {
+                let out = cua_rich_actions::execute_clipboard_read(&self.clipboard, include_text)?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action: "clipboard_read".to_string(),
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::ClipboardWrite {
+                text,
+                image_path,
+                file_path,
+            } => {
+                let out = cua_rich_actions::execute_clipboard_write(
+                    &self.clipboard,
+                    text.as_deref(),
+                    image_path.as_deref(),
+                    file_path.as_deref(),
+                )?;
+                Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Background,
+                    action: "clipboard_write".to_string(),
+                    override_epoch,
+                    delivery_route: Some(out.route),
+                    detail: out.detail,
+                    committed: out.committed,
+                    ..TargetedActionResult::default()
+                })
+            }
+            RichCuaAction::MouseDown { x, y, button } => {
+                let mut sub = req.clone();
+                sub.rich_action = None;
+                sub.action = match button.as_deref().map(str::trim) {
+                    Some(b) if b.eq_ignore_ascii_case("right") => "right_click".to_string(),
+                    _ => "mouse_down".to_string(),
+                };
+                sub.x = x.or(sub.x);
+                sub.y = y.or(sub.y);
+                Box::pin(self.execute_targeted_action_core(&sub)).await
+            }
+            RichCuaAction::MouseUp { x, y, button: _ } => {
+                let mut sub = req.clone();
+                sub.rich_action = None;
+                sub.action = "mouse_up".to_string();
+                sub.x = x.or(sub.x);
+                sub.y = y.or(sub.y);
+                Box::pin(self.execute_targeted_action_core(&sub)).await
+            }
+            RichCuaAction::ParallelMouseDrag { strokes } => {
+                if strokes.is_empty() || strokes.len() > 8 {
+                    return Err(RemoteEngineError::InvalidArgument(
+                        "ParallelMouseDrag requires 1..=8 drag strokes".to_string(),
+                    ));
+                }
+                let mut last_res = TargetedActionResult::default();
+                for stroke in &strokes {
+                    let mut sub = req.clone();
+                    sub.rich_action = None;
+                    sub.action = "drag".to_string();
+                    sub.x = Some(stroke.from_x);
+                    sub.y = Some(stroke.from_y);
+                    sub.end_x = Some(stroke.to_x);
+                    sub.end_y = Some(stroke.to_y);
+                    sub.capture_id = None;
+                    last_res = Box::pin(self.execute_targeted_action_core(&sub)).await?;
+                }
+                last_res.action = "parallel_mouse_drag".to_string();
+                last_res.detail = format!("executed {} drag stroke(s)", strokes.len());
+                Ok(last_res)
+            }
+            RichCuaAction::FocusAndType {
+                x,
+                y,
+                text,
+                replace,
+                submit_enter,
+            } => {
+                // Step 1: click at (x, y) honoring capture_id / coord_space scaling.
+                let mut click_req = req.clone();
+                click_req.rich_action = None;
+                click_req.action = "click".to_string();
+                click_req.x = Some(x);
+                click_req.y = Some(y);
+                click_req.include_post_screenshot = Some(false);
+                let click_res = Box::pin(self.execute_targeted_action_core(&click_req)).await?;
+
+                if !crate::is_headless_test_env() {
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                }
+
+                // Step 2: optional select-all replace before typing.
+                if replace {
+                    let select_all_mod = if cfg!(target_os = "macos") {
+                        "cmd"
+                    } else {
+                        "ctrl"
+                    };
+                    let mut sel_req = req.clone();
+                    sel_req.rich_action = None;
+                    sel_req.capture_id = None;
+                    sel_req.action = "hotkey".to_string();
+                    sel_req.key = Some("a".to_string());
+                    sel_req.modifiers = vec![select_all_mod.to_string()];
+                    sel_req.include_post_screenshot = Some(false);
+                    let _ = Box::pin(self.execute_targeted_action_core(&sel_req)).await;
+                }
+
+                // Step 3: type text (automatically uses clipboard-guarded paste for CJK/Unicode!).
+                let mut type_req = req.clone();
+                type_req.rich_action = None;
+                type_req.capture_id = None;
+                type_req.action = "type".to_string();
+                type_req.text = Some(text.clone());
+                type_req.include_post_screenshot = Some(false);
+                let mut type_res = Box::pin(self.execute_targeted_action_core(&type_req)).await?;
+
+                // Step 4: optional Return submit.
+                if submit_enter {
+                    let mut enter_req = req.clone();
+                    enter_req.rich_action = None;
+                    enter_req.capture_id = None;
+                    enter_req.action = "key".to_string();
+                    enter_req.key = Some("return".to_string());
+                    enter_req.modifiers.clear();
+                    enter_req.include_post_screenshot = Some(false);
+                    let _ = Box::pin(self.execute_targeted_action_core(&enter_req)).await?;
+                }
+
+                let target_bounds = match &req.target {
+                    ActionTarget::Window { pid, window_id } => {
+                        self.resolve_window_bounds(Some(sid), *pid, *window_id)
+                    }
+                    _ => None,
+                };
+                self.record_agent_cursor_rich(
+                    sid,
+                    x,
+                    y,
+                    "focus_and_type",
+                    submit_enter.then(|| "↩".to_string()),
+                    if type_res.delivered_mode == InputDeliveryMode::Background {
+                        "bg"
+                    } else {
+                        "fg"
+                    },
+                    "px",
+                    target_bounds,
+                );
+
+                type_res.action = "focus_and_type".to_string();
+                type_res.focus_restored |= click_res.focus_restored;
+                type_res.detail = format!(
+                    "clicked ({x}, {y}) and typed {} chars (replace={replace}, submit_enter={submit_enter})",
+                    text.chars().count()
+                );
+                Ok(type_res)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1103,7 +2279,16 @@ impl FabushiCuaRuntime {
             Err(refusal) => return Ok(Err(refusal)),
         };
 
-        self.record_agent_cursor(session_id, abs_cx, abs_cy, action);
+        self.record_agent_cursor_rich(
+            session_id,
+            abs_cx,
+            abs_cy,
+            action,
+            None,
+            "bg",
+            "ax",
+            window_bounds,
+        );
         Ok(Ok(TargetedActionResult {
             delivered_mode: InputDeliveryMode::Background,
             action: action.to_string(),
@@ -1117,6 +2302,7 @@ impl FabushiCuaRuntime {
                 "executed background element fallback '{action}' at ({abs_cx}, {abs_cy}) for '{token}': {}",
                 outcome.detail
             ),
+            ..TargetedActionResult::default()
         }))
     }
 
@@ -1139,6 +2325,7 @@ impl FabushiCuaRuntime {
         };
         let cx = bx + bw / 2;
         let cy = by + bh / 2;
+        let window_bounds = self.resolve_window_bounds(Some(session_id), pid, window_id);
         let preemption = self.control_hub.preemption_token();
         let action_low = action.trim().to_ascii_lowercase();
         let text_owned = text.map(ToString::to_string);
@@ -1186,7 +2373,16 @@ impl FabushiCuaRuntime {
             .await;
 
         res?;
-        self.record_agent_cursor(session_id, cx, cy, action);
+        self.record_agent_cursor_rich(
+            session_id,
+            cx,
+            cy,
+            action,
+            None,
+            "fg",
+            "ax",
+            window_bounds,
+        );
         Ok(TargetedActionResult {
             delivered_mode: InputDeliveryMode::Foreground,
             action: action.to_string(),
@@ -1199,6 +2395,7 @@ impl FabushiCuaRuntime {
             detail: format!(
                 "executed foreground element action '{action}' at ({cx}, {cy}) for '{token}'"
             ),
+            ..TargetedActionResult::default()
         })
     }
 
@@ -1408,16 +2605,47 @@ impl FabushiCuaRuntime {
         }
     }
 
-    fn record_agent_cursor(&self, session_id: &str, x: i32, y: i32, action: &str) {
-        let (lw, lh) = self
-            .capture
-            .list_displays()
-            .ok()
-            .and_then(|list| list.into_iter().find(|d| d.is_primary))
-            .map(|d| (d.logical_width.max(d.width).max(1), d.logical_height.max(d.height).max(1)))
-            .unwrap_or((1920, 1080));
-        let nx = (x as f32 / lw as f32).clamp(0.0, 1.0);
-        let ny = (y as f32 / lh as f32).clamp(0.0, 1.0);
+    #[allow(clippy::too_many_arguments)]
+    fn record_agent_cursor_rich(
+        &self,
+        session_id: &str,
+        x: i32,
+        y: i32,
+        action: &str,
+        key_combo_chip: Option<String>,
+        delivery_chip: &str,
+        target_chip: &str,
+        target_window_bounds: Option<[i32; 4]>,
+    ) {
+        // Fix single-window PiP + Retina cursor pin bug: when operating on a bounded window,
+        // normalize (nx, ny) into that window's logical coordinate space so single-window PiP
+        // overlays plot the pointer at the exact UI target; for Desktop targets, normalize
+        // against the primary display's logical dimensions (NOT 2x physical pixels).
+        let (nx, ny) = if let Some([bx, by, bw, bh]) = target_window_bounds
+            .filter(|b| b[2] > 0 && b[3] > 0)
+        {
+            (
+                ((x - bx) as f32 / bw as f32).clamp(0.0, 1.0),
+                ((y - by) as f32 / bh as f32).clamp(0.0, 1.0),
+            )
+        } else {
+            let (lw, lh) = self
+                .capture
+                .list_displays()
+                .ok()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|d| d.is_primary)
+                        .or_else(|| list.first())
+                        .map(effective_logical_dimensions)
+                })
+                .map(|(w, h)| (w.max(1), h.max(1)))
+                .unwrap_or((1920, 1080));
+            (
+                (x as f32 / lw as f32).clamp(0.0, 1.0),
+                (y as f32 / lh as f32).clamp(0.0, 1.0),
+            )
+        };
 
         let label = self
             .control_hub
@@ -1426,6 +2654,9 @@ impl FabushiCuaRuntime {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "AI Agent".to_string());
 
+        let cursor_shape = infer_cursor_shape_for_action(action);
+        let motion_style = self.cursor_overlay.config().style.to_motion_style();
+
         let _ = self.presence.update(AgentCursorPresenceDto {
             session_id: session_id.to_string(),
             label,
@@ -1433,12 +2664,31 @@ impl FabushiCuaRuntime {
             y,
             nx,
             ny,
-            shape: "pointer".to_string(),
+            shape: cursor_shape.as_str().to_string(),
             badge: Some("AI".to_string()),
             active_action: Some(action.to_string()),
             is_human: false,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            cursor_shape: Some(cursor_shape),
+            motion_style: Some(motion_style),
+            key_combo_chip,
+            delivery_chip: Some(delivery_chip.to_string()),
+            target_chip: Some(target_chip.to_string()),
+            target_window_bounds,
         });
+    }
+}
+
+fn infer_cursor_shape_for_action(action: &str) -> CursorShape {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "click" | "left_click" | "right_click" | "middle_click" | "double_click" | "press"
+        | "invoke_menu" => CursorShape::Pointer,
+        "type" | "type_string" | "text" | "set_value" | "focus_and_type" => CursorShape::IBeam,
+        "drag" | "parallel_mouse_drag" | "down" | "mouse_down" => CursorShape::Grabbing,
+        "up" | "mouse_up" => CursorShape::Grab,
+        "scroll" | "scroll_wheel" => CursorShape::Move,
+        act if act.starts_with("window_manage") => CursorShape::ResizeNwse,
+        _ => CursorShape::Arrow,
     }
 }
 
@@ -1466,5 +2716,219 @@ fn format_action_target_summary(
     match &req.target {
         ActionTarget::Window { pid, window_id } => format!("window(pid={pid}, id={window_id})"),
         ActionTarget::Desktop { display_id } => format!("desktop({display_id})"),
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::accessibility::reset_headless_fixture_state;
+    use gpui_telegram_proto::remote_control_contracts::{
+        RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+    };
+
+    fn acquire_test_lease(runtime: &FabushiCuaRuntime, sid: &str) {
+        runtime
+            .control_hub()
+            .acquire_exclusive_lease(
+                RemoteSessionDto {
+                    session_id: sid.to_string(),
+                    controller_kind: RemoteControllerKind::AiMcp,
+                    controller_name: "Test Agent".to_string(),
+                    controller_platform: "test".to_string(),
+                    controller_id: format!("bot:{sid}"),
+                    target_node_id: "local".to_string(),
+                    target_device_id: "dev-1".to_string(),
+                    mode: RemoteControlMode::AiControl,
+                    ..Default::default()
+                },
+                false,
+            )
+            .expect("acquire lease");
+    }
+
+    #[tokio::test]
+    async fn default_window_state_uses_som_populates_capture_id_markdown_and_since_diff() {
+        reset_headless_fixture_state();
+        let runtime = FabushiCuaRuntime::headless();
+        let win = runtime.list_windows(None).expect("list windows")[0].clone();
+
+        // capture_mode: None defaults to SoM (screenshot + AX + capture_id + markdown).
+        let snap1 = runtime
+            .get_window_state(&WindowStateRequest {
+                session_id: "parity-s1".to_string(),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                ..Default::default()
+            })
+            .expect("default SoM snapshot");
+        assert!(snap1.frame_data_url.is_some());
+        assert!(snap1.capture_id.as_deref().is_some_and(|c| c.starts_with("cap_")));
+        assert!(snap1.image_width.is_some());
+        assert!(snap1.image_height.is_some());
+        assert!(snap1.tree_markdown.is_some());
+        assert!(snap1.som_marks_count > 0);
+        assert!(snap1.som_legend.is_some());
+
+        // Incremental `since: "latest"` + `tree_format: "markdown"` omits heavy JSON tree & emits diff.
+        let snap2 = runtime
+            .get_window_state(&WindowStateRequest {
+                session_id: "parity-s1".to_string(),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                since: Some("latest".to_string()),
+                tree_format: Some("markdown".to_string()),
+                ..Default::default()
+            })
+            .expect("incremental diff snapshot");
+        assert!(snap2.tree.is_none());
+        assert!(snap2.tree_markdown.is_some());
+        assert!(snap2.ax_diff_markdown.as_deref().is_some_and(|d| d.contains("no change since")));
+
+        // `som_id: Some(1)` resolves and executes directly!
+        acquire_test_lease(&runtime, "parity-s1");
+        let som_res = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("parity-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Auto,
+                action: "click".to_string(),
+                som_id: Some(1),
+                include_post_screenshot: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("som_id click succeeds");
+        assert!(som_res.post_frame_data_url.is_some());
+        assert!(som_res.post_capture_id.is_some());
+
+        // One-use capture_id succeeds once and rejects reuse.
+        let cap_id = snap2.capture_id.clone().expect("capture_id present");
+        let first = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("parity-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "click".to_string(),
+                x: Some(500),
+                y: Some(500),
+                capture_id: Some(cap_id.clone()),
+                coord_space: Some("normalized_1000".to_string()),
+                ..Default::default()
+            })
+            .await;
+        assert!(first.is_ok());
+
+        let reuse = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("parity-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "click".to_string(),
+                x: Some(500),
+                y: Some(500),
+                capture_id: Some(cap_id),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(reuse.unwrap_err().refusal_code(), Some("capture_expired"));
+    }
+
+    #[tokio::test]
+    async fn rich_actions_focus_and_type_clipboard_and_menu_work_end_to_end() {
+        reset_headless_fixture_state();
+        let runtime = FabushiCuaRuntime::headless();
+        let win = runtime.list_windows(None).expect("list windows")[0].clone();
+        acquire_test_lease(&runtime, "rich-s1");
+
+        let clip_w = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("rich-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                action: "clipboard_write".to_string(),
+                rich_action: Some(RichCuaAction::ClipboardWrite {
+                    text: Some("你好 Fabushi".to_string()),
+                    image_path: None,
+                    file_path: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("clipboard_write");
+        assert_eq!(clip_w.committed.as_deref(), Some("committed"));
+
+        let clip_r = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("rich-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                action: "clipboard_read".to_string(),
+                rich_action: Some(RichCuaAction::ClipboardRead { include_text: true }),
+                ..Default::default()
+            })
+            .await
+            .expect("clipboard_read");
+        assert!(clip_r.detail.contains("你好 Fabushi"));
+
+        let menu_res = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("rich-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                action: "invoke_menu".to_string(),
+                rich_action: Some(RichCuaAction::InvokeMenu {
+                    path: vec!["File".to_string(), "Save".to_string()],
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("invoke_menu");
+        assert_eq!(menu_res.committed.as_deref(), Some("committed"));
+
+        let ft_res = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("rich-s1".to_string()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "focus_and_type".to_string(),
+                rich_action: Some(RichCuaAction::FocusAndType {
+                    x: 120,
+                    y: 80,
+                    text: "给 Muse 打个招呼".to_string(),
+                    replace: true,
+                    submit_enter: true,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("focus_and_type");
+        assert_eq!(ft_res.action, "focus_and_type");
+
+        let presence = runtime.list_presence();
+        let entry = presence
+            .iter()
+            .find(|p| p.session_id == "rich-s1")
+            .expect("agent cursor presence recorded");
+        assert_eq!(entry.cursor_shape, Some(CursorShape::IBeam));
+        assert_eq!(entry.key_combo_chip.as_deref(), Some("↩"));
     }
 }

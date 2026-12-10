@@ -2706,7 +2706,9 @@ impl AppShell {
             .send_as_peers
             .chosen(chat_id)
             .or_else(|| self.composer.read(cx).selected_send_as_peer_id);
-        let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+        let local_bot_target = if self.can_run_local_fabushi_turn(cx)
+            || self.is_local_fabushi_bootstrap_pending(cx)
+        {
             self.resolve_fabushi_bot_target(chat_id, cx)
         } else {
             None
@@ -2714,7 +2716,9 @@ impl AppShell {
         let run_local_group = local_bot_target.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
-        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(chat_id, cx)
+            || local_bot_target.is_some()
+            || run_local_group;
         let floating_tabs_ctx_for_server = if !skip_server_bot_reply {
             self.collect_chat_floating_tabs_context(chat_id, cx)
         } else {
@@ -3170,7 +3174,7 @@ impl AppShell {
                         is_zh,
                     );
                     if let Some(target) = local_bot_target {
-                        shell.spawn_local_fabushi_turn_with_attachments_in_thread(
+                        shell.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                             chat_id,
                             target_thread_id,
                             target,

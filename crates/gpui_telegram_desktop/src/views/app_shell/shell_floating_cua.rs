@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::*;
 use gpui_telegram_client::net::api_computers::{
     GuestdMediaClientCmd, GuestdMediaEvent, build_posix_ustar_teleport_archive,
-    execute_desktop_local_ai_op, guestd_import_teleport, guestd_open_window_stream,
+    execute_desktop_local_human_takeover_op, guestd_import_teleport, guestd_open_window_stream,
     shared_remote_engine, spawn_guestd_media_ws_stream,
 };
 use gpui_telegram_proto::computer_contracts::{
@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::i18n::tr_str;
 use crate::theme::palette::TdesktopThemePalette;
+use crate::views::app_shell::desktop_computer_provider::is_local_device_target;
 use crate::views::app_shell::shell_floating_tabs::{
     FLOATING_WINDOW_CASCADE_PX, FLOATING_WINDOW_MIN_H, FLOATING_WINDOW_MIN_W,
     FloatingTabContent, ShellFloatingTabsState,
@@ -41,8 +42,8 @@ use crate::views::computer_workbench::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, ViewportFitMode, map_viewport_point_to_remote,
 };
 use crate::views::cua_pip_window::{
-    CuaPipAction, CuaPipDisplayMode, CuaPipSharedState, CuaPipStatus, CuaPipWindowView,
-    open_cua_pip_window,
+    CuaPipAction, CuaPipDisplayMode, CuaPipPresentationMode, CuaPipSharedState, CuaPipStatus,
+    CuaPipWindowView, open_cua_pip_window,
 };
 use crate::views::shell::AppShell;
 
@@ -75,6 +76,79 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Maps normalized `(nx, ny)` pointer coordinates in `[0.0, 1.0]` into OS logical coordinates for
+/// interactive takeover without Retina/downscale overshoot:
+/// - For `Window` targets with known OS logical `target_logical_bounds = [x, y, logical_w, logical_h]`,
+///   maps cleanly into window-local logical coordinates `(0..logical_w, 0..logical_h)` instead of
+///   the downscaled stream frame pixel dimensions (`fallback_frame_w x fallback_frame_h`).
+/// - For `Desktop` targets with known OS logical `target_logical_bounds = [ox, oy, logical_w, logical_h]`,
+///   maps into global display logical coordinates `(ox + nx * logical_w, oy + ny * logical_h)`.
+pub fn map_normalized_point_to_target_logical(
+    nx: f32,
+    ny: f32,
+    target_logical_bounds: Option<[i32; 4]>,
+    fallback_frame_w: u32,
+    fallback_frame_h: u32,
+    is_window_target: bool,
+) -> (i32, i32) {
+    let cx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
+    let cy = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
+    if let Some([ox, oy, lw, lh]) = target_logical_bounds {
+        if lw > 0 && lh > 0 {
+            let max_x = f64::from((lw - 1).max(0));
+            let max_y = f64::from((lh - 1).max(0));
+            let local_x = (f64::from(cx) * max_x).round() as i32;
+            let local_y = (f64::from(cy) * max_y).round() as i32;
+            return if is_window_target {
+                (local_x, local_y)
+            } else {
+                (ox.saturating_add(local_x), oy.saturating_add(local_y))
+            };
+        }
+    }
+    let fw = fallback_frame_w.max(1) as f64;
+    let fh = fallback_frame_h.max(1) as f64;
+    (
+        (f64::from(cx) * (fw - 1.0).max(0.0)).round() as i32,
+        (f64::from(cy) * (fh - 1.0).max(0.0)).round() as i32,
+    )
+}
+
+fn is_local_stream_node(
+    node_id: &str,
+    local_device_id: Option<&str>,
+    current_host_node_id: Option<&str>,
+) -> bool {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low == "local"
+        || low == "this_device"
+        || low == "current"
+        || low == "local_desktop"
+        || low == "local:desktop"
+        || low.starts_with("local:")
+    {
+        return true;
+    }
+    if let Some(host_nid) = current_host_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if trimmed.eq_ignore_ascii_case(host_nid) {
+            return true;
+        }
+    }
+    if let Some(dev_id) = local_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_local_device_target(trimmed, dev_id, None) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Source environment backing a chat-bound live software floating window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FloatingCuaSourceKind {
@@ -83,6 +157,10 @@ pub enum FloatingCuaSourceKind {
         window_id: u64,
         app_name: String,
         window_title: String,
+    },
+    LocalDesktop {
+        display_id: Option<u32>,
+        display_label: String,
     },
     LumeVm {
         sandbox_id: String,
@@ -104,6 +182,19 @@ impl FloatingCuaSourceKind {
         node_id: &str,
         target: &StreamTargetKind,
         runtime_kind: Option<&str>,
+    ) -> Self {
+        Self::from_event_with_local_device(node_id, target, runtime_kind, None, None)
+    }
+
+    /// Classifies source kind while recognizing this local desktop's device ID and host node ID
+    /// (including `local:{uid}:{device_id}`, `local_desktop`, `this_device`, and local display
+    /// targets) so local desktop/window streams NEVER misclassify as `RemoteNode`.
+    pub fn from_event_with_local_device(
+        node_id: &str,
+        target: &StreamTargetKind,
+        runtime_kind: Option<&str>,
+        local_device_id: Option<&str>,
+        current_host_node_id: Option<&str>,
     ) -> Self {
         let rt_low = runtime_kind.unwrap_or("").trim().to_ascii_lowercase();
         let node_low = node_id.trim().to_ascii_lowercase();
@@ -136,6 +227,7 @@ impl FloatingCuaSourceKind {
                 container_name,
             };
         }
+        let is_local = is_local_stream_node(node_id, local_device_id, current_host_node_id);
         match target {
             StreamTargetKind::Window {
                 pid,
@@ -143,11 +235,7 @@ impl FloatingCuaSourceKind {
                 app_name,
                 title,
             } => {
-                if node_low.is_empty()
-                    || node_low == "local"
-                    || node_low.starts_with("local:")
-                    || node_low == "this_device"
-                {
+                if is_local {
                     Self::LocalWindow {
                         pid: *pid,
                         window_id: *window_id,
@@ -165,21 +253,40 @@ impl FloatingCuaSourceKind {
                     }
                 }
             }
-            StreamTargetKind::Desktop { .. } => Self::RemoteNode {
-                node_id: node_id.to_string(),
-                display_name: if node_id.trim().is_empty() {
-                    "Remote Desktop".to_string()
+            StreamTargetKind::Desktop { display_id } => {
+                if is_local {
+                    let display_label = runtime_kind
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| target.display_label());
+                    Self::LocalDesktop {
+                        display_id: *display_id,
+                        display_label,
+                    }
                 } else {
-                    node_id.to_string()
-                },
-            },
+                    Self::RemoteNode {
+                        node_id: node_id.to_string(),
+                        display_name: if node_id.trim().is_empty() {
+                            "Remote Desktop".to_string()
+                        } else {
+                            node_id.to_string()
+                        },
+                    }
+                }
+            }
         }
+    }
+
+    pub fn is_local_host(&self) -> bool {
+        matches!(self, Self::LocalWindow { .. } | Self::LocalDesktop { .. })
     }
 
     pub fn badge_label(&self, is_zh: bool) -> &'static str {
         let lang = if is_zh { "zh" } else { "en" };
         match self {
             Self::LocalWindow { .. } => tr_str(lang, "本地窗口", "Local Window"),
+            Self::LocalDesktop { .. } => tr_str(lang, "本机桌面", "Local Desktop"),
             Self::LumeVm { .. } => tr_str(lang, "Lume 虚拟机", "Lume VM"),
             Self::DockerSandbox { .. } => tr_str(lang, "Docker 沙盒", "Docker Sandbox"),
             Self::RemoteNode { .. } => tr_str(lang, "远程设备", "Remote"),
@@ -189,6 +296,7 @@ impl FloatingCuaSourceKind {
     pub fn badge_color_hex(&self) -> u32 {
         match self {
             Self::LocalWindow { .. } => 0x10B981,
+            Self::LocalDesktop { .. } => 0x0EA5E9,
             Self::LumeVm { .. } => 0x8B5CF6,
             Self::DockerSandbox { .. } => 0x06B6D4,
             Self::RemoteNode { .. } => 0x3B82F6,
@@ -230,6 +338,25 @@ impl FloatingCuaSourceKind {
                     format!("Local Window #{window_id}")
                 }
             }
+            Self::LocalDesktop {
+                display_id,
+                display_label,
+            } => {
+                let lbl = display_label.trim();
+                if !lbl.is_empty() && lbl != "Primary Display" {
+                    lbl.to_string()
+                } else if let Some(d) = display_id {
+                    if is_zh {
+                        format!("本机显示器 #{}", d + 1)
+                    } else {
+                        format!("Local Display #{}", d + 1)
+                    }
+                } else if is_zh {
+                    "本机主屏幕".to_string()
+                } else {
+                    "Local Primary Display".to_string()
+                }
+            }
             Self::LumeVm { vm_name, .. } => vm_name.clone(),
             Self::DockerSandbox { container_name, .. } => container_name.clone(),
             Self::RemoteNode { display_name, .. } => display_name.clone(),
@@ -239,6 +366,10 @@ impl FloatingCuaSourceKind {
     pub fn subtitle(&self) -> String {
         match self {
             Self::LocalWindow { pid, window_id, .. } => format!("PID {pid} · #{window_id}"),
+            Self::LocalDesktop { display_id, .. } => match display_id {
+                Some(d) => format!("local://display/{d}"),
+                None => "local://primary".to_string(),
+            },
             Self::LumeVm { sandbox_id, .. } => format!("lume://{sandbox_id}"),
             Self::DockerSandbox { sandbox_id, .. } => format!("sandbox://{sandbox_id}"),
             Self::RemoteNode { node_id, .. } => node_id.clone(),
@@ -289,9 +420,14 @@ pub struct FloatingComputerStreamState {
     pub latest_frame: Option<Arc<gpui::RenderImage>>,
     pub frame_width: u32,
     pub frame_height: u32,
+    pub target_logical_bounds: Option<[i32; 4]>,
     pub frame_seq: u64,
     pub fps_estimate: f32,
     pub last_frame_ms: i64,
+    pub last_frame_age_ms: u64,
+    pub target_idle: bool,
+    pub paused: bool,
+    pub active_step_label: Option<String>,
     pub agent_cursors: Vec<AgentCursorPresenceDto>,
     pub checkpoint_banner: Option<(String, String)>,
     pub viewport_bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>,
@@ -299,10 +435,13 @@ pub struct FloatingComputerStreamState {
     pub timeline_open: bool,
     pub timeline_selected_step: Option<usize>,
     pub timeline_show_after: bool,
+    /// 0 = After frame, 1 = Click-Marker frame (`click_marker_frame_b64`), 2 = Before frame.
+    pub timeline_frame_view: u8,
     pub trajectory: Option<CuaTrajectoryDto>,
     pub ffmpeg_export_status: Option<String>,
     pub quick_launcher_open: bool,
     pub pip_open: bool,
+    pub pip_presentation: CuaPipPresentationMode,
     pub active_mouse_button: Option<MouseButton>,
     pub last_mouse_move_at: Option<Instant>,
     pub last_error: Option<String>,
@@ -341,9 +480,14 @@ impl FloatingComputerStreamState {
             latest_frame: None,
             frame_width: 0,
             frame_height: 0,
+            target_logical_bounds: None,
             frame_seq: 0,
             fps_estimate: 0.0,
             last_frame_ms: 0,
+            last_frame_age_ms: 0,
+            target_idle: false,
+            paused: false,
+            active_step_label: None,
             agent_cursors: Vec::new(),
             checkpoint_banner: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
@@ -351,10 +495,62 @@ impl FloatingComputerStreamState {
             timeline_open: false,
             timeline_selected_step: None,
             timeline_show_after: true,
+            timeline_frame_view: 0,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
+            pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            active_mouse_button: None,
+            last_mouse_move_at: None,
+            last_error: None,
+        }
+    }
+
+    /// Constructs a local desktop live stream state backed directly by `WindowStreamHub`.
+    pub fn new_local_desktop(display_id: Option<u32>, display_label: impl Into<String>) -> Self {
+        let lbl = display_label.into();
+        let sid = match display_id {
+            Some(d) => format!("local-desktop-{d}"),
+            None => "local-desktop-primary".to_string(),
+        };
+        Self {
+            stream_id: sid,
+            node_id: "local:desktop".to_string(),
+            source: FloatingCuaSourceKind::LocalDesktop {
+                display_id,
+                display_label: lbl,
+            },
+            target: StreamTargetKind::Desktop { display_id },
+            mode: WindowStreamMode::Watch,
+            controller: TakeoverController::Agent,
+            status: FloatingCuaConnectionStatus::Connecting,
+            media_ticket: None,
+            guestd_endpoint_loopback: None,
+            latest_frame: None,
+            frame_width: 0,
+            frame_height: 0,
+            target_logical_bounds: None,
+            frame_seq: 0,
+            fps_estimate: 0.0,
+            last_frame_ms: 0,
+            last_frame_age_ms: 0,
+            target_idle: false,
+            paused: false,
+            active_step_label: None,
+            agent_cursors: Vec::new(),
+            checkpoint_banner: None,
+            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
+            human_lease_session_id: None,
+            timeline_open: false,
+            timeline_selected_step: None,
+            timeline_show_after: true,
+            timeline_frame_view: 0,
+            trajectory: None,
+            ffmpeg_export_status: None,
+            quick_launcher_open: false,
+            pip_open: false,
+            pip_presentation: CuaPipPresentationMode::ExpandedPip,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -409,9 +605,14 @@ impl FloatingComputerStreamState {
             latest_frame: None,
             frame_width: 0,
             frame_height: 0,
+            target_logical_bounds: None,
             frame_seq: 0,
             fps_estimate: 0.0,
             last_frame_ms: 0,
+            last_frame_age_ms: 0,
+            target_idle: false,
+            paused: false,
+            active_step_label: None,
             agent_cursors: Vec::new(),
             checkpoint_banner: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
@@ -419,10 +620,12 @@ impl FloatingComputerStreamState {
             timeline_open: false,
             timeline_selected_step: None,
             timeline_show_after: true,
+            timeline_frame_view: 0,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
+            pip_presentation: CuaPipPresentationMode::ExpandedPip,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -431,6 +634,15 @@ impl FloatingComputerStreamState {
 
     /// Constructs a floating stream state from a `ComputerWindowStreamEventDto`.
     pub fn from_stream_event(ev: &ComputerWindowStreamEventDto) -> Self {
+        Self::from_stream_event_with_local_device(ev, None, None)
+    }
+
+    /// Constructs a floating stream state while matching this machine's local device/host ID.
+    pub fn from_stream_event_with_local_device(
+        ev: &ComputerWindowStreamEventDto,
+        local_device_id: Option<&str>,
+        current_host_node_id: Option<&str>,
+    ) -> Self {
         let (ticket, mode, runtime_kind) = match &ev.kind {
             ComputerWindowStreamEventKind::StreamOpened {
                 ticket,
@@ -439,7 +651,13 @@ impl FloatingComputerStreamState {
             } => (ticket.clone(), *mode, runtime_kind.as_deref()),
             _ => (None, WindowStreamMode::Watch, None),
         };
-        let source = FloatingCuaSourceKind::from_event(&ev.node_id, &ev.target, runtime_kind);
+        let source = FloatingCuaSourceKind::from_event_with_local_device(
+            &ev.node_id,
+            &ev.target,
+            runtime_kind,
+            local_device_id,
+            current_host_node_id,
+        );
         let stream_id = if !ev.session_id.trim().is_empty() {
             ev.session_id.clone()
         } else {
@@ -458,9 +676,14 @@ impl FloatingComputerStreamState {
             latest_frame: None,
             frame_width: 0,
             frame_height: 0,
+            target_logical_bounds: None,
             frame_seq: 0,
             fps_estimate: 0.0,
             last_frame_ms: ev.timestamp_ms,
+            last_frame_age_ms: 0,
+            target_idle: false,
+            paused: false,
+            active_step_label: None,
             agent_cursors: Vec::new(),
             checkpoint_banner: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
@@ -468,15 +691,17 @@ impl FloatingComputerStreamState {
             timeline_open: false,
             timeline_selected_step: None,
             timeline_show_after: true,
+            timeline_frame_view: 0,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
+            pip_presentation: CuaPipPresentationMode::ExpandedPip,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
         };
-        state.apply_event_in_place(ev);
+        state.apply_event_in_place_with_local_device(ev, local_device_id, current_host_node_id);
         state
     }
 
@@ -511,8 +736,17 @@ impl FloatingComputerStreamState {
                 };
             }
             self.last_frame_ms = frame.timestamp_ms;
+            self.last_frame_age_ms = 0;
+            self.target_idle = false;
         }
         if !frame.cursor_overlay.is_empty() {
+            for c in &frame.cursor_overlay {
+                if let Some(bounds) = c.target_window_bounds {
+                    if bounds[2] > 0 && bounds[3] > 0 {
+                        self.target_logical_bounds = Some(bounds);
+                    }
+                }
+            }
             self.agent_cursors = frame.cursor_overlay.clone();
         }
         if decoded_ok {
@@ -524,8 +758,30 @@ impl FloatingComputerStreamState {
         decoded_ok
     }
 
-    /// Upserts an individual Agent/Human cursor into `agent_cursors`.
+    /// Upserts an individual Agent/Human cursor into `agent_cursors` and refreshes live HUD metadata.
     pub fn apply_cursor_update(&mut self, cursor: AgentCursorPresenceDto) {
+        if let Some(bounds) = cursor.target_window_bounds {
+            if bounds[2] > 0 && bounds[3] > 0 {
+                self.target_logical_bounds = Some(bounds);
+            }
+        }
+        if !cursor.is_human {
+            let act = cursor
+                .active_action
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_part = cursor
+                .target_chip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (act, target_part) {
+                (Some(a), Some(t)) => self.active_step_label = Some(format!("{a} · {t}")),
+                (Some(a), None) => self.active_step_label = Some(a.to_string()),
+                _ => {}
+            }
+        }
         if let Some(existing) = self
             .agent_cursors
             .iter_mut()
@@ -542,6 +798,16 @@ impl FloatingComputerStreamState {
 
     /// Applies an event payload in-place to an existing floating CUA window state.
     pub fn apply_event_in_place(&mut self, ev: &ComputerWindowStreamEventDto) {
+        self.apply_event_in_place_with_local_device(ev, None, None);
+    }
+
+    /// Applies an event payload in-place while recognizing this machine's local device/host ID.
+    pub fn apply_event_in_place_with_local_device(
+        &mut self,
+        ev: &ComputerWindowStreamEventDto,
+        local_device_id: Option<&str>,
+        current_host_node_id: Option<&str>,
+    ) {
         if !ev.node_id.trim().is_empty() {
             self.node_id = ev.node_id.clone();
         }
@@ -560,13 +826,13 @@ impl FloatingComputerStreamState {
                 if self.mode != WindowStreamMode::SystemPip {
                     self.mode = *mode;
                 }
-                if runtime_kind.is_some() {
-                    self.source = FloatingCuaSourceKind::from_event(
-                        &ev.node_id,
-                        &ev.target,
-                        runtime_kind.as_deref(),
-                    );
-                }
+                self.source = FloatingCuaSourceKind::from_event_with_local_device(
+                    &ev.node_id,
+                    &ev.target,
+                    runtime_kind.as_deref(),
+                    local_device_id,
+                    current_host_node_id,
+                );
                 if !matches!(self.status, FloatingCuaConnectionStatus::Live) {
                     self.status = FloatingCuaConnectionStatus::Connecting;
                 }
@@ -594,6 +860,7 @@ impl FloatingComputerStreamState {
                         }
                     }
                     TakeoverController::Agent => {
+                        self.paused = false;
                         if self.mode == WindowStreamMode::Interactive {
                             self.mode = WindowStreamMode::Watch;
                         }
@@ -608,6 +875,7 @@ impl FloatingComputerStreamState {
                 self.status = FloatingCuaConnectionStatus::Closed(reason.clone());
                 self.agent_cursors.clear();
                 self.checkpoint_banner = None;
+                self.paused = false;
             }
         }
     }
@@ -623,7 +891,11 @@ impl FloatingComputerStreamState {
     pub fn display_mapping(&self) -> DisplayMappingSpec {
         let w = self.frame_width.max(640);
         let h = self.frame_height.max(360);
-        DisplayMappingSpec::from_explicit(0, 0, 0, w, h, w, h, 100)
+        let (lw, lh, ox, oy) = match self.target_logical_bounds {
+            Some([bx, by, bw, bh]) if bw > 0 && bh > 0 => (bw as u32, bh as u32, bx, by),
+            _ => (w, h, 0, 0),
+        };
+        DisplayMappingSpec::from_explicit(0, ox, oy, w, h, lw, lh, 100)
     }
 
     pub fn map_pointer_coords(&self, pos: Point<Pixels>) -> NormalizedPointerCoords {
@@ -654,6 +926,13 @@ impl FloatingComputerStreamState {
 
     pub fn set_trajectory(&mut self, trajectory: CuaTrajectoryDto) {
         let last_idx = trajectory.steps.len().checked_sub(1);
+        if let Some(last_step) = trajectory.steps.last() {
+            let step_num = last_step.step_index + 1;
+            self.active_step_label = Some(format!(
+                "#{step_num} · {}",
+                last_step.action_name.trim()
+            ));
+        }
         self.trajectory = Some(trajectory);
         if self.timeline_selected_step.is_none() {
             self.timeline_selected_step = last_idx;
@@ -755,6 +1034,16 @@ impl FloatingComputerStreamState {
             }
             FloatingCuaConnectionStatus::Closed(m) => CuaPipStatus::Closed(m.clone()),
         };
+        let latest_agent_cursor = self.agent_cursors.iter().rev().find(|c| !c.is_human);
+        let key_combo_chip = latest_agent_cursor
+            .and_then(|c| c.key_combo_chip.clone())
+            .filter(|s| !s.trim().is_empty());
+        let delivery_chip = latest_agent_cursor
+            .and_then(|c| c.delivery_chip.clone())
+            .filter(|s| !s.trim().is_empty());
+        let target_chip = latest_agent_cursor
+            .and_then(|c| c.target_chip.clone())
+            .filter(|s| !s.trim().is_empty());
         CuaPipSharedState {
             window_id: window_id.to_string(),
             bound_chat_id,
@@ -766,12 +1055,26 @@ impl FloatingComputerStreamState {
             } else {
                 CuaPipDisplayMode::Watch
             },
+            presentation: self.pip_presentation,
+            paused: self.paused,
             controller: self.controller.as_str().to_string(),
             status,
             latest_frame: self.latest_frame.clone(),
             frame_width: self.frame_width,
             frame_height: self.frame_height,
+            logical_bounds: self.target_logical_bounds,
             agent_cursors: self.agent_cursors.clone(),
+            active_step_label: self.active_step_label.clone(),
+            key_combo_chip,
+            delivery_chip,
+            target_chip,
+            last_frame_age_ms: self.last_frame_age_ms,
+            target_idle: self.target_idle,
+            trajectory_steps_count: self
+                .trajectory
+                .as_ref()
+                .map(|t| t.steps.len())
+                .unwrap_or(0),
             fps_estimate: self.fps_estimate,
             is_zh,
             palette,
@@ -908,6 +1211,17 @@ impl ShellFloatingTabsState {
         &mut self,
         ev: &ComputerWindowStreamEventDto,
     ) -> CuaStreamEventOutcome {
+        self.apply_cua_stream_event_with_local_device(ev, None, None)
+    }
+
+    /// Local-device-aware variant of [`Self::apply_cua_stream_event`] recognizing this desktop's
+    /// device ID and server host node ID so local Desktop & Window streams classify cleanly.
+    pub fn apply_cua_stream_event_with_local_device(
+        &mut self,
+        ev: &ComputerWindowStreamEventDto,
+        local_device_id: Option<&str>,
+        current_host_node_id: Option<&str>,
+    ) -> CuaStreamEventOutcome {
         let Some(chat_id) = ev.bound_chat_id else {
             return CuaStreamEventOutcome::IgnoredNoChat;
         };
@@ -941,7 +1255,11 @@ impl ShellFloatingTabsState {
             };
             if let Some(fw) = self.windows.iter_mut().find(|w| w.id == win_id) {
                 if let FloatingTabContent::ComputerWindowStream(ref mut state) = fw.content {
-                    state.apply_event_in_place(ev);
+                    state.apply_event_in_place_with_local_device(
+                        ev,
+                        local_device_id,
+                        current_host_node_id,
+                    );
                 }
                 if is_checkpoint {
                     fw.collapsed = false;
@@ -965,7 +1283,11 @@ impl ShellFloatingTabsState {
             };
         }
 
-        let state = FloatingComputerStreamState::from_stream_event(ev);
+        let state = FloatingComputerStreamState::from_stream_event_with_local_device(
+            ev,
+            local_device_id,
+            current_host_node_id,
+        );
         let window_id = self.add_cua_window_bottom_right(chat_id, state);
         CuaStreamEventOutcome::Opened {
             chat_id,
@@ -1283,12 +1605,38 @@ pub struct ShellCuaRuntimeState {
     pub cached_sandbox_summary: Option<String>,
     pub trajectories_by_chat: HashMap<u64, Vec<CuaTrajectoryDto>>,
     pub stream_loop_generations: HashMap<String, u64>,
+    /// Stream IDs whose detached System PiP window was explicitly closed by the user; routine
+    /// updates won't spam-reopen the PiP mid-session, while a new session or HumanCheckpoint will.
+    pub auto_pip_dismissed_streams: HashSet<String>,
     pub coordinator_subscription_started: bool,
 }
 
 impl ShellCuaRuntimeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn mark_auto_pip_dismissed(&mut self, stream_id: &str) {
+        if !stream_id.trim().is_empty() {
+            self.auto_pip_dismissed_streams.insert(stream_id.to_string());
+        }
+    }
+
+    pub fn clear_auto_pip_dismissed(&mut self, stream_id: &str) {
+        self.auto_pip_dismissed_streams.remove(stream_id);
+    }
+
+    /// Returns `true` when the always-on-top System PiP / Dynamic-Notch HUD should automatically
+    /// open for `stream_id`. Always returns `true` on `HumanCheckpointTriggered` (overriding
+    /// prior dismiss), otherwise respects explicit user dismissal of the same `stream_id`.
+    pub fn should_auto_pop_system_pip(&self, stream_id: &str, is_checkpoint: bool) -> bool {
+        if stream_id.trim().is_empty() {
+            return false;
+        }
+        if is_checkpoint {
+            return true;
+        }
+        !self.auto_pip_dismissed_streams.contains(stream_id)
     }
 
     pub fn record_trajectory(&mut self, chat_id: u64, trajectory: CuaTrajectoryDto) {
@@ -1337,6 +1685,7 @@ impl ShellCuaRuntimeState {
         self.cached_local_windows.clear();
         self.trajectories_by_chat.clear();
         self.stream_loop_generations.clear();
+        self.auto_pip_dismissed_streams.clear();
         self.coordinator_subscription_started = false;
     }
 }
@@ -1502,22 +1851,36 @@ impl AppShell {
         Some(win_id)
     }
 
-    /// Applies a [`ComputerWindowStreamEventDto`] in `AppShell`, updating chat badges, syncing any
-    /// active System PiP window, and starting the live frame pump when newly opened.
+    /// Applies a [`ComputerWindowStreamEventDto`] in `AppShell`, updating chat badges,
+    /// automatically popping the always-on-top System PiP / Dynamic-Notch HUD when the Agent
+    /// begins operating the computer, syncing live frames/cursors, and starting the live frame pump.
     pub fn handle_incoming_cua_stream_event(
         &mut self,
-        ev: ComputerWindowStreamEventDto,
+        mut ev: ComputerWindowStreamEventDto,
         cx: &mut Context<Self>,
     ) {
-        let outcome = self.floating_tabs.apply_cua_stream_event(&ev);
+        if ev.bound_chat_id.is_none() {
+            ev.bound_chat_id = self.stage.read(cx).active_chat_id.or(Some(0));
+        }
+        let is_closed_ev = matches!(ev.kind, ComputerWindowStreamEventKind::StreamClosed { .. });
+        let local_dev = self.client.device_id();
+        let host_nid = self.computers.current_host_node_id.clone();
+        let outcome = self.floating_tabs.apply_cua_stream_event_with_local_device(
+            &ev,
+            Some(local_dev.as_str()),
+            host_nid.as_deref(),
+        );
         match outcome {
             CuaStreamEventOutcome::Opened {
                 chat_id,
                 window_id,
-                ..
+                stream_id,
             } => {
                 self.sync_floating_counts_to_sidebar(cx);
                 self.spawn_floating_cua_frame_loop(window_id.clone(), cx);
+                if !is_closed_ev && self.cua_runtime.should_auto_pop_system_pip(&stream_id, false) {
+                    self.ensure_cua_system_pip_open_for_window(&window_id, cx);
+                }
                 self.sync_cua_pip_window_state(&window_id, cx);
                 if self.stage.read(cx).active_chat_id == Some(chat_id) {
                     cx.notify();
@@ -1525,10 +1888,19 @@ impl AppShell {
             }
             CuaStreamEventOutcome::Updated {
                 window_id,
+                stream_id,
                 surfaced_checkpoint,
                 chat_id,
-                ..
             } => {
+                if surfaced_checkpoint {
+                    self.cua_runtime.clear_auto_pip_dismissed(&stream_id);
+                    self.ensure_cua_system_pip_open_for_window(&window_id, cx);
+                } else if !is_closed_ev
+                    && !self.cua_runtime.pip_windows.contains_key(&window_id)
+                    && self.cua_runtime.should_auto_pop_system_pip(&stream_id, false)
+                {
+                    self.ensure_cua_system_pip_open_for_window(&window_id, cx);
+                }
                 self.sync_cua_pip_window_state(&window_id, cx);
                 if surfaced_checkpoint {
                     let lang = self.active_lang_id().to_string();
@@ -1553,8 +1925,108 @@ impl AppShell {
         }
     }
 
+    /// Preempts every in-process `ComputerLeaseBroker` via `emergency_takeover()` and cancels
+    /// in-flight local AI HID actions immediately so human takeover/pause/stop takes real effect.
+    pub fn preempt_agent_computer_lease(&self) {
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            for (_, eng) in host.all_engines() {
+                if let Ok(mut broker) = eng.computer_broker().lock() {
+                    let _ = broker.emergency_takeover();
+                }
+            }
+        }
+        shared_remote_engine().stop_local_ai_actions();
+    }
+
+    /// Pauses or resumes Agent computer actions for `window_id` with real lease preemption.
+    pub fn set_floating_cua_paused(
+        &mut self,
+        window_id: &str,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        let chat_id = self
+            .floating_tabs
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .map(|w| w.bound_chat_id)
+            .unwrap_or(0);
+        if paused {
+            self.preempt_agent_computer_lease();
+            shared_remote_engine().set_local_ai_control_enabled(false);
+        } else {
+            shared_remote_engine().set_local_ai_control_enabled(true);
+        }
+        if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            s.paused = paused;
+            s.active_step_label = Some(if paused {
+                tr_str(&lang, "已暂停助手操作", "Agent paused").to_string()
+            } else {
+                tr_str(&lang, "已恢复助手操作", "Agent resumed").to_string()
+            });
+        }
+        if chat_id > 0 {
+            self.show_chat_toast(
+                chat_id,
+                if paused {
+                    tr_str(
+                        &lang,
+                        "已暂停助手电脑控制（已抢占控制租约）",
+                        "Paused Agent computer control (lease preempted)",
+                    )
+                    .to_string()
+                } else {
+                    tr_str(&lang, "已恢复助手电脑控制", "Resumed Agent computer control")
+                        .to_string()
+                },
+                1800,
+                cx,
+            );
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Immediately stops the active AI turn for `chat_id` and preempts all active CUA leases.
+    pub fn stop_floating_cua_agent_turn(
+        &mut self,
+        chat_id: u64,
+        window_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        self.preempt_agent_computer_lease();
+        if chat_id > 0 {
+            self.stop_all_local_turns_for_chat(chat_id);
+            let _ = self.stop_active_group_turns(chat_id, cx);
+        }
+        if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            s.paused = true;
+            s.active_step_label =
+                Some(tr_str(&lang, "已停止助手任务", "AI turn stopped").to_string());
+        }
+        if chat_id > 0 {
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    &lang,
+                    "已紧急停止 AI 任务并释放电脑控制权",
+                    "Stopped AI turn and preempted computer control",
+                )
+                .to_string(),
+                2400,
+                cx,
+            );
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
     /// Switches a floating CUA window between `Watch` (default safe observation) and `Interactive`
-    /// (pauses Agent lease via `control_lease` and forwards pointer/keyboard directly to target).
+    /// (preempts Agent lease via `ComputerLeaseBroker::emergency_takeover()` + `control_lease`
+    /// and forwards pointer/keyboard directly to target).
     pub fn set_floating_cua_interactive_mode(
         &mut self,
         window_id: &str,
@@ -1584,6 +2056,7 @@ impl AppShell {
         };
 
         if interactive {
+            self.preempt_agent_computer_lease();
             let lease_sid = prev_lease
                 .unwrap_or_else(|| format!("cua-float-human-{}", uuid::Uuid::new_v4().simple()));
             let engine = shared_remote_engine();
@@ -1604,6 +2077,7 @@ impl AppShell {
             if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
                 s.human_lease_session_id = Some(lease_sid);
                 s.controller = TakeoverController::User;
+                s.paused = false;
                 if s.mode != WindowStreamMode::SystemPip {
                     s.mode = WindowStreamMode::Interactive;
                 }
@@ -1621,17 +2095,19 @@ impl AppShell {
                     TakeoverController::User,
                 );
             self.floating_tabs.focused_cua_stream_window_id = Some(window_id.to_string());
-            self.show_chat_toast(
-                chat_id,
-                tr_str(
-                    &lang,
-                    "已接管控制（助手已暂停），完成后可一键交还助手",
-                    "Interactive takeover active (Agent paused) — click Hand Back when done",
-                )
-                .to_string(),
-                2200,
-                cx,
-            );
+            if chat_id > 0 {
+                self.show_chat_toast(
+                    chat_id,
+                    tr_str(
+                        &lang,
+                        "已接管控制（助手租约已抢占暂停），完成后可一键交还助手",
+                        "Interactive takeover active (Agent lease preempted) — click Hand Back when done",
+                    )
+                    .to_string(),
+                    2200,
+                    cx,
+                );
+            }
         } else {
             if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.get(window_id) {
                 let _ = ws_tx.send(GuestdMediaClientCmd::Handback);
@@ -1640,9 +2116,11 @@ impl AppShell {
                 shared_remote_engine().hub.disconnect_session(&sid);
                 shared_remote_engine().poll_kill_switch_events();
             }
+            shared_remote_engine().set_local_ai_control_enabled(true);
             if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
                 s.human_lease_session_id = None;
                 s.controller = TakeoverController::Agent;
+                s.paused = false;
                 if s.mode == WindowStreamMode::Interactive {
                     s.mode = WindowStreamMode::Watch;
                 }
@@ -1663,17 +2141,19 @@ impl AppShell {
             if self.floating_tabs.focused_cua_stream_window_id.as_deref() == Some(window_id) {
                 self.floating_tabs.focused_cua_stream_window_id = None;
             }
-            self.show_chat_toast(
-                chat_id,
-                tr_str(
-                    &lang,
-                    "已交还控制权给 Fabushi 助手",
-                    "Control handed back to Fabushi Agent",
-                )
-                .to_string(),
-                1800,
-                cx,
-            );
+            if chat_id > 0 {
+                self.show_chat_toast(
+                    chat_id,
+                    tr_str(
+                        &lang,
+                        "已交还控制权给 Fabushi 助手",
+                        "Control handed back to Fabushi Agent",
+                    )
+                    .to_string(),
+                    1800,
+                    cx,
+                );
+            }
         }
         self.sync_cua_pip_window_state(window_id, cx);
         cx.notify();
@@ -1690,6 +2170,7 @@ impl AppShell {
     ) {
         self.floating_tabs
             .mark_cua_stream_dismissed(bound_chat_id, &state.stream_id);
+        self.cua_runtime.mark_auto_pip_dismissed(&state.stream_id);
         self.cua_runtime.bump_stream_generation(window_id);
         if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.remove(window_id) {
             let _ = ws_tx.send(GuestdMediaClientCmd::Close);
@@ -1729,12 +2210,18 @@ impl AppShell {
         self.open_remote_workbench_for_node(target_node, cx);
     }
 
-    /// Pops the specified chat-bound CUA floating window out into a borderless always-on-top GPUI
-    /// System PiP window (`WindowKind::PopUp`), or closes it if already popped out.
-    pub fn toggle_cua_system_pip_for_window(&mut self, window_id: &str, cx: &mut Context<Self>) {
+    /// Ensures the borderless always-on-top System PiP / Dynamic-Notch HUD window is open for
+    /// `window_id` (no-op if already open or running under headless tests).
+    pub fn ensure_cua_system_pip_open_for_window(
+        &mut self,
+        window_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return;
+        }
         if self.cua_runtime.pip_windows.contains_key(window_id) {
-            self.close_cua_pip_window_for(window_id, cx);
-            cx.notify();
+            self.sync_cua_pip_window_state(window_id, cx);
             return;
         }
         let Some((bound_chat_id, shared_state)) = self.floating_tabs.windows.iter().find_map(|fw| {
@@ -1784,19 +2271,48 @@ impl AppShell {
                 cx.notify();
             }
             Err(err) => {
-                self.show_chat_toast(bound_chat_id, err, 2600, cx);
+                if bound_chat_id > 0 {
+                    self.show_chat_toast(bound_chat_id, err, 2600, cx);
+                }
             }
         }
+    }
+
+    /// Pops the specified chat-bound CUA floating window out into a borderless always-on-top GPUI
+    /// System PiP window (`WindowKind::PopUp`), or closes it if already popped out.
+    pub fn toggle_cua_system_pip_for_window(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        if self.cua_runtime.pip_windows.contains_key(window_id) {
+            if let Some(sid) = self
+                .floating_tabs
+                .cua_stream_state(window_id)
+                .map(|s| s.stream_id.clone())
+            {
+                self.cua_runtime.mark_auto_pip_dismissed(&sid);
+            }
+            self.close_cua_pip_window_for(window_id, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(sid) = self
+            .floating_tabs
+            .cua_stream_state(window_id)
+            .map(|s| s.stream_id.clone())
+        {
+            self.cua_runtime.clear_auto_pip_dismissed(&sid);
+        }
+        self.ensure_cua_system_pip_open_for_window(window_id, cx);
     }
 
     fn handle_cua_pip_action(&mut self, action: CuaPipAction, cx: &mut Context<Self>) -> bool {
         match action {
             CuaPipAction::OpenChat { chat_id, window_id } => {
                 self.active_panel = crate::views::shell::ActiveWorkspacePanel::Chats;
-                self.sidebar.update(cx, |sb, scx| {
-                    sb.select_dialog_from_user(chat_id);
-                    scx.notify();
-                });
+                if chat_id > 0 {
+                    self.sidebar.update(cx, |sb, scx| {
+                        sb.select_dialog_from_user(chat_id);
+                        scx.notify();
+                    });
+                }
                 if let Some(fw) = self
                     .floating_tabs
                     .windows
@@ -1808,6 +2324,49 @@ impl AppShell {
                 self.floating_tabs.bring_to_front(&window_id);
                 cx.activate(true);
                 cx.notify();
+                true
+            }
+            CuaPipAction::OpenTimeline { chat_id, window_id } => {
+                self.active_panel = crate::views::shell::ActiveWorkspacePanel::Chats;
+                if chat_id > 0 {
+                    self.sidebar.update(cx, |sb, scx| {
+                        sb.select_dialog_from_user(chat_id);
+                        scx.notify();
+                    });
+                }
+                if let Some(fw) = self
+                    .floating_tabs
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.id == window_id)
+                {
+                    fw.collapsed = false;
+                    if let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content {
+                        s.timeline_open = true;
+                    }
+                }
+                self.floating_tabs.bring_to_front(&window_id);
+                cx.activate(true);
+                cx.notify();
+                true
+            }
+            CuaPipAction::SetPresentation {
+                window_id,
+                presentation,
+            } => {
+                if let Some(s) = self.floating_tabs.cua_stream_state_mut(&window_id) {
+                    s.pip_presentation = presentation;
+                }
+                self.sync_cua_pip_window_state(&window_id, cx);
+                cx.notify();
+                true
+            }
+            CuaPipAction::TogglePause { window_id, paused } => {
+                self.set_floating_cua_paused(&window_id, paused, cx);
+                true
+            }
+            CuaPipAction::StopAgentTurn { chat_id, window_id } => {
+                self.stop_floating_cua_agent_turn(chat_id, &window_id, cx);
                 true
             }
             CuaPipAction::SetInteractive {
@@ -1849,6 +2408,7 @@ impl AppShell {
             CuaPipAction::Close { window_id } => {
                 self.cua_runtime.pip_windows.remove(&window_id);
                 if let Some(s) = self.floating_tabs.cua_stream_state_mut(&window_id) {
+                    let sid = s.stream_id.clone();
                     s.pip_open = false;
                     if s.mode == WindowStreamMode::SystemPip {
                         s.mode = if s.controller == TakeoverController::User {
@@ -1857,6 +2417,7 @@ impl AppShell {
                             WindowStreamMode::Watch
                         };
                     }
+                    self.cua_runtime.mark_auto_pip_dismissed(&sid);
                 }
                 cx.notify();
                 false
@@ -1909,7 +2470,7 @@ impl AppShell {
     }
 
     /// Forwards an interactive pointer event from a floating CUA window (or System PiP) to the
-    /// target window/sandbox/node.
+    /// target window/sandbox/node using exact OS logical bounds (preventing Retina overshoot).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_floating_cua_pointer_event(
         &mut self,
@@ -1941,49 +2502,60 @@ impl AppShell {
             });
             return;
         }
-        let Some((node_id, target, fw_w, fw_h)) =
-            self.floating_tabs.cua_stream_state(window_id).map(|s| {
-                (
-                    s.node_id.clone(),
+        let Some((human_lease_sid, target, logical_bounds, fw_w, fw_h)) =
+            self.floating_tabs.cua_stream_state(window_id).and_then(|s| {
+                let lease_sid = s.human_lease_session_id.clone()?;
+                Some((
+                    lease_sid,
                     s.target.clone(),
-                    s.frame_width.max(1) as f32,
-                    s.frame_height.max(1) as f32,
-                )
+                    s.target_logical_bounds,
+                    s.frame_width.max(1),
+                    s.frame_height.max(1),
+                ))
             })
         else {
             return;
         };
-        let x = (nx.clamp(0.0, 1.0) * fw_w).round() as i32;
-        let y = (ny.clamp(0.0, 1.0) * fw_h).round() as i32;
-        let op = RemoteComputerOp::TargetedAction {
-            session_id: Some(format!("human-float-{window_id}")),
-            target: target.to_action_target(),
-            delivery: InputDeliveryMode::Auto,
-            action: mapped_action.to_string(),
-            element_token: None,
-            x: Some(x),
-            y: Some(y),
-            end_x: None,
-            end_y: None,
-            scroll_x: dx.map(|v| v.round() as i32),
-            scroll_y: dy.map(|v| v.round() as i32),
-            text: None,
-            key: None,
-            modifiers,
-            expected_frame_id: None,
-        };
+        let mapped_action_owned = mapped_action.to_string();
+        let scroll_x = dx.map(|v| v.round() as i32);
+        let scroll_y = dy.map(|v| v.round() as i32);
         let runtime = self.client.runtime().clone();
-        let cmd_id = format!("cua-float-ptr-{}", uuid::Uuid::new_v4().simple());
         cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
             let _ = runtime
                 .spawn(async move {
-                    let _ = execute_desktop_local_ai_op(
-                        &node_id,
-                        &cmd_id,
-                        "Fabushi Human Takeover",
-                        &op,
-                    )
-                    .await;
+                    let resolved_bounds =
+                        logical_bounds.or_else(|| resolve_live_target_logical_bounds(&target));
+                    let (x, y) = map_normalized_point_to_target_logical(
+                        nx,
+                        ny,
+                        resolved_bounds,
+                        fw_w,
+                        fw_h,
+                        !target.is_desktop(),
+                    );
+                    let op = RemoteComputerOp::TargetedAction {
+                        session_id: Some(human_lease_sid.clone()),
+                        target: target.to_action_target(),
+                        delivery: InputDeliveryMode::Auto,
+                        action: mapped_action_owned,
+                        element_token: None,
+                        x: Some(x),
+                        y: Some(y),
+                        end_x: None,
+                        end_y: None,
+                        scroll_x,
+                        scroll_y,
+                        text: None,
+                        key: None,
+                        modifiers,
+                        expected_frame_id: None,
+                        som_id: None,
+                        capture_id: None,
+                        coord_space: Some("logical".to_string()),
+                        include_post_screenshot: None,
+                        rich_action: None,
+                    };
+                    let _ = execute_desktop_local_human_takeover_op(&op, &human_lease_sid).await;
                 })
                 .await;
         })
@@ -2018,15 +2590,16 @@ impl AppShell {
             });
             return;
         }
-        let Some((node_id, target)) = self
-            .floating_tabs
-            .cua_stream_state(window_id)
-            .map(|s| (s.node_id.clone(), s.target.clone()))
+        let Some((human_lease_sid, target)) =
+            self.floating_tabs.cua_stream_state(window_id).and_then(|s| {
+                let lease_sid = s.human_lease_session_id.clone()?;
+                Some((lease_sid, s.target.clone()))
+            })
         else {
             return;
         };
         let op = RemoteComputerOp::TargetedAction {
-            session_id: Some(format!("human-float-{window_id}")),
+            session_id: Some(human_lease_sid.clone()),
             target: target.to_action_target(),
             delivery: InputDeliveryMode::Auto,
             action: mapped_action,
@@ -2041,19 +2614,17 @@ impl AppShell {
             key,
             modifiers,
             expected_frame_id: None,
+            som_id: None,
+            capture_id: None,
+            coord_space: Some("logical".to_string()),
+            include_post_screenshot: None,
+            rich_action: None,
         };
         let runtime = self.client.runtime().clone();
-        let cmd_id = format!("cua-float-key-{}", uuid::Uuid::new_v4().simple());
         cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
             let _ = runtime
                 .spawn(async move {
-                    let _ = execute_desktop_local_ai_op(
-                        &node_id,
-                        &cmd_id,
-                        "Fabushi Human Takeover",
-                        &op,
-                    )
-                    .await;
+                    let _ = execute_desktop_local_human_takeover_op(&op, &human_lease_sid).await;
                 })
                 .await;
         })
@@ -2330,27 +2901,46 @@ impl AppShell {
             return;
         };
 
-        // Branch 1: Local single-window live stream backed directly by `WindowStreamHub` (zero base64).
-        if let FloatingCuaSourceKind::LocalWindow {
-            pid,
-            window_id: wid,
-            app_name,
-            window_title,
-        } = source
-        {
-            if pid == std::process::id() {
-                return;
-            }
-            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                let mut cfg = fabushi_remote_engine::capture::window_stream::WindowStreamConfig::for_window(
-                    pid,
-                    wid,
-                    app_name,
-                    window_title,
-                );
+        // Branch 1: Local single-window OR local desktop live stream backed directly by
+        // `WindowStreamHub` (zero base64, native ScreenCaptureKit / WGC / X11 capture).
+        let local_stream_cfg = match source {
+            FloatingCuaSourceKind::LocalWindow {
+                pid,
+                window_id: wid,
+                app_name,
+                window_title,
+            } => {
+                if pid == std::process::id() {
+                    return;
+                }
+                let mut cfg =
+                    fabushi_remote_engine::capture::window_stream::WindowStreamConfig::for_window(
+                        pid,
+                        wid,
+                        app_name,
+                        window_title,
+                    );
                 cfg.codec = fabushi_remote_engine::capture::window_stream::WindowStreamCodec::Bgra8;
                 cfg.max_fps = 15;
                 cfg.max_dimension = 1280;
+                Some(cfg)
+            }
+            FloatingCuaSourceKind::LocalDesktop { display_id, .. } => {
+                let mut cfg =
+                    fabushi_remote_engine::capture::window_stream::WindowStreamConfig::for_desktop(
+                        display_id,
+                    );
+                cfg.codec = fabushi_remote_engine::capture::window_stream::WindowStreamCodec::Bgra8;
+                cfg.max_fps = 15;
+                cfg.max_dimension = 1280;
+                Some(cfg)
+            }
+            _ => None,
+        };
+
+        if let Some(cfg) = local_stream_cfg {
+            let target_for_bounds = target.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                 let hub = shared_remote_engine().cua_runtime.window_streams();
                 let session_res = hub.open_session_with_id(stream_id.clone(), cfg);
                 let session = match session_res {
@@ -2381,7 +2971,13 @@ impl AppShell {
                     let _ = pump_session.spawn_background_pump().await;
                 });
 
+                let mut last_bounds_refresh: Option<Instant> = None;
+                let mut cached_logical_bounds: Option<[i32; 4]> = None;
+
                 loop {
+                    let should_refresh_bounds = last_bounds_refresh
+                        .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(1));
+                    let target_bg = target_for_bounds.clone();
                     let changed = runtime
                         .spawn({
                             let mut rx_wait = rx.clone();
@@ -2392,14 +2988,28 @@ impl AppShell {
                                 )
                                 .await;
                                 let frame = rx_wait.borrow().clone();
-                                (res, frame, rx_wait)
+                                let refreshed_bounds = if should_refresh_bounds {
+                                    resolve_live_target_logical_bounds(&target_bg)
+                                } else {
+                                    None
+                                };
+                                (res, frame, rx_wait, refreshed_bounds)
                             }
                         })
                         .await;
-                    let Ok((wait_res, frame_opt, next_rx)) = changed else {
+                    let Ok((wait_res, frame_opt, next_rx, refreshed_bounds)) = changed else {
                         break;
                     };
                     rx = next_rx;
+                    if should_refresh_bounds {
+                        last_bounds_refresh = Some(Instant::now());
+                        if refreshed_bounds.is_some() {
+                            cached_logical_bounds = refreshed_bounds;
+                        }
+                    }
+
+                    let metrics = session.metrics();
+                    let live_logical_bounds = cached_logical_bounds;
 
                     let keep = weak
                         .update(app, |shell, cx| {
@@ -2413,10 +3023,19 @@ impl AppShell {
                                 .into_iter()
                                 .last();
                             if let Some(ref t) = latest_traj {
-                                shell.cua_runtime.record_trajectory(bound_chat_id, t.clone());
+                                if bound_chat_id > 0 {
+                                    shell.cua_runtime.record_trajectory(bound_chat_id, t.clone());
+                                }
                             }
                             if let Some(st) = shell.floating_tabs.cua_stream_state_mut(&window_id) {
-                                st.agent_cursors = cursors;
+                                st.last_frame_age_ms = metrics.last_frame_age_ms;
+                                st.target_idle = metrics.target_idle;
+                                if let Some(b) = live_logical_bounds {
+                                    st.target_logical_bounds = Some(b);
+                                }
+                                if !cursors.is_empty() {
+                                    st.agent_cursors = cursors;
+                                }
                                 if let Some(t) = latest_traj {
                                     st.set_trajectory(t);
                                 }
@@ -2497,6 +3116,7 @@ impl AppShell {
                     .await
                     .unwrap_or_else(|e| Err(format!("open stream task failed: {e}")))
             } else {
+                // Event-driven remote stream (frames arrive directly via `FrameUpdated` events).
                 return;
             };
 
@@ -2629,8 +3249,8 @@ impl AppShell {
             s.ffmpeg_export_status = Some(
                 tr_str(
                     &lang,
-                    "正在使用本地 ffmpeg 渲染回放视频...",
-                    "Rendering replay video with local ffmpeg...",
+                    "正在使用本地 ffmpeg 渲染自动缩放回放视频...",
+                    "Rendering auto-zoom replay video with local ffmpeg...",
                 )
                 .to_string(),
             );
@@ -2664,9 +3284,9 @@ impl AppShell {
         .detach();
     }
 
-    /// Launches a local Lume VM or Docker Sandbox via `fabushi_harness::computer_use::LocalSandboxManager`
-    /// and opens its live floating software window in `chat_id` (or reports honest unavailability
-    /// if the runtime binary is not installed).
+    /// Probes & attaches a real running Lume VM or Docker/Podman Sandbox via
+    /// `fabushi_harness::computer_use::LocalSandboxManager`, or reports honest unavailability
+    /// (never fabricating a dead `http://127.0.0.1:3211` placeholder stream).
     pub fn quick_launch_local_sandbox_in_chat(
         &mut self,
         chat_id: u64,
@@ -2718,7 +3338,8 @@ impl AppShell {
                                 .floating_tabs
                                 .add_cua_window_bottom_right(chat_id, state);
                             shell.sync_floating_counts_to_sidebar(cx);
-                            shell.spawn_floating_cua_frame_loop(wid, cx);
+                            shell.spawn_floating_cua_frame_loop(wid.clone(), cx);
+                            shell.ensure_cua_system_pip_open_for_window(&wid, cx);
                             cx.notify();
                         }
                         Ok(Err(err)) => {
@@ -2747,23 +3368,29 @@ impl AppShell {
             return;
         }
 
-        // 2. Otherwise probe host sandbox runtimes honestly before opening a sandbox stream slot.
+        // 2. Otherwise probe host sandbox runtimes & query real `LocalSandboxManager::list` honestly.
         let runtimes = fabushi_harness::computer_use::LocalSandboxManager::probe_runtimes();
-        if want_lume && runtimes.lume.is_none() {
-            self.show_chat_toast(
-                chat_id,
-                tr_str(
-                    &lang,
-                    "未检测到本地 Lume CLI（macOS Apple Silicon 虚拟机引擎），请先安装 lume",
-                    "Local `lume` binary not detected on PATH — install Lume to launch macOS/Linux VMs",
-                )
-                .to_string(),
-                3000,
-                cx,
-            );
-            return;
-        }
-        if !want_lume && runtimes.docker.is_none() && runtimes.podman.is_none() {
+        let target_runtime = if want_lume {
+            if runtimes.lume.is_none() {
+                self.show_chat_toast(
+                    chat_id,
+                    tr_str(
+                        &lang,
+                        "未检测到本地 Lume CLI（macOS Apple Silicon 虚拟机引擎），请先安装 lume",
+                        "Local `lume` binary not detected on PATH — install Lume to launch macOS/Linux VMs",
+                    )
+                    .to_string(),
+                    3000,
+                    cx,
+                );
+                return;
+            }
+            fabushi_harness::computer_use::SandboxRuntimeKind::LumeMacOs
+        } else if runtimes.docker.is_some() {
+            fabushi_harness::computer_use::SandboxRuntimeKind::DockerContainer
+        } else if runtimes.podman.is_some() {
+            fabushi_harness::computer_use::SandboxRuntimeKind::PodmanContainer
+        } else {
             self.show_chat_toast(
                 chat_id,
                 tr_str(
@@ -2776,56 +3403,105 @@ impl AppShell {
                 cx,
             );
             return;
-        }
-        let label = if want_lume {
-            "Lume VM Sandbox"
-        } else {
-            "Docker Sandbox"
         };
-        let sandbox_id = format!(
-            "{}-{}",
-            if want_lume { "lume" } else { "docker" },
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let attachment = SandboxStreamAttachmentDto {
-            sandbox_id: sandbox_id.clone(),
-            runtime_kind: if want_lume {
-                "lume_macos".to_string()
-            } else {
-                "docker_container".to_string()
-            },
-            guestd_endpoint_loopback: "http://127.0.0.1:3211".to_string(),
-            media_ticket: None,
-            capabilities: None,
-        };
-        let state = FloatingComputerStreamState::new_sandbox(attachment, label);
-        let win_id = self
-            .floating_tabs
-            .add_cua_window_bottom_right(chat_id, state);
-        self.sync_floating_counts_to_sidebar(cx);
-        self.show_chat_toast(
-            chat_id,
-            if lang.starts_with("zh") {
-                format!("已在当前对话创建 {label} 悬浮窗（{sandbox_id}）")
-            } else {
-                format!("Opened {label} floating window ({sandbox_id}) in this chat")
-            },
-            2400,
-            cx,
-        );
-        self.spawn_floating_cua_frame_loop(win_id, cx);
-        cx.notify();
+
+        let mgr = Arc::clone(coordinator.sandbox_manager());
+        let rt_label = if want_lume { "Lume VM" } else { "Docker/Podman" };
+        let runtime = self.client.runtime().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let list_res: Result<Vec<fabushi_harness::computer_use::LocalSandboxInstance>, String> =
+                runtime
+                    .spawn(async move { mgr.list(target_runtime).await.map_err(|e| e.to_string()) })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(app, |shell, cx| {
+                let lang = shell.active_lang_id().to_string();
+                let msg = match list_res {
+                    Ok(instances) if !instances.is_empty() => {
+                        let names: Vec<String> = instances
+                            .iter()
+                            .take(4)
+                            .map(|i| format!("{} ({:?})", i.name, i.phase))
+                            .collect();
+                        if lang.starts_with("zh") {
+                            format!(
+                                "检测到 {} 个 {rt_label} 实例（{}），但尚未注册 fabushi-guestd 媒体流；请通过助手 `computer_sandbox` 启动并附着",
+                                instances.len(),
+                                names.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "Found {} {rt_label} instance(s) ({}) without an active fabushi-guestd media binding — start & attach via `computer_sandbox`",
+                                instances.len(),
+                                names.join(", ")
+                            )
+                        }
+                    }
+                    Ok(_) => {
+                        if lang.starts_with("zh") {
+                            format!(
+                                "{rt_label} 引擎已就绪，当前尚无运行中的沙盒实例；可直接在对话中让助手创建并启动 {rt_label} 沙盒"
+                            )
+                        } else {
+                            format!(
+                                "{rt_label} runtime is ready with 0 running sandboxes — ask the assistant in chat to create and attach one"
+                            )
+                        }
+                    }
+                    Err(err) => {
+                        if lang.starts_with("zh") {
+                            format!("查询本地 {rt_label} 沙盒状态失败：{err}")
+                        } else {
+                            format!("Failed to query local {rt_label} sandboxes: {err}")
+                        }
+                    }
+                };
+                shell.show_chat_toast(chat_id, msg, 3600, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
-/// Shell-free local `ffmpeg` trajectory video renderer delegating concat manifest and argv
-/// construction (including action zoom & idle fast-forward) to `fabushi_remote_engine::trajectory`.
+/// Resolves live OS logical bounds (`[x, y, logical_w, logical_h]`) for a local `Window` or
+/// `Desktop` stream target so interactive Retina takeover clicks land at exact logical points.
+fn resolve_live_target_logical_bounds(target: &StreamTargetKind) -> Option<[i32; 4]> {
+    let engine = shared_remote_engine();
+    match target {
+        StreamTargetKind::Window { pid, window_id, .. } => engine
+            .cua_runtime
+            .list_windows(Some(*pid))
+            .ok()?
+            .into_iter()
+            .find(|w| w.window_id == *window_id)
+            .map(|w| w.bounds)
+            .filter(|b| b[2] > 0 && b[3] > 0),
+        StreamTargetKind::Desktop { display_id } => {
+            let displays = engine.capture.list_displays().ok()?;
+            let chosen = display_id
+                .and_then(|id| displays.iter().find(|d| d.display_id == id))
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())?;
+            let (lw, lh) = fabushi_remote_engine::input::effective_logical_dimensions(chosen);
+            if lw > 0 && lh > 0 {
+                Some([chosen.origin_x, chosen.origin_y, lw as i32, lh as i32])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Shell-free local `ffmpeg` trajectory video renderer delegating concat manifest, click-marker
+/// frames, cubic-bezier action zoom, and `plan_recording_fast_forward` idle skips to
+/// `fabushi_remote_engine::trajectory`.
 async fn export_trajectory_frames_with_local_ffmpeg(
     traj: &CuaTrajectoryDto,
 ) -> Result<PathBuf, String> {
     use fabushi_remote_engine::trajectory::{
-        FfmpegRenderOptions, build_ffmpeg_concat_manifest, build_ffmpeg_trajectory_args,
-        probe_ffmpeg_availability,
+        FastForwardSegmentKind, FfmpegRenderOptions, build_ffmpeg_concat_manifest,
+        build_ffmpeg_trajectory_args, plan_recording_fast_forward, probe_ffmpeg_availability,
     };
 
     let avail = probe_ffmpeg_availability();
@@ -2841,10 +3517,36 @@ async fn export_trajectory_frames_with_local_ffmpeg(
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Failed to create export staging dir: {e}"))?;
 
+    let total_span_ms = traj
+        .ended_at_ms
+        .unwrap_or_else(|| {
+            traj.steps
+                .last()
+                .map(|s| s.timestamp_ms.saturating_add(s.duration_ms as i64))
+                .unwrap_or(traj.started_at_ms)
+        })
+        .saturating_sub(traj.started_at_ms)
+        .max(1000) as f64;
+    let ff_plan = plan_recording_fast_forward(&traj.steps, total_span_ms);
+    let has_idle_skip = ff_plan
+        .iter()
+        .any(|seg| seg.kind == FastForwardSegmentKind::Skip);
+
     let mut frame_entries: Vec<(PathBuf, u64)> = Vec::new();
     for step in &traj.steps {
-        let step_dur_ms = step.duration_ms.clamp(250, 4000);
-        for raw_opt in [&step.before_frame_b64, &step.after_frame_b64] {
+        let base_dur_ms = step.duration_ms.clamp(250, 4000);
+        let step_dur_ms = if has_idle_skip {
+            base_dur_ms.min(1800)
+        } else {
+            base_dur_ms
+        };
+        // Include red click-marker frame (`click_marker_frame_b64`) when captured for crisp
+        // visual grounding in auto-zoom MP4 exports.
+        for raw_opt in [
+            &step.before_frame_b64,
+            &step.click_marker_frame_b64,
+            &step.after_frame_b64,
+        ] {
             let Some(raw) = raw_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };

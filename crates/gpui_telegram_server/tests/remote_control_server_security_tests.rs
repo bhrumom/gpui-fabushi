@@ -905,6 +905,8 @@ async fn p0_assist_anti_enumeration_single_use_consent_permissions_ttl_and_webrt
                 relay_mode: "direct_udp".to_string(),
                 width: 1920,
                 height: 1080,
+                last_frame_age_ms: Some(16),
+                target_idle: false,
             })),
         )
         .await;

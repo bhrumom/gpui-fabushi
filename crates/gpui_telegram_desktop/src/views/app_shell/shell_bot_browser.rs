@@ -809,6 +809,10 @@ pub struct ShellBotBrowserState {
         HashMap<u64, Vec<crate::components::tool_permission_dock::PendingToolApproval>>,
     /// Metadata for local pending tool approvals (`approval_id -> (chat_id, thread_id, bot_user_id, session_id)`).
     pub pending_tool_approval_meta: HashMap<String, (u64, Option<String>, i64, String)>,
+    /// True while async local `FabushiBotHost` / vault bootstrap is still running for the active login.
+    pub local_bootstrap_in_progress: bool,
+    /// True while startup local AI subscription discovery/hydration is still in flight.
+    pub local_subscriptions_bootstrap_in_progress: bool,
 }
 
 impl Default for ShellBotBrowserState {
@@ -893,6 +897,8 @@ impl ShellBotBrowserState {
             miniapp_review_cards: HashMap::new(),
             pending_tool_approvals_by_chat: HashMap::new(),
             pending_tool_approval_meta: HashMap::new(),
+            local_bootstrap_in_progress: false,
+            local_subscriptions_bootstrap_in_progress: false,
         }
     }
 
@@ -927,6 +933,8 @@ impl ShellBotBrowserState {
         self.miniapp_review_cards.clear();
         self.pending_tool_approvals_by_chat.clear();
         self.pending_tool_approval_meta.clear();
+        self.local_bootstrap_in_progress = false;
+        self.local_subscriptions_bootstrap_in_progress = false;
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -1196,6 +1204,42 @@ pub(crate) fn classify_fabushi_bot_local_eligibility(
         return Err("user_selected_cloud_only");
     }
     Ok(())
+}
+
+/// Canonical reason string surfaced when a Local-First bot is waiting on startup local runtime/provider hydration.
+pub(crate) const LOCAL_BOOTSTRAP_PENDING_REASON_ZH: &str =
+    "本机引擎初始化中，暂不回退云端；就绪后自动切换为本机执行";
+
+/// Computes the canonical local host `computer_id` matching server `computer_store` format
+/// (`local:{user_id}:{device_id}` when signed in with a device ID, otherwise `local:{device_id}` / `local:desktop`).
+pub(crate) fn resolve_local_host_computer_node_id(
+    user_id: Option<u64>,
+    local_device_id: &str,
+) -> String {
+    let dev = local_device_id.trim();
+    if dev.is_empty() {
+        "local:desktop".to_string()
+    } else if let Some(uid) = user_id.filter(|&u| u > 0) {
+        format!("local:{uid}:{dev}")
+    } else {
+        format!("local:{dev}")
+    }
+}
+
+/// Builds the concise local desktop execution-surface identity block injected into every in-process
+/// Fabushi Bot turn so the model immediately knows it is running directly on the user's machine.
+pub(crate) fn build_local_desktop_host_context_section(
+    os_name: &str,
+    arch: &str,
+    local_node_id: &str,
+) -> String {
+    format!(
+        "## Local Desktop Execution Surface (Pre-Bound)\n\
+         - execution_surface: `local_desktop` (running directly in-process on the user's `{os_name}/{arch}` machine, NOT on a cloud server).\n\
+         - default_computer_id: `{local_node_id}` (alias: `local`, already pre-bound to this desktop).\n\
+         - Both `terminal` and `computer_*` tools (`computer_windows`, `computer_window_state`, `computer_use`, `computer_exec`, `computer_screen`, `computer_verify_state`) run directly on THIS local computer.\n\
+         - Do NOT waste turns running `terminal(hostname; uname -a)` to check which machine you are on, and do NOT call `computer_status` or `computer_bind` before operating local apps/windows—call `computer_windows` / `computer_window_state` / `computer_use` directly."
+    )
 }
 
 const PUBLIC_BOT_BUNDLE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -1534,9 +1578,8 @@ pub fn build_local_fabushi_host(
     )
 }
 
-pub fn build_local_fabushi_host_with_miniapp_bridge(
+pub fn build_local_fabushi_host_without_browser(
     fabushi_dir: &Path,
-    orchestrator: Arc<BotBrowserOrchestrator>,
     miniapp_bridge_state: Arc<SyncRwLock<LocalMiniAppBridgeState>>,
 ) -> Result<Arc<FabushiBotHost>, String> {
     let workspace_root = fabushi_dir.join("workspace");
@@ -1561,9 +1604,18 @@ pub fn build_local_fabushi_host_with_miniapp_bridge(
     host.set_tool_approval_gate(Some(Arc::new(
         gpui_telegram_agent::hermes::LiveToolApprovalGate::new(),
     )));
-    host.set_bot_browser(orchestrator);
     let local_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(miniapp_bridge_state));
     host.set_platform_im_bridge(local_bridge);
+    Ok(host)
+}
+
+pub fn build_local_fabushi_host_with_miniapp_bridge(
+    fabushi_dir: &Path,
+    orchestrator: Arc<BotBrowserOrchestrator>,
+    miniapp_bridge_state: Arc<SyncRwLock<LocalMiniAppBridgeState>>,
+) -> Result<Arc<FabushiBotHost>, String> {
+    let host = build_local_fabushi_host_without_browser(fabushi_dir, miniapp_bridge_state)?;
+    host.set_bot_browser(orchestrator);
     Ok(host)
 }
 
@@ -2613,6 +2665,7 @@ impl AppShell {
             .with_computer_use_coordinator(harness.computer_use_coordinator()),
         );
         host.set_computer_provider(computer_provider);
+        host.set_computer_use_coordinator(harness.computer_use_coordinator());
         // Auto-attaches live FabushiBotWorkflowAiDriver (backed by BotPolicyStore,
         // BotActivityStore, and Desktop's active user_id), FabushiBotWorkflowComputerBackend,
         // and FabushiBotWorkflowToolExecutor onto the canonical Desktop FabushiWorkflowService.
@@ -3409,6 +3462,8 @@ impl AppShell {
         if needs_server_sync {
             self.refresh_marketplace_from_server(cx);
         }
+        self.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+        self.sync_active_bot_execution_hud_to_stage(cx);
     }
 
     /// Delivers a scheduled or chat-bound workflow completion, failure, or human-checkpoint notice
@@ -4777,6 +4832,160 @@ impl AppShell {
         })
     }
 
+    /// Returns `true` when the desktop session is still completing startup local `FabushiBotHost`
+    /// attachment or local AI subscription discovery/hydration, so Local-First bots MUST wait for
+    /// local readiness instead of silently falling back to cloud execution.
+    pub fn is_local_fabushi_bootstrap_pending(&self, cx: &App) -> bool {
+        self.is_authenticated
+            && self.session_sync.user_id.is_some()
+            && !self.can_run_local_fabushi_turn(cx)
+            && (self.bot_browser.local_bootstrap_in_progress
+                || self.bot_browser.local_subscriptions_bootstrap_in_progress)
+    }
+
+    /// Single authoritative desktop check deciding whether outgoing messages/forwards/media/cards
+    /// in `chat_id` MUST set `skip_server_bot_reply = true` so `gpui_telegram_server` never fires
+    /// a shadow cloud turn for a Local-First bot (including while local bootstrap is finishing)
+    /// or a locally orchestrated group chat.
+    pub fn should_skip_server_bot_reply(&self, chat_id: u64, cx: &App) -> bool {
+        if let Some(_target) = self.resolve_fabushi_bot_target(chat_id, cx) {
+            if self.can_run_local_fabushi_turn(cx) || self.is_local_fabushi_bootstrap_pending(cx) {
+                return true;
+            }
+        }
+        self.is_group_chat_by_id(chat_id, cx)
+            && self.should_run_local_group_orchestration(chat_id, cx)
+    }
+
+    /// Runs a local Fabushi bot turn immediately when local providers are ready, or briefly awaits
+    /// in-flight startup local bootstrap (`<= 6s`) before running locally so a Local-First bot
+    /// NEVER silently falls back to cloud behind a green `• 本机` badge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
+        &mut self,
+        chat_id: u64,
+        target_thread_id: Option<String>,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        attachments: Vec<LocalTurnAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_run_local_fabushi_turn(cx) {
+            self.spawn_local_fabushi_turn_with_attachments_in_thread(
+                chat_id,
+                target_thread_id,
+                target,
+                explicit_session_id,
+                prompt,
+                images,
+                attachments,
+                cx,
+            );
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
+        let init_label = tr_str(
+            &lang,
+            "本机引擎初始化中…",
+            "Initializing local engine…",
+        )
+        .to_string();
+        let is_side_chat = target_thread_id.is_some();
+        if !is_side_chat {
+            self.sidebar.update(cx, |sb, sb_cx| {
+                sb.set_typing(chat_id, Some(init_label.clone()));
+                sb.set_bot_execution_state(chat_id, "working");
+                sb_cx.notify();
+            });
+        }
+        self.stage.update(cx, |st, st_cx| {
+            if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                st.is_bot_chat = true;
+                st.set_bot_activity("thinking", Some(init_label.clone()));
+                st.start_bot_activity_ticker(st_cx);
+                st_cx.notify();
+            }
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let mut ready = false;
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let check = weak
+                    .update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return Some(false);
+                        }
+                        if !shell.magpie_local.discovered_items.is_empty() {
+                            shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+                        }
+                        if shell.can_run_local_fabushi_turn(cx) {
+                            Some(true)
+                        } else if !shell.is_local_fabushi_bootstrap_pending(cx) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                match check {
+                    Some(true) => {
+                        ready = true;
+                        break;
+                    }
+                    Some(false) => break,
+                    None => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                if ready || shell.can_run_local_fabushi_turn(cx) {
+                    shell.spawn_local_fabushi_turn_with_attachments_in_thread(
+                        chat_id,
+                        target_thread_id,
+                        target,
+                        explicit_session_id,
+                        prompt,
+                        images,
+                        attachments,
+                        cx,
+                    );
+                } else {
+                    shell.sync_active_bot_execution_hud_to_stage(cx);
+                    let msg = if is_zh {
+                        "本机暂无可用 AI 模型（未静默切换至云端）。请在「AI 供应商设置」连接本机模型，或在顶部状态栏将该 Bot 切换为「云端托管」。"
+                    } else {
+                        "No usable local AI provider is ready (blocked silent cloud fallback). Connect a local provider in AI Provider Settings or switch this bot to Cloud in the top bar."
+                    };
+                    shell.apply_local_fabushi_turn_error_to_shell_in_thread(
+                        chat_id,
+                        target_thread_id.as_deref(),
+                        target.bot_user_id,
+                        &target.display_name,
+                        msg,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Resolves whether `chat_id` is an eligible Local-First Fabushi Bot DM (including owned bots,
     /// `@fabushi_ai_bot`, and non-owned public companion Fabushi bots such as `@fabushi_bot`, while
     /// excluding `@BotFather`, `@CreatorStudioBot`, coding agent bots, standard external bots,
@@ -5265,6 +5474,7 @@ impl AppShell {
         );
 
         let local_ready = self.can_run_local_fabushi_turn(cx);
+        let local_bootstrapping = !local_ready && self.is_local_fabushi_bootstrap_pending(cx);
         let resolves_local = self.resolve_fabushi_bot_target(cid, cx).is_some();
         let (surface, reason) = match eligibility {
             Err("server_managed_botfather") => (
@@ -5289,7 +5499,12 @@ impl AppShell {
             ),
             Ok(()) if local_ready && resolves_local => (
                 ActiveBotExecutionSurface::Local,
-                "本机进程内优先执行（直连本地文件、浏览器与 MiniApp WebMCP）".to_string(),
+                "本机进程内优先执行（直连本地文件、浏览器、桌面应用与 MiniApp WebMCP）"
+                    .to_string(),
+            ),
+            Ok(()) if local_bootstrapping && resolves_local => (
+                ActiveBotExecutionSurface::Cloud,
+                LOCAL_BOOTSTRAP_PENDING_REASON_ZH.to_string(),
             ),
             Ok(()) => (
                 ActiveBotExecutionSurface::Cloud,
@@ -5456,16 +5671,31 @@ impl AppShell {
         self.bot_browser.pending_device_sync = None;
         self.bot_browser.vault_custody_status = VaultCustodyStatus::LockedOrUninitialized;
         self.bot_browser.vault_custody_status_note = None;
+        self.bot_browser.local_bootstrap_in_progress = true;
 
         let harness = self.ensure_fabushi_harness();
         let user_browser_dir = harness.bot_browser_dir(Some(user_id));
         let fabushi_dir = harness.local_fabushi_dir(user_id);
         harness.record_runtime_component("bot_browser", &user_browser_dir);
         harness.record_runtime_component("local_fabushi", &fabushi_dir);
+        // Eagerly attach the in-process local FabushiBotHost BEFORE any async cloud vault RPCs
+        // so Local-First bots execute locally immediately without waiting on cloud vault unlock
+        // (and stay operational locally even if the E2EE vault enters AwaitingDeviceApproval or
+        // NeedsRecoveryKey).
+        if self.bot_browser.local_fabushi.is_none() {
+            if let Ok(eager_host) = build_local_fabushi_host_without_browser(
+                &fabushi_dir,
+                Arc::clone(&self.miniapps.local_bridge_state),
+            ) {
+                self.attach_local_fabushi_host_with_cx(eager_host, cx);
+            }
+        }
         let cached_subs = self.magpie_local.discovered_items.clone();
         let Some(fence) = self.capture_client_fence() else {
+            self.bot_browser.local_bootstrap_in_progress = false;
             return;
         };
+        let fabushi_dir_for_fallback = fabushi_dir.clone();
         let base_url = self.client.http_client.base_url.clone();
         let runtime = self.client.runtime().clone();
         let shared_cef_host = self.ensure_cef_host();
@@ -5880,6 +6110,7 @@ impl AppShell {
                 {
                     return;
                 }
+                shell.bot_browser.local_bootstrap_in_progress = false;
                 let lang = shell.active_lang_id();
                 match outcome_res {
                     Ok(BootstrapOutcome::Unlocked(bundle)) => {
@@ -5913,6 +6144,14 @@ impl AppShell {
                             expires_at,
                             keypair: Some(keypair),
                         });
+                        if shell.bot_browser.local_fabushi.is_none() {
+                            if let Ok(fallback_host) = build_local_fabushi_host_without_browser(
+                                &fabushi_dir_for_fallback,
+                                Arc::clone(&shell.miniapps.local_bridge_state),
+                            ) {
+                                shell.attach_local_fabushi_host_with_cx(fallback_host, cx);
+                            }
+                        }
                         shell.show_non_chat_toast(
                             if lang.starts_with("zh") {
                                 format!("多端同步验证码 {verification_code}：请在已登录设备（设置 → 隐私与安全）批准或输入恢复密钥")
@@ -5939,6 +6178,14 @@ impl AppShell {
                             None => base_note.to_string(),
                         };
                         shell.bot_browser.vault_custody_status_note = Some(note);
+                        if shell.bot_browser.local_fabushi.is_none() {
+                            if let Ok(fallback_host) = build_local_fabushi_host_without_browser(
+                                &fabushi_dir_for_fallback,
+                                Arc::clone(&shell.miniapps.local_bridge_state),
+                            ) {
+                                shell.attach_local_fabushi_host_with_cx(fallback_host, cx);
+                            }
+                        }
                         shell.sync_vault_custody_to_settings(cx);
                     }
                     Ok(BootstrapOutcome::LocalOnlyFallback {
@@ -5952,12 +6199,24 @@ impl AppShell {
                             VaultCustodyStatus::LockedOrUninitialized;
                         shell.bot_browser.cached_credential_metas = credential_metas;
                         shell.attach_bot_browser_orchestrator(orchestrator, cx);
-                        if let Some(h) = host {
-                            let merged_subs = if !shell.magpie_local.discovered_items.is_empty() {
-                                shell.magpie_local.discovered_items.clone()
-                            } else {
-                                local_subs
-                            };
+                        let merged_subs = if !shell.magpie_local.discovered_items.is_empty() {
+                            shell.magpie_local.discovered_items.clone()
+                        } else {
+                            local_subs
+                        };
+                        if let Some(existing_host) = shell.bot_browser.local_fabushi.clone() {
+                            if !merged_subs.is_empty() {
+                                let uid_str = user_id.to_string();
+                                let _ = hydrate_local_subscriptions_into_fabushi_for_user(
+                                    &existing_host,
+                                    &merged_subs,
+                                    Some(&uid_str),
+                                );
+                                shell.bot_browser.hydrated_subscriptions_fingerprint =
+                                    Some(discovered_subscriptions_fingerprint(&merged_subs));
+                            }
+                            shell.sync_local_fabushi_provider_preferences();
+                        } else if let Some(h) = host {
                             if !merged_subs.is_empty() {
                                 let uid_str = user_id.to_string();
                                 let _ = hydrate_local_subscriptions_into_fabushi_for_user(
@@ -5976,6 +6235,8 @@ impl AppShell {
                         shell.show_non_chat_toast(err, 3200, cx);
                     }
                 }
+                shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+                shell.sync_active_bot_execution_hud_to_stage(cx);
                 cx.notify();
             });
         })
@@ -5988,6 +6249,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lang = self.active_lang_id();
+        self.bot_browser.local_bootstrap_in_progress = false;
         self.bot_browser.unlocked_vault_key = Some(Arc::clone(&bundle.unlocked_key));
         self.bot_browser.vault_sync_revision = self
             .bot_browser
@@ -6023,13 +6285,24 @@ impl AppShell {
         }
 
         self.attach_bot_browser_orchestrator(bundle.orchestrator, cx);
-        if let Some(host) = bundle.host {
-            let uid_str = self.session_sync.user_id.map(|u| u.to_string());
-            let merged_subs = if !self.magpie_local.discovered_items.is_empty() {
-                self.magpie_local.discovered_items.clone()
-            } else {
-                bundle.local_subs
-            };
+        let uid_str = self.session_sync.user_id.map(|u| u.to_string());
+        let merged_subs = if !self.magpie_local.discovered_items.is_empty() {
+            self.magpie_local.discovered_items.clone()
+        } else {
+            bundle.local_subs
+        };
+        if let Some(existing_host) = self.bot_browser.local_fabushi.clone() {
+            if !merged_subs.is_empty() {
+                let _ = hydrate_local_subscriptions_into_fabushi_for_user(
+                    &existing_host,
+                    &merged_subs,
+                    uid_str.as_deref(),
+                );
+                self.bot_browser.hydrated_subscriptions_fingerprint =
+                    Some(discovered_subscriptions_fingerprint(&merged_subs));
+            }
+            self.sync_local_fabushi_provider_preferences();
+        } else if let Some(host) = bundle.host {
             if !merged_subs.is_empty() {
                 let _ = hydrate_local_subscriptions_into_fabushi_for_user(
                     &host,
@@ -6042,6 +6315,7 @@ impl AppShell {
             self.attach_local_fabushi_host_with_cx(host, cx);
         }
         self.sync_vault_custody_to_settings(cx);
+        self.sync_active_bot_execution_hud_to_stage(cx);
     }
 
     /// Synchronizes current custody status, cached credential metadata (no secrets),
@@ -7534,7 +7808,7 @@ impl AppShell {
     /// (Cloud vault upload of AI OAuth credentials has been intentionally removed.)
     pub fn sync_discovered_subscriptions_to_local_fabushi_and_vault(
         &mut self,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         if !self.is_authenticated {
             return;
@@ -7563,6 +7837,7 @@ impl AppShell {
                 == Some(fp.as_str())
         {
             self.sync_local_fabushi_provider_preferences();
+            self.sync_active_bot_execution_hud_to_stage(cx);
             return;
         }
         self.bot_browser.hydrated_subscriptions_fingerprint = Some(fp);
@@ -7573,6 +7848,7 @@ impl AppShell {
             uid_str.as_deref(),
         );
         self.sync_local_fabushi_provider_preferences();
+        self.sync_active_bot_execution_hud_to_stage(cx);
     }
 
     /// Auto-pushes a newly saved password record (`cred_id`) to `/api/v1/user-vault/items/password/<cred_id>`
@@ -8449,6 +8725,19 @@ impl AppShell {
                     .unwrap_or("");
                 let (mut system_prompt, profile_delta) =
                     host.build_turn_system_prompt(bot_user_id, chat_id as i64, base_sp, &[], &[]);
+                let local_host_node_id = resolve_local_host_computer_node_id(
+                    Some(user_id),
+                    &fence_for_bundle.client.device_id(),
+                );
+                let local_host_ctx = build_local_desktop_host_context_section(
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    &local_host_node_id,
+                );
+                if !system_prompt.trim().is_empty() {
+                    system_prompt.push_str("\n\n");
+                }
+                system_prompt.push_str(&local_host_ctx);
                 if let Some(fenced_tabs) = floating_fenced {
                     if !system_prompt.trim().is_empty() {
                         system_prompt.push_str("\n\n");
@@ -16154,5 +16443,31 @@ mod local_routing_tests {
         assert!(active_bot_matches_target(&fab, "bot_777000"));
         assert!(active_bot_matches_target(&fab, "fabushi-ai-bot"));
         assert!(!active_bot_matches_target(&fab, "999001"));
+    }
+
+    #[test]
+    fn local_host_node_id_and_execution_surface_prompt_are_prebound() {
+        assert_eq!(
+            resolve_local_host_computer_node_id(Some(100500), "dev-ts-90679b1f5f70b7bc"),
+            "local:100500:dev-ts-90679b1f5f70b7bc"
+        );
+        assert_eq!(
+            resolve_local_host_computer_node_id(None, "dev-ts-90679b1f5f70b7bc"),
+            "local:dev-ts-90679b1f5f70b7bc"
+        );
+        assert_eq!(
+            resolve_local_host_computer_node_id(Some(100500), "  "),
+            "local:desktop"
+        );
+        let section = build_local_desktop_host_context_section(
+            "macos",
+            "aarch64",
+            "local:100500:dev-ts-90679b1f5f70b7bc",
+        );
+        assert!(section.contains("local_desktop"));
+        assert!(section.contains("macos/aarch64"));
+        assert!(section.contains("local:100500:dev-ts-90679b1f5f70b7bc"));
+        assert!(section.contains("computer_windows"));
+        assert!(LOCAL_BOOTSTRAP_PENDING_REASON_ZH.contains("初始化"));
     }
 }

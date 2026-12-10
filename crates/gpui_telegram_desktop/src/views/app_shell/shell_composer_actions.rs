@@ -669,7 +669,9 @@ impl AppShell {
         }
         let (wire_text, proto_entities) =
             crate::views::stage::entities::parse_composer_markup_to_entities(&trimmed);
-        let local_bot_target = if scheduled_at_ms.is_none() && self.can_run_local_fabushi_turn(cx) {
+        let local_bot_target = if scheduled_at_ms.is_none()
+            && (self.can_run_local_fabushi_turn(cx) || self.is_local_fabushi_bootstrap_pending(cx))
+        {
             self.resolve_fabushi_bot_target(chat_id, cx)
         } else {
             None
@@ -678,7 +680,9 @@ impl AppShell {
             && scheduled_at_ms.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
-        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(chat_id, cx)
+            || local_bot_target.is_some()
+            || run_local_group;
         let target_thread_id = {
             let st = self.stage.read(cx);
             if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
@@ -903,12 +907,14 @@ impl AppShell {
                             }
                         }
                         if let Some(target) = local_bot_target {
-                            s.spawn_local_fabushi_turn_in_thread(
+                            s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                                 chat_id,
                                 target_thread_id,
                                 target,
                                 None,
                                 bot_prompt,
+                                Vec::new(),
+                                Vec::new(),
                                 cx,
                             );
                         } else if run_local_group {
@@ -1130,7 +1136,9 @@ impl AppShell {
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
 
-        let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+        let local_bot_target = if self.can_run_local_fabushi_turn(cx)
+            || self.is_local_fabushi_bootstrap_pending(cx)
+        {
             self.resolve_fabushi_bot_target(chat_id, cx)
         } else {
             None
@@ -1138,7 +1146,9 @@ impl AppShell {
         let run_local_group = local_bot_target.is_none()
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
-        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(chat_id, cx)
+            || local_bot_target.is_some()
+            || run_local_group;
 
         // Prepare multimodal image attachments for local Fabushi AI bot turns (up to 4 images, <= 6 MiB each).
         let mut vision_images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment> = Vec::new();
@@ -1634,7 +1644,7 @@ impl AppShell {
                     let prompt = caption_for_bot.unwrap_or_else(|| {
                         super::shell_bot_browser::default_attachment_prompt(&bot_attachments, is_zh)
                     });
-                    s.spawn_local_fabushi_turn_with_attachments_in_thread(
+                    s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                         chat_id,
                         target_thread_id,
                         target,
@@ -2028,6 +2038,7 @@ impl AppShell {
                             size_bytes: 0,
                         });
                     let preview = format!("{} Sticker", st_payload.emoji);
+                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
                             return;
@@ -2044,6 +2055,7 @@ impl AppShell {
                                     text: Some(preview),
                                     content: Some(content),
                                     client_nonce: Some(send_client.next_client_nonce()),
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = send_client
@@ -2076,6 +2088,7 @@ impl AppShell {
                             emoji: d.clone(),
                             value: 0,
                         });
+                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
                             return;
@@ -2092,6 +2105,7 @@ impl AppShell {
                                     text: Some(d),
                                     content: Some(content),
                                     client_nonce: Some(send_client.next_client_nonce()),
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = send_client
@@ -2146,6 +2160,7 @@ impl AppShell {
                         },
                     );
                     let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
+                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {
                             return;
@@ -2162,6 +2177,7 @@ impl AppShell {
                                     text: Some(preview),
                                     content: Some(content),
                                     client_nonce: Some(send_client.next_client_nonce()),
+                                    skip_server_bot_reply,
                                     ..Default::default()
                                 };
                                 let _ = send_client

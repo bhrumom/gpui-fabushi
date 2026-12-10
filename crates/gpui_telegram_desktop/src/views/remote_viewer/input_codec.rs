@@ -8,6 +8,36 @@ pub fn is_disconnect_chord(key: &str, mods: Modifiers) -> bool {
     mods.control && mods.shift && mods.alt && key.eq_ignore_ascii_case("q")
 }
 
+/// Returns `true` for the interactive keyboard release chord (`Control+Option` on macOS,
+/// `Ctrl+Alt` on Windows/Linux) used to release captured keyboard/interactive takeover cleanly
+/// without sending stray characters into the controlled application.
+pub fn is_keyboard_release_chord(key: &str, mods: Modifiers) -> bool {
+    if !mods.control || !mods.alt || mods.platform {
+        return false;
+    }
+    let low = key.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "control" | "ctrl" | "alt" | "option" | "escape" | "esc"
+        )
+}
+
+/// Human-readable HUD badge label for the interactive keyboard release chord.
+pub fn keyboard_release_chord_hint(is_zh: bool) -> &'static str {
+    if cfg!(target_os = "macos") {
+        if is_zh {
+            "⌃⌥ 释放控制"
+        } else {
+            "⌃⌥ Release"
+        }
+    } else if is_zh {
+        "Ctrl+Alt 释放控制"
+    } else {
+        "Ctrl+Alt Release"
+    }
+}
+
 /// Returns `true` if `key` is a non-printable / control / navigation / function key
 /// that must be forwarded directly on keydown rather than waiting for IME text commit.
 pub fn is_special_remote_key(key: &str) -> bool {

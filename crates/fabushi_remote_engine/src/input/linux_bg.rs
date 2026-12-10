@@ -367,6 +367,13 @@ pub fn execute_window_background(
         }
         "type" | "type_text" | "type_string" | "text" | "insert_text" => {
             let text = req.text.as_deref().unwrap_or("");
+            if crate::input_pacing::needs_clipboard_paste(text) {
+                return Err(BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "non-ASCII/CJK/multi-line text cannot be reliably sent via X11 XSendEvent keycodes; escalate to foreground clipboard-guarded paste (FocusGuard auto-restores focus)".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                });
+            }
             let sent = send_x11_type_text(&conn, root, xid, text)?;
             (
                 None,

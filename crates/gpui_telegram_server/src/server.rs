@@ -29,6 +29,7 @@ struct AppShutdownGuard {
     gateway_hub: std::sync::Weak<GatewayHub>,
     bot_event_hub: std::sync::Weak<crate::ws::bot_event_hub::BotEventHub>,
     workflow_service: std::sync::Weak<fabushi_harness::FabushiWorkflowService>,
+    feed_service: std::sync::Weak<fabushi_harness::feed::FabushiFeedService>,
     atproto_relay: atproto_relay::RelayService,
 }
 
@@ -39,6 +40,9 @@ impl Drop for AppShutdownGuard {
         }
         if let Some(bot_hub) = self.bot_event_hub.upgrade() {
             bot_hub.shutdown_all();
+        }
+        if let Some(feed) = self.feed_service.upgrade() {
+            feed.clear_driver();
         }
         if let Some(wf) = self.workflow_service.upgrade() {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -808,7 +812,14 @@ impl AppState {
         {
             let state_weak_ws = self_weak.clone();
             gateway_hub.set_message_sent_handler(Arc::new(
-                move |chat_id, sender_id, msg_id, text_preview, reply_to, topic_id, date_ms| {
+                move |chat_id,
+                      sender_id,
+                      msg_id,
+                      text_preview,
+                      reply_to,
+                      topic_id,
+                      date_ms,
+                      skip_server_bot_reply| {
                     let Some(state_bg) = state_weak_ws.get().and_then(|w| w.upgrade()) else {
                         return;
                     };
@@ -823,36 +834,38 @@ impl AppState {
                         date_ms,
                         false,
                     );
-                    let targets = detect_target_bots_in_chat(
-                        &state_bg,
-                        chat_id,
-                        sender_id,
-                        &text_preview,
-                        reply_to,
-                    );
-                    let has_ai_target = targets.iter().any(|buid| {
-                        !state_bg
-                            .db
-                            .get_bot_by_user_id(buid.0 as i64)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|b| b.is_standard_bot)
-                    });
-                    if has_ai_target {
-                        tokio::spawn(async move {
-                            maybe_trigger_bot_reply_with_media(
-                                &state_bg,
-                                chat_id,
-                                sender_id,
-                                &text_preview,
-                                reply_to,
-                                topic_id,
-                                None,
-                                Some(msg_id),
-                                None,
-                            )
-                            .await;
+                    if !skip_server_bot_reply {
+                        let targets = detect_target_bots_in_chat(
+                            &state_bg,
+                            chat_id,
+                            sender_id,
+                            &text_preview,
+                            reply_to,
+                        );
+                        let has_ai_target = targets.iter().any(|buid| {
+                            !state_bg
+                                .db
+                                .get_bot_by_user_id(buid.0 as i64)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|b| b.is_standard_bot)
                         });
+                        if has_ai_target {
+                            tokio::spawn(async move {
+                                maybe_trigger_bot_reply_with_media(
+                                    &state_bg,
+                                    chat_id,
+                                    sender_id,
+                                    &text_preview,
+                                    reply_to,
+                                    topic_id,
+                                    None,
+                                    Some(msg_id),
+                                    None,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 },
             ));
@@ -1103,6 +1116,7 @@ impl AppState {
             gateway_hub: Arc::downgrade(&gateway_hub),
             bot_event_hub: Arc::downgrade(&bot_event_hub),
             workflow_service: Arc::downgrade(harness.workflow_service()),
+            feed_service: Arc::downgrade(harness.feed_service()),
             atproto_relay: atproto.relay.clone(),
         });
         let metrics = Arc::new(ServerMetrics::default());

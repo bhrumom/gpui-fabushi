@@ -27,7 +27,7 @@ use gpui_telegram_proto::computer_contracts::{
     AgentCursorPresenceDto, InputDeliveryMode, TakeoverController,
 };
 use gpui_telegram_proto::remote_control_contracts::{
-    RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StreamTargetKind,
+    CursorShape, RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StreamTargetKind,
     WindowStreamFrameDto, WindowStreamPolicyDto,
 };
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,13 @@ pub enum MediaServerMessage {
     },
     Presence {
         cursors: Vec<AgentCursorPresenceDto>,
+        timestamp_ms: i64,
+    },
+    Stats {
+        session_id: String,
+        frames_since_attach: u64,
+        last_frame_age_ms: u64,
+        target_idle: bool,
         timestamp_ms: i64,
     },
     InputAck {
@@ -129,6 +136,7 @@ pub enum MediaClientMessage {
     Takeover,
     Handback,
     RequestKeyframe,
+    GetStats,
     UpdateTuning {
         #[serde(default)]
         max_fps: Option<u32>,
@@ -262,6 +270,10 @@ async fn run_media_ws_session(
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let now_ms = ctx.tickets.now_ms();
+    // Subscribe to revocation / close signals BEFORE handshake & initial keyframe capture so
+    // immediate token rotations never race ahead of the broadcast subscription.
+    let mut signal_rx = ctx.tickets.subscribe_signals();
+    let mut shutdown_rx = ctx.shutdown_rx.clone();
 
     // 1. Server-first handshake: `hello` -> `session_opened`.
     let hello = MediaServerMessage::Hello {
@@ -328,12 +340,32 @@ async fn run_media_ws_session(
 
     let mut frame_rx = stream_session.subscribe_latest();
     let mut last_sent_seq: u64 = 0;
+    let mut frames_since_attach: u64 = 0;
+
+    // Keyframe-on-attach guarantee: deliver an immediate initial keyframe right after
+    // `session_opened` so viewers decode immediately without waiting for `RequestKeyframe`.
     if newly_opened {
+        let sess_init = Arc::clone(&stream_session);
+        let initial_frame =
+            tokio::task::spawn_blocking(move || sess_init.capture_next_frame()).await;
+        if let Ok(Ok(Some(frame))) = initial_frame {
+            last_sent_seq = frame.seq;
+            frames_since_attach = frames_since_attach.saturating_add(1);
+            let mut dto = frame.to_proto_dto();
+            dto.is_keyframe = true;
+            if !send_server_msg(&mut ws_tx, &MediaServerMessage::Frame { frame: dto }).await {
+                return;
+            }
+        }
         let _ = stream_session.spawn_background_pump();
     } else if let Some(latest) = stream_session.latest_frame() {
         last_sent_seq = latest.seq;
-        let dto = latest.to_proto_dto();
-        let _ = send_server_msg(&mut ws_tx, &MediaServerMessage::Frame { frame: dto }).await;
+        frames_since_attach = frames_since_attach.saturating_add(1);
+        let mut dto = latest.to_proto_dto();
+        dto.is_keyframe = true;
+        if !send_server_msg(&mut ws_tx, &MediaServerMessage::Frame { frame: dto }).await {
+            return;
+        }
     }
 
     // Send initial presence snapshot if any cursors are already active.
@@ -349,8 +381,6 @@ async fn run_media_ws_session(
         .await;
     }
 
-    let mut signal_rx = ctx.tickets.subscribe_signals();
-    let mut shutdown_rx = ctx.shutdown_rx.clone();
     let mut presence_tick = tokio::time::interval(Duration::from_millis(250));
     presence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -363,6 +393,7 @@ async fn run_media_ws_session(
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut expiry_sleep => {
                 send_close(&mut ws_tx, 4002, "ticket expired").await;
                 break;
@@ -399,6 +430,7 @@ async fn run_media_ws_session(
                 if let Some(frame) = maybe_frame {
                     if frame.seq > last_sent_seq {
                         last_sent_seq = frame.seq;
+                        frames_since_attach = frames_since_attach.saturating_add(1);
                         let dto = frame.to_proto_dto();
                         if !send_server_msg(&mut ws_tx, &MediaServerMessage::Frame { frame: dto }).await {
                             break;
@@ -469,7 +501,37 @@ async fn run_media_ws_session(
                             }
                             MediaClientMessage::RequestKeyframe => {
                                 let sess = Arc::clone(&stream_session);
-                                let _ = tokio::task::spawn_blocking(move || sess.capture_next_frame()).await;
+                                if let Ok(Ok(Some(frame))) =
+                                    tokio::task::spawn_blocking(move || sess.capture_next_frame())
+                                        .await
+                                {
+                                    last_sent_seq = frame.seq;
+                                    frames_since_attach = frames_since_attach.saturating_add(1);
+                                    let mut dto = frame.to_proto_dto();
+                                    dto.is_keyframe = true;
+                                    let _ = send_server_msg(
+                                        &mut ws_tx,
+                                        &MediaServerMessage::Frame { frame: dto },
+                                    )
+                                    .await;
+                                }
+                            }
+                            MediaClientMessage::GetStats => {
+                                let m = stream_session.metrics();
+                                if !send_server_msg(
+                                    &mut ws_tx,
+                                    &MediaServerMessage::Stats {
+                                        session_id: ticket.session_id.clone(),
+                                        frames_since_attach,
+                                        last_frame_age_ms: m.last_frame_age_ms,
+                                        target_idle: m.target_idle,
+                                        timestamp_ms: ctx.tickets.now_ms(),
+                                    },
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             }
                             MediaClientMessage::UpdateTuning { max_fps, max_dimension, codec } => {
                                 let clamped_fps = max_fps.map(|f| f.min(ticket.max_fps));
@@ -581,11 +643,20 @@ async fn run_media_ws_session(
                                     key: None,
                                     modifiers: Vec::new(),
                                     expected_frame_id: None,
+                                    ..TargetedActionRequest::default()
                                 };
                                 let exec_res = ctx.cua_runtime.execute_targeted_action(&req).await;
                                 // Record human presence AFTER execute_targeted_action so the CUA
                                 // runtime's internal presence write cannot overwrite `is_human: true`.
                                 if let (Some(cx), Some(cy)) = (nx, ny) {
+                                    let inferred_shape = match action.trim().to_ascii_lowercase().as_str() {
+                                        "drag" => CursorShape::Grabbing,
+                                        "click" | "left_click" | "double_click" | "right_click" => {
+                                            CursorShape::Pointer
+                                        }
+                                        "scroll" => CursorShape::Move,
+                                        _ => CursorShape::Arrow,
+                                    };
                                     let _ = ctx.cua_runtime.update_presence(AgentCursorPresenceDto {
                                         session_id: viewer_control_sid.clone(),
                                         label: "User".to_string(),
@@ -593,11 +664,13 @@ async fn run_media_ws_session(
                                         y: y.unwrap_or(0),
                                         nx: cx,
                                         ny: cy,
-                                        shape: "arrow".to_string(),
+                                        shape: inferred_shape.as_str().to_string(),
                                         badge: Some("Human".to_string()),
                                         active_action: Some(action.clone()),
                                         is_human: true,
                                         updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                                        cursor_shape: Some(inferred_shape),
+                                        ..AgentCursorPresenceDto::default()
                                     });
                                 }
                                 match exec_res {
@@ -669,6 +742,7 @@ async fn run_media_ws_session(
                                     key,
                                     modifiers,
                                     expected_frame_id: None,
+                                    ..TargetedActionRequest::default()
                                 };
                                 match ctx.cua_runtime.execute_targeted_action(&req).await {
                                     Ok(res) => {

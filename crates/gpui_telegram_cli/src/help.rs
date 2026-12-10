@@ -553,6 +553,7 @@ DATA DIRECTORY DISCOVERY:\n\
         "ide" => Some(format!(
             "Usage: {p} ide <diff-annotate|usage|profile-state|plugin-list|artifact-list|...>\nManage Fabushi Agent IDE tools and workspace surfaces.\n"
         )),
+        "computer" => Some(crate::computer_cmd::format_computer_cli_overview(p)),
         "serve" => Some(format!(
             "Usage: {p} serve [--data-dir <dir>] [--bind 127.0.0.1:<port>] [--team-token <tok>] [--automation-port <port>]\nStart Fabushi local /v1/* Team API HTTP/SSE & automation servers (or remote IDE bridge server).\n"
         )),

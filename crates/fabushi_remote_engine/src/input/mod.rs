@@ -735,15 +735,23 @@ mod macos_input {
                 "up" => Self::post_mouse(up_ev, pos, btn, Some(params.clicks.unwrap_or(1).clamp(1, 3)), delta),
                 "drag" => Self::post_mouse(drag_ev, pos, btn, Some(1), delta),
                 "click" | "double_click" => {
+                    let pacing = crate::input_pacing::InputPacingConfig::from_env();
                     let count = if norm_action == "double_click" {
                         2
                     } else {
                         params.clicks.unwrap_or(1).clamp(1, 3)
                     };
                     Self::post_mouse(CGEventType::MouseMoved, pos, btn, None, delta)?;
+                    crate::input_pacing::pace_sleep_blocking(pacing.mouse_primer_duration());
                     for idx in 1..=count {
                         Self::post_mouse(down_ev, pos, btn, Some(idx), None)?;
+                        crate::input_pacing::pace_sleep_blocking(pacing.click_gap_duration());
                         Self::post_mouse(up_ev, pos, btn, Some(idx), None)?;
+                        if idx < count {
+                            crate::input_pacing::pace_sleep_blocking(
+                                pacing.multi_click_gap_duration(),
+                            );
+                        }
                     }
                     Ok(())
                 }
@@ -775,6 +783,26 @@ mod macos_input {
                 "release_all" => self.release_all_modifiers(),
                 "type" => {
                     let text = params.text.as_deref().unwrap_or("");
+                    if crate::input_pacing::needs_clipboard_paste(text) {
+                        let pacing = crate::input_pacing::InputPacingConfig::from_env();
+                        let clip = crate::clipboard::ClipboardSyncEngine::new("fabushi-input");
+                        let paste_attempt = crate::input_pacing::paste_text_via_clipboard_guarded(
+                            &clip,
+                            text,
+                            pacing.clipboard_restore_duration(),
+                            || {
+                                self.execute_keyboard(&KeyboardActionParams {
+                                    action: "hotkey".to_string(),
+                                    text: None,
+                                    key: Some("v".to_string()),
+                                    modifiers: vec!["cmd".to_string()],
+                                })
+                            },
+                        );
+                        if paste_attempt.is_ok() {
+                            return Ok(());
+                        }
+                    }
                     for segment in split_text_for_macos_cgevent(text) {
                         match segment {
                             MacOsTextSegment::Return => {
@@ -1060,20 +1088,31 @@ mod enigo_input {
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
                 }
                 "click" | "double_click" => {
+                    let pacing = crate::input_pacing::InputPacingConfig::from_env();
                     if let (Some(x), Some(y)) = (params.x, params.y) {
                         enigo
                             .move_mouse(x, y, Coordinate::Abs)
                             .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        crate::input_pacing::pace_sleep_blocking(pacing.mouse_primer_duration());
                     }
                     let count = if norm_action == "double_click" {
                         2
                     } else {
                         params.clicks.unwrap_or(1).clamp(1, 3)
                     };
-                    for _ in 0..count {
+                    for idx in 0..count {
                         enigo
-                            .button(btn, Direction::Click)
+                            .button(btn, Direction::Press)
                             .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        crate::input_pacing::pace_sleep_blocking(pacing.click_gap_duration());
+                        enigo
+                            .button(btn, Direction::Release)
+                            .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        if idx + 1 < count {
+                            crate::input_pacing::pace_sleep_blocking(
+                                pacing.multi_click_gap_duration(),
+                            );
+                        }
                     }
                 }
                 "scroll" => {
@@ -1108,9 +1147,31 @@ mod enigo_input {
             match params.action.trim().to_ascii_lowercase().as_str() {
                 "release_all" => return self.release_all_modifiers(),
                 "type" => {
+                    let text = params.text.as_deref().unwrap_or("");
+                    if crate::input_pacing::needs_clipboard_paste(text) {
+                        let pacing = crate::input_pacing::InputPacingConfig::from_env();
+                        let clip = crate::clipboard::ClipboardSyncEngine::new("fabushi-input");
+                        let paste_attempt = crate::input_pacing::paste_text_via_clipboard_guarded(
+                            &clip,
+                            text,
+                            pacing.clipboard_restore_duration(),
+                            || {
+                                let mut enigo = self.enigo.lock();
+                                let _ = enigo.key(Key::Control, Direction::Press);
+                                let res = enigo
+                                    .key(Key::Unicode('v'), Direction::Click)
+                                    .map_err(|e| RemoteEngineError::Other(e.to_string()));
+                                let _ = enigo.key(Key::Control, Direction::Release);
+                                res
+                            },
+                        );
+                        if paste_attempt.is_ok() {
+                            return Ok(());
+                        }
+                    }
                     let mut enigo = self.enigo.lock();
                     enigo
-                        .text(params.text.as_deref().unwrap_or(""))
+                        .text(text)
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
                 }
                 act @ ("down" | "up" | "press" | "hotkey") => {

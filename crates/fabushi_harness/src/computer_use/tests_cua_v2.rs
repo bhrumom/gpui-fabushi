@@ -615,15 +615,13 @@ fn stream_event_bus_and_trajectory_store_emit_lifecycle_and_enforce_bounds() {
         AgentCursorPresenceDto {
             session_id: "sess-ui".to_string(),
             label: "Fabushi Agent".to_string(),
-            x: 320,
-            y: 240,
-            nx: 0.25,
-            ny: 0.30,
+            x: 320, y: 240, nx: 0.25, ny: 0.30,
             shape: "pointer".to_string(),
             badge: Some("AI".to_string()),
             active_action: Some("click".to_string()),
             is_human: false,
             updated_at_ms: 1_765_000_000_000,
+            ..AgentCursorPresenceDto::default()
         },
     );
     coord.emit_human_checkpoint(

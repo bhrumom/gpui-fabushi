@@ -7,7 +7,8 @@ use fabushi_harness::computer_use::{
 };
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
-    ActionTarget, InputDeliveryMode, StatePredicateDto, TeleportManifestDto, WindowCaptureMode,
+    ActionTarget, InputDeliveryMode, RichCuaAction, StatePredicateDto, TeleportManifestDto,
+    WindowCaptureMode,
 };
 use gpui_telegram_proto::remote_control_contracts::StreamTargetKind;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use super::lease::ComputerControlLease;
 
 /// Honest error returned when CUA actions are invoked without a bound remote computer backend.
 pub const CUA_BACKEND_UNAVAILABLE_ERR: &str =
-    "Computer control backend unavailable: ensure local desktop computer control is enabled or bind an online computer via computer_bind";
+    "CUA backend unavailable: ensure local desktop computer control is enabled or bind an online computer via computer_bind";
 
 /// Canonical structured refusal decoded from a CUA driver/runtime error for actionable LLM recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +113,7 @@ pub fn parse_structured_cua_refusal(raw_error: &str) -> Option<StructuredCuaRefu
             (
                 "unsupported_delivery",
                 Some("foreground"),
-                "Requested delivery mode is unsupported for this target scope. For window actions, use `target={\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"background\"`, or escalate a single action to `delivery=\"foreground\"` (auto-restores focus/cursor).",
+                "Requested delivery mode is unsupported for this target scope. For window actions, use `target={\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"auto\"` or `\"background\"`, or escalate a single action to `delivery=\"foreground\"` (auto-restores focus/cursor).",
             )
         } else {
             return None;
@@ -174,6 +175,30 @@ pub struct TargetedCuaRequest {
     pub modifiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_frame_id: Option<u64>,
+}
+
+/// Extended CUA 2.0 observation options (`since`, `query`, `tree_format`, fast-look, image scale).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowStateV2Options {
+    pub since: Option<String>,
+    pub query: Option<String>,
+    pub tree_format: Option<String>,
+    pub include_accessibility_tree: Option<bool>,
+    pub max_image_dimension: Option<u32>,
+}
+
+/// Extended CUA 2.0 targeted-action options (`som_id`, one-use `capture_id`, `coord_space`,
+/// post-action screenshot, and typed [`RichCuaAction`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TargetedCuaV2Options {
+    pub som_id: Option<u32>,
+    pub capture_id: Option<String>,
+    pub coord_space: Option<String>,
+    pub include_post_screenshot: Option<bool>,
+    pub rich_action: Option<RichCuaAction>,
+    pub button: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -354,14 +379,26 @@ impl CuaExecutor {
         }
 
         let req = match action {
-            CuaAction::Click { x, y, .. } => AgentComputerExecInput {
-                node_id: effective_node,
-                caller_bot_id: bot_id,
-                op: "click".to_string(),
-                x: Some(*x),
-                y: Some(*y),
-                ..Default::default()
-            },
+            CuaAction::Click { x, y, button } => {
+                let norm_btn = button.trim().to_ascii_lowercase();
+                let (click_op, resolved_button) = match norm_btn.as_str() {
+                    "right" | "right_click" | "secondary" => ("right_click", "right"),
+                    "middle" | "middle_click" => ("middle_click", "middle"),
+                    "double" | "double_click" => ("double_click", "double"),
+                    "triple" | "triple_click" => ("triple_click", "triple"),
+                    "" | "left" | "left_click" => ("click", "left"),
+                    other => ("click", other),
+                };
+                AgentComputerExecInput {
+                    node_id: effective_node,
+                    caller_bot_id: bot_id,
+                    op: click_op.to_string(),
+                    x: Some(*x),
+                    y: Some(*y),
+                    button: Some(resolved_button.to_string()),
+                    ..Default::default()
+                }
+            }
             CuaAction::MoveCursor { x, y } => AgentComputerExecInput {
                 node_id: effective_node,
                 caller_bot_id: bot_id,
@@ -500,6 +537,40 @@ impl CuaExecutor {
         capture_mode: Option<WindowCaptureMode>,
         crop_bounds: Option<[i32; 4]>,
     ) -> Result<AgentComputerExecOutput> {
+        Self::get_window_state_v2_via_provider(
+            provider,
+            user_id,
+            bot_id,
+            node_id,
+            session_id,
+            pid,
+            window_id,
+            max_depth,
+            include_screenshot,
+            capture_mode,
+            crop_bounds,
+            WindowStateV2Options::default(),
+        )
+        .await
+    }
+
+    /// Captures a CUA 2.0 window snapshot with incremental AX diffs (`since`), server-side `query`,
+    /// `tree_format`, fast-look (`include_accessibility_tree`), and `max_image_dimension`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_window_state_v2_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        session_id: String,
+        pid: u32,
+        window_id: Option<u64>,
+        max_depth: Option<u32>,
+        include_screenshot: Option<bool>,
+        capture_mode: Option<WindowCaptureMode>,
+        crop_bounds: Option<[i32; 4]>,
+        v2: WindowStateV2Options,
+    ) -> Result<AgentComputerExecOutput> {
         if pid == 0 {
             return Err(TelegramError::Validation(
                 "pid must be a positive process ID".into(),
@@ -533,6 +604,11 @@ impl CuaExecutor {
             include_screenshot: effective_include_screenshot,
             capture_mode: capture_mode.map(|m| m.as_str().to_string()),
             crop_bounds,
+            since: v2.since,
+            query: v2.query,
+            tree_format: v2.tree_format,
+            include_accessibility_tree: v2.include_accessibility_tree,
+            max_image_dimension: v2.max_image_dimension,
             ..Default::default()
         };
         provider.execute_on_computer(user_id, req).await
@@ -542,6 +618,32 @@ impl CuaExecutor {
     /// anti-stale `element_token`, drag/scroll deltas, and optional `expected_frame_id` drift check).
     pub async fn execute_targeted_action_via_provider(
         request: &TargetedCuaRequest,
+        lease: &ComputerControlLease,
+        current_broker_gen: u64,
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+    ) -> Result<AgentComputerExecOutput> {
+        Self::execute_targeted_action_with_options_via_provider(
+            request,
+            &TargetedCuaV2Options::default(),
+            lease,
+            current_broker_gen,
+            provider,
+            user_id,
+            bot_id,
+            node_id,
+        )
+        .await
+    }
+
+    /// Extended generation-fenced CUA 2.0 targeted action carrying `som_id`, one-use `capture_id`,
+    /// `coord_space`, `include_post_screenshot`, and typed [`RichCuaAction`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_targeted_action_with_options_via_provider(
+        request: &TargetedCuaRequest,
+        options: &TargetedCuaV2Options,
         lease: &ComputerControlLease,
         current_broker_gen: u64,
         provider: &dyn ComputerCloudProvider,
@@ -604,9 +706,199 @@ impl CuaExecutor {
             key: request.key.clone(),
             modifiers: request.modifiers.clone(),
             expected_frame_id: request.expected_frame_id,
+            som_id: options.som_id,
+            capture_id: options.capture_id.clone(),
+            coord_space: options.coord_space.clone(),
+            include_post_screenshot: options.include_post_screenshot,
+            rich_action: options.rich_action.clone(),
+            button: options.button.clone(),
             ..Default::default()
         };
 
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Invokes a native application menu bar path (`["File", "Save"]`) on a bound computer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_menu_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        session_id: String,
+        pid: u32,
+        window_id: Option<u64>,
+        menu_path: Vec<String>,
+        delivery: InputDeliveryMode,
+    ) -> Result<AgentComputerExecOutput> {
+        if pid == 0 {
+            return Err(TelegramError::Validation("pid must be positive".into()));
+        }
+        if menu_path.is_empty() {
+            return Err(TelegramError::Validation("menu_path must not be empty".into()));
+        }
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "invoke_menu".to_string(),
+            session_id: Some(session_id),
+            pid: Some(pid),
+            window_id,
+            menu_path,
+            delivery_mode: Some(delivery.as_str().to_string()),
+            ..Default::default()
+        };
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Manages window lifecycle/geometry (`activate|minimize|maximize|restore|close|set_frame`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn window_manage_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        session_id: String,
+        pid: u32,
+        window_id: u64,
+        window_op: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<AgentComputerExecOutput> {
+        if pid == 0 {
+            return Err(TelegramError::Validation("pid must be positive".into()));
+        }
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "window_manage".to_string(),
+            session_id: Some(session_id),
+            pid: Some(pid),
+            window_id: Some(window_id),
+            action: Some(window_op),
+            x,
+            y,
+            width,
+            height,
+            ..Default::default()
+        };
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Launches a local application by name/bundle ID with optional args and URLs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_app_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        target: String,
+        launch_args: Vec<String>,
+        launch_urls: Vec<String>,
+    ) -> Result<AgentComputerExecOutput> {
+        if target.trim().is_empty() {
+            return Err(TelegramError::Validation("target app must not be empty".into()));
+        }
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "launch_app".to_string(),
+            command: Some(target),
+            launch_args,
+            launch_urls,
+            ..Default::default()
+        };
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Terminates an application by PID or bundle ID on a bound computer.
+    pub async fn kill_app_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        pid: Option<u32>,
+        bundle_id: Option<String>,
+    ) -> Result<AgentComputerExecOutput> {
+        if pid.is_none() && bundle_id.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            return Err(TelegramError::Validation(
+                "kill_app requires pid or bundle_id".into(),
+            ));
+        }
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "kill_app".to_string(),
+            pid,
+            bundle_id,
+            ..Default::default()
+        };
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Reads clipboard MIME metadata and optional text payload from a bound computer.
+    pub async fn clipboard_read_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        include_text: bool,
+    ) -> Result<AgentComputerExecOutput> {
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "clipboard_read".to_string(),
+            include_text: Some(include_text),
+            ..Default::default()
+        };
+        provider.execute_on_computer(user_id, req).await
+    }
+
+    /// Writes text, image path, or file path into the clipboard of a bound computer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn clipboard_write_via_provider(
+        provider: &dyn ComputerCloudProvider,
+        user_id: u64,
+        bot_id: Option<u64>,
+        node_id: Option<String>,
+        text: Option<String>,
+        image_path: Option<String>,
+        file_path: Option<String>,
+    ) -> Result<AgentComputerExecOutput> {
+        if text.is_none() && image_path.is_none() && file_path.is_none() {
+            return Err(TelegramError::Validation(
+                "clipboard_write requires at least one of text, image_path, or file_path".into(),
+            ));
+        }
+        let resolved_node =
+            Self::resolve_bound_node_or_unavailable(provider, user_id, bot_id, node_id, None)
+                .await?;
+        let req = AgentComputerExecInput {
+            node_id: Some(resolved_node),
+            caller_bot_id: bot_id,
+            op: "clipboard_write".to_string(),
+            text,
+            image_path,
+            file_path,
+            ..Default::default()
+        };
         provider.execute_on_computer(user_id, req).await
     }
 
@@ -681,10 +973,15 @@ impl CuaExecutor {
     pub fn action_to_protocol(action: &CuaAction) -> ComputerAction {
         match action {
             CuaAction::Click { x, y, button } => {
-                let mouse_button = match button.to_lowercase().as_str() {
-                    "right" => Some(ComputerMouseButton::Right),
-                    "middle" => Some(ComputerMouseButton::Middle),
-                    _ => Some(ComputerMouseButton::Left),
+                let norm = button.trim().to_ascii_lowercase();
+                let (mouse_button, click_count) = match norm.as_str() {
+                    "right" | "right_click" | "secondary" => {
+                        (Some(ComputerMouseButton::Right), Some(1))
+                    }
+                    "middle" | "middle_click" => (Some(ComputerMouseButton::Middle), Some(1)),
+                    "double" | "double_click" => (Some(ComputerMouseButton::Left), Some(2)),
+                    "triple" | "triple_click" => (Some(ComputerMouseButton::Left), Some(3)),
+                    _ => (Some(ComputerMouseButton::Left), Some(1)),
                 };
                 ComputerAction {
                     action: ComputerActionKind::Click,
@@ -694,7 +991,7 @@ impl CuaExecutor {
                     y2: None,
                     path: None,
                     button: mouse_button,
-                    click_count: Some(1),
+                    click_count,
                     text: None,
                     key: None,
                     wait_ms: None,
@@ -1691,5 +1988,72 @@ mod tests {
         .expect("trajectory summary ok");
         assert_eq!(summary["count"], 1);
         assert!(!summary.to_string().contains("U0VDUkVUX0ZSQU1F"));
+    }
+
+    #[tokio::test]
+    async fn click_button_forwarding_and_v2_rich_ops_dispatch() {
+        let provider = StubProvider::new(vec![online_node()]);
+        let mut broker = ComputerLeaseBroker::new();
+        let lease = broker.acquire_lease("sess-btn", "local:mac-1").expect("lease");
+        let broker_gen = broker.current_generation();
+
+        for (btn, expected_op, expected_btn) in [
+            ("right", "right_click", "right"),
+            ("middle", "middle_click", "middle"),
+            ("double", "double_click", "double"),
+            ("triple", "triple_click", "triple"),
+            ("left", "click", "left"),
+        ] {
+            let act = CuaAction::Click {
+                x: 120,
+                y: 240,
+                button: btn.to_string(),
+            };
+            let _ = CuaExecutor::execute_action_via_provider(
+                &act,
+                &lease,
+                broker_gen,
+                &provider,
+                7,
+                Some(1),
+                None,
+            )
+            .await
+            .expect("click ok");
+            let calls = provider.calls.lock().unwrap();
+            let last = calls.last().expect("recorded call");
+            assert_eq!(last.op, expected_op);
+            assert_eq!(last.button.as_deref(), Some(expected_btn));
+        }
+
+        let _ = CuaExecutor::invoke_menu_via_provider(
+            &provider,
+            7,
+            Some(1),
+            None,
+            "sess-btn".into(),
+            500,
+            Some(10),
+            vec!["File".into(), "Save".into()],
+            InputDeliveryMode::Auto,
+        )
+        .await
+        .expect("invoke_menu ok");
+        let _ = CuaExecutor::clipboard_write_via_provider(
+            &provider,
+            7,
+            Some(1),
+            None,
+            Some("你好".into()),
+            None,
+            None,
+        )
+        .await
+        .expect("clipboard_write ok");
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls[calls.len() - 2].op, "invoke_menu");
+        assert_eq!(calls[calls.len() - 2].menu_path, vec!["File", "Save"]);
+        assert_eq!(calls[calls.len() - 1].op, "clipboard_write");
+        assert_eq!(calls[calls.len() - 1].text.as_deref(), Some("你好"));
     }
 }

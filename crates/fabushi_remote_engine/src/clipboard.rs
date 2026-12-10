@@ -613,6 +613,22 @@ impl ClipboardSyncEngine {
         self.backend.change_count()
     }
 
+    pub fn read_text(&self) -> EngineResult<Option<String>> {
+        self.backend.read_text()
+    }
+
+    pub fn write_text(&self, text: &str) -> EngineResult<()> {
+        self.backend.write_text(text)
+    }
+
+    pub fn read_image_png_b64(&self) -> EngineResult<Option<String>> {
+        self.backend.read_image_png_b64()
+    }
+
+    pub fn write_image_png_b64(&self, b64: &str) -> EngineResult<()> {
+        self.backend.write_image_png_b64(b64)
+    }
+
     /// Polls the OS clipboard and returns `Some(payload)` only when local clipboard contents
     /// changed since the last observed/applied digest (using `change_count()` as fast-path).
     pub fn poll_local_change(&self) -> EngineResult<Option<ClipboardPayloadDto>> {

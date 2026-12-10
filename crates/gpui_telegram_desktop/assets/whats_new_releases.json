@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.44.0",
+    "date": "2026-12-10",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.44.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "系统级自动弹出置顶悬浮窗（PiP）与灵动岛胶囊模式（Dynamic-Notch Pill）：AI 一旦开始操作本机窗口、整屏或远端设备，立即自动弹出跨应用、跨桌面空间与全屏置顶且不抢焦点的原生悬浮监视窗（macOS `NSPanel` 支持 `setHidesOnDeactivate: NO` + `orderFrontRegardless` + 全空间常驻，Windows 支持 `WS_EX_TOPMOST | WS_EX_NOACTIVATE` 与缩放保顶，Linux X11 支持 `_NET_WM_STATE_ABOVE | _NET_WM_STATE_STICKY`），支持一键在实时画中画与顶部灵动胶囊间切换、实时暂停/恢复、接管控制（含 `Control+Option` / `Ctrl+Alt` 键盘释放快捷键）、停止当前 AI 回合、轨迹点击标记回放及自动缩放快进 MP4 导出。",
+            "全面实现原生 MIT Rust 桌面操控（Computer Use 2.0）能力对标与体验升级：默认启用编号标记 SoM + OS 原生 OCR 融合视觉定位、原子一次性 `capture_id` 跨分辨率坐标换算、`since:\"latest\"` 与 `query` 增量 Markdown 无障碍树、`computer_run_steps` 批量多步执行（单回合最多 64 步 + 尾部观测、过期令牌自愈、`batch_nudge` 提示、受控 `flow` 与步数预算护栏）、可配置 3 帧连续视觉历史与操作后自动截图、拟人化输入节律与画面收敛检测、剪贴板保护式中文/CJK 无损输入、`Auto` 交付模式自动回退升级、120Hz 动态光标（14 种语义光标准星、柔光环、彗星拖尾、点击微压波纹与 `⌘C`/`↩` 快捷键气泡）、6 项原生丰富动作（菜单栏调用、窗口管理、启动/结束应用、剪贴板读写）、媒体流附着即首关键帧以及 `fabushi computer doctor | status | permissions` 离线诊断 CLI。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治「状态显示本机却静默跑到云端执行」的本机/云端边界泄漏：桌面端在云端 Vault 异步拉取前即同步挂载本地智能体内核并在 Vault 锁定时保持本地就绪，启动初始化期间采用 6 秒本地等待守卫取代静默回退云端；全量统一 15+ 桌面发送路径、WebSocket `SendMessage` 帧与本地 `/` 内联按钮回调的 `skip_server_bot_reply` 契约；修复 `local:<uid>:<device_id>` 作用域节点 ID 本地直连快路径，注入本机预绑定执行上下文，并在会话顶栏下新增本机初始化中 / 云端回复来源清晰提示条。",
+            "进一步加固 `AppShutdownGuard` 析构时断开 `core_engine <-> feed_service` 强引用环与 Windows 移动端脚手架 `\\\\?\\` 扩展路径规范化，确保跨平台关停零泄漏与路径边界一致。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Auto-Pop True Always-On-Top Floating Computer-Use PiP & Dynamic-Notch Pill HUD: the moment an AI agent operates a local window, full desktop, or remote host, Fabushi automatically opens a non-activating, cross-app, cross-Space floating monitor window (macOS `NSPanel` with `setHidesOnDeactivate: NO`, `orderFrontRegardless`, and `CanJoinAllSpaces | FullScreenAuxiliary | Stationary`; Windows `WS_EX_TOPMOST | WS_EX_NOACTIVATE` with TOPMOST-preserving resize; Linux X11 `_NET_WM_STATE_ABOVE | _NET_WM_STATE_STICKY`) featuring 1-click Expanded PiP ↔ Top-Center Dynamic-Notch Pill switching, real Pause/Resume, Human Takeover (with `Control+Option` / `Ctrl+Alt` keyboard release chord and Retina logical coordinate mapping), Stop AI Turn preemption, click-marker trajectory replay, and auto-zoom fast-forward MP4 export.",
+            "Full clean-room MIT Rust Computer Use 2.0 parity: default numbered SoM + OS-native OCR visual grounding, single-use `capture_id` + `DesktopCaptureScale` multi-DPI coordinate mapping, `since:\"latest\"` & `query` incremental Markdown AX trees, `computer_run_steps` multi-action batching (up to 64 steps + trailing `observe`, 1x stale-token self-heal, `batch_nudge`, bounded `flow` AST, and fail-closed `CuaSessionBudgetRegistry`), configurable 3-frame vision history with automatic post-action screenshots, human-paced `InputPacingConfig` + damage-settle detection, clipboard-guarded CJK/IME typing, `Auto` delivery escalation, 120Hz living cursor visuals (14 `CursorShape` glyphs, radial halo, comet trail, click squish/ripple, and `⌘C`/`↩` key-combo HUD chips), 6 native rich operations (`invoke_menu`, `window_manage`, `launch_app`, `kill_app`, `clipboard_read/write`), keyframe-on-attach `/media` WS streaming, and offline `fabushi computer doctor | status | permissions` CLI diagnostics."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened the Local-vs-Cloud execution boundary so local desktop chats never silently hijack to cloud Linux: eagerly attaches the in-process local Fabushi engine before async cloud vault RPCs and preserves local readiness while the vault is locked, replaces silent startup cloud fallback with a 6s local bootstrap waiter, unifies `skip_server_bot_reply` across all 15+ desktop send paths, WebSocket `SendMessage` frames, and local `/` inline callbacks, fixes `local:<uid>:<device_id>` fast-path local matching, injects pre-bound local execution context, and surfaces an explicit execution-surface clarity strip below the session HUD.",
+            "Hardened server teardown (`AppShutdownGuard::drop` clears `FabushiFeedService` driver to break `core_engine <-> feed_service` reference cycles alongside `GatewayHub` teardown guard) and Windows `\\\\?\\` extended-path normalization in `mobile_ffi.rs`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.43.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.43.0",

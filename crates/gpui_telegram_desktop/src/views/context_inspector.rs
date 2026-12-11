@@ -928,15 +928,32 @@ impl ContextInspector {
             )
             .shape
         });
+        let lower_raw = fab.avatar_shape.trim().to_ascii_lowercase();
+        let is_explicit_hc = lower_raw.starts_with("sutra:")
+            || lower_raw.starts_with("headcase:")
+            || lower_raw.starts_with("core:")
+            || lower_raw.starts_with("plush:");
         let head_case_spec = if parsed.style_flat {
             None
-        } else {
+        } else if let Some(prism_shape) = parsed.prism_shape {
+            Some(prism_shape.wire_id().to_string())
+        } else if is_explicit_hc {
             parsed.head_case.map(|hc| hc.wire_id().to_string())
+        } else {
+            let default_prism = parsed
+                .shape
+                .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
+                .unwrap_or_else(|| fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_base));
+            Some(default_prism.wire_id().to_string())
         };
         let expression = parsed.expression.unwrap_or(BloubExpression::Neutre);
-        let color = parsed
-            .color_hex
-            .unwrap_or_else(|| fab.avatar_color.trim().to_string());
+        let color = if fabushi_ui_specs::avatar::PrismColorId::parse(&fab.avatar_color).is_some() {
+            fab.avatar_color.trim().to_ascii_lowercase()
+        } else {
+            parsed
+                .color_hex
+                .unwrap_or_else(|| fab.avatar_color.trim().to_string())
+        };
         let custom_photo = self
             .bot_avatar_custom_photo
             .clone()
@@ -960,14 +977,14 @@ impl ContextInspector {
         self.bot_avatar_editor_draft.as_mut()
     }
 
-    /// Updates only the modal draft's Head Cases vs Flat style (does not persist until Save).
+    /// Updates only the modal draft's 3D Prism/Head Cases vs Flat style (does not persist until Save).
     pub fn set_bot_avatar_draft_style_flat(&mut self, style_flat: bool) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.style_flat = style_flat;
         }
     }
 
-    /// Updates only the modal draft's explicit Head Cases wire spec (`sutra:*` or `headcase:*`).
+    /// Updates only the modal draft's explicit wire spec (`prism:*`, `sutra:*`, or `headcase:*`).
     pub fn set_bot_avatar_draft_head_case(&mut self, spec: impl Into<String>) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.style_flat = false;
@@ -994,7 +1011,7 @@ impl ContextInspector {
         }
     }
 
-    /// Updates only the modal draft's color (`""` for Auto, or `#rrggbb` / named hue; does not persist until Save).
+    /// Updates only the modal draft's color (`""` for Auto, Prism colorway ID, `#rrggbb`, or named hue).
     pub fn set_bot_avatar_draft_color(&mut self, color: impl Into<String>) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.color = color.into();
@@ -1009,14 +1026,14 @@ impl ContextInspector {
         }
     }
 
-    /// Resets the modal draft to default Head Case (`sutra:shakya`) / Neutre / Auto color (does not persist until Save).
+    /// Resets the modal draft to default Fabushi Prism (`prism:bell` + `prism_rainbow`).
     pub fn reset_bot_avatar_draft(&mut self) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.style_flat = false;
             draft.shape = BloubShape::Cercle;
-            draft.head_case_spec = Some("sutra:shakya".to_string());
+            draft.head_case_spec = Some("prism:bell".to_string());
             draft.expression = BloubExpression::Neutre;
-            draft.color.clear();
+            draft.color = "prism_rainbow".to_string();
             draft.custom_photo = None;
             draft.remove_custom_photo = true;
         }
@@ -1572,8 +1589,15 @@ impl ContextInspector {
             self.active_fabushi_bot = bot.clone();
             self.bot_avatar_style_flat = parsed_avatar.style_flat;
             if !same_modal_bot {
-                if let Some(hc) = parsed_avatar.head_case {
-                    self.bot_avatar_category_tab = u8::from(hc.is_crew());
+                let lower_raw = b.avatar_shape.trim().to_ascii_lowercase();
+                let is_explicit_hc = lower_raw.starts_with("sutra:")
+                    || lower_raw.starts_with("headcase:")
+                    || lower_raw.starts_with("core:")
+                    || lower_raw.starts_with("plush:");
+                if parsed_avatar.prism_shape.is_some() || !is_explicit_hc {
+                    self.bot_avatar_category_tab = 0;
+                } else if let Some(hc) = parsed_avatar.head_case {
+                    self.bot_avatar_category_tab = if hc.is_crew() { 2 } else { 1 };
                 }
             }
             self.bot_avatar_expression =

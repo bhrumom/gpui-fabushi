@@ -21,6 +21,9 @@ pub fn parse_fabushi_hex_color(hex_or_name: &str) -> Option<u32> {
     if let Some(spec) = GROK_COLOR_PALETTE.iter().find(|spec| spec.id == lower) {
         return Some(spec.swatch_rgb);
     }
+    if let Some(pcol) = fabushi_ui_specs::avatar::PrismColorId::parse(&lower) {
+        return Some(pcol.swatch_rgb());
+    }
     let clean = trimmed.trim_start_matches('#');
     if clean.len() == 6 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         u32::from_str_radix(clean, 16).ok()
@@ -166,27 +169,32 @@ pub fn legacy_shape_to_bloub_shape(
 }
 
 /// Parsed representation of a Fabushi / OpenBot `avatar_shape` + `avatar_color` pair,
-/// supporting `sutra:<id>`, `headcase:<id>`, `plush:<shape>[.<expr>]`, `bloub:<shape>[.<expr>]`,
-/// legacy Grok shape aliases, `#rrggbb` hex colors, named hues, and empty Auto color.
+/// supporting `prism:<id>`, `sutra:<id>`, `headcase:<id>`, `plush:<shape>[.<expr>]`,
+/// `bloub:<shape>[.<expr>]`, legacy Grok shape aliases, Prism colorway IDs, `#rrggbb` hex colors,
+/// named hues, and empty Auto color.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFabushiAvatarSpec {
     pub style_flat: bool,
     pub shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
     pub head_case: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
+    pub prism_shape: Option<fabushi_ui_specs::avatar::PrismShapeId>,
+    pub prism_color: Option<fabushi_ui_specs::avatar::PrismColorId>,
     pub expression: Option<fabushi_ui_specs::contracts::avatar::BloubExpression>,
     pub hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     pub color_hex: Option<String>,
 }
 
 /// Parses a Fabushi / OpenBot `avatar_shape` and `avatar_color` pair into canonical style,
-/// silhouette, optional 2.5D Head Case identity, optional expression override, named hue, and
-/// lowercase `#rrggbb` hex color.
+/// silhouette, optional Fabushi Prism 3D-SDF shape/colorway, optional 2.5D Head Case identity,
+/// optional expression override, named hue, and lowercase `#rrggbb` hex color.
 pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabushiAvatarSpec {
     use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
     use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubExpression, BloubShape};
 
     let lower_shape = raw_shape.trim().to_ascii_lowercase();
     let style_flat = lower_shape == "bloub" || lower_shape.starts_with("bloub:");
+    let is_prism_prefixed = lower_shape == "prism" || lower_shape.starts_with("prism:");
     let is_head_case_prefixed = lower_shape.starts_with("sutra:")
         || lower_shape.starts_with("headcase:")
         || lower_shape.starts_with("core:");
@@ -198,34 +206,48 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
         Some((s, e)) => (s, Some(e)),
         None => (stripped, None),
     };
-    let shape = if is_head_case_prefixed {
+    let shape = if is_head_case_prefixed || is_prism_prefixed {
         None
     } else {
         BloubShape::parse(shape_tok)
             .or_else(|| legacy_shape_to_bloub_shape(shape_tok))
             .or_else(|| legacy_shape_to_bloub_shape(stripped))
     };
-    let head_case = if style_flat || lower_shape == "classic" || lower_shape.starts_with("grok2d:")
+    let prism_shape = if is_prism_prefixed {
+        if lower_shape == "prism" {
+            Some(PrismShapeId::Bell)
+        } else {
+            PrismShapeId::parse(&lower_shape)
+        }
+    } else {
+        None
+    };
+    let head_case = if style_flat
+        || is_prism_prefixed
+        || lower_shape == "classic"
+        || lower_shape.starts_with("grok2d:")
     {
         None
     } else if is_head_case_prefixed {
         HeadCaseId::parse(&lower_shape)
     } else if lower_shape.starts_with("plush:") {
         HeadCaseId::parse(&format!("plush:{shape_tok}"))
-    } else if matches!(lower_shape.as_str(), "" | "blob" | "teardrop" | "plush" | "sutra" | "headcase")
-    {
+    } else if matches!(
+        lower_shape.as_str(),
+        "" | "blob" | "teardrop" | "plush" | "sutra" | "headcase"
+    ) {
         None
     } else {
-        HeadCaseId::parse(shape_tok)
-            .or_else(|| shape.map(HeadCaseId::from_bloub_shape))
+        HeadCaseId::parse(shape_tok).or_else(|| shape.map(HeadCaseId::from_bloub_shape))
     };
-    let expression = if is_head_case_prefixed {
+    let expression = if is_head_case_prefixed || is_prism_prefixed {
         None
     } else {
         expr_tok.and_then(BloubExpression::parse)
     };
 
     let trimmed_color = raw_color.trim();
+    let prism_color = PrismColorId::from_color_spec(trimmed_color);
     let mut hue = None;
     let mut color_hex = None;
     if !trimmed_color.is_empty() {
@@ -249,6 +271,8 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
                 if fabushi_ui_specs::contracts::avatar::is_avatar_color(&formatted) {
                     color_hex = Some(formatted);
                 }
+            } else if let Some(pc) = PrismColorId::parse(trimmed_color) {
+                color_hex = Some(pc.swatch_hex().to_string());
             }
         }
     }
@@ -257,6 +281,8 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
         style_flat,
         shape,
         head_case,
+        prism_shape,
+        prism_color,
         expression,
         hue,
         color_hex,
@@ -471,6 +497,55 @@ pub fn render_head_case_bot_avatar_interactive(
     )
 }
 
+/// Renders a live interactive Fabushi Prism 3D-SDF Rainbow & Jewel Laser avatar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prism_bot_avatar_interactive(
+    instance_key: impl Into<String>,
+    hover_group_key: Option<&str>,
+    seed: &str,
+    shape: fabushi_ui_specs::avatar::PrismShapeId,
+    color: fabushi_ui_specs::avatar::PrismColorId,
+    size_px: f32,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
+    working_faces: bool,
+    motion: crate::components::bloub_avatar::AvatarMotionMode,
+    follow_pointer: bool,
+    cutout_ring: Option<crate::components::bloub_avatar::SidebarPlushRingKind>,
+    dark_scheme: bool,
+) -> Div {
+    use crate::components::bloub_avatar::{
+        AgentAvatarProps, LiveAvatarSpec, render_live_agent_avatar,
+    };
+    let safe_size = if size_px.is_finite() && size_px > 0.0 {
+        size_px
+    } else {
+        32.0
+    };
+    let clean_seed = if seed.trim().is_empty() {
+        shape.wire_id()
+    } else {
+        seed.trim()
+    };
+    let mut props = AgentAvatarProps::new(clean_seed)
+        .with_size(safe_size)
+        .with_mood(mood)
+        .with_activity(activity)
+        .with_working_faces(working_faces)
+        .with_motion(motion)
+        .with_follow_pointer(follow_pointer)
+        .with_prism_override(Some((shape, color)))
+        .with_allow_hover_face(true);
+    props.cutout_ring = cutout_ring;
+    props.dark_scheme = dark_scheme;
+
+    render_live_agent_avatar(
+        LiveAvatarSpec::new(instance_key, props)
+            .with_optional_hover_group(hover_group_key.map(str::to_string))
+            .with_prism(Some((shape, color))),
+    )
+}
+
 /// Canonical renderer for a cloud-persisted Fabushi/OpenBot bot avatar given its
 /// `(seed / agent_id, raw_shape, raw_color)` — guarantees identical silhouette and character
 /// across Sidebar, Stage Header, Create Group Modal, Global Search, Mention Popup,
@@ -485,6 +560,7 @@ pub fn render_canonical_bot_avatar(
     dark_scheme: bool,
 ) -> Div {
     use crate::components::bloub_avatar::{AvatarMotionMode, PlushCharacterId};
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
     use fabushi_ui_specs::contracts::avatar::{
         AvatarStyle, avatar_style_for_seed, bloub_avatar_profile,
     };
@@ -540,7 +616,32 @@ pub fn render_canonical_bot_avatar(
         );
     }
 
-    if let Some(head_case) = parsed.head_case {
+    if let Some(prism_shape) = parsed.prism_shape {
+        let prism_color = parsed
+            .prism_color
+            .unwrap_or_else(|| PrismColorId::resolve(None, prism_shape, clean_seed));
+        return render_prism_bot_avatar_interactive(
+            instance_key,
+            None,
+            clean_seed,
+            prism_shape,
+            prism_color,
+            size_px,
+            mood,
+            activity,
+            false,
+            AvatarMotionMode::Hover,
+            false,
+            None,
+            dark_scheme,
+        );
+    }
+
+    let is_explicit_head_case = lower_shape.starts_with("sutra:")
+        || lower_shape.starts_with("headcase:")
+        || lower_shape.starts_with("core:")
+        || lower_shape.starts_with("plush:");
+    if is_explicit_head_case && let Some(head_case) = parsed.head_case {
         return render_head_case_bot_avatar_interactive(
             instance_key,
             None,
@@ -560,7 +661,8 @@ pub fn render_canonical_bot_avatar(
     let stripped = lower_shape
         .strip_prefix("plush:")
         .unwrap_or(lower_shape.as_str());
-    if let Some(character) = PlushCharacterId::parse(stripped) {
+    if lower_shape.starts_with("plush:") && let Some(character) = PlushCharacterId::parse(stripped)
+    {
         return render_plush_bot_avatar_interactive(
             instance_key,
             None,
@@ -580,15 +682,20 @@ pub fn render_canonical_bot_avatar(
         );
     }
 
-    render_plush_bot_avatar_interactive_with_expression(
+    // Default bots (empty shape or legacy geometric names) render with Fabushi Prism 3D-SDF!
+    let default_shape = parsed
+        .shape
+        .map(PrismShapeId::from_bloub_shape)
+        .unwrap_or_else(|| PrismShapeId::from_seed(clean_seed));
+    let default_color = parsed
+        .prism_color
+        .unwrap_or_else(|| PrismColorId::resolve(None, default_shape, clean_seed));
+    render_prism_bot_avatar_interactive(
         instance_key,
         None,
         clean_seed,
-        parsed.shape,
-        None,
-        parsed.expression,
-        parsed.hue,
-        parsed.color_hex.as_deref(),
+        default_shape,
+        default_color,
         size_px,
         mood,
         activity,
@@ -636,6 +743,39 @@ fn is_usable_custom_avatar_url(url: &str) -> bool {
         return std::path::Path::new(fs_path).is_file();
     }
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// 16 Original Fabushi Prism 3D-SDF Rainbow & Jewel Laser avatar presets (`prism:*` wire tokens).
+pub const FABUSHI_PRISM_AVATAR_PRESETS: [(&str, &str); 16] = [
+    ("prism:bell", "醒神小铃 · BELL"),
+    ("prism:paperplane", "折纸飞翼 · PLANE"),
+    ("prism:lantern", "浮光灯笼 · LANTERN"),
+    ("prism:mushroom", "蘑菇小灯 · MUSHROOM"),
+    ("prism:rocket", "口袋火箭 · ROCKET"),
+    ("prism:teacup", "暖心茶杯 · TEACUP"),
+    ("prism:teapot", "胖茶壶 · TEAPOT"),
+    ("prism:boat", "折纸小船 · BOAT"),
+    ("prism:crown", "小皇冠 · CROWN"),
+    ("prism:balloon", "漂浮气球 · BALLOON"),
+    ("prism:umbrella", "晴雨小伞 · UMBRELLA"),
+    ("prism:prism", "棱镜晶石 · PRISM"),
+    ("prism:earphone", "耳机团子 · EARPHONE"),
+    ("prism:camera", "拍立得 · CAMERA"),
+    ("prism:kite", "追风风筝 · KITE"),
+    ("prism:key", "秘钥小偶 · KEY"),
+];
+
+/// Resolves the bilingual label (`"醒神小铃 · BELL"`, etc.) for a `prism:*` wire avatar spec.
+pub fn prism_preset_label(raw_shape: &str) -> Option<&'static str> {
+    let trimmed = raw_shape.trim().to_ascii_lowercase();
+    if trimmed == "prism" {
+        return Some(FABUSHI_PRISM_AVATAR_PRESETS[0].1);
+    }
+    if !trimmed.starts_with("prism:") {
+        return None;
+    }
+    let shape = fabushi_ui_specs::avatar::PrismShapeId::parse(&trimmed)?;
+    Some(FABUSHI_PRISM_AVATAR_PRESETS[shape.index()].1)
 }
 
 /// Curated Fabushi《山海经》2.5D Living Avatar presets (`plush:*` wire tokens preserved for
@@ -749,6 +889,8 @@ pub fn head_case_preset_label(raw_shape: &str) -> Option<&'static str> {
     let trimmed = raw_shape.trim().to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed == "classic"
+        || trimmed == "prism"
+        || trimmed.starts_with("prism:")
         || trimmed == "bloub"
         || trimmed.starts_with("bloub:")
         || trimmed.starts_with("grok2d:")
@@ -796,6 +938,7 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
 ) -> Div {
     use crate::components::bloub_avatar::PlushCharacterId;
     use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
     use fabushi_ui_specs::contracts::avatar::{
         AvatarStyle, BloubExpression, BloubShape, avatar_style_for_seed, bloub_avatar_profile,
     };
@@ -817,6 +960,30 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     } else {
         label.trim()
     };
+
+    if lower == "prism" || lower.starts_with("prism:") {
+        let shape = if lower == "prism" {
+            PrismShapeId::Bell
+        } else {
+            PrismShapeId::parse(&lower).unwrap_or_else(|| PrismShapeId::from_seed(base_seed))
+        };
+        let color = PrismColorId::resolve(color_hex.as_deref(), shape, base_seed);
+        return render_prism_bot_avatar_interactive(
+            instance_key,
+            hover_group_key,
+            base_seed,
+            shape,
+            color,
+            safe_size,
+            mood,
+            activity,
+            working_faces,
+            motion,
+            follow_pointer,
+            cutout_ring,
+            dark_scheme,
+        );
+    }
 
     if lower.starts_with("sutra:") || lower.starts_with("headcase:") || lower.starts_with("core:") {
         if let Some(hc) = HeadCaseId::parse(&lower) {
@@ -976,14 +1143,16 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     }
 
     let mapped_shape = legacy_shape_to_bloub_shape(trimmed);
-    render_plush_bot_avatar_interactive(
+    let default_shape = mapped_shape
+        .map(PrismShapeId::from_bloub_shape)
+        .unwrap_or_else(|| PrismShapeId::from_seed(base_seed));
+    let default_color = PrismColorId::resolve(color_hex.as_deref(), default_shape, base_seed);
+    render_prism_bot_avatar_interactive(
         instance_key,
         hover_group_key,
         base_seed,
-        mapped_shape,
-        None,
-        None,
-        explicit_hex,
+        default_shape,
+        default_color,
         safe_size,
         mood,
         activity,
@@ -1131,11 +1300,16 @@ impl Render for Avatar {
                             .with_surface_bg(pal.dialogs_bg),
                     )
                 } else {
-                    let hex_color = format!("#{:06x}", resolved_color & 0xFF_FFFF);
+                    let color_arg = self
+                        .color_spec
+                        .as_deref()
+                        .filter(|c| fabushi_ui_specs::avatar::PrismColorId::parse(c).is_some())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("#{:06x}", resolved_color & 0xFF_FFFF));
                     let paper_hex = format!("#{:06x}", pal.dialogs_bg & 0xFF_FFFF);
                     render_openbot_bot_plush_or_flat(
                         shape,
-                        Some(hex_color),
+                        Some(color_arg),
                         &self.label,
                         self.persona_state,
                         self.size,
@@ -1280,5 +1454,37 @@ mod tests {
             parse_fabushi_avatar_spec("plush:nexo", "").head_case,
             Some(HeadCaseId::Ronin)
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn prism_avatar_presets_and_spec_parser_cover_all_16_shapes_and_16_colors() {
+        use fabushi_ui_specs::avatar::{
+            PRISM_COLOR_COUNT, PRISM_SHAPE_COUNT, PrismColorId, PrismShapeId,
+        };
+        assert_eq!(FABUSHI_PRISM_AVATAR_PRESETS.len(), PRISM_SHAPE_COUNT);
+        assert_eq!(PrismShapeId::ALL.len(), PRISM_SHAPE_COUNT);
+        assert_eq!(PrismColorId::ALL.len(), PRISM_COLOR_COUNT);
+
+        for (idx, &(spec, label)) in FABUSHI_PRISM_AVATAR_PRESETS.iter().enumerate() {
+            let expected = PrismShapeId::ALL[idx];
+            assert_eq!(spec, expected.wire_id());
+            assert_eq!(prism_preset_label(spec), Some(label));
+            let parsed = parse_fabushi_avatar_spec(spec, "prism_rainbow");
+            assert!(!parsed.style_flat);
+            assert_eq!(parsed.prism_shape, Some(expected));
+            assert_eq!(parsed.prism_color, Some(PrismColorId::PrismRainbow));
+            assert_eq!(parsed.head_case, None);
+        }
+
+        for &col in &PrismColorId::ALL {
+            let parsed = parse_fabushi_avatar_spec("prism:bell", col.as_str());
+            assert_eq!(parsed.prism_shape, Some(PrismShapeId::Bell));
+            assert_eq!(parsed.prism_color, Some(col));
+            assert_eq!(parse_fabushi_hex_color(col.as_str()), Some(col.swatch_rgb()));
+        }
+
+        assert_eq!(prism_preset_label("bloub:fantome"), None);
+        assert_eq!(prism_preset_label("sutra:shakya"), None);
+        assert_eq!(prism_preset_label(""), None);
     }
 }

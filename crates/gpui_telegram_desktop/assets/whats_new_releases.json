@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.51.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.51.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出 **Fabushi Prism「彩虹宝石镭射」3D-SDF 活体头像引擎**：纯 Rust 编写 3D 有符号距离场（SDF）光线步进与菲涅尔全息着色器，内置 **16 款原创立体日常器物造型**（晴风铃、折纸飞机、流光灯笼、星伞菇、星际火箭、云雾茶杯、圆润茶壶、折纸小船、流星皇冠、浮空热气球、折伞、水晶三棱镜、头戴耳机、复古相机、菱形风筝、星芒钥匙）与 **16 套高表现力配色**（8 套全光谱彩虹 / CD 镭射箔 / 黑曜石油光彩虹 + 8 套高饱和宝石渐变），零外部素材、零贴图依赖。",
+            "打造极具辨识度的「透明镂空灵动表情」与全态互动动效：通过 `destination-out` 透明镂空眼睑雕琢 14 种神态，直接透出聊天背景与明暗主题底色；支持实时指针跟随目光与全息虹彩相位偏移、悬停抚摸眯眼微笑、连续点击四段趣味反应（轻弹、旋转撒花、双圈旋转撒花、晕眩 X 眼，彩纸严格合成于本体后方不遮挡表情）以及 7 种助手运行态动画，静止时自动退回 0 FPS 零开销。",
+            "全面升级全端助手头像体验与三大选型工作台：新创建助手向导、右侧资料抽屉与居中身份编辑弹窗统一升级为「彩虹 · 16 / 佛经 · 12 / 山海 · 18」三标签画廊，并配备真实渲染的多段渐变彩虹宝石色球（16 色 + 自动配色 `A`）、一键随机 Prism 组合及默认 `prism:bell` 重置；同时 100% 向下兼容既有佛经人像（`sutra:*`）、山海工坊（`headcase:*` / `plush:*`）、扁平（`bloub:*`）与经典首字母头像。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the pure-Rust **Fabushi Prism 3D-SDF Rainbow & Jewel Laser Living Avatar Engine**: real-time 3D signed-distance-field raymarching and Fresnel holographic shading featuring **16 original sculpted everyday objects** (Wind Bell, Paper Plane, Glow Lantern, Star Mushroom, Star Rocket, Cloud Teacup, Cozy Teapot, Paper Boat, Meteor Crown, Sky Balloon, Rain Umbrella, Crystal Prism, Studio Headphone, Retro Camera, Wind Kite, Star Key) paired with **16 vivid colorways** (8 full-spectrum Rainbows / CD-foil / Obsidian oil-slick iridescence + 8 hyper-vivid Jewel palettes), with zero external texture or asset dependencies.",
+            "Crafted signature transparent cutout expressions and tactile micro-interactions: 14 SDF-lidded cutout eye faces (`destination-out`) let the true chat surface shine through across light and dark themes, complete with pointer gaze tracking and Fresnel rainbow phase shift, hover petting happy arches, 4-stage click pokes (bounce, spin + behind-body confetti, double spin + confetti, dizzy X eyes), and 7 live assistant mood states — settling cleanly to 0 FPS when idle.",
+            "Upgraded all three desktop avatar studios (Create Assistant dialog, Bot Inspector popover, and centered Identity & Avatar modal) with a unified 3-tab gallery (`Prism · 16` / `Sutra · 12` / `Crew · 18`), true multi-stop rainbow & jewel orb swatches, one-click Prism Shuffle, and `prism:bell` Reset, while preserving 100% backward compatibility with existing Sutra (`sutra:*`), Crew (`headcase:*` / `plush:*`), Flat (`bloub:*`), and Classic avatars."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.50.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.50.0",

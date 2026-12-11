@@ -55,6 +55,46 @@ pub const GROK_AVATAR_COLOR_IDS: [&str; 11] = [
     "gray",
 ];
 
+/// Canonical Fabushi Prism 3D-SDF avatar wire shapes (16 original sculpted objects).
+pub const PRISM_AVATAR_SHAPES: [&str; 16] = [
+    "prism:bell",
+    "prism:paperplane",
+    "prism:lantern",
+    "prism:mushroom",
+    "prism:rocket",
+    "prism:teacup",
+    "prism:teapot",
+    "prism:boat",
+    "prism:crown",
+    "prism:balloon",
+    "prism:umbrella",
+    "prism:prism",
+    "prism:earphone",
+    "prism:camera",
+    "prism:kite",
+    "prism:key",
+];
+
+/// Canonical Fabushi Prism Rainbow & Jewel Laser colorway IDs (8 Vivid Rainbows + 8 Hyper Jewels).
+pub const PRISM_AVATAR_COLOR_IDS: [&str; 16] = [
+    "prism_rainbow",
+    "candy_holo",
+    "laser_cd",
+    "tropical_neon",
+    "obsidian_rainbow",
+    "aurora_unicorn",
+    "sunset_rainbow",
+    "cyber_rainbow",
+    "hyper_cobalt",
+    "solar_tangerine",
+    "neon_emerald",
+    "shock_magenta",
+    "ultra_violet",
+    "sunburst_gold",
+    "electric_cyan",
+    "cherry_laser",
+];
+
 /// Grok Bot 0.18 deterministic fallback color IDs (10 non-black palette colors).
 pub const GROK_AVATAR_FALLBACK_COLOR_IDS: [&str; 10] = [
     "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray",
@@ -90,14 +130,16 @@ pub fn grok_shipped_shape_hash(value: &str) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// Resolves an optional persona avatar color into a Grok color ID or uppercase `#RRGGBB` hex,
-/// falling back deterministically via `grok_shipped_color_index(agent_id)`.
+/// Resolves an optional persona avatar color into a Fabushi Prism colorway ID, Grok color ID, or
+/// uppercase `#RRGGBB` hex, falling back deterministically via `grok_shipped_color_index(agent_id)`.
 pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String {
     if let Some(raw) = color {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let lower = trimmed.to_ascii_lowercase();
-            if GROK_AVATAR_COLOR_IDS.contains(&lower.as_str()) {
+            if PRISM_AVATAR_COLOR_IDS.contains(&lower.as_str())
+                || GROK_AVATAR_COLOR_IDS.contains(&lower.as_str())
+            {
                 return lower;
             }
             if trimmed.len() == 7
@@ -121,15 +163,17 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
     GROK_AVATAR_FALLBACK_COLOR_IDS[grok_shipped_color_index(agent_id)].to_string()
 }
 
-/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot / Fabushi
-/// Plush (`plush`, `plush:<id>`), Bloub (`bloub`, `bloub:<id>`), Buddhist Sutra Head Case
-/// (`sutra`, `sutra:<id>`), or Fabushi Crew Head Case (`headcase`, `headcase:<id>`) avatar spec.
+/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe Fabushi Prism
+/// (`prism`, `prism:<id>`), Plush (`plush`, `plush:<id>`), Bloub (`bloub`, `bloub:<id>`),
+/// Buddhist Sutra Head Case (`sutra`, `sutra:<id>`), or Fabushi Crew Head Case
+/// (`headcase`, `headcase:<id>`) avatar spec.
 pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
-    if matches!(normalized, "plush" | "bloub" | "sutra" | "headcase") {
+    if matches!(normalized, "prism" | "plush" | "bloub" | "sutra" | "headcase") {
         return true;
     }
     let Some(rest) = normalized
-        .strip_prefix("plush:")
+        .strip_prefix("prism:")
+        .or_else(|| normalized.strip_prefix("plush:"))
         .or_else(|| normalized.strip_prefix("bloub:"))
         .or_else(|| normalized.strip_prefix("sutra:"))
         .or_else(|| normalized.strip_prefix("headcase:"))
@@ -2806,5 +2850,30 @@ mod tests {
             normalize_fabushi_avatar_shape("sutra:../etc", "bot-1"),
             "sutra:../etc"
         );
+    }
+
+    #[test]
+    fn test_prism_avatar_shape_and_color_validation() {
+        for tok in PRISM_AVATAR_SHAPES {
+            assert!(
+                is_valid_openbot_avatar_shape(tok),
+                "{tok} must pass proto validation"
+            );
+            assert_eq!(normalize_fabushi_avatar_shape(tok, "bot-1"), tok);
+            let upper = tok.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_shape(&upper, "bot-1"), tok);
+        }
+        assert!(is_valid_openbot_avatar_shape("prism"));
+        for bad in ["prism:", "prism:../etc", "prism:bad/path", "prism:a b"] {
+            assert!(
+                !is_valid_openbot_avatar_shape(bad),
+                "{bad} must be rejected"
+            );
+        }
+        for col in PRISM_AVATAR_COLOR_IDS {
+            assert_eq!(normalize_fabushi_avatar_color(col, "bot-1"), col);
+            let upper = col.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_color(&upper, "bot-1"), col);
+        }
     }
 }

@@ -12,6 +12,7 @@ pub mod head_cases_renderer;
 pub mod image_normalizer;
 pub mod live_avatar;
 pub mod plush_felt;
+pub mod prism_renderer;
 pub mod shanhaijing_renderer;
 pub mod silhouettes;
 
@@ -55,6 +56,7 @@ pub use head_cases_renderer::*;
 pub use image_normalizer::*;
 pub use live_avatar::*;
 pub use plush_felt::*;
+pub use prism_renderer::*;
 pub use shanhaijing_renderer::*;
 pub use silhouettes::*;
 
@@ -67,16 +69,23 @@ pub use fabushi_ui_specs::avatar::{
     HEAD_CASE_MAX_ROLL_RAD, HEAD_CASE_MAX_YAW_RAD, HEAD_CASE_POWER_DURATION_SEC, HEAD_CASE_SPECS,
     HEAD_CASE_SUTRA_COUNT, HEAD_CASE_YAWN_DURATION_SEC, HeadCaseBrowKind, HeadCaseFramePose,
     HeadCaseGroup, HeadCaseId, HeadCaseMotionInput, HeadCaseNoseKind, HeadCaseSpec, HeadProjPoint,
-    SHANHAIJING_BEAST_COUNT, SHANHAIJING_CLOUD_ASSET, SHANHAIJING_EMOTE_DURATION_SEC,
+    PRISM_BLINK_DURATION_SEC, PRISM_COLOR_COUNT, PRISM_JEWEL_COUNT, PRISM_LOOP_SEC,
+    PRISM_POWER_DURATION_SEC, PRISM_RAINBOW_COUNT, PRISM_SAFE_MARGIN, PRISM_SHAPE_COUNT,
+    PrismAccentKind, PrismColorGroup, PrismColorId, PrismEyeFace, PrismFinish, PrismFramePose,
+    PrismImpulseKind, PrismMotionInput, PrismNormalSprite, PrismProjectedEye, PrismShaderMode,
+    PrismShapeId, SHANHAIJING_BEAST_COUNT, SHANHAIJING_CLOUD_ASSET, SHANHAIJING_EMOTE_DURATION_SEC,
     SHANHAIJING_SPECS, ShanhaijingBeastId, ShanhaijingBeastParts, ShanhaijingBeastSpec,
     ShanhaijingEyeSpec, ShanhaijingFramePose, ShanhaijingMotionInput, ShanhaijingQuadrupedPose,
     ShanhaijingRigKind, ShanhaijingRigPivots, ShanhaijingRigPose, ShanhaijingSerpentPose,
-    ShanhaijingTailedPose, ShanhaijingWingedPose, evaluate_avatar_spec, head_case_blink_amount,
-    head_case_clamp01, head_case_emote_envelope, head_case_power_envelope, head_case_smoothstep,
-    head_case_yawn_amount, is_valid_head_case_wire_token, majestic_wing_curve,
-    probe_avatar_horizon_cull, probe_avatar_mid_morph, probe_crew_pile_physics,
-    probe_crew_pile_reduced_motion_and_broken_url, project_head_point, sample_head_case_pose,
-    sample_shanhaijing_pose, shanhaijing_blink_amount, shanhaijing_emote_envelope,
+    ShanhaijingTailedPose, ShanhaijingWingedPose, bake_prism_normal_sprite,
+    composite_prism_live_with_sprite, composite_prism_rgba, eval_prism_sdf, evaluate_avatar_spec,
+    head_case_blink_amount, head_case_clamp01, head_case_emote_envelope, head_case_power_envelope,
+    head_case_smoothstep, head_case_yawn_amount, is_valid_head_case_wire_token,
+    is_valid_prism_wire_token, majestic_wing_curve, prism_model_eyes, probe_avatar_horizon_cull,
+    probe_avatar_mid_morph, probe_crew_pile_physics,
+    probe_crew_pile_reduced_motion_and_broken_url, project_head_point, render_prism_swatch_rgba,
+    sample_head_case_pose, sample_prism_pose, sample_shanhaijing_pose, shanhaijing_blink_amount,
+    shanhaijing_emote_envelope,
 };
 
 /// Public type alias matching `CrewPilePhysics`.

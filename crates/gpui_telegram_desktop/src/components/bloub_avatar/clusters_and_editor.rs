@@ -207,6 +207,10 @@ pub struct AgentAvatarProps {
     pub animation_offset: Option<f64>,
     pub shape_override: Option<BloubShape>,
     pub head_case_override: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
+    pub prism_override: Option<(
+        fabushi_ui_specs::avatar::PrismShapeId,
+        fabushi_ui_specs::avatar::PrismColorId,
+    )>,
     pub expression_override: Option<BloubExpression>,
     pub transition: PlushTransition,
     pub follow_pointer: bool,
@@ -247,6 +251,7 @@ impl AgentAvatarProps {
             animation_offset: None,
             shape_override: None,
             head_case_override: None,
+            prism_override: None,
             expression_override: None,
             transition: PlushTransition::Pop,
             follow_pointer: false,
@@ -334,6 +339,17 @@ impl AgentAvatarProps {
         head_case: Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
     ) -> Self {
         self.head_case_override = head_case;
+        self
+    }
+
+    pub fn with_prism_override(
+        mut self,
+        prism: Option<(
+            fabushi_ui_specs::avatar::PrismShapeId,
+            fabushi_ui_specs::avatar::PrismColorId,
+        )>,
+    ) -> Self {
+        self.prism_override = prism;
         self
     }
 
@@ -881,7 +897,10 @@ pub fn render_agent_avatar(
         .unwrap_or(now_sec + resolved.initial_phase);
     let eng_shape = bloub_to_engine_shape(resolved.shape);
 
-    if resolved.style == AvatarStyle::Flat && props.head_case_override.is_none() {
+    if resolved.style == AvatarStyle::Flat
+        && props.head_case_override.is_none()
+        && props.prism_override.is_none()
+    {
         let eng_state = resolved.flat_state.to_parametric();
         let sample = BloubBotEngine::new(eng_shape, resolved.expression, eng_state)
             .sample(sample_t, props.reduced_motion || !resolved.animated);
@@ -913,7 +932,37 @@ pub fn render_agent_avatar(
     };
     let inner_size = (plush_size - 2.0 * border_px).max(8.0);
 
-    let inner_el = if let Some(hc) = props.head_case_override {
+    let inner_el = if let Some((p_shape, p_color)) = props.prism_override {
+        let target_pixels = plush_pixels(inner_size, 2.0);
+        let render_img = if props.reduced_motion || !resolved.animated {
+            super::prism_renderer::cached_static_prism_render_image(
+                p_shape,
+                p_color,
+                fabushi_ui_specs::avatar::PrismFinish::SilkyHolo,
+                props.mood,
+                target_pixels,
+            )
+        } else {
+            let p_in = fabushi_ui_specs::avatar::PrismMotionInput::calm(p_shape, p_color, sample_t)
+                .with_mood(props.mood)
+                .with_activity(props.activity);
+            rgba_to_gpui_render_image(super::prism_renderer::composite_prism_live(
+                &p_in,
+                target_pixels,
+            ))
+        };
+        div()
+            .relative()
+            .w(px(inner_size))
+            .h(px(inner_size))
+            .flex_shrink_0()
+            .child(
+                img(render_img)
+                    .w(px(inner_size))
+                    .h(px(inner_size))
+                    .object_fit(ObjectFit::Contain),
+            )
+    } else if let Some(hc) = props.head_case_override {
         let target_pixels = plush_pixels(inner_size, 2.0);
         let asleep = props.mood == AvatarMood::Asleep || resolved.plush_state == PlushState::Asleep;
         let failed = props.mood == AvatarMood::Failed || resolved.plush_state == PlushState::Failed;
@@ -2251,14 +2300,41 @@ pub fn render_channel_avatar_with_hover(
             Option<BloubShape>,
             Option<PlushCharacterId>,
             Option<fabushi_ui_specs::avatar::head_cases::HeadCaseId>,
+            Option<(
+                fabushi_ui_specs::avatar::PrismShapeId,
+                fabushi_ui_specs::avatar::PrismColorId,
+            )>,
         ) {
             use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
+            use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
             let Some(b) = brief else {
-                return (fallback_id.to_string(), None, None, None);
+                let shape = PrismShapeId::from_seed(fallback_id);
+                let col = PrismColorId::resolve(None, shape, fallback_id);
+                return (fallback_id.to_string(), None, None, None, Some((shape, col)));
             };
             let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
+            let color_opt = b.avatar_color.as_deref();
             if !raw_seed.is_empty() {
                 let lower = raw_seed.to_ascii_lowercase();
+                if lower == "prism" || lower.starts_with("prism:") {
+                    let (spec_part, real_seed) = lower
+                        .split_once('|')
+                        .map(|(s, r)| {
+                            (
+                                s,
+                                if r.trim().is_empty() {
+                                    b.id.as_str()
+                                } else {
+                                    r.trim()
+                                },
+                            )
+                        })
+                        .unwrap_or((lower.as_str(), b.id.as_str()));
+                    let shape = PrismShapeId::parse(spec_part)
+                        .unwrap_or_else(|| PrismShapeId::from_seed(real_seed));
+                    let col = PrismColorId::resolve(color_opt, shape, real_seed);
+                    return (real_seed.to_string(), None, None, None, Some((shape, col)));
+                }
                 if lower.starts_with("sutra:") || lower.starts_with("headcase:") {
                     if let Some((spec_part, real_seed)) = lower.split_once('|') {
                         let seed = if real_seed.trim().is_empty() {
@@ -2267,11 +2343,11 @@ pub fn render_channel_avatar_with_hover(
                             real_seed.trim().to_string()
                         };
                         if let Some(hc) = HeadCaseId::parse(spec_part) {
-                            return (seed, None, None, Some(hc));
+                            return (seed, None, None, Some(hc), None);
                         }
                     }
                     if let Some(hc) = HeadCaseId::parse(&lower) {
-                        return (b.id.clone(), None, None, Some(hc));
+                        return (b.id.clone(), None, None, Some(hc), None);
                     }
                 }
                 if let Some(rest) = lower
@@ -2287,16 +2363,22 @@ pub fn render_channel_avatar_with_hover(
                         };
                         if is_plush {
                             if let Some(ch) = PlushCharacterId::parse(tok) {
-                                return (seed, None, Some(ch), Some(HeadCaseId::from_plush_character(ch)));
+                                return (
+                                    seed,
+                                    None,
+                                    Some(ch),
+                                    Some(HeadCaseId::from_plush_character(ch)),
+                                    None,
+                                );
                             }
                             if let Some(hc) = HeadCaseId::parse(&format!("plush:{tok}")) {
-                                return (seed, None, None, Some(hc));
+                                return (seed, None, None, Some(hc), None);
                             }
                         }
                         let parsed = BloubShape::parse(tok).or_else(|| {
                             crate::components::avatar::legacy_shape_to_bloub_shape(tok)
                         });
-                        return (seed, parsed, None, None);
+                        return (seed, parsed, None, None, None);
                     }
                     if is_plush {
                         if let Some(ch) = PlushCharacterId::parse(rest) {
@@ -2305,21 +2387,32 @@ pub fn render_channel_avatar_with_hover(
                                 None,
                                 Some(ch),
                                 Some(HeadCaseId::from_plush_character(ch)),
+                                None,
                             );
                         }
                         if let Some(hc) = HeadCaseId::parse(&format!("plush:{rest}")) {
-                            return (b.id.clone(), None, None, Some(hc));
+                            return (b.id.clone(), None, None, Some(hc), None);
                         }
                     }
                     if let Some(parsed) = BloubShape::parse(rest)
                         .or_else(|| crate::components::avatar::legacy_shape_to_bloub_shape(rest))
                     {
-                        return (b.id.clone(), Some(parsed), None, None);
+                        return (b.id.clone(), Some(parsed), None, None, None);
                     }
                 }
-                return (raw_seed.to_string(), None, None, None);
+                if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(raw_seed)
+                    == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
+                {
+                    return (raw_seed.to_string(), None, None, None, None);
+                }
+                let shape = PrismShapeId::parse(&lower)
+                    .unwrap_or_else(|| PrismShapeId::from_seed(raw_seed));
+                let col = PrismColorId::resolve(color_opt, shape, raw_seed);
+                return (raw_seed.to_string(), None, None, None, Some((shape, col)));
             }
-            (fallback_id.to_string(), None, None, None)
+            let shape = PrismShapeId::from_seed(fallback_id);
+            let col = PrismColorId::resolve(color_opt, shape, fallback_id);
+            (fallback_id.to_string(), None, None, None, Some((shape, col)))
         };
 
     match layout {
@@ -2336,7 +2429,7 @@ pub fn render_channel_avatar_with_hover(
             let mut row = div().flex().items_center().h(px(eval.size_px));
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
-                let (resolved_seed, resolved_shape, resolved_char, resolved_hc) =
+                let (resolved_seed, resolved_shape, resolved_char, resolved_hc, resolved_prism) =
                     resolve_brief_avatar(brief, agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
@@ -2346,6 +2439,7 @@ pub fn render_channel_avatar_with_hover(
                     )
                     .with_shape_override(resolved_shape)
                     .with_head_case_override(resolved_hc)
+                    .with_prism_override(resolved_prism)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
                 p.cutout_ring = None;
@@ -2360,7 +2454,8 @@ pub fn render_channel_avatar_with_hover(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
                         .with_optional_hover_group(hover_group_owned.clone())
                         .with_character(resolved_char)
-                        .with_head_case(resolved_hc),
+                        .with_head_case(resolved_hc)
+                        .with_prism(resolved_prism),
                 );
                 row = row.child(
                     div()
@@ -2436,7 +2531,7 @@ pub fn render_channel_avatar_with_hover(
                 let (left_px, top_px, circle_d) = slot_rect(cell_idx);
                 let inner_px = (circle_d - 2.0 * border_px).max(8.0);
 
-                let (resolved_seed, resolved_shape, resolved_char, resolved_hc) =
+                let (resolved_seed, resolved_shape, resolved_char, resolved_hc, resolved_prism) =
                     resolve_brief_avatar(brief, &cell.agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
@@ -2446,6 +2541,7 @@ pub fn render_channel_avatar_with_hover(
                     )
                     .with_shape_override(resolved_shape)
                     .with_head_case_override(resolved_hc)
+                    .with_prism_override(resolved_prism)
                     .with_url(brief.and_then(|b| b.avatar_url.clone()))
                     .with_allow_hover_face(true);
                 p.cutout_ring = None;
@@ -2461,7 +2557,8 @@ pub fn render_channel_avatar_with_hover(
                     super::live_avatar::LiveAvatarSpec::new(cell_key, p)
                         .with_optional_hover_group(hover_group_owned.clone())
                         .with_character(resolved_char)
-                        .with_head_case(resolved_hc),
+                        .with_head_case(resolved_hc)
+                        .with_prism(resolved_prism),
                 );
 
                 container = container.child(

@@ -20,8 +20,11 @@ use fabushi_ui_specs::avatar::head_cases::{
     HEAD_CASE_POWER_DURATION_SEC, HeadCaseId, HeadCaseMotionInput, head_case_emote_envelope,
     head_case_power_envelope,
 };
+use fabushi_ui_specs::avatar::prism_catalog::{PrismColorId, PrismFinish, PrismShapeId};
+use fabushi_ui_specs::avatar::prism_motion::{PRISM_POWER_DURATION_SEC, PrismMotionInput};
 use fabushi_ui_specs::contracts::avatar::{
     AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, bloub_avatar_profile,
+    fnv1a_utf16_32,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div, EntityId,
@@ -44,6 +47,7 @@ use super::plush_felt::{
     cached_static_head_case_render_image, plush_pixels, rgba_to_gpui_render_image,
     small_size_eye_scale,
 };
+use super::prism_renderer::{cached_live_prism_render_image, cached_static_prism_render_image};
 use super::silhouettes::DEFAULT_PAPER;
 
 /// Duration after hover-leave, pointer-move, or state/expression change during which the live
@@ -510,7 +514,7 @@ pub fn avatar_clock_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Specification for rendering a live interactive Fabushi 2.5D Head Cases / OpenBot avatar.
+/// Specification for rendering a live interactive Fabushi Prism / Head Cases / OpenBot avatar.
 #[derive(Debug, Clone)]
 pub struct LiveAvatarSpec {
     pub instance_key: String,
@@ -518,17 +522,20 @@ pub struct LiveAvatarSpec {
     pub props: AgentAvatarProps,
     pub character: Option<PlushCharacterId>,
     pub head_case: Option<HeadCaseId>,
+    pub prism: Option<(PrismShapeId, PrismColorId)>,
 }
 
 impl LiveAvatarSpec {
     pub fn new(instance_key: impl Into<String>, props: AgentAvatarProps) -> Self {
         let head_case = props.head_case_override;
+        let prism = props.prism_override;
         Self {
             instance_key: instance_key.into(),
             hover_group_key: None,
             props,
             character: None,
             head_case,
+            prism,
         }
     }
 
@@ -549,6 +556,11 @@ impl LiveAvatarSpec {
 
     pub fn with_head_case(mut self, head_case: Option<HeadCaseId>) -> Self {
         self.head_case = head_case;
+        self
+    }
+
+    pub fn with_prism(mut self, prism: Option<(PrismShapeId, PrismColorId)>) -> Self {
+        self.prism = prism;
         self
     }
 }
@@ -579,6 +591,7 @@ struct LiveAvatarRuntime {
     last_shape: Option<BloubShape>,
     last_color: Option<String>,
     last_character: Option<PlushCharacterId>,
+    last_prism: Option<(PrismShapeId, PrismColorId)>,
     morph_settle_until_sec: f64,
     last_frame_sec: f64,
     last_seen_sec: f64,
@@ -592,8 +605,12 @@ struct LiveAvatarRuntime {
     retired_image: Option<Arc<RenderImage>>,
     /// Timestamp when the hover emote pulse began (`NEG_INFINITY` when idle).
     hover_emote_start_sec: f64,
-    /// Timestamp when a click-triggered 2.8s Head Cases signature power animation began.
+    /// Timestamp when a click-triggered signature power / poke animation began.
     power_start_sec: f64,
+    /// Consecutive click stage (`1` = bounce, `2` = spin+confetti, `3` = double spin, `4` = dizzy).
+    poke_stage: u8,
+    /// Timestamp of the last click poke to advance `poke_stage` within 1.8s.
+    last_poke_sec: f64,
     /// Exponentially smoothed normalized pointer coordinates for silky 2.5D head yaw/pitch turns.
     smooth_pointer: (f64, f64),
     /// Most recent GPUI view `EntityId` captured during `Window::draw()` so click handlers can
@@ -618,6 +635,7 @@ impl LiveAvatarRuntime {
             last_shape: None,
             last_color: None,
             last_character: None,
+            last_prism: None,
             morph_settle_until_sec: 0.0,
             last_frame_sec: f64::NEG_INFINITY,
             last_seen_sec: now_sec,
@@ -626,6 +644,8 @@ impl LiveAvatarRuntime {
             retired_image: None,
             hover_emote_start_sec: f64::NEG_INFINITY,
             power_start_sec: f64::NEG_INFINITY,
+            poke_stage: 0,
+            last_poke_sec: f64::NEG_INFINITY,
             smooth_pointer: (0.0, 0.0),
             last_view_id: None,
             last_is_animating: false,
@@ -734,7 +754,7 @@ fn registry() -> &'static Mutex<LiveAvatarRegistry> {
     LIVE_AVATAR_REGISTRY.get_or_init(|| Mutex::new(LiveAvatarRegistry::default()))
 }
 
-/// Triggers the 2.8s Head Cases signature power animation on `instance_key` at an explicit
+/// Triggers the click signature power / Prism poke animation on `instance_key` at an explicit
 /// timestamp (primarily for deterministic tests; UI callers use [`trigger_live_avatar_power`]).
 pub fn trigger_live_avatar_power_at(instance_key: &str, now_sec: f64) -> Option<EntityId> {
     if instance_key.trim().is_empty() || !now_sec.is_finite() {
@@ -745,6 +765,12 @@ pub fn trigger_live_avatar_power_at(instance_key: &str, now_sec: f64) -> Option<
         .instances
         .entry(instance_key.to_string())
         .or_insert_with(|| LiveAvatarRuntime::new(instance_key, now_sec));
+    if rt.last_poke_sec.is_finite() && (now_sec - rt.last_poke_sec).abs() < 1.85 {
+        rt.poke_stage = (rt.poke_stage % 4) + 1;
+    } else {
+        rt.poke_stage = 1;
+    }
+    rt.last_poke_sec = now_sec;
     rt.power_start_sec = now_sec;
     rt.last_seen_sec = now_sec;
     rt.morph_settle_until_sec = rt
@@ -1274,6 +1300,12 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             optical_box: f32,
                             optical_offset_y: f32,
                         },
+                        Prism {
+                            image: Arc<RenderImage>,
+                            left_px: f32,
+                            top_px: f32,
+                            draw_px: f32,
+                        },
                         HeadCase {
                             image: Arc<RenderImage>,
                             ring_kind: Option<SidebarPlushRingKind>,
@@ -1324,6 +1356,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         let (resolved, interacting_changed) =
                             step_runtime_controller(rt, &resolve_props, interacting, now_ms);
 
+                        let prism_target = spec_arc.prism.or(spec_arc.props.prism_override);
+
                         if resolved.uses_custom_image
                             && let Some(url) = resolved.active_url.as_deref()
                             && let Some(img_arc) = cached_custom_url_render_image(url)
@@ -1354,6 +1388,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             && spec_arc.character.is_none()
                             && spec_arc.head_case.is_none()
                             && spec_arc.props.head_case_override.is_none()
+                            && prism_target.is_none()
                         {
                             let anim_t = now_sec + resolved.initial_phase;
                             let eng_shape = bloub_shape_to_engine(resolved.shape);
@@ -1432,6 +1467,169 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 ink_hex: resolved.color,
                                 optical_box: live_props.optical_box_px() * breathe_scale,
                                 optical_offset_y: live_props.optical_offset_px(),
+                            }
+                        } else if let Some((prism_shape, prism_color)) = prism_target {
+                            let mut prism_changed = interacting_changed;
+                            if rt.last_prism != Some((prism_shape, prism_color)) {
+                                rt.last_prism = Some((prism_shape, prism_color));
+                                prism_changed = true;
+                            }
+                            if live_props.reduced_motion || !window_focused {
+                                rt.smooth_pointer = (0.0, 0.0);
+                            } else {
+                                let elapsed_since_ptr = now_sec - rt.last_pointer_move_sec;
+                                let gaze_returning = !interacting
+                                    && rt.pointer_gaze.is_some()
+                                    && elapsed_since_ptr.is_finite()
+                                    && elapsed_since_ptr > MORPH_SETTLE_SEC * 0.55;
+                                let (tpx, tpy) = if live_props.follow_pointer && !gaze_returning {
+                                    rt.pointer_gaze.unwrap_or((0.0, 0.0))
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                rt.smooth_pointer.0 += (tpx - rt.smooth_pointer.0) * 0.22;
+                                rt.smooth_pointer.1 += (tpy - rt.smooth_pointer.1) * 0.22;
+                            }
+                            if prism_changed && !live_props.reduced_motion && window_focused {
+                                rt.morph_settle_until_sec =
+                                    rt.morph_settle_until_sec.max(now_sec + MORPH_SETTLE_SEC);
+                            }
+                            let prism_power_active = !live_props.reduced_motion
+                                && window_focused
+                                && rt.power_start_sec.is_finite()
+                                && (now_sec - rt.power_start_sec) >= 0.0
+                                && (now_sec - rt.power_start_sec) < PRISM_POWER_DURATION_SEC;
+                            let settling = !live_props.reduced_motion
+                                && window_focused
+                                && now_sec < rt.morph_settle_until_sec;
+                            let is_animating = head_case_should_animate(
+                                resolved.animated,
+                                settling,
+                                interacting,
+                                pointer_anim_active,
+                                prism_power_active,
+                                live_props.reduced_motion,
+                                window_focused,
+                            );
+                            rt.last_is_animating = is_animating;
+                            if !is_animating {
+                                rt.smooth_pointer = (0.0, 0.0);
+                                if !pointer_anim_active {
+                                    rt.pointer_gaze = None;
+                                }
+                            }
+                            let target_pixels = plush_pixels(base_size, scale_factor);
+                            if !is_animating {
+                                if let Some(old) = rt.retired_image.take() {
+                                    if Arc::strong_count(&old) <= 1 {
+                                        to_drop.push(old);
+                                    }
+                                }
+                                if let Some(prev) = rt.current_image.take() {
+                                    rt.retired_image = Some(prev);
+                                }
+                                rt.current_image_pixels = 0;
+                                let static_img = cached_static_prism_render_image(
+                                    prism_shape,
+                                    prism_color,
+                                    PrismFinish::SilkyHolo,
+                                    live_props.mood,
+                                    target_pixels,
+                                );
+                                PaintPlan::Prism {
+                                    image: static_img,
+                                    left_px: 0.0,
+                                    top_px: 0.0,
+                                    draw_px: base_size,
+                                }
+                            } else {
+                                let target_fps = if settling
+                                    || interacting
+                                    || pointer_anim_active
+                                    || prism_power_active
+                                    || !live_props.motion.is_static()
+                                {
+                                    HEAD_CASE_INTERACTIVE_FPS
+                                } else {
+                                    HEAD_CASE_WORKING_FPS
+                                };
+                                requested_fps = Some(target_fps);
+                                let min_dt = 1.0 / f64::from(target_fps.max(1));
+                                let need_fresh = rt.current_image.is_none()
+                                    || rt.current_image_pixels != target_pixels
+                                    || prism_changed
+                                    || prism_power_active
+                                    || (now_sec - rt.last_frame_sec) >= min_dt * 0.85;
+                                let img_to_paint = if need_fresh {
+                                    let anim_t = now_sec + resolved.initial_phase;
+                                    let power_t = if prism_power_active {
+                                        Some(
+                                            ((now_sec - rt.power_start_sec)
+                                                / PRISM_POWER_DURATION_SEC)
+                                                .clamp(0.001, 0.999),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let has_gaze = rt.smooth_pointer.0.abs() > 0.015
+                                        || rt.smooth_pointer.1.abs() > 0.015;
+                                    let pointer_xy = if live_props.follow_pointer
+                                        && window_focused
+                                        && (rt.pointer_gaze.is_some() || has_gaze)
+                                    {
+                                        Some(rt.smooth_pointer)
+                                    } else {
+                                        None
+                                    };
+                                    let mut p_in = PrismMotionInput::calm(
+                                        prism_shape,
+                                        prism_color,
+                                        anim_t,
+                                    )
+                                    .with_mood(live_props.mood)
+                                    .with_activity(live_props.activity);
+                                    p_in.petting = interacting
+                                        && live_props.allow_hover_face.unwrap_or(true);
+                                    p_in.pet_side = rt.smooth_pointer.0;
+                                    p_in.pointer_xy = pointer_xy;
+                                    p_in.power_t = power_t;
+                                    p_in.poke_stage = rt.poke_stage;
+                                    p_in.seed_hash = fnv1a_utf16_32(&live_props.seed);
+                                    p_in.reduced_motion = live_props.reduced_motion;
+                                    let (fresh, evicted) =
+                                        cached_live_prism_render_image(&p_in, target_pixels);
+                                    for ev in evicted {
+                                        if Arc::strong_count(&ev) <= 1 {
+                                            to_drop.push(ev);
+                                        }
+                                    }
+                                    let same_frame =
+                                        rt.current_image.as_ref().is_some_and(|cur| {
+                                            cur.id == fresh.id || Arc::ptr_eq(cur, &fresh)
+                                        });
+                                    if !same_frame {
+                                        if let Some(old) = rt.retired_image.take() {
+                                            if Arc::strong_count(&old) <= 1 {
+                                                to_drop.push(old);
+                                            }
+                                        }
+                                        rt.retired_image =
+                                            rt.current_image.replace(fresh.clone());
+                                    }
+                                    rt.current_image_pixels = target_pixels;
+                                    rt.last_frame_sec = now_sec;
+                                    fresh
+                                } else {
+                                    rt.current_image
+                                        .clone()
+                                        .expect("current_image present when !need_fresh")
+                                };
+                                PaintPlan::Prism {
+                                    image: img_to_paint,
+                                    left_px: 0.0,
+                                    top_px: 0.0,
+                                    draw_px: base_size,
+                                }
                             }
                         } else {
                             let (changed, settling) = sync_plush_renderer(
@@ -1746,6 +1944,45 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 DEFAULT_PAPER,
                                 None,
                                 window,
+                            );
+                        }
+                        PaintPlan::Prism {
+                            image,
+                            left_px,
+                            top_px,
+                            draw_px,
+                        } => {
+                            if publish_dock_mirror {
+                                if let Some(old_dock_img) =
+                                    crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                        crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                            instance_key: spec_arc.instance_key.clone(),
+                                            image_id: image.id.0 as u64,
+                                            image: image.clone(),
+                                            offset_x: left_px,
+                                            offset_y: top_px,
+                                            draw_size: draw_px,
+                                            base_size,
+                                            clip_circle: false,
+                                        },
+                                    )
+                                {
+                                    crate::ui::defer_drop_exclusive_images(window, [old_dock_img]);
+                                }
+                            }
+                            let draw_bounds = Bounds::new(
+                                point(
+                                    bounds.origin.x + px(left_px),
+                                    bounds.origin.y + px(top_px),
+                                ),
+                                size(px(draw_px), px(draw_px)),
+                            );
+                            let _ = window.paint_image(
+                                draw_bounds,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
                             );
                         }
                         PaintPlan::HeadCase {

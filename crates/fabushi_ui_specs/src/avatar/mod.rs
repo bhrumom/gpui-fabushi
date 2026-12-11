@@ -15,6 +15,11 @@ pub mod image_normalizer_decode;
 pub mod plush_motion;
 pub mod plush_renderer;
 pub mod plush_tint;
+pub mod prism_catalog;
+pub mod prism_motion;
+pub mod prism_render;
+pub mod prism_sdf;
+pub mod prism_shader;
 pub mod probes;
 pub mod shanhaijing;
 pub mod silhouettes;
@@ -46,6 +51,21 @@ pub use image_normalizer::AvatarImageNormalizer;
 pub use image_normalizer_decode::AvatarNormalizeError;
 pub use plush_renderer::{PlushFeltRenderer, bloub_shape_to_engine};
 pub use plush_tint::{PAD_BLEND_MODE, tint_ramp};
+pub use prism_catalog::{
+    PRISM_COLOR_COUNT, PRISM_JEWEL_COUNT, PRISM_RAINBOW_COUNT, PRISM_SAFE_MARGIN,
+    PRISM_SHAPE_COUNT, PrismColorGroup, PrismColorId, PrismFinish, PrismShaderMode, PrismShapeId,
+    is_valid_prism_wire_token,
+};
+pub use prism_motion::{
+    PRISM_BLINK_DURATION_SEC, PRISM_LOOP_SEC, PRISM_POWER_DURATION_SEC, PrismAccentKind,
+    PrismEyeFace, PrismFramePose, PrismImpulseKind, PrismMotionInput, sample_prism_pose,
+};
+pub use prism_render::{composite_prism_live_with_sprite, composite_prism_rgba};
+pub use prism_sdf::{
+    PrismNormalSprite, PrismProjectedEye, bake_prism_normal_sprite, eval_prism_sdf,
+    prism_model_eyes,
+};
+pub use prism_shader::render_prism_swatch_rgba;
 pub use probes::{
     AvatarHorizonCullProbeReport, AvatarMidMorphProbeReport, CrewPilePhysicsProbeReport,
     CrewPileReducedMotionProbeReport, probe_avatar_horizon_cull, probe_avatar_mid_morph,

@@ -381,7 +381,8 @@ impl AppShell {
                     }
                     return true;
                 }
-                "backspace" | "a" | "u" => {
+                "a" => return true,
+                "backspace" | "u" => {
                     self.clear_active_field(cx);
                     return true;
                 }
@@ -435,7 +436,7 @@ impl AppShell {
             {
                 let composer_sel = {
                     let cmp = self.composer.read(cx);
-                    if cmp.is_input_focused {
+                    if target == ShellInputTarget::Composer || cmp.is_input_focused {
                         cmp.editor
                             .selected_text(&cmp.ime_machine)
                             .map(str::to_string)
@@ -453,6 +454,62 @@ impl AppShell {
                 if copied_stage {
                     return true;
                 }
+            }
+            "x" if !is_shift && target == ShellInputTarget::Composer => {
+                let cut_text = self.composer.update(cx, |c, ccx| {
+                    let sel = c
+                        .editor
+                        .selected_text(&c.ime_machine)
+                        .map(str::to_string);
+                    if sel.is_some() {
+                        c.finish_text_selection_drag();
+                        c.editor.backspace_or_delete_sel(&mut c.ime_machine);
+                        c.sync_autocomplete();
+                        ccx.notify();
+                    }
+                    sel
+                });
+                if let Some(sel) = cut_text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    crate::components::ui::notify_caret_activity();
+                    cx.notify();
+                }
+                return true;
+            }
+            "z" if target == ShellInputTarget::Composer => {
+                self.composer.update(cx, |c, ccx| {
+                    c.finish_text_selection_drag();
+                    if is_shift {
+                        c.editor.redo(&mut c.ime_machine);
+                    } else {
+                        c.editor.undo(&mut c.ime_machine);
+                    }
+                    c.sync_autocomplete();
+                    ccx.notify();
+                });
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+                return true;
+            }
+            "left" | "right" | "up" | "down" if target == ShellInputTarget::Composer => {
+                if !self.composer.read(cx).ime_machine.is_composing() {
+                    self.composer.update(cx, |c, ccx| {
+                        c.is_input_focused = true;
+                        c.finish_text_selection_drag();
+                        match key_lower.as_str() {
+                            "left" => c.editor.move_line_start(&mut c.ime_machine, is_shift),
+                            "right" => c.editor.move_line_end(&mut c.ime_machine, is_shift),
+                            "up" => c.editor.move_home(&mut c.ime_machine, is_shift),
+                            "down" => c.editor.move_end(&mut c.ime_machine, is_shift),
+                            _ => {}
+                        }
+                        c.sync_autocomplete();
+                        ccx.notify();
+                    });
+                    crate::components::ui::notify_caret_activity();
+                    cx.notify();
+                }
+                return true;
             }
             "a" if publish_modal_ime_active || content_hub_ime_active => {
                 if publish_modal_ime_active {
@@ -477,7 +534,63 @@ impl AppShell {
                 self.toggle_auto_accept_shortcut(cx);
                 return true;
             }
-            "backspace" | "a" | "u" => {
+            "a" => match target {
+                ShellInputTarget::Composer => {
+                    self.clear_all_ime_preedits(cx);
+                    self.composer.update(cx, |c, ccx| {
+                        c.is_input_focused = true;
+                        c.editor.selector_search_focused = false;
+                        c.finish_text_selection_drag();
+                        if c.ime_machine.is_composing() {
+                            c.ime_machine.on_ime_cancel();
+                        }
+                        c.editor.select_all(&mut c.ime_machine);
+                        c.sync_autocomplete();
+                        ccx.notify();
+                    });
+                    crate::components::ui::notify_caret_activity();
+                    cx.notify();
+                    return true;
+                }
+                ShellInputTarget::AuthWizard => {
+                    self.auth_wizard.update(cx, |w, wcx| {
+                        let _ = w.handle_shortcut_key("a", wcx);
+                    });
+                    cx.notify();
+                    return true;
+                }
+                ShellInputTarget::ContentReportModal => {
+                    if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                        let _ = m.select_all();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                ShellInputTarget::OpenBotInput => {
+                    // Allow OpenBot workspace shortcuts below to handle Cmd/Ctrl+A.
+                }
+                _ => {
+                    // Never clear or wipe text on Cmd/Ctrl+A.
+                    return true;
+                }
+            },
+            "backspace" if target == ShellInputTarget::Composer => {
+                self.clear_all_ime_preedits(cx);
+                self.composer.update(cx, |c, ccx| {
+                    c.finish_text_selection_drag();
+                    if c.ime_machine.is_composing() {
+                        c.ime_machine.on_ime_cancel();
+                    } else {
+                        c.editor.delete_to_line_start(&mut c.ime_machine);
+                    }
+                    c.sync_autocomplete();
+                    ccx.notify();
+                });
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+                return true;
+            }
+            "backspace" | "u" => {
                 self.clear_active_field(cx);
                 return true;
             }

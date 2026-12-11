@@ -7,7 +7,7 @@
 //! 4. Formatting bar (`FormattingBar`).
 //! 5. Emoji & sticker picker button.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -26,10 +26,11 @@ use crate::views::composer::bot_keyboard::BotKeyboardButton;
 use crate::views::composer::composer_ui::{
     render_composer_context_banner, render_text_input_strip_openbot_full,
     render_voice_recording_strip, ComposerBarAction, ComposerEditorScrollProps,
-    ComposerModelSelectorInfo, OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX,
+    ComposerModelSelectorInfo, PaintedComposerTextLayout, OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX,
     OPENBOT_COMPOSER_WRAP_THRESHOLD_PX,
 };
 use crate::views::composer::editor_state::ComposerEditorState;
+use crate::views::stage::selectable_text::TextSelectionDragObserver;
 use crate::views::composer::field_autocomplete::{AutocompleteType, MentionRow};
 use crate::views::composer::popups_ui::{
     render_attachments_drawer_with_apps, render_formatting_toolbar, render_send_options_popup,
@@ -156,6 +157,15 @@ pub enum SelectorTabKind {
     Gifs,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ComposerTextDragMode {
+    #[default]
+    None,
+    Char,
+    Word(std::ops::Range<usize>),
+    Line(std::ops::Range<usize>),
+}
+
 pub struct CanonicalComposer {
     pub ime_machine: ImeSafetyMachine,
     pub voice_gesture: VoiceGestureMachine,
@@ -265,6 +275,9 @@ pub struct CanonicalComposer {
     pub editor_scroll_handle: ScrollHandle,
     pub measured_editor_width: Rc<Cell<f32>>,
     pub measured_editor_height: Rc<Cell<f32>>,
+    pub(crate) painted_text_layout: Rc<RefCell<Option<PaintedComposerTextLayout>>>,
+    pub(crate) text_selection_dragging_flag: Rc<Cell<bool>>,
+    pub(crate) text_drag_mode: ComposerTextDragMode,
     pub wrapped_expanded_sticky: bool,
     pub(crate) last_caret_scroll_sig: (usize, usize, usize),
     // M4 Composer Parity: typed Sticker/GIF, Todo, Sticker/GIF hydration, media spoiler & invert_caption
@@ -391,6 +404,9 @@ impl CanonicalComposer {
             editor_scroll_handle: ScrollHandle::new(),
             measured_editor_width: Rc::new(Cell::new(0.0)),
             measured_editor_height: Rc::new(Cell::new(0.0)),
+            painted_text_layout: Rc::new(RefCell::new(None)),
+            text_selection_dragging_flag: Rc::new(Cell::new(false)),
+            text_drag_mode: ComposerTextDragMode::None,
             wrapped_expanded_sticky: false,
             last_caret_scroll_sig: (0, 0, 0),
             pending_send_sticker_typed: None,
@@ -1193,7 +1209,11 @@ impl CanonicalComposer {
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.ime_machine = ImeSafetyMachine::with_text(text);
+        self.editor.selection_anchor = None;
+        self.text_selection_dragging_flag.set(false);
+        self.text_drag_mode = ComposerTextDragMode::None;
         if self.ime_machine.text().is_empty() {
+            *self.painted_text_layout.borrow_mut() = None;
             self.wrapped_expanded_sticky = false;
             self.measured_editor_height.set(0.0);
             self.editor_scroll_handle.set_offset(Point::default());
@@ -1215,6 +1235,9 @@ impl CanonicalComposer {
     pub fn clear(&mut self) {
         self.ime_machine.clear();
         self.editor.selection_anchor = None;
+        self.text_selection_dragging_flag.set(false);
+        self.text_drag_mode = ComposerTextDragMode::None;
+        *self.painted_text_layout.borrow_mut() = None;
         self.wrapped_expanded_sticky = false;
         self.measured_editor_height.set(0.0);
         self.editor_scroll_handle.set_offset(Point::default());
@@ -1230,6 +1253,135 @@ impl CanonicalComposer {
         self.hermes_ac_pinned_by_button = false;
         self.autocomplete.hide();
         self.sync_bot_menu_compact_state(None);
+    }
+
+    /// Starts a single-click caret placement / drag selection, double-click word selection,
+    /// or triple-click line selection inside the composer text area.
+    pub fn begin_text_selection(&mut self, byte_idx: usize, click_count: usize, shift: bool) {
+        self.is_input_focused = true;
+        self.editor.selector_search_focused = false;
+        if self.ime_machine.is_composing() {
+            self.ime_machine.on_ime_cancel();
+        }
+        if self.ime_machine.text().is_empty() {
+            self.editor.selection_anchor = None;
+            self.ime_machine.cursor_index = 0;
+            self.text_selection_dragging_flag.set(false);
+            self.text_drag_mode = ComposerTextDragMode::None;
+            crate::components::ui::notify_caret_activity();
+            self.sync_autocomplete();
+            return;
+        }
+        if click_count >= 3 {
+            let range = self.editor.select_line_at(&mut self.ime_machine, byte_idx);
+            self.text_drag_mode = ComposerTextDragMode::Line(range);
+            self.text_selection_dragging_flag.set(true);
+        } else if click_count == 2 {
+            let range = self.editor.select_word_at(&mut self.ime_machine, byte_idx);
+            self.text_drag_mode = ComposerTextDragMode::Word(range);
+            self.text_selection_dragging_flag.set(true);
+        } else {
+            self.editor
+                .set_cursor_byte(&mut self.ime_machine, byte_idx, shift);
+            self.text_drag_mode = ComposerTextDragMode::Char;
+            self.text_selection_dragging_flag.set(true);
+        }
+        crate::components::ui::notify_caret_activity();
+        self.sync_autocomplete();
+    }
+
+    /// Updates an in-progress mouse drag selection to `byte_idx`, returning `true` if changed.
+    pub fn update_text_selection_drag(&mut self, byte_idx: usize) -> bool {
+        let prev = (self.editor.selection_anchor, self.ime_machine.cursor_index);
+        match self.text_drag_mode.clone() {
+            ComposerTextDragMode::None => {
+                self.text_selection_dragging_flag.set(false);
+                return false;
+            }
+            ComposerTextDragMode::Char => {
+                self.editor
+                    .set_cursor_byte(&mut self.ime_machine, byte_idx, true);
+            }
+            ComposerTextDragMode::Word(anchor_range) => {
+                let cur_word = crate::views::stage::selectable_text::word_range_at(
+                    self.ime_machine.text(),
+                    byte_idx,
+                );
+                if cur_word.start < anchor_range.start {
+                    self.editor.set_selection_range(
+                        &mut self.ime_machine,
+                        anchor_range.end,
+                        cur_word.start,
+                    );
+                } else {
+                    self.editor.set_selection_range(
+                        &mut self.ime_machine,
+                        anchor_range.start,
+                        cur_word.end.max(anchor_range.end),
+                    );
+                }
+            }
+            ComposerTextDragMode::Line(anchor_range) => {
+                let cur_line = crate::views::composer::editor_state::line_range_at(
+                    self.ime_machine.text(),
+                    byte_idx,
+                );
+                if cur_line.start < anchor_range.start {
+                    self.editor.set_selection_range(
+                        &mut self.ime_machine,
+                        anchor_range.end,
+                        cur_line.start,
+                    );
+                } else {
+                    self.editor.set_selection_range(
+                        &mut self.ime_machine,
+                        anchor_range.start,
+                        cur_line.end.max(anchor_range.end),
+                    );
+                }
+            }
+        }
+        let changed = (self.editor.selection_anchor, self.ime_machine.cursor_index) != prev;
+        if changed {
+            crate::components::ui::notify_caret_activity();
+            self.sync_autocomplete();
+        }
+        changed
+    }
+
+    /// Finishes an active mouse drag selection cleanly.
+    pub fn finish_text_selection_drag(&mut self) {
+        self.text_selection_dragging_flag.set(false);
+        self.text_drag_mode = ComposerTextDragMode::None;
+        if self.editor.selection_anchor == Some(self.ime_machine.cursor_index) {
+            self.editor.selection_anchor = None;
+        }
+    }
+
+    pub(crate) fn handle_text_selection_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.text_selection_dragging_flag.get() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_text_selection_drag();
+            cx.notify();
+            return;
+        }
+        let byte_opt = self
+            .painted_text_layout
+            .borrow()
+            .as_ref()
+            .filter(|p| p.raw_text_len > 0)
+            .map(|p| p.raw_byte_for_position(event.position, false));
+        if let Some(byte_idx) = byte_opt {
+            if self.update_text_selection_drag(byte_idx) {
+                cx.notify();
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1971,7 +2123,7 @@ impl Render for CanonicalComposer {
         let text = self.ime_machine.text().to_string();
         self.prompt_mode = detect_prompt_mode(&text);
         let cursor = self.ime_machine.cursor_index;
-        let selection = self.editor.selected_range(cursor);
+        let selection = self.editor.clamped_selected_range(&text, cursor);
         let preedit = self.ime_machine.preedit_text().map(str::to_string);
         let is_recording = self.voice_gesture.is_recording();
 
@@ -2012,6 +2164,12 @@ impl Render for CanonicalComposer {
         let ob = self.palette.openbot_palette();
         let preedit_len = preedit.as_deref().map_or(0, str::len);
         let has_text_or_preedit = !text.is_empty() || preedit_len > 0;
+        if !has_text_or_preedit {
+            *self.painted_text_layout.borrow_mut() = None;
+            if self.text_selection_dragging_flag.get() {
+                self.finish_text_selection_drag();
+            }
+        }
         if !has_text_or_preedit && self.editor.attachments.is_empty() {
             self.wrapped_expanded_sticky = false;
             self.measured_editor_height.set(0.0);
@@ -2039,9 +2197,26 @@ impl Render for CanonicalComposer {
             scroll_handle: self.editor_scroll_handle.clone(),
             measured_width: self.measured_editor_width.clone(),
             measured_height: self.measured_editor_height.clone(),
+            painted_text_layout: self.painted_text_layout.clone(),
             sticky_expanded: self.wrapped_expanded_sticky,
             scroll_caret_into_view,
         };
+        let drag_weak_move = cx.weak_entity();
+        let drag_weak_up = cx.weak_entity();
+        let selection_drag_observer = TextSelectionDragObserver::new(
+            self.text_selection_dragging_flag.clone(),
+            Rc::new(move |ev: &MouseMoveEvent, _window, app| {
+                let _ = drag_weak_move.update(app, |this, view_cx| {
+                    this.handle_text_selection_mouse_move(ev, view_cx);
+                });
+            }),
+            Rc::new(move |_ev: &MouseUpEvent, _window, app| {
+                let _ = drag_weak_up.update(app, |this, view_cx| {
+                    this.finish_text_selection_drag();
+                    view_cx.notify();
+                });
+            }),
+        );
         let cmp_strip_layout = crate::views::composer::composer_ui::compute_openbot_composer_strip_layout(
             &text,
             f32::from(self.calculate_content_height()),
@@ -2106,6 +2281,7 @@ impl Render for CanonicalComposer {
             .bg(if is_apple { ob.bg_canvas() } else { rgb(self.palette.composer_bg).into() })
             .flex()
             .flex_col()
+            .child(selection_drag_observer)
             .when_some(ac_popup, |el, pop| el.child(wrap_center(pop, false)))
             .when_some(queue_bar, |el, bar| el.child(wrap_center(bar, false)))
             .when_some(shell_mode_banner, |el, b| el.child(wrap_center(b, false)))

@@ -1708,11 +1708,12 @@ impl AppShell {
                 }
             }
             ShellInputTarget::Composer => {
-                if !clean.is_empty() && !self.composer.read(cx).is_input_focused {
+                if !clean_multiline.is_empty() && !self.composer.read(cx).is_input_focused {
                     self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
                 }
                 self.composer.update(cx, |c, ccx| {
-                    if !clean.is_empty() {
+                    c.finish_text_selection_drag();
+                    if !clean_multiline.is_empty() {
                         c.is_input_focused = true;
                         c.editor.push_undo(&c.ime_machine);
                         let cur = crate::views::composer::editor_state::clamp_char_boundary(
@@ -1727,9 +1728,9 @@ impl AppShell {
                             c.editor.selection_anchor = None;
                         }
                         if c.ime_machine.is_composing() {
-                            c.ime_machine.on_ime_commit(&clean);
+                            c.ime_machine.on_ime_commit(&clean_multiline);
                         } else {
-                            c.ime_machine.insert_text(&clean);
+                            c.ime_machine.insert_text(&clean_multiline);
                         }
                         c.sync_autocomplete();
                         ccx.notify();
@@ -3652,8 +3653,11 @@ impl AppShell {
                     }
                     "backspace" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             if c.ime_machine.is_composing() {
                                 c.ime_machine.on_ime_cancel();
+                            } else if is_alt {
+                                c.editor.delete_prev_word(&mut c.ime_machine);
                             } else {
                                 c.editor.backspace_or_delete_sel(&mut c.ime_machine);
                             }

@@ -1,6 +1,6 @@
 //! Main Input Strip, Reply/Edit/Attachment Banners & Voice Record Bar (`composer_ui`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -32,6 +32,11 @@ pub enum ComposerBarAction {
         byte_idx: usize,
         shift: bool,
     },
+    BeginTextSelection {
+        byte_idx: usize,
+        click_count: usize,
+        shift: bool,
+    },
     SendOrSave,
     OpenSendOptions,
     StartVoice(Point<Pixels>),
@@ -53,6 +58,55 @@ pub enum ComposerBarAction {
     DismissCompactionNotice,
 }
 
+/// Snapshot of the composer's latest prepainted `TextLayout` and window-space bounds,
+/// enabling full-area mouse-down hit-testing and smooth window-level drag selection
+/// across single-line, soft-wrapped, and multi-line composer text (including CJK & preedit).
+#[derive(Clone)]
+pub struct PaintedComposerTextLayout {
+    pub layout: TextLayout,
+    pub bounds: Bounds<Pixels>,
+    pub display_text: SharedString,
+    pub raw_cursor: usize,
+    pub preedit_len: usize,
+    pub raw_text_len: usize,
+}
+
+impl PaintedComposerTextLayout {
+    /// Maps a window-space pointer position to a UTF-8 byte index in the raw composer text.
+    pub fn raw_byte_for_position(
+        &self,
+        position: Point<Pixels>,
+        clamp_vertical_to_lines: bool,
+    ) -> usize {
+        if self.display_text.is_empty() || self.raw_text_len == 0 {
+            return 0;
+        }
+        let query_pos = if clamp_vertical_to_lines {
+            let top = self.bounds.top() + px(0.5);
+            let bottom = (self.bounds.bottom() - px(0.5)).max(top);
+            point(position.x, position.y.clamp(top, bottom))
+        } else {
+            if position.y < self.bounds.top() {
+                return 0;
+            }
+            if position.y > self.bounds.bottom() {
+                return self.raw_text_len;
+            }
+            position
+        };
+        let display_byte =
+            closest_byte_offset_for_position(&self.display_text, &self.layout, query_pos);
+        let raw_byte = if display_byte <= self.raw_cursor {
+            display_byte
+        } else if display_byte <= self.raw_cursor.saturating_add(self.preedit_len) {
+            self.raw_cursor
+        } else {
+            display_byte.saturating_sub(self.preedit_len)
+        };
+        raw_byte.min(self.raw_text_len)
+    }
+}
+
 /// Live scroll & measurement handles shared between `CanonicalComposer` and `ComposerTextElement`
 /// so multi-line text wraps strictly inside the input bounds, grows up to OpenBot's max height,
 /// scrolls vertically on wheel/trackpad, and keeps the caret visible during edits.
@@ -61,6 +115,7 @@ pub struct ComposerEditorScrollProps {
     pub scroll_handle: ScrollHandle,
     pub measured_width: Rc<Cell<f32>>,
     pub measured_height: Rc<Cell<f32>>,
+    pub painted_text_layout: Rc<RefCell<Option<PaintedComposerTextLayout>>>,
     pub sticky_expanded: bool,
     pub scroll_caret_into_view: bool,
 }
@@ -833,7 +888,14 @@ pub fn build_composer_text_highlights(
         let de = map_raw(raw_s.max(raw_e));
         if ds < de {
             let sel_bg: Hsla = if is_apple {
-                ob.accent_soft().into()
+                let accent = ob.accent();
+                Rgba {
+                    r: accent.r,
+                    g: accent.g,
+                    b: accent.b,
+                    a: if palette.mode.is_dark() { 0.42 } else { 0.26 },
+                }
+                .into()
             } else {
                 TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.35).into()
             };
@@ -897,6 +959,7 @@ struct ComposerTextElement {
     element_id: ElementId,
     text: StyledText,
     display_text: SharedString,
+    raw_text_len: usize,
     raw_cursor: usize,
     preedit_len: usize,
     caret_display_byte: usize,
@@ -906,7 +969,7 @@ struct ComposerTextElement {
     allow_auto_expand: bool,
     currently_expanded: bool,
     scroll_props: Option<ComposerEditorScrollProps>,
-    on_set_cursor: Option<Box<dyn Fn(usize, bool, &mut Window, &mut App)>>,
+    on_begin_selection: Option<Box<dyn Fn(usize, usize, bool, &mut Window, &mut App)>>,
 }
 
 impl Element for ComposerTextElement {
@@ -945,6 +1008,14 @@ impl Element for ComposerTextElement {
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
         if let Some(ref props) = self.scroll_props {
+            *props.painted_text_layout.borrow_mut() = Some(PaintedComposerTextLayout {
+                layout: self.text.layout().clone(),
+                bounds,
+                display_text: self.display_text.clone(),
+                raw_cursor: self.raw_cursor,
+                preedit_len: self.preedit_len,
+                raw_text_len: self.raw_text_len,
+            });
             if w > 1.0 {
                 props.measured_width.set(w);
             }
@@ -1002,32 +1073,33 @@ impl Element for ComposerTextElement {
         let text_layout = self.text.layout().clone();
         window.set_cursor_style(CursorStyle::IBeam, hitbox);
 
-        if let Some(on_set_cursor) = self.on_set_cursor.take() {
-            let hitbox = hitbox.clone();
-            let text_layout = text_layout.clone();
-            let display_text = self.display_text.clone();
-            let raw_cur = self.raw_cursor;
-            let preedit_len = self.preedit_len;
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && hitbox.is_hovered(window)
-                {
-                    let display_byte = closest_byte_offset_for_position(
-                        &display_text,
-                        &text_layout,
-                        event.position,
-                    );
-                    let raw_byte = if display_byte <= raw_cur {
-                        display_byte
-                    } else if display_byte <= raw_cur + preedit_len {
-                        raw_cur
-                    } else {
-                        display_byte - preedit_len
-                    };
-                    on_set_cursor(raw_byte, event.modifiers.shift, window, cx);
-                }
-            });
+        if self.scroll_props.is_none() {
+            if let Some(on_begin_selection) = self.on_begin_selection.take() {
+                let hitbox = hitbox.clone();
+                let painted = PaintedComposerTextLayout {
+                    layout: text_layout.clone(),
+                    bounds,
+                    display_text: self.display_text.clone(),
+                    raw_cursor: self.raw_cursor,
+                    preedit_len: self.preedit_len,
+                    raw_text_len: self.raw_text_len,
+                };
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered(window)
+                    {
+                        let raw_byte = painted.raw_byte_for_position(event.position, true);
+                        on_begin_selection(
+                            raw_byte,
+                            event.click_count,
+                            event.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }
         }
 
         self.text
@@ -1494,11 +1566,24 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             StyledText::new(display_shared.clone()).with_highlights(highlights)
         };
         let entity = cx.entity().clone();
-        let on_set_cursor = Box::new(
-            move |byte_idx: usize, shift: bool, _window: &mut Window, app: &mut App| {
-                let act = a_cur.clone();
+        let a_cur_el = a_cur.clone();
+        let on_begin_selection = Box::new(
+            move |byte_idx: usize,
+                  click_count: usize,
+                  shift: bool,
+                  _window: &mut Window,
+                  app: &mut App| {
+                let act = a_cur_el.clone();
                 entity.update(app, |this, cx| {
-                    act(this, ComposerBarAction::SetCursorByte { byte_idx, shift }, cx);
+                    act(
+                        this,
+                        ComposerBarAction::BeginTextSelection {
+                            byte_idx,
+                            click_count,
+                            shift,
+                        },
+                        cx,
+                    );
                 });
             },
         );
@@ -1516,6 +1601,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 element_id: ElementId::Name(SharedString::from("cmp-text-body")),
                 text: styled,
                 display_text: display_shared,
+                raw_text_len: text.len(),
                 raw_cursor: cur,
                 preedit_len: preedit_str.len(),
                 caret_display_byte: cur + preedit_str.len(),
@@ -1525,10 +1611,14 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 allow_auto_expand: is_apple,
                 currently_expanded: is_expanded,
                 scroll_props: editor_scroll.clone(),
-                on_set_cursor: Some(on_set_cursor),
+                on_begin_selection: Some(on_begin_selection),
             })
             .into_any_element()
     };
+
+    let painted_layout_for_scroll = editor_scroll
+        .as_ref()
+        .map(|s| s.painted_text_layout.clone());
 
     if is_apple {
         let has_visible_model_selector = model_selector.is_some_and(|m| m.visible);
@@ -1876,6 +1966,8 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                                 a_foc(this, ComposerBarAction::FocusInput, cx);
                             }));
                         if !use_two_tier {
+                            let scroll_layout_ref = painted_layout_for_scroll.clone();
+                            let a_sel = a_cur.clone();
                             pill_base
                                 .px(px(10.0))
                                 .py(px(8.0))
@@ -1891,11 +1983,40 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                                         .min_w(px(0.0))
                                         .overflow_hidden()
                                         .px(px(2.0))
+                                        .cursor_text()
+                                        .when_some(scroll_layout_ref, |el, layout_ref| {
+                                            el.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let byte_opt = layout_ref
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .filter(|p| p.raw_text_len > 0)
+                                                        .map(|p| p.raw_byte_for_position(ev.position, true));
+                                                    if let Some(byte_idx) = byte_opt {
+                                                        a_sel(
+                                                            this,
+                                                            ComposerBarAction::BeginTextSelection {
+                                                                byte_idx,
+                                                                click_count: ev.click_count,
+                                                                shift: ev.modifiers.shift,
+                                                            },
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        a_sel(this, ComposerBarAction::FocusInput, cx);
+                                                    }
+                                                }),
+                                            )
+                                        })
                                         .child(text_el),
                                 )
                                 .child(right_cluster)
                         } else {
                             let _ = overflow_scroll;
+                            let scroll_layout_ref = painted_layout_for_scroll.clone();
+                            let a_sel = a_cur.clone();
                             let text_container = div()
                                 .id("cmp-text-scroll")
                                 .w_full()
@@ -1904,6 +2025,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                                 .pt(px(10.0))
                                 .pb(px(4.0))
                                 .overflow_hidden()
+                                .cursor_text()
                                 .when(is_expanded, |el| {
                                     el.min_h(px(OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX))
                                         .max_h(px(OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX))
@@ -1913,6 +2035,32 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                                         })
                                 })
                                 .when(!is_expanded, |el| el.min_h(px(24.0)))
+                                .when_some(scroll_layout_ref, |el, layout_ref| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let byte_opt = layout_ref
+                                                .borrow()
+                                                .as_ref()
+                                                .filter(|p| p.raw_text_len > 0)
+                                                .map(|p| p.raw_byte_for_position(ev.position, true));
+                                            if let Some(byte_idx) = byte_opt {
+                                                a_sel(
+                                                    this,
+                                                    ComposerBarAction::BeginTextSelection {
+                                                        byte_idx,
+                                                        click_count: ev.click_count,
+                                                        shift: ev.modifiers.shift,
+                                                    },
+                                                    cx,
+                                                );
+                                            } else {
+                                                a_sel(this, ComposerBarAction::FocusInput, cx);
+                                            }
+                                        }),
+                                    )
+                                })
                                 .child(text_el);
                             let left_toolbar = div()
                                 .flex_1()
@@ -1958,6 +2106,8 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
         palette.border_fg
     };
     let (send_bg, send_hover, send_icon_fg) = (palette.accent, palette.accent_hover, 0xFFFFFF);
+    let classic_scroll_layout_ref = painted_layout_for_scroll;
+    let classic_a_sel = a_cur;
     div()
         .w_full()
         .min_h(px(palette.scaled_px(46.0)))
@@ -2013,12 +2163,39 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                         .flex_1()
                         .min_w(px(0.0))
                         .overflow_hidden()
+                        .cursor_text()
                         .when(overflow_scroll, |el| {
                             el.overflow_y_scroll()
                                 .max_h(px(172.0))
                                 .when_some(editor_scroll.as_ref(), |s_el, s| {
                                     s_el.track_scroll(&s.scroll_handle)
                                 })
+                        })
+                        .when_some(classic_scroll_layout_ref, |el, layout_ref| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let byte_opt = layout_ref
+                                        .borrow()
+                                        .as_ref()
+                                        .filter(|p| p.raw_text_len > 0)
+                                        .map(|p| p.raw_byte_for_position(ev.position, true));
+                                    if let Some(byte_idx) = byte_opt {
+                                        classic_a_sel(
+                                            this,
+                                            ComposerBarAction::BeginTextSelection {
+                                                byte_idx,
+                                                click_count: ev.click_count,
+                                                shift: ev.modifiers.shift,
+                                            },
+                                            cx,
+                                        );
+                                    } else {
+                                        classic_a_sel(this, ComposerBarAction::FocusInput, cx);
+                                    }
+                                }),
+                            )
                         })
                         .child(text_el),
                 )
@@ -2288,3 +2465,63 @@ pub fn render_voice_recording_strip<V: 'static>(
         voice_row.into_any_element()
     }
 }
+
+#[cfg(test)]
+mod selection_highlight_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn partial_and_full_cjk_selection_highlights_produce_visible_non_overlapping_runs() {
+        let mut pal = TdesktopThemePalette::default();
+        pal.mode = crate::theme::TdesktopThemeMode::Night;
+
+        let text = "但是到底是对是错";
+        let sel_s = "但是".len();
+        let sel_e = "但是到底".len();
+        let partial = build_composer_text_highlights(
+            text,
+            text.len(),
+            0,
+            Some((sel_s, sel_e)),
+            true,
+            &pal,
+        );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].0, sel_s..sel_e);
+        let bg = partial[0].1.background_color.expect("selection background");
+        assert!(
+            bg.a >= 0.40,
+            "dark-mode Apple selection alpha must be clearly visible: {}",
+            bg.a
+        );
+
+        let full = build_composer_text_highlights(
+            text,
+            text.len(),
+            0,
+            Some((0, text.len())),
+            true,
+            &pal,
+        );
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].0, 0..text.len());
+        assert!(full[0].1.background_color.is_some());
+
+        pal.mode = crate::theme::TdesktopThemeMode::Day;
+        let light = build_composer_text_highlights(
+            text,
+            text.len(),
+            0,
+            Some((sel_s, sel_e)),
+            true,
+            &pal,
+        );
+        let light_bg = light[0].1.background_color.expect("light selection bg");
+        assert!(
+            light_bg.a >= 0.25,
+            "light-mode Apple selection alpha must be clearly visible: {}",
+            light_bg.a
+        );
+    }
+}
+

@@ -859,7 +859,13 @@ impl CanonicalComposer {
 
         if cmd {
             match ks.key.as_str() {
-                "a" => self.editor.select_all(&mut self.ime_machine),
+                "a" if !shift => {
+                    if self.ime_machine.is_composing() {
+                        self.ime_machine.on_ime_cancel();
+                    }
+                    self.finish_text_selection_drag();
+                    self.editor.select_all(&mut self.ime_machine);
+                }
                 "c" => {
                     if let Some(sel) = self.editor.selected_text(&self.ime_machine) {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
@@ -889,6 +895,17 @@ impl CanonicalComposer {
                         self.editor.undo(&mut self.ime_machine);
                     }
                 }
+                "left" => self.editor.move_line_start(&mut self.ime_machine, shift),
+                "right" => self.editor.move_line_end(&mut self.ime_machine, shift),
+                "up" => self.editor.move_home(&mut self.ime_machine, shift),
+                "down" => self.editor.move_end(&mut self.ime_machine, shift),
+                "backspace" => {
+                    if self.ime_machine.is_composing() {
+                        self.ime_machine.on_ime_cancel();
+                    } else {
+                        self.editor.delete_to_line_start(&mut self.ime_machine);
+                    }
+                }
                 "b" => self.apply_style_wrap(TextStyleKind::Bold),
                 "i" => self.apply_style_wrap(TextStyleKind::Italic),
                 "u" => self.apply_style_wrap(TextStyleKind::Underline),
@@ -900,6 +917,7 @@ impl CanonicalComposer {
                 "n" if shift => self.apply_style_wrap(TextStyleKind::ClearFormatting),
                 _ => return,
             }
+            crate::components::ui::notify_caret_activity();
             self.sync_autocomplete();
             cx.notify();
             cx.stop_propagation();
@@ -1028,6 +1046,8 @@ impl CanonicalComposer {
             "backspace" => {
                 if self.ime_machine.is_composing() {
                     self.ime_machine.on_ime_cancel();
+                } else if alt {
+                    self.editor.delete_prev_word(&mut self.ime_machine);
                 } else {
                     self.editor.backspace_or_delete_sel(&mut self.ime_machine);
                 }
@@ -1163,6 +1183,13 @@ impl CanonicalComposer {
                     .set_cursor_byte(&mut self.ime_machine, byte_idx, shift);
                 crate::components::ui::notify_caret_activity();
                 self.sync_autocomplete();
+            }
+            ComposerBarAction::BeginTextSelection {
+                byte_idx,
+                click_count,
+                shift,
+            } => {
+                self.begin_text_selection(byte_idx, click_count, shift);
             }
             ComposerBarAction::SendOrSave => self.submit_primary(),
             ComposerBarAction::OpenSendOptions => {

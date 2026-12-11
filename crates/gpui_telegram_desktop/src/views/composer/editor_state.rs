@@ -163,6 +163,34 @@ impl ComposerEditorState {
         ime.cursor_index = ime.text_buffer.len();
     }
 
+    pub fn move_line_start(&mut self, ime: &mut ImeSafetyMachine, extend_selection: bool) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(cur);
+        } else if !extend_selection {
+            self.selection_anchor = None;
+        }
+        let line_start = ime.text_buffer[..cur]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        ime.cursor_index = line_start;
+    }
+
+    pub fn move_line_end(&mut self, ime: &mut ImeSafetyMachine, extend_selection: bool) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(cur);
+        } else if !extend_selection {
+            self.selection_anchor = None;
+        }
+        let line_end = ime.text_buffer[cur..]
+            .find('\n')
+            .map(|off| cur + off)
+            .unwrap_or(ime.text_buffer.len());
+        ime.cursor_index = line_end;
+    }
+
     pub fn move_up(&mut self, ime: &mut ImeSafetyMachine, extend_selection: bool) {
         let text = &ime.text_buffer;
         let cur = clamp_char_boundary(text, ime.cursor_index);
@@ -229,6 +257,29 @@ impl ComposerEditorState {
         ime.cursor_index = target;
     }
 
+    pub fn set_selection_range(&mut self, ime: &mut ImeSafetyMachine, anchor: usize, head: usize) {
+        let a = clamp_char_boundary(&ime.text_buffer, anchor);
+        let h = clamp_char_boundary(&ime.text_buffer, head);
+        if a == h {
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some(a);
+        }
+        ime.cursor_index = h;
+    }
+
+    pub fn select_word_at(&mut self, ime: &mut ImeSafetyMachine, byte_idx: usize) -> std::ops::Range<usize> {
+        let range = crate::views::stage::selectable_text::word_range_at(&ime.text_buffer, byte_idx);
+        self.set_selection_range(ime, range.start, range.end);
+        range
+    }
+
+    pub fn select_line_at(&mut self, ime: &mut ImeSafetyMachine, byte_idx: usize) -> std::ops::Range<usize> {
+        let range = line_range_at(&ime.text_buffer, byte_idx);
+        self.set_selection_range(ime, range.start, range.end);
+        range
+    }
+
     pub fn insert_at_cursor(&mut self, ime: &mut ImeSafetyMachine, text: &str) {
         self.push_undo(ime);
         let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
@@ -257,6 +308,52 @@ impl ComposerEditorState {
             let prev = prev_char_boundary(&ime.text_buffer, cur);
             ime.text_buffer.replace_range(prev..cur, "");
             ime.cursor_index = prev;
+        }
+    }
+
+    pub fn delete_prev_word(&mut self, ime: &mut ImeSafetyMachine) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        if self.clamped_selected_range(&ime.text_buffer, cur).is_some() {
+            self.backspace_or_delete_sel(ime);
+            return;
+        }
+        if cur == 0 {
+            return;
+        }
+        self.push_undo(ime);
+        if let Some((s, e)) = atomic_reference_chip_span_before_cursor(&ime.text_buffer, cur) {
+            ime.text_buffer.replace_range(s..e, "");
+            ime.cursor_index = s;
+            return;
+        }
+        let prev = prev_word_boundary(&ime.text_buffer, cur);
+        ime.text_buffer.replace_range(prev..cur, "");
+        ime.cursor_index = prev;
+    }
+
+    pub fn delete_to_line_start(&mut self, ime: &mut ImeSafetyMachine) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        if self.clamped_selected_range(&ime.text_buffer, cur).is_some() {
+            self.backspace_or_delete_sel(ime);
+            return;
+        }
+        if cur == 0 {
+            return;
+        }
+        let line_start = ime.text_buffer[..cur]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let delete_from = if line_start == cur {
+            prev_char_boundary(&ime.text_buffer, cur)
+        } else {
+            line_start
+        };
+        if delete_from < cur {
+            self.push_undo(ime);
+            ime.text_buffer.replace_range(delete_from..cur, "");
+            ime.cursor_index = delete_from;
+            self.selection_anchor = None;
         }
     }
 
@@ -296,6 +393,19 @@ pub fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+pub fn line_range_at(text: &str, byte_idx: usize) -> std::ops::Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let pos = clamp_char_boundary(text, byte_idx);
+    let line_start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[pos..]
+        .find('\n')
+        .map(|off| pos + off)
+        .unwrap_or(text.len());
+    line_start..line_end
 }
 
 pub fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -526,5 +636,57 @@ mod atomic_chip_tests {
         ime.cursor_index = 0;
         ed.delete_forward(&mut ime);
         assert_eq!(ime.text(), "");
+    }
+
+    #[std::prelude::v1::test]
+    fn line_word_selection_and_line_editing_work_with_cjk_and_multiline() {
+        let mut ime = ImeSafetyMachine::with_text("但是到底是对是错");
+        let mut ed = ComposerEditorState::new();
+
+        // Select all keeps text intact and spans full buffer
+        ed.select_all(&mut ime);
+        assert_eq!(ime.text(), "但是到底是对是错");
+        assert_eq!(ed.selected_text(&ime), Some("但是到底是对是错"));
+
+        // Partial selection via set_selection_range & replacement
+        let start = "但是".len();
+        let end = "但是到底".len();
+        ed.set_selection_range(&mut ime, start, end);
+        assert_eq!(ed.selected_text(&ime), Some("到底"));
+        ed.insert_at_cursor(&mut ime, "究竟");
+        assert_eq!(ime.text(), "但是究竟是对是错");
+        assert!(ed.undo(&mut ime));
+        assert_eq!(ime.text(), "但是到底是对是错");
+
+        // Multiline Cmd+Left / Cmd+Right / Shift selection & triple-click line selection
+        let mut multi = ImeSafetyMachine::with_text("第一行 hello world\n第二行测试\n第三行");
+        let mut med = ComposerEditorState::new();
+        let line2_mid = "第一行 hello world\n第二".len();
+        med.set_cursor_byte(&mut multi, line2_mid, false);
+        med.move_line_start(&mut multi, true);
+        assert_eq!(med.selected_text(&multi), Some("第二"));
+        med.move_line_end(&mut multi, false);
+        assert_eq!(multi.cursor_index, "第一行 hello world\n第二行测试".len());
+
+        let line2_range = med.select_line_at(&mut multi, line2_mid);
+        assert_eq!(&multi.text()[line2_range], "第二行测试");
+        assert_eq!(med.selected_text(&multi), Some("第二行测试"));
+
+        // Double-click word selection on mixed ASCII + CJK
+        let hello_pos = "第一行 he".len();
+        let word_range = med.select_word_at(&mut multi, hello_pos);
+        assert_eq!(&multi.text()[word_range], "hello");
+
+        // delete_to_line_start removes only current line prefix and supports undo
+        med.set_cursor_byte(&mut multi, "第一行 hello world\n第二行".len(), false);
+        med.delete_to_line_start(&mut multi);
+        assert_eq!(multi.text(), "第一行 hello world\n测试\n第三行");
+        assert!(med.undo(&mut multi));
+        assert_eq!(multi.text(), "第一行 hello world\n第二行测试\n第三行");
+
+        // delete_prev_word removes preceding word atomically
+        med.set_cursor_byte(&mut multi, "第一行 hello world".len(), false);
+        med.delete_prev_word(&mut multi);
+        assert_eq!(multi.text(), "第一行 hello \n第二行测试\n第三行");
     }
 }

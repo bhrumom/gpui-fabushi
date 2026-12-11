@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.46.2",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复对话输入框无法用鼠标拖拽选择部分文字的问题：现支持在输入框任意区域（含文字右侧空白区与多行文本）按住鼠标拖拽精准选取部分中英文内容、双击选词、三击选行、Shift+点击扩展选区，并优化深色/浅色主题下的选区高亮对比度。",
+            "彻底修复在输入框按 Command+A（Windows/Linux 下 Ctrl+A）导致整段文字被直接清空消失的问题：现正确执行全选并高亮全部文本（同时保护登录弹窗、举报弹窗、搜索框与锁屏输入不被误清空），并补齐输入框的 Cmd+X 剪切、Cmd+Z / Shift+Cmd+Z 撤销重做、Cmd+方向键行首/行尾选区移动、Cmd+Backspace 与 Option+Backspace 快捷编辑，以及多行文本粘贴保留换行。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed partial text selection in the chat composer input box: you can now click and drag anywhere across the text area (including trailing whitespace and multi-line drafts) to select partial CJK or Latin text, double-click to select words, triple-click to select lines, Shift+Click to extend selections, and see crisp selection highlights in both dark and light themes.",
+            "Fixed pressing Command+A (Ctrl+A on Windows/Linux) wiping the entire draft in the input box: Command+A now properly selects all text in the composer (and never destructively clears login, report, search, or passcode fields), alongside full support for Cmd+X cut, Cmd+Z / Shift+Cmd+Z undo/redo, Cmd+Arrow line navigation and selection, Cmd+Backspace / Option+Backspace deletion, and newline-preserving multi-line paste."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.46.1",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.1",

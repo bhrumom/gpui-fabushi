@@ -66,6 +66,9 @@ fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
                         "test_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp" => {
                             body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx);
                         }
+                        "test_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection" => {
+                            body_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection(cx);
+                        }
                         other => panic!("unknown headless test target: {other}"),
                     }
                 }));
@@ -717,5 +720,147 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
             !s.composer.read(cx).is_input_focused,
             "ModalSheet MiniApp MUST blur Composer"
         );
+    });
+}
+
+#[test]
+fn test_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection() {
+    run_in_headless_subprocess(
+        "test_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection",
+    );
+}
+
+fn body_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection(cx: &mut App) {
+    let shell = new_test_shell(true, cx);
+    shell.update(cx, |s, cx| {
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            c.set_text("但是到底是对是错");
+            ccx.notify();
+        });
+
+        // 1. Regression: Cmd+A MUST select all text in Composer and MUST NOT wipe/delete it.
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "但是到底是对是错",
+            "Cmd+A MUST NOT clear or delete text in the composer"
+        );
+        assert_eq!(
+            s.composer
+                .read(cx)
+                .editor
+                .selected_text(&s.composer.read(cx).ime_machine),
+            Some("但是到底是对是错"),
+            "Cmd+A MUST select the entire composer text"
+        );
+
+        // Cmd+C copies the full selection without mutating text; Backspace deletes it; Cmd+Z restores it.
+        assert!(s.handle_shortcut_key("c", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底是对是错");
+        if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            assert_eq!(clip, "但是到底是对是错");
+        }
+        assert!(s.handle_non_char_key_with_alt("backspace", false, false, cx));
+        assert_eq!(s.composer.read(cx).text(), "");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底是对是错");
+
+        // Cmd+Shift+A still toggles Auto-Accept without deleting composer text.
+        let prev_auto = s.auto_accept_enabled;
+        assert!(s.handle_shortcut_key("a", true, cx));
+        assert_ne!(s.auto_accept_enabled, prev_auto);
+        assert_eq!(s.composer.read(cx).text(), "但是到底是对是错");
+
+        // 2. Partial mouse drag selection (right-to-left & left-to-right) on CJK text.
+        s.composer.update(cx, |c, _| {
+            // Drag backwards from end of "但是到底是对是错" to after "但是到底" -> selects "是对是错"
+            c.begin_text_selection("但是到底是对是错".len(), 1, false);
+            assert!(c.update_text_selection_drag("但是到底".len()));
+            c.finish_text_selection_drag();
+            assert_eq!(c.editor.selected_text(&c.ime_machine), Some("是对是错"));
+        });
+
+        // Cmd+X cuts ONLY the selected portion and Cmd+Z restores it cleanly.
+        assert!(s.handle_shortcut_key("x", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底");
+        if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            assert_eq!(clip, "是对是错");
+        }
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底是对是错");
+        assert!(s.handle_shortcut_key("z", true, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "但是到底是对是错");
+
+        // Left-to-right drag selects "到底" and typing replaces ONLY "到底".
+        s.composer.update(cx, |c, _| {
+            c.begin_text_selection("但是".len(), 1, false);
+            assert!(c.update_text_selection_drag("但是到底".len()));
+            c.finish_text_selection_drag();
+            assert_eq!(c.editor.selected_text(&c.ime_machine), Some("到底"));
+        });
+        s.insert_committed_text("究竟", cx);
+        assert_eq!(s.composer.read(cx).text(), "但是究竟是对是错");
+
+        // 3. Double-click word selection + drag extension & triple-click line selection.
+        s.composer.update(cx, |c, _| {
+            c.set_text("hello world 测试\n第二行内容");
+            c.begin_text_selection("hel".len(), 2, false);
+            assert_eq!(c.editor.selected_text(&c.ime_machine), Some("hello"));
+            assert!(c.update_text_selection_drag("hello wor".len()));
+            c.finish_text_selection_drag();
+            assert_eq!(c.editor.selected_text(&c.ime_machine), Some("hello world"));
+
+            c.begin_text_selection("hello world 测试\n第二".len(), 3, false);
+            c.finish_text_selection_drag();
+            assert_eq!(c.editor.selected_text(&c.ime_machine), Some("第二行内容"));
+        });
+
+        // 4. Cmd+Shift+Left / Cmd+Left / Cmd+Backspace editing shortcuts on Composer.
+        s.composer.update(cx, |c, _| {
+            c.set_text("第一行\n但是到底是对是错");
+            c.ime_machine.cursor_index = c.text().len();
+            c.editor.selection_anchor = None;
+        });
+        assert!(s.handle_shortcut_key("left", true, cx));
+        assert_eq!(
+            s.composer
+                .read(cx)
+                .editor
+                .selected_text(&s.composer.read(cx).ime_machine),
+            Some("但是到底是对是错")
+        );
+        assert!(s.handle_shortcut_key("backspace", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "第一行\n");
+
+        // 5. Cmd+A MUST NEVER wipe non-composer fields either (SidebarSearch, PasscodeLock, AuthWizard).
+        s.sidebar.update(cx, |sb, _| {
+            sb.focus_search();
+            sb.set_search_query("法布施搜索");
+        });
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(s.sidebar.read(cx).search_query, "法布施搜索");
+        s.sidebar.update(cx, |sb, _| sb.search_focused = false);
+
+        s.overlays.is_passcode_locked = true;
+        s.overlays.passcode_unlock_input = "2468".to_string();
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(s.overlays.passcode_unlock_input, "2468");
+        s.overlays.is_passcode_locked = false;
+
+        s.overlays.login_modal_open = true;
+        s.auth_wizard.update(cx, |w, _| {
+            w.username_input = "fabushi_user".to_string();
+            w.email_input = "fabushi@example.com".to_string();
+            w.phone_number = "13800138000".to_string();
+        });
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(s.auth_wizard.read(cx).username_input, "fabushi_user");
+        assert_eq!(s.auth_wizard.read(cx).phone_number, "13800138000");
+        assert!(s.auth_wizard.read(cx).active_field_selected_all);
+        s.overlays.login_modal_open = false;
     });
 }

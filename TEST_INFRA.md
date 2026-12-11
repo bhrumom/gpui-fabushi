@@ -5011,3 +5011,20 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.46.2 Composer Partial Text Selection & Command+A Select-All Fix Verification (Append-Only)
+
+- **Release Tag / Version**: `v2.46.2` (rebased cleanly atop `v2.46.1` `76879da6`; lockstep across `Cargo.toml`, `Cargo.lock` [28 workspace crates], `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` [156 entries, `2.46.2` at index `0`, zero legacy brand names]).
+- **Root Causes Fixed**:
+  - `crates/gpui_telegram_desktop/src/views/app_shell/shell_shortcuts.rs`: removed `"a"` from the destructive `"backspace" | "a" | "u" => self.clear_active_field(cx)` shortcut arms (both main shell and passcode lock); routed `Cmd/Ctrl+A` to `CanonicalComposer` `select_all`, `AuthWizard`, `ContentReportModal`, `PublishReviewModal`, and `ContentHubInput` without ever wiping active text fields; wired `Cmd+X` cut, `Cmd+Z` / `Shift+Cmd+Z` undo/redo, `Cmd+Arrow` line/buffer selection navigation, and `Cmd+Backspace` line-prefix deletion on `ShellInputTarget::Composer`.
+  - `crates/gpui_telegram_desktop/src/views/composer/{composer_ui,editor_state,composer_event_handlers}.rs`, `crates/gpui_telegram_desktop/src/views/canonical_composer.rs`, `crates/gpui_telegram_desktop/src/views/app_shell/shell_input_ime.rs`: added `PaintedComposerTextLayout` full-area `#cmp-text-scroll` hit-testing (including trailing whitespace and multiline bounds), window-level `TextSelectionDragObserver` mouse drag partial selection, double-click word selection/drag, triple-click line selection/drag, high-contrast dark/light selection highlights, `Option+Backspace` word deletion, and newline-preserving multiline paste.
+- **Automated Verification Executed at `v2.46.2` (`CARGO_BUILD_JOBS=2 --offline -- --test-threads=2`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `gpui_telegram_desktop` `--lib views::composer::`: **7 / 7 PASS** (incl. `line_word_selection_and_line_editing_work_with_cjk_and_multiline` and `partial_and_full_cjk_selection_highlights_produce_visible_non_overlapping_runs`).
+  - `gpui_telegram_desktop` `--test desktop_text_input_ime_tests`: **8 / 8 PASS** (incl. `test_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection`, verifying CJK partial drag selection, double/triple-click selection, `Cmd+A` non-destructive select-all across Composer/SidebarSearch/PasscodeLock/AuthWizard, `Cmd+X/C/Z/Shift+Z`, `Cmd+Shift+Left`, and `Cmd+Backspace`).
+  - `gpui_telegram_desktop` `--test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (validating `whats_new_releases.json[0]["version"] == "2.46.2"` and zero legacy brand strings).
+- **Mandatory Delivery Guardrails (Post-Bump `v2.46.2`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

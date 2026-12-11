@@ -10,14 +10,15 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::i18n::tr_str;
-use crate::theme::TdesktopThemePalette;
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
+use crate::views::scenes::ImmersiveFeedFilter;
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 use super::editorial_feed_controls::EditorialFeedDisplayMode;
 use super::moments_header::{
-    render_moments_action_link, render_moments_form_actions, render_moments_form_header,
-    render_moments_multiline_field, render_moments_refresh_chip, render_moments_single_line_field,
-    resolve_moment_image_source,
+    render_moment_actor_avatar, render_moments_action_link, render_moments_form_actions,
+    render_moments_form_header, render_moments_multiline_field, render_moments_refresh_chip,
+    render_moments_single_line_field, resolve_moment_image_source,
 };
 use super::moments_state::{MomentsBookItem, MomentsWorksFilter};
 use super::state::{ActiveCommunityInput, CommunityWorkspaceAction};
@@ -135,6 +136,39 @@ fn render_books_action_row(
                         cx,
                     ))
                 })
+                .child(
+                    div()
+                        .id("moments-books-immersive-btn")
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(3.5))
+                        .rounded_full()
+                        .bg(ob.accent_soft())
+                        .border_1()
+                        .border_color(ob.accent())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.accent_text())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.emit_action(
+                                    CommunityWorkspaceAction::OpenImmersiveBrowse {
+                                        filter: ImmersiveFeedFilter::Books,
+                                        focus_item_id: None,
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tg_icon_rgba(IconName::HubScenes, 11.5, ob.accent_text()))
+                        .child(tr_str(lang, "沉浸刷", "Swipe")),
+                )
                 .when(!is_actor_scoped, |row| {
                     row.child(render_moments_action_link(
                         "moments-books-filter-toggle",
@@ -558,10 +592,80 @@ fn render_book_row(
                     div()
                         .w_full()
                         .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(ob.text_muted())
-                        .child(stats_line),
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .when_some(book.bot_id.filter(|&id| id > 0), |row, bid| {
+                            let bname = book
+                                .bot_display_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or(book.bot_username.as_deref().filter(|s| !s.trim().is_empty()))
+                                .unwrap_or(book.author.as_str())
+                                .to_string();
+                            let bseed = book
+                                .bot_avatar_seed
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("bot-{bid}"));
+                            let bot_av = render_moment_actor_avatar(
+                                &format!("bot:{bid}"),
+                                fabushi_harness::feed::FeedAuthorKind::Bot,
+                                &bname,
+                                &bseed,
+                                book.bot_avatar_shape.as_deref(),
+                                book.bot_avatar_color.as_deref(),
+                                book.bot_avatar_url.as_deref(),
+                                media_base_url,
+                                16.0,
+                                pal,
+                            );
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("moments-book-bot-{idx}")))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .hover(|s| s.opacity(0.82))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.emit_action(
+                                                CommunityWorkspaceAction::OpenDmWithActor {
+                                                    linked_user_id: bid,
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(bot_av)
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(0.5))
+                                            .rounded(px(3.5))
+                                            .bg(ob.accent_soft())
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ob.accent_text())
+                                            .child("BOT"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_muted())
+                                .child(stats_line),
+                        ),
                 )
                 .when(!book.summary.trim().is_empty(), |col| {
                     col.child(

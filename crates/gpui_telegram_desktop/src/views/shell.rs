@@ -2422,8 +2422,9 @@ impl AppShell {
             ActiveWorkspacePanel::TaskCenter => NavDestination::TaskCenter,
             ActiveWorkspacePanel::McpTools => NavDestination::McpTools,
             ActiveWorkspacePanel::Browser => NavDestination::Browser,
-            ActiveWorkspacePanel::Community => NavDestination::Community,
-            ActiveWorkspacePanel::Scenes => NavDestination::Scenes,
+            ActiveWorkspacePanel::Community | ActiveWorkspacePanel::Scenes => {
+                NavDestination::Community
+            }
             ActiveWorkspacePanel::OrcaBots => NavDestination::OrcaBots,
             ActiveWorkspacePanel::OrcaIde => NavDestination::OrcaIde,
             ActiveWorkspacePanel::OpenBot => NavDestination::OpenBot,

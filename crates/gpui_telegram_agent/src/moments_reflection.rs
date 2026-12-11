@@ -1295,6 +1295,7 @@ fn is_substantive_creation_or_delivery_tool(name: &str) -> bool {
             | "create_book"
             | "create_music"
             | "fabushi_goods_create"
+            | "fabushi_scene_publish"
             | "github_create_or_update_file"
             | "github_create_pull_request"
             | "miniapp_scaffold_project"

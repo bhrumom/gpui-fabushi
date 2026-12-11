@@ -156,6 +156,14 @@ pub enum CommunityWorkspaceAction {
         goods_id: String,
     },
     RefreshShopGoods,
+    OpenImmersiveBrowse {
+        filter: crate::views::scenes::ImmersiveFeedFilter,
+        focus_item_id: Option<String>,
+    },
+    OpenPublishCodeScene {
+        actor_id: Option<String>,
+    },
+    RefreshCodeScenes,
     OpenContentReportModal {
         domain: gpui_telegram_proto::moderation_contracts::ModerationContentDomain,
         target_id: String,

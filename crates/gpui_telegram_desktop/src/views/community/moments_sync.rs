@@ -1050,7 +1050,7 @@ impl super::workspace::CommunityWorkspace {
         self.sync_moments_from_server(cx);
     }
 
-    pub(super) fn open_moment_profile_album(
+    pub(crate) fn open_moment_profile_album(
         &mut self,
         actor_id: String,
         cx: &mut gpui::Context<Self>,
@@ -1165,6 +1165,9 @@ impl super::workspace::CommunityWorkspace {
         use super::moments_state::MomentsProfileTab;
         use super::state::CommunityWorkspaceAction;
         match tab {
+            MomentsProfileTab::CodeScenes => {
+                self.emit_action(CommunityWorkspaceAction::RefreshCodeScenes, cx);
+            }
             MomentsProfileTab::Music => {
                 self.emit_action(CommunityWorkspaceAction::RefreshMomentsMusic, cx);
             }
@@ -1189,6 +1192,9 @@ impl super::workspace::CommunityWorkspace {
         use super::moments_state::MomentsFeedTab;
         use super::state::CommunityWorkspaceAction;
         match tab {
+            MomentsFeedTab::CodeScenes => {
+                self.emit_action(CommunityWorkspaceAction::RefreshCodeScenes, cx);
+            }
             MomentsFeedTab::Music => {
                 self.emit_action(CommunityWorkspaceAction::RefreshMomentsMusic, cx);
             }
@@ -1637,7 +1643,7 @@ impl super::workspace::CommunityWorkspace {
         cx.notify();
     }
 
-    pub(super) fn toggle_moment_like(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn toggle_moment_like(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
         self.state.moments.action_popover_post_id = None;
         if !self.require_host_auth_for_write(
             "登录后即可点赞互动",
@@ -2304,6 +2310,23 @@ impl super::workspace::CommunityWorkspace {
     ) {
         if self.state.moments.active_game_id != active_game_id {
             self.state.moments.active_game_id = active_game_id;
+            cx.notify();
+        }
+    }
+
+    /// Pushes real server-loaded Code Scenes (`CodeSceneDto`) into the Moments `代码场景` tab.
+    pub fn set_code_scenes(
+        &mut self,
+        scenes: Vec<gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneDto>,
+        loading: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let changed = self.state.moments.code_scenes != scenes
+            || self.state.moments.code_scenes_loading != loading;
+        self.state.moments.code_scenes = scenes;
+        self.state.moments.code_scenes_loading = loading;
+        if changed {
+            self.prefetch_visible_moment_media(cx);
             cx.notify();
         }
     }

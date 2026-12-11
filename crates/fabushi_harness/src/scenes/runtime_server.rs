@@ -1,10 +1,9 @@
 //! Sandboxed loopback runtime server (`127.0.0.1:0`) for live interactive Fabushi Code Scenes.
 //!
-//! Serves bundled and server-published HTML/JS/WebGL2 scenes on an ephemeral localhost port
-//! protected by a 128-bit random capability token path (`/s/<token>/...`), enabling ES module
-//! importmaps, WebGL2, Web Workers, and WebAudio identically in macOS `WKWebView` and
-//! Windows/Linux `CefEngineSurface`, while pushing Douyin swipe/ready gestures reactively over
-//! a `tokio::sync::broadcast` channel.
+//! Serves registered user/Bot-published HTML/JS/WebGL2/Three.js scenes on an ephemeral localhost
+//! port protected by a 128-bit random capability token path (`/s/<token>/...`), along with the
+//! complete bundled offline Three.js r180 ES module pair (`three.module.js` + `three.core.min.js`)
+//! and reactive bridge event streaming over `tokio::sync::broadcast`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,16 +21,29 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use super::builtin_html::{
+use super::runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
 };
-use super::catalog::{
-    builtin_scene_by_slug, builtin_scene_html_by_slug, builtin_scene_poster_by_slug,
-    bundled_three_r180_module_js,
-};
+use super::vendor::resolve_vendor_three_asset;
 
-/// Dynamic scene bundle registered into the local loopback runtime (e.g. fetched from server or
-/// newly published by the user).
+/// Content-Security-Policy for sandboxed loopback scene HTML documents.
+///
+/// Permits loopback `'self'` (local Three.js vendor modules, `/events` bridge, video proxy),
+/// `blob:`/`data:` (WebWorkers, procedural textures, WebAudio), inline scripts/styles and
+/// `'wasm-unsafe-eval'` for single-file scenes, and public `https:` CDN assets while blocking
+/// plugins (`object-src 'none'`), framing (`frame-ancestors 'none'`), and cleartext LAN hosts.
+const SCENE_HTML_CSP: &str = "default-src 'self' https: data: blob:; \
+    script-src 'self' https: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; \
+    style-src 'self' https: 'unsafe-inline' data: blob:; \
+    img-src 'self' https: data: blob:; \
+    media-src 'self' https: data: blob:; \
+    font-src 'self' https: data: blob:; \
+    connect-src 'self' https: data: blob:; \
+    worker-src 'self' blob: data:; \
+    object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+/// Dynamic scene bundle registered into the local loopback runtime (fetched from the server or
+/// freshly published by a user/Bot).
 #[derive(Debug, Clone)]
 pub struct DynamicSceneRegistration {
     pub slug: String,
@@ -49,6 +61,7 @@ pub enum SceneBridgeEventKind {
     SwipePrev,
     Ready,
     ModeChanged,
+    Error,
 }
 
 impl SceneBridgeEventKind {
@@ -58,6 +71,7 @@ impl SceneBridgeEventKind {
             "swipe_prev" => Some(Self::SwipePrev),
             "ready" => Some(Self::Ready),
             "mode_changed" => Some(Self::ModeChanged),
+            "error" => Some(Self::Error),
             _ => None,
         }
     }
@@ -106,7 +120,7 @@ impl RuntimeServerState {
     }
 }
 
-/// Process-local loopback HTTP server powering live WebGL2/Three.js code scenes.
+/// Process-local loopback HTTP server powering live WebGL2/Three.js/Canvas/HTML code scenes.
 pub struct LocalSceneRuntimeServer {
     addr: SocketAddr,
     token: String,
@@ -115,7 +129,7 @@ pub struct LocalSceneRuntimeServer {
 }
 
 impl LocalSceneRuntimeServer {
-    /// Starts an isolated loopback runtime server on `127.0.0.1:0` using the supplied Tokio handle.
+    /// Starts an isolated loopback runtime server on `127.0.0.1:0` using the current Tokio runtime.
     pub async fn start() -> Result<Self, String> {
         let mut raw_token = [0u8; 16];
         getrandom::getrandom(&mut raw_token)
@@ -154,10 +168,9 @@ impl LocalSceneRuntimeServer {
 
         let app = Router::new()
             .route(
-                "/s/{token}/vendor/three@0.180.0/three.module.js",
-                get(serve_three_vendor),
+                "/s/{token}/vendor/three@0.180.0/{file}",
+                get(serve_three_vendor_file),
             )
-            .route("/s/{token}/poster/{slug}", get(serve_poster))
             .route("/s/{token}/video/{slug}", get(serve_video_stream))
             .route("/s/{token}/scene/{slug}", get(serve_scene))
             .route(
@@ -188,7 +201,23 @@ impl LocalSceneRuntimeServer {
         format!("http://{}", self.addr)
     }
 
-    /// Returns the capability-scoped URL for rendering a scene in `code` or `video` mode.
+    /// Returns the capability-scoped URL for the bundled Three.js r180 ES module.
+    pub fn vendor_three_module_url(&self) -> String {
+        format!(
+            "http://{}/s/{}/vendor/three@0.180.0/three.module.js",
+            self.addr, self.token
+        )
+    }
+
+    /// Returns the capability-scoped URL for the bundled Three.js r180 core companion.
+    pub fn vendor_three_core_url(&self) -> String {
+        format!(
+            "http://{}/s/{}/vendor/three@0.180.0/three.core.min.js",
+            self.addr, self.token
+        )
+    }
+
+    /// Returns the capability-scoped URL for rendering a registered scene in `code` or `video` mode.
     pub fn scene_url(
         &self,
         slug: &str,
@@ -208,11 +237,6 @@ impl LocalSceneRuntimeServer {
         )
     }
 
-    /// Returns the capability-scoped URL for a built-in poster image.
-    pub fn poster_url(&self, slug: &str) -> String {
-        format!("http://{}/s/{}/poster/{}", self.addr, self.token, slug.trim())
-    }
-
     /// Registers or updates a dynamic (server-fetched or freshly published) HTML scene bundle.
     pub fn register_dynamic_scene(&self, entry: DynamicSceneRegistration) {
         let key = entry.slug.trim().to_ascii_lowercase();
@@ -222,7 +246,22 @@ impl LocalSceneRuntimeServer {
         self.state.dynamic_scenes.write().insert(key, entry);
     }
 
-    /// Subscribes to live gesture & readiness events emitted by mounted scenes.
+    /// Returns `true` when `slug` is currently registered and ready to serve from this runtime.
+    pub fn has_dynamic_scene(&self, slug: &str) -> bool {
+        let key = slug.trim().to_ascii_lowercase();
+        !key.is_empty() && self.state.dynamic_scenes.read().contains_key(&key)
+    }
+
+    /// Removes a previously registered scene by slug, returning `true` if one was present.
+    pub fn unregister_dynamic_scene(&self, slug: &str) -> bool {
+        let key = slug.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        self.state.dynamic_scenes.write().remove(&key).is_some()
+    }
+
+    /// Subscribes to live gesture, readiness, and error diagnostic events emitted by mounted scenes.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SceneBridgeEvent> {
         self.state.events_tx.subscribe()
     }
@@ -236,7 +275,12 @@ impl Drop for LocalSceneRuntimeServer {
     }
 }
 
-fn security_headers_response(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response {
+fn security_headers_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Vec<u8>,
+    csp: Option<&'static str>,
+) -> Response {
     let mut resp = (status, body).into_response();
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -252,39 +296,31 @@ fn security_headers_response(status: StatusCode, content_type: &'static str, bod
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
+    if let Some(policy) = csp {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(policy),
+        );
+    }
     resp
 }
 
-async fn serve_three_vendor(
+async fn serve_three_vendor_file(
     State(state): State<Arc<RuntimeServerState>>,
-    Path(token): Path<String>,
+    Path((token, file)): Path<(String, String)>,
 ) -> Response {
     if !state.verify_token(&token) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(bytes) = resolve_vendor_three_asset(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let mut resp = security_headers_response(
         StatusCode::OK,
         "text/javascript; charset=utf-8",
-        bundled_three_r180_module_js().as_bytes().to_vec(),
+        bytes.to_vec(),
+        None,
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    resp
-}
-
-async fn serve_poster(
-    State(state): State<Arc<RuntimeServerState>>,
-    Path((token, slug)): Path<(String, String)>,
-) -> Response {
-    if !state.verify_token(&token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Some((bytes, mime)) = builtin_scene_poster_by_slug(&slug) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let mut resp = security_headers_response(StatusCode::OK, mime, bytes.to_vec());
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
@@ -306,11 +342,7 @@ async fn serve_video_stream(
         .dynamic_scenes
         .read()
         .get(&slug_key)
-        .and_then(|s| s.video_url.clone())
-        .or_else(|| {
-            builtin_scene_by_slug(&slug_key)
-                .and_then(|s| s.video_url.map(std::string::ToString::to_string))
-        });
+        .and_then(|s| s.video_url.clone());
     let Some(video_url) = upstream_url else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -406,79 +438,45 @@ async fn serve_scene(
     let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", state.token);
     let events_url = format!("/s/{}/events", state.token);
 
-    let dynamic = state
+    let Some(dyn_scene) = state
         .dynamic_scenes
         .read()
         .get(&slug.trim().to_ascii_lowercase())
-        .cloned();
-
-    if let Some(dyn_scene) = dynamic {
-        if video_mode && dyn_scene.video_url.is_some() {
-            let proxy_video_url = format!("/s/{}/video/{}", state.token, dyn_scene.slug);
-            let html = render_video_stage_html(
-                &proxy_video_url,
-                dyn_scene.cover_image_url.as_deref(),
-                &dyn_scene.title,
-                &events_url,
-                &dyn_scene.slug,
-            );
-            return security_headers_response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                html.into_bytes(),
-            );
-        }
-        let html = prepare_scene_html_for_runtime(
-            &dyn_scene.html_bundle,
-            &vendor_url,
-            &events_url,
-            &dyn_scene.slug,
-            autoplay,
-            interaction,
-        );
-        return security_headers_response(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            html.into_bytes(),
-        );
-    }
-
-    let Some(seed) = builtin_scene_by_slug(&slug) else {
+        .cloned()
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if video_mode && seed.video_url.is_some() {
-        let proxy_video_url = format!("/s/{}/video/{}", state.token, seed.slug);
-        let poster = builtin_scene_poster_by_slug(seed.slug)
-            .map(|_| format!("/s/{}/poster/{}", state.token, seed.slug));
+
+    if video_mode && dyn_scene.video_url.is_some() {
+        let proxy_video_url = format!("/s/{}/video/{}", state.token, dyn_scene.slug);
         let html = render_video_stage_html(
             &proxy_video_url,
-            poster.as_deref(),
-            seed.title,
+            dyn_scene.cover_image_url.as_deref(),
+            &dyn_scene.title,
             &events_url,
-            seed.slug,
+            &dyn_scene.slug,
         );
         return security_headers_response(
             StatusCode::OK,
             "text/html; charset=utf-8",
             html.into_bytes(),
+            Some(SCENE_HTML_CSP),
         );
     }
 
-    let Some(raw_html) = builtin_scene_html_by_slug(seed.slug) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let prepared = prepare_scene_html_for_runtime(
-        raw_html,
+    let html = prepare_scene_html_for_runtime(
+        &dyn_scene.html_bundle,
         &vendor_url,
         &events_url,
-        seed.slug,
+        &dyn_scene.slug,
         autoplay,
         interaction,
     );
     security_headers_response(
         StatusCode::OK,
         "text/html; charset=utf-8",
-        prepared.into_bytes(),
+        html.into_bytes(),
+        Some(SCENE_HTML_CSP),
     )
 }
 
@@ -496,7 +494,7 @@ async fn ingest_bridge_event(
     let _ = state.events_tx.send(SceneBridgeEvent {
         slug: payload.slug.chars().take(64).collect(),
         kind,
-        detail: payload.detail.chars().take(128).collect(),
+        detail: payload.detail.chars().take(512).collect(),
     });
     StatusCode::NO_CONTENT.into_response()
 }
@@ -504,76 +502,171 @@ async fn ingest_bridge_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenes::SCENE_SLUG_THE_PILOT;
+    use crate::scenes::bundled_three_r180_module_js;
+
+    /// Parses every static relative import/export specifier (`from "./..."` / `from './...'`)
+    /// out of an ES module bundle.
+    fn parse_relative_esm_specifiers(source: &str) -> Vec<String> {
+        let mut specs = Vec::new();
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        while i + 6 < bytes.len() {
+            if bytes[i..].starts_with(b"from") {
+                let mut p = i + 4;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                    let q = bytes[p];
+                    let start = p + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != q {
+                        end += 1;
+                    }
+                    if end < bytes.len() {
+                        let s = &source[start..end];
+                        if (s.starts_with("./") || s.starts_with("../"))
+                            && !specs.iter().any(|x| x == s)
+                        {
+                            specs.push(s.to_string());
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        specs
+    }
 
     #[tokio::test]
-    async fn loopback_runtime_serves_the_pilot_vendor_poster_and_events() {
+    async fn vendor_three_module_relative_imports_all_serve_200_javascript() {
         let srv = LocalSceneRuntimeServer::start().await.expect("start server");
         let client = reqwest::Client::new();
 
-        // 1. Wrong capability token is rejected fail-closed.
-        let bad_url = format!("{}/s/badtoken/scene/{}", srv.base_origin(), SCENE_SLUG_THE_PILOT);
-        let bad_resp = client.get(&bad_url).send().await.expect("bad token req");
-        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+        // 1. Both module and core routes serve 200 text/javascript (and aliases too).
+        for file in [
+            "three.module.js",
+            "three.module.min.js",
+            "three.core.min.js",
+            "three.core.js",
+        ] {
+            let url = format!("{}/s/{}/vendor/three@0.180.0/{file}", srv.base_origin(), srv.token);
+            let resp = client.get(&url).send().await.expect("vendor fetch");
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {file}");
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.contains("text/javascript"),
+                "expected text/javascript for {file}, got {ct}"
+            );
+            let body = resp.bytes().await.expect("vendor bytes");
+            assert!(!body.is_empty(), "empty body for {file}");
+        }
 
-        let bad_vid = format!("{}/s/badtoken/video/{}", srv.base_origin(), SCENE_SLUG_THE_PILOT);
-        let bad_vid_resp = client.get(&bad_vid).send().await.expect("bad video token req");
-        assert_eq!(bad_vid_resp.status(), StatusCode::FORBIDDEN);
-
-        let missing_vid = format!("{}/s/{}/video/does-not-exist", srv.base_origin(), srv.token);
-        let missing_vid_resp = client.get(&missing_vid).send().await.expect("missing video req");
-        assert_eq!(missing_vid_resp.status(), StatusCode::NOT_FOUND);
-
-        // 2. Valid token serves prepared `The Pilot` with local vendor three.js importmap.
-        let scene_url = srv.scene_url(
-            SCENE_SLUG_THE_PILOT,
-            false,
-            true,
-            SceneInteractionMode::Browse,
+        // 2. Parse every relative `from "./..."` specifier from `three_0_180_0.module.min.js.gz`
+        //    and verify the live loopback server serves HTTP 200 `text/javascript` for each one!
+        let specs = parse_relative_esm_specifiers(bundled_three_r180_module_js());
+        assert!(
+            specs.iter().any(|s| s == "./three.core.min.js"),
+            "expected ./three.core.min.js import in bundled Three.js r180 module"
         );
-        let resp = client.get(&scene_url).send().await.expect("scene req");
+        for spec in specs {
+            let rel = spec.trim_start_matches("./");
+            let url = format!("{}/s/{}/vendor/three@0.180.0/{rel}", srv.base_origin(), srv.token);
+            let resp = client.get(&url).send().await.expect("fetch relative esm");
+            assert_eq!(resp.status(), StatusCode::OK, "missing runtime route for {spec}");
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.contains("text/javascript"), "wrong mime for {spec}: {ct}");
+            let body = resp.text().await.expect("relative esm text");
+            assert!(body.len() > 300_000, "unexpectedly small body for {spec}");
+            // Verify leaf completeness (no unresolved transitive relative imports).
+            assert!(parse_relative_esm_specifiers(&body).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_runtime_serves_registered_scenes_honest_404_and_error_events() {
+        let srv = LocalSceneRuntimeServer::start().await.expect("start server");
+        let client = reqwest::Client::new();
+
+        // 1. Bad capability token is rejected fail-closed.
+        let bad_url = format!("{}/s/badtoken/scene/wave-garden", srv.base_origin());
+        assert_eq!(
+            client.get(&bad_url).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Unregistered scene returns honest 404 (no fake builtin fallback!).
+        assert!(!srv.has_dynamic_scene("wave-garden"));
+        let missing_url = srv.scene_url("wave-garden", false, true, SceneInteractionMode::Browse);
+        assert_eq!(
+            client.get(&missing_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 3. Register dynamic scene -> serves 200 HTML with rewritten vendor URL + bridge + CSP.
+        srv.register_dynamic_scene(DynamicSceneRegistration {
+            slug: "wave-garden".to_string(),
+            title: "Wave Garden".to_string(),
+            html_bundle: r#"<!doctype html><html><head><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js"}}</script></head><body><canvas id="c"></canvas></body></html>"#.to_string(),
+            video_url: Some("https://example.com/wave.mp4".to_string()),
+            cover_image_url: None,
+        });
+        assert!(srv.has_dynamic_scene("wave-garden"));
+
+        let resp = client.get(&missing_url).send().await.expect("scene req");
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
         let html = resp.text().await.expect("scene html");
         assert!(html.contains("/vendor/three@0.180.0/three.module.js"));
         assert!(html.contains("window.__FABUSHI_SCENE_HOST__"));
 
-        // 3. Video mode serves the MP4 cinema stage routed through loopback video proxy.
-        let vid_url = srv.scene_url(
-            SCENE_SLUG_THE_PILOT,
-            true,
-            true,
-            SceneInteractionMode::Browse,
-        );
+        // 4. Video mode serves proxy video stage.
+        let vid_url = srv.scene_url("wave-garden", true, true, SceneInteractionMode::Browse);
         let vid_resp = client.get(&vid_url).send().await.expect("video req");
         assert_eq!(vid_resp.status(), StatusCode::OK);
         let vid_html = vid_resp.text().await.expect("video html");
-        assert!(vid_html.contains(&format!("/video/{SCENE_SLUG_THE_PILOT}")));
+        assert!(vid_html.contains("/video/wave-garden"));
 
-        // 4. Poster JPEG serves cleanly.
-        let poster_resp = client
-            .get(srv.poster_url(SCENE_SLUG_THE_PILOT))
-            .send()
-            .await
-            .expect("poster req");
-        assert_eq!(poster_resp.status(), StatusCode::OK);
-        assert!(poster_resp.bytes().await.expect("poster bytes").len() > 20_000);
-
-        // 5. Bridge swipe event flows reactively through broadcast receiver.
+        // 5. Bridge swipe & error events stream reactively.
         let mut rx = srv.subscribe_events();
         let ev_url = format!("{}/s/{}/events", srv.base_origin(), srv.token);
-        let ev_resp = client
-            .post(&ev_url)
-            .json(&serde_json::json!({
-                "slug": SCENE_SLUG_THE_PILOT,
-                "kind": "swipe_next",
-                "detail": ""
-            }))
-            .send()
-            .await
-            .expect("event post");
-        assert_eq!(ev_resp.status(), StatusCode::NO_CONTENT);
-        let received = rx.recv().await.expect("receive bridge event");
-        assert_eq!(received.kind, SceneBridgeEventKind::SwipeNext);
-        assert_eq!(received.slug, SCENE_SLUG_THE_PILOT);
+        for (kind, detail, expected) in [
+            ("swipe_next", "", SceneBridgeEventKind::SwipeNext),
+            ("error", "WebGL context lost", SceneBridgeEventKind::Error),
+        ] {
+            let ev_resp = client
+                .post(&ev_url)
+                .json(&serde_json::json!({
+                    "slug": "wave-garden",
+                    "kind": kind,
+                    "detail": detail,
+                }))
+                .send()
+                .await
+                .expect("event post");
+            assert_eq!(ev_resp.status(), StatusCode::NO_CONTENT);
+            let received = rx.recv().await.expect("receive bridge event");
+            assert_eq!(received.kind, expected);
+            assert_eq!(received.slug, "wave-garden");
+            assert_eq!(received.detail, detail);
+        }
+
+        // 6. Unregister removes scene cleanly back to 404.
+        assert!(srv.unregister_dynamic_scene("wave-garden"));
+        assert!(!srv.has_dynamic_scene("wave-garden"));
+        assert_eq!(
+            client.get(&missing_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

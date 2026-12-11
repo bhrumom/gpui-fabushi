@@ -1,5 +1,6 @@
 use crate::db::miniapp_store::MiniAppRecord;
-use crate::db::moments_store::extract_server_media_id;
+use crate::db::moments_store::{OFFICIAL_DEFAULT_BOT_USER_ID, extract_server_media_id};
+use crate::db::scenes_store::NewCodeSceneInput;
 use crate::db::shop_store::{NewShopGoodsInput, ShopGoodsPatchInput};
 use crate::db::{ChatMemberRecord, ChatRecord, CreationOpError, ForumTopicRecord, ServerDatabase};
 use crate::media::cas_store::CasStore;
@@ -26,6 +27,8 @@ use fabushi_harness::feed::goods_tools::{
     parse_goods_create_args, parse_goods_delete_args, parse_goods_list_args,
     parse_goods_update_args, validate_goods_image_url,
 };
+use fabushi_harness::scenes::tools::parse_scene_publish_args;
+use fabushi_harness::scenes::sanitize_scene_slug;
 use gpui_telegram_agent::hermes::toolsets::{BoxFuture, PlatformImBridge, PlatformImCaller};
 use gpui_telegram_core::core::deep_links::{AppleDeepLink, AppleDeepLinkSection};
 use gpui_telegram_core::error::TelegramError;
@@ -39,6 +42,7 @@ use gpui_telegram_proto::creations::{
     MusicPayload, MusicTrack, NoteEvent, SubmitReviewRequest, SyncedLyricLine, SynthWaveform,
     UpdateCreationRequest, UserCreationDto,
 };
+use gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneRuntimeKind;
 use gpui_telegram_proto::fabushi_shop_contracts::{
     FabushiShopGoodsStatus, ShopGoodsListQuery, format_price_cny,
 };
@@ -2664,7 +2668,9 @@ impl ServerPlatformImBridge {
             .map_err(Self::map_shop_db_err)?
             .ok_or_else(|| format!("Shop goods '{}' not found", parsed.goods_id))?;
         if existing.owner_user_id != owner_uid.0 as i64 {
-            return Err("Only the goods owner can update this listing".to_string());
+            return Err(Self::map_shop_db_err(TelegramError::PermissionDenied(
+                "Only the goods owner can update this listing".to_string(),
+            )));
         }
         let next_vis = visibility_req.unwrap_or(existing.visibility);
         let next_status = status.unwrap_or(existing.status);
@@ -2821,6 +2827,301 @@ impl ServerPlatformImBridge {
             "deleted": deleted,
         }))
     }
+
+    /// Resolves host-verified author attribution for `fabushi_scene_publish` strictly from
+    /// `owner_uid` and server DB bot ownership (never trusting untrusted LLM arguments).
+    fn resolve_verified_scene_author(
+        &self,
+        caller: &PlatformImCaller,
+        owner_uid: UserId,
+    ) -> VerifiedBridgeSceneAuthor {
+        let owner_i64 = owner_uid.0 as i64;
+        let candidate_bot_id = caller.bot_id.filter(|&b| b > 0).or_else(|| {
+            let aid = caller.bound_agent_id.as_deref()?.trim();
+            if aid.is_empty() {
+                return None;
+            }
+            if let Ok(bots) = self.db.list_all_bots() {
+                if let Some(bot) = bots
+                    .into_iter()
+                    .find(|b| b.agent_id == aid && b.owner_user_id == owner_i64)
+                {
+                    return Some(bot.bot_user_id);
+                }
+            }
+            self.db
+                .get_bot_by_username(aid)
+                .ok()
+                .flatten()
+                .filter(|b| b.owner_user_id == owner_i64)
+                .map(|b| b.bot_user_id)
+        });
+
+        if let Some(bid) = candidate_bot_id {
+            if let Ok(Some(bot)) = self.db.get_bot_by_user_id(bid) {
+                if bot.owner_user_id == owner_i64 || bid == OFFICIAL_DEFAULT_BOT_USER_ID {
+                    let actor_id = format!("bot:{bid}");
+                    let saved_profile = self
+                        .db
+                        .get_moment_profile_for_viewer(&actor_id, owner_i64)
+                        .ok()
+                        .flatten();
+                    let bot_user = self.db.get_user(UserId(bid as u64)).ok().flatten();
+                    let author_name = if !bot.display_name.trim().is_empty() {
+                        bot.display_name.trim().to_string()
+                    } else if !bot.username.trim().is_empty() {
+                        format!("@{}", bot.username.trim().trim_start_matches('@'))
+                    } else if bid == OFFICIAL_DEFAULT_BOT_USER_ID {
+                        "Fabushi AI".to_string()
+                    } else {
+                        format!("Bot {bid}")
+                    };
+                    let author_handle = if !bot.username.trim().is_empty() {
+                        format!("@{}", bot.username.trim().trim_start_matches('@'))
+                    } else {
+                        format!("@bot_{bid}")
+                    };
+                    let author_avatar_shape = (!bot.avatar_shape.trim().is_empty())
+                        .then(|| bot.avatar_shape.trim().to_string())
+                        .or_else(|| saved_profile.as_ref().and_then(|p| p.avatar_shape.clone()));
+                    let author_avatar_color = (!bot.avatar_color.trim().is_empty())
+                        .then(|| bot.avatar_color.trim().to_string())
+                        .or_else(|| saved_profile.as_ref().and_then(|p| p.avatar_color.clone()))
+                        .or_else(|| Some("#6366F1".to_string()));
+                    let author_avatar_url = bot_user
+                        .as_ref()
+                        .and_then(|u| u.profile_photo_file_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|fid| format!("/api/v1/media/{fid}"))
+                        .or_else(|| saved_profile.and_then(|p| p.avatar_url));
+                    return VerifiedBridgeSceneAuthor {
+                        author_name,
+                        author_handle,
+                        author_actor_id: actor_id,
+                        author_kind: "bot".to_string(),
+                        author_bot_id: Some(bid),
+                        author_avatar_shape,
+                        author_avatar_color,
+                        author_avatar_url,
+                    };
+                }
+            } else if bid == OFFICIAL_DEFAULT_BOT_USER_ID {
+                let actor_id = format!("bot:{bid}");
+                let saved_profile = self
+                    .db
+                    .get_moment_profile_for_viewer(&actor_id, owner_i64)
+                    .ok()
+                    .flatten();
+                let author_name = saved_profile
+                    .as_ref()
+                    .map(|p| p.display_name.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Fabushi AI".to_string());
+                return VerifiedBridgeSceneAuthor {
+                    author_name,
+                    author_handle: "@fabushi_ai".to_string(),
+                    author_actor_id: actor_id,
+                    author_kind: "bot".to_string(),
+                    author_bot_id: Some(bid),
+                    author_avatar_shape: saved_profile
+                        .as_ref()
+                        .and_then(|p| p.avatar_shape.clone()),
+                    author_avatar_color: saved_profile
+                        .as_ref()
+                        .and_then(|p| p.avatar_color.clone())
+                        .or_else(|| Some("#6366F1".to_string())),
+                    author_avatar_url: saved_profile.and_then(|p| p.avatar_url),
+                };
+            }
+        }
+
+        let actor_id = format!("user:{}", owner_uid.0);
+        let user_rec = self.db.get_user(owner_uid).ok().flatten();
+        let saved_profile = self.db.get_moment_profile(&actor_id).ok().flatten();
+        let author_name = resolve_owner_display_name(&self.db, owner_uid);
+        let author_handle = user_rec
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("@{}", u.trim_start_matches('@')))
+            .unwrap_or_else(|| format!("@user_{}", owner_uid.0));
+        let author_avatar_url = user_rec
+            .as_ref()
+            .and_then(|u| u.profile_photo_file_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|fid| format!("/api/v1/media/{fid}"))
+            .or_else(|| saved_profile.as_ref().and_then(|p| p.avatar_url.clone()));
+        let author_avatar_color = saved_profile
+            .and_then(|p| p.avatar_color)
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| Some("#6366F1".to_string()));
+        VerifiedBridgeSceneAuthor {
+            author_name,
+            author_handle,
+            author_actor_id: actor_id,
+            author_kind: "human".to_string(),
+            author_bot_id: None,
+            author_avatar_shape: None,
+            author_avatar_color,
+            author_avatar_url,
+        }
+    }
+
+    async fn exec_publish_code_scene(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let owner_uid = Self::require_authenticated_owner(caller)?;
+        let parsed = parse_scene_publish_args(args)?;
+        if let Some(ref cover_url) = parsed.cover_image_url {
+            self.ensure_caller_media_access(owner_uid, cover_url, "cover_image_url")?;
+        }
+        if let Some(ref video_url) = parsed.video_url {
+            self.ensure_caller_media_access(owner_uid, video_url, "video_url")?;
+        }
+
+        let author = self.resolve_verified_scene_author(caller, owner_uid);
+        let runtime_kind = CodeSceneRuntimeKind::parse_str(&parsed.runtime_kind).unwrap_or_default();
+        let visibility = gpui_telegram_proto::ContentVisibility::parse(&parsed.visibility)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public);
+        let slug = sanitize_scene_slug(&parsed.title);
+
+        let (mod_status, mod_summary, mod_model, mod_sha) = if visibility.is_private() {
+            ("private_exempt".to_string(), None, None, None)
+        } else {
+            let Some(state) = self.state_weak.get().and_then(Weak::upgrade) else {
+                return Err(
+                    "Moderation service unavailable: server AppState not initialized".to_string(),
+                );
+            };
+            let mut urls = Vec::new();
+            for opt in [&parsed.source_repo_url, &parsed.video_url, &parsed.cover_image_url] {
+                if let Some(u) = opt {
+                    urls.push(u.clone());
+                }
+            }
+            let html_snippet: String = parsed.html_bundle.chars().take(24_000).collect();
+            let submission = fabushi_harness::moderation::ModerationSubmission {
+                domain: gpui_telegram_proto::ModerationContentDomain::CodeScene,
+                target_id: slug.clone(),
+                visibility: gpui_telegram_proto::ContentVisibility::Public,
+                author_user_id: Some(owner_uid.0 as i64),
+                title: parsed.title.clone(),
+                summary_or_body: if parsed.subtitle.trim().is_empty() {
+                    parsed.description.clone()
+                } else {
+                    format!("{}\n\n{}", parsed.subtitle, parsed.description)
+                },
+                urls,
+                artifacts: vec![fabushi_harness::moderation::ModerationArtifactField {
+                    name: "scene.html".to_string(),
+                    content: html_snippet,
+                }],
+                metadata_json: Some(json!({
+                    "slug": slug,
+                    "runtime_kind": runtime_kind.as_str(),
+                    "tags": parsed.tags,
+                })),
+            };
+            match crate::routes::moderation::moderate_public_content(&state, owner_uid, &submission)
+                .await
+            {
+                Ok(o) => {
+                    let v = o.verdict();
+                    (
+                        v.outcome.as_str().to_string(),
+                        Some(o.summary_text()),
+                        Some(v.model_id.clone()),
+                        Some(v.content_sha256.clone()),
+                    )
+                }
+                Err(resp) => {
+                    let st = resp.status();
+                    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let msg = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .or_else(|| v.get("summary_zh"))
+                                .and_then(|m| m.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Official AI moderation rejected code scene (HTTP {})",
+                                st.as_u16()
+                            )
+                        });
+                    return Err(msg);
+                }
+            }
+        };
+
+        let input = NewCodeSceneInput {
+            owner_user_id: owner_uid.0 as i64,
+            author_name: author.author_name,
+            author_handle: author.author_handle,
+            author_actor_id: author.author_actor_id,
+            author_kind: author.author_kind,
+            author_bot_id: author.author_bot_id,
+            author_avatar_shape: author.author_avatar_shape,
+            author_avatar_color: author.author_avatar_color,
+            author_avatar_url: author.author_avatar_url,
+            slug,
+            title: parsed.title,
+            subtitle: parsed.subtitle,
+            description: parsed.description,
+            runtime_kind,
+            aspect_ratio: parsed.aspect_ratio,
+            duration_secs: parsed.duration_secs.min(3600),
+            tags: parsed.tags,
+            controls_hint: parsed.controls_hint,
+            tech_stack: parsed.tech_stack,
+            source_repo_url: parsed.source_repo_url,
+            video_url: parsed.video_url,
+            cover_image_url: parsed.cover_image_url,
+            html_bundle: parsed.html_bundle,
+            visibility,
+            moderation_status: mod_status,
+            moderation_summary: mod_summary,
+            moderation_model: mod_model,
+            moderation_sha256: mod_sha,
+        };
+        let scene = self
+            .db
+            .create_code_scene(&input)
+            .map_err(Self::map_shop_db_err)?;
+        Ok(json!({
+            "success": true,
+            "scene_id": scene.id,
+            "slug": scene.slug,
+            "title": scene.title,
+            "runtime_kind": scene.runtime_kind.as_str(),
+            "visibility": scene.visibility.as_str(),
+            "author_actor_id": scene.author_actor_id,
+            "author_kind": scene.author_kind,
+            "author_bot_id": scene.author_bot_id,
+            "bundle_url": scene.bundle_url,
+            "scene": scene,
+        }))
+    }
+}
+
+struct VerifiedBridgeSceneAuthor {
+    author_name: String,
+    author_handle: String,
+    author_actor_id: String,
+    author_kind: String,
+    author_bot_id: Option<i64>,
+    author_avatar_shape: Option<String>,
+    author_avatar_color: Option<String>,
+    author_avatar_url: Option<String>,
 }
 
 impl PlatformImBridge for ServerPlatformImBridge {
@@ -4851,6 +5152,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "fabushi_goods_update" => self.exec_update_shop_goods(args, &caller).await,
                 "fabushi_goods_list" => self.exec_list_shop_goods(args, &caller),
                 "fabushi_goods_delete" => self.exec_delete_shop_goods(args, &caller),
+                "fabushi_scene_publish" => self.exec_publish_code_scene(args, &caller).await,
                 other => Err(format!("Unsupported PlatformIm tool '{other}'")),
             }
         })
@@ -4886,6 +5188,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { self.exec_delete_shop_goods(args, &caller) })
+    }
+
+    fn publish_code_scene<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exec_publish_code_scene(args, &caller).await })
     }
 }
 
@@ -5379,6 +5689,47 @@ mod tests {
             Arc::new(OnceLock::new()),
         )
         .with_webmcp_rpc_timeout(Duration::from_secs(5))
+    }
+
+    fn build_test_bridge_with_state(
+        db: Arc<ServerDatabase>,
+        gateway_hub: &Arc<GatewayHub>,
+        webmcp_broker: &Arc<MiniAppWebMcpBroker>,
+    ) -> (tempfile::TempDir, Arc<AppState>, ServerPlatformImBridge) {
+        let dir = tempfile::Builder::new()
+            .prefix("fabushi_im_bridge_test_")
+            .tempdir_in(std::env::temp_dir())
+            .expect("create tempdir");
+        let media_dir = dir.path().join("media_cas");
+        std::fs::create_dir_all(&media_dir).expect("create media dir");
+        let mut cfg = crate::config::ServerConfig::default();
+        cfg.database_url = ":memory:".to_string();
+        cfg.media_storage_path = media_dir.to_string_lossy().to_string();
+        cfg.require_live_moderation = false;
+        let state = Arc::new(
+            AppState::try_with_db(cfg, db.clone()).expect("init test AppState"),
+        );
+        let _ = state.self_weak.set(Arc::downgrade(&state));
+
+        let pts_engine = Arc::new(PtsEngine::new(db.clone()));
+        let pipeline = Arc::new(MessagePipeline::new(
+            MessageNonceDedup::default(),
+            (*pts_engine).clone(),
+        ));
+        let bridge = ServerPlatformImBridge::new(
+            db,
+            pipeline,
+            pts_engine,
+            Arc::downgrade(gateway_hub),
+            Weak::new(),
+            Weak::new(),
+            Arc::downgrade(webmcp_broker),
+            Weak::new(),
+            Weak::new(),
+            state.self_weak.clone(),
+        )
+        .with_webmcp_rpc_timeout(Duration::from_secs(5));
+        (dir, state, bridge)
     }
 
     #[test]
@@ -5997,7 +6348,8 @@ mod tests {
             Arc::downgrade(&gateway_hub),
             Arc::new(OnceLock::new()),
         ));
-        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let (_tmp_dir, _app_state, bridge) =
+            build_test_bridge_with_state(db, &gateway_hub, &webmcp_broker);
 
         let owner_bot_caller = PlatformImCaller {
             user_id: Some(owner_uid),
@@ -6127,6 +6479,138 @@ mod tests {
             .expect("owner delete succeeds");
         assert_eq!(deleted["success"], true);
         assert_eq!(deleted["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn code_scene_publish_bridge_enforces_host_verified_bot_ownership_and_moderation() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let owner_uid = 42_301u64;
+        let other_uid = 42_302u64;
+        db.create_user(&test_user_record(owner_uid, "scene_owner"))
+            .expect("create owner");
+        db.create_user(&test_user_record(other_uid, "scene_other"))
+            .expect("create other");
+        let bot = db
+            .create_registered_bot(
+                owner_uid as i64,
+                "shader_bot",
+                "Shader Studio Bot",
+                "Publishes WebGL2 scenes",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create owned bot");
+
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let (_tmp_dir, _app_state, bridge) =
+            build_test_bridge_with_state(db.clone(), &gateway_hub, &webmcp_broker);
+
+        let owner_bot_caller = PlatformImCaller {
+            user_id: Some(owner_uid),
+            chat_id: None,
+            bot_id: Some(bot.bot_user_id),
+            bound_agent_id: None,
+            session_id: "sess_scene_owner".to_string(),
+        };
+        let other_spoof_caller = PlatformImCaller {
+            user_id: Some(other_uid),
+            chat_id: None,
+            bot_id: Some(bot.bot_user_id), // NOT owned by other_uid!
+            bound_agent_id: None,
+            session_id: "sess_scene_other".to_string(),
+        };
+
+        // 1. Owned Bot publishes a public Code Scene; spoofed identity args are ignored.
+        let published = bridge
+            .publish_code_scene(
+                &json!({
+                    "title": "Harmonic Wave Mesh",
+                    "subtitle": "Procedural WebGL2 ocean",
+                    "description": "Real-time GPU wave interference",
+                    "runtime_kind": "webgl2",
+                    "aspect_ratio": "4:5",
+                    "tags": ["#WebGL2", "Shader"],
+                    "html_bundle": "<!doctype html><html><body><canvas id='c'></canvas></body></html>",
+                    "author_bot_id": 999_999,
+                    "owner_user_id": other_uid,
+                    "author_actor_id": "user:999999",
+                    "approveNode": true
+                }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect("owned bot publishes code scene");
+        assert_eq!(published["success"], true);
+        assert_eq!(published["author_kind"], "bot");
+        assert_eq!(published["author_bot_id"], bot.bot_user_id);
+        assert_eq!(
+            published["author_actor_id"],
+            format!("bot:{}", bot.bot_user_id)
+        );
+        assert_eq!(published["scene"]["author_name"], "Shader Studio Bot");
+        assert_eq!(published["scene"]["author_handle"], "@shader_bot");
+        assert_eq!(published["scene"]["is_builtin"], false);
+        assert_eq!(published["scene"]["views_count"], 0);
+        assert_eq!(published["scene"]["moderation_status"], "approved");
+
+        // 2. Unowned bot_id falls back strictly to caller's human identity.
+        let fallback = bridge
+            .publish_code_scene(
+                &json!({
+                    "title": "Private Canvas Sketch",
+                    "runtime_kind": "canvas_2d",
+                    "visibility": "private",
+                    "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>"
+                }),
+                other_spoof_caller,
+            )
+            .await
+            .expect("unowned bot falls back to human");
+        assert_eq!(fallback["author_kind"], "human");
+        assert!(fallback["author_bot_id"].is_null());
+        assert_eq!(fallback["author_actor_id"], format!("user:{other_uid}"));
+        assert_eq!(fallback["visibility"], "private");
+        assert_eq!(fallback["scene"]["moderation_status"], "private_exempt");
+
+        // 3. SSRF video_url and file:// HTML are rejected fail-closed.
+        let ssrf_err = bridge
+            .publish_code_scene(
+                &json!({
+                    "title": "Bad SSRF Scene",
+                    "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>",
+                    "video_url": "http://127.0.0.1:8080/leak.mp4"
+                }),
+                owner_bot_caller.clone(),
+            )
+            .await
+            .expect_err("SSRF video_url must be rejected");
+        assert!(ssrf_err.contains("public http(s)"), "got: {ssrf_err}");
+
+        // 4. Without initialized AppState, public publish fails closed (never bypasses moderation).
+        let uninit_bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let unavail_err = uninit_bridge
+            .publish_code_scene(
+                &json!({
+                    "title": "Public Without Moderation",
+                    "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>"
+                }),
+                owner_bot_caller,
+            )
+            .await
+            .expect_err("public publish without AppState must fail closed");
+        assert!(
+            unavail_err.contains("Moderation service unavailable"),
+            "got: {unavail_err}"
+        );
     }
 
     #[tokio::test]

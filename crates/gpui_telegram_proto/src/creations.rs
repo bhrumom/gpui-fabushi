@@ -992,6 +992,10 @@ pub struct PublicCatalogItemDto {
     pub deep_link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<CreationPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

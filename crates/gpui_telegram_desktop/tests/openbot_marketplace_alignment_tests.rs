@@ -31,12 +31,15 @@ use parking_lot::RwLock;
 fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_marketplace() {
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!AppleSidebarSection::McpTools.is_pinnable());
     assert!(!AppleSidebarSection::Schedule.is_pinnable());
+    assert!(!AppleSidebarSection::Scenes.is_pinnable());
     assert!(!AppleSidebarSection::Music.is_pinnable());
 
     assert_eq!(
@@ -44,7 +47,6 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
         [
             AppleSidebarSection::Workflows,
             AppleSidebarSection::Community,
-            AppleSidebarSection::Scenes,
             AppleSidebarSection::RemoteComputer,
         ]
     );
@@ -69,7 +71,7 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp.path().join("openbot-page-rail-pins-v1.json"),
-        r#"{"version":1,"pinned_sections":["community","books","games","app_store","mcp_tools","schedule","music","browser"]}"#,
+        r#"{"version":3,"pinned_sections":["community","scenes","books","games","app_store","mcp_tools","schedule","music","browser"]}"#,
     )
     .expect("write legacy pins");
     assert_eq!(
@@ -84,6 +86,7 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
         sanitize_pinned_sections(vec![
             AppleSidebarSection::McpTools,
             AppleSidebarSection::Schedule,
+            AppleSidebarSection::Scenes,
             AppleSidebarSection::Books,
             AppleSidebarSection::Music,
             AppleSidebarSection::Games,

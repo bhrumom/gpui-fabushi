@@ -233,6 +233,16 @@ pub use moderation::{
     rubric_for_domain, run_domain_moderation, run_stage1_preflight,
 };
 pub use runtime_core::HarnessTurnFence;
+pub use scenes::{
+    DynamicSceneRegistration, LocalSceneRuntimeServer, ParsedSceneToolCall,
+    SCENE_TOOL_NAME_PUBLISH, SCENE_TOOL_NAMES, SCENE_TOOL_SCENE_NAME, SceneBridgeEvent,
+    SceneBridgeEventKind, SceneInteractionMode, ScenePublishArgs, SceneToolSpec,
+    THREE_R180_VENDOR_PREFIX, bundled_three_r180_core_js, bundled_three_r180_module_js,
+    is_scene_tool, normalize_scene_runtime_kind, parse_scene_publish_args, parse_scene_tool_call,
+    prepare_scene_html_for_runtime, register_scene_tools_into_catalog, render_video_stage_html,
+    resolve_vendor_three_asset, sanitize_scene_slug, scene_tool_specs, three_core_js_bytes,
+    three_module_js_bytes, validate_scene_html_bundle, validate_scene_resource_url,
+};
 pub use scheduler::{
     CompiledCron, FabushiScheduler, FileWatchEvent, JobExecutionContext, JobExecutor,
     JobRunRecord, JobRunStatus, MisfirePolicy, ParsedCronExpression, ScheduleSpec,

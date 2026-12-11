@@ -110,7 +110,7 @@ pub(super) fn resolve_moment_image_source(
 /// Renders any Human, Bot, or SystemEditorial actor avatar as a crisp X/Twitter circle
 /// with 1:1 ChatSidebar bot-avatar visual parity.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_moment_actor_avatar(
+pub(crate) fn render_moment_actor_avatar(
     actor_id: &str,
     actor_kind: FeedAuthorKind,
     display_name: &str,
@@ -511,12 +511,53 @@ pub(super) fn render_x_sticky_top_bar(
     let reco_profile_open = moments.reco_profile_open;
     let show_rank_toggle = !in_profile;
 
-    // Right controls: For You / Latest segmented toggle, Profile pill, `切换身份 ▾`, Refresh, Sliders
+    // Right controls: Immersive Douyin Browse pill, For You / Latest segmented toggle, Profile pill, `切换身份 ▾`, Refresh, Sliders
     let right_controls = div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(4.0))
+        .child(
+            div()
+                .id(if docked {
+                    "moments-immersive-browse-btn-docked"
+                } else {
+                    "moments-immersive-browse-btn-standalone"
+                })
+                .cursor_pointer()
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded_full()
+                .bg(ob.accent_soft())
+                .border_1()
+                .border_color(ob.accent())
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ob.accent_text())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.emit_action(
+                            CommunityWorkspaceAction::OpenImmersiveBrowse {
+                                filter: crate::views::scenes::ImmersiveFeedFilter::All,
+                                focus_item_id: None,
+                            },
+                            cx,
+                        );
+                    }),
+                )
+                .child(tg_icon_rgba(IconName::HubScenes, 12.0, ob.accent_text()))
+                .child(if docked {
+                    tr_str(lang, "刷一刷", "Swipe")
+                } else {
+                    tr_str(lang, "视界 · 刷一刷", "Swipe Feed")
+                }),
+        )
         .when(show_rank_toggle, |row| {
             let is_reco = rank_mode == MomentRankMode::Recommended;
             row.child(

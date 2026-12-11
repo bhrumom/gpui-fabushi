@@ -1353,6 +1353,16 @@ pub trait PlatformImBridge: Send + Sync {
         let _ = (args, caller);
         Box::pin(async { Err("Shop goods bridge unavailable".to_string()) })
     }
+
+    /// Publish an interactive HTML/Canvas/WebGL/Three.js Code Scene (`fabushi_scene_publish`).
+    fn publish_code_scene<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+        let _ = (args, caller);
+        Box::pin(async { Err("Code scene publish bridge unavailable".to_string()) })
+    }
 }
 
 pub type ApprovalCallback =
@@ -3582,11 +3592,35 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         ),
     ];
     specs.extend(fabushi_goods_tool_specs());
+    specs.extend(fabushi_scene_tool_specs());
     specs.extend(crate::community_tools::community_tool_specs());
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
     specs.extend(crate::feed_tools::moment_tool_specs());
     specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
     specs
+}
+
+fn fabushi_scene_tool_specs() -> Vec<HermesToolSpec> {
+    fabushi_harness::scenes::tools::scene_tool_specs()
+        .into_iter()
+        .map(|spec| {
+            let risk_level = if spec.read_only {
+                ToolRiskLevel::ReadOnly
+            } else {
+                ToolRiskLevel::Low
+            };
+            let mut hermes_spec = HermesToolSpec::new(
+                spec.name,
+                ToolsetId::PlatformIm,
+                spec.description,
+                spec.parameters_schema,
+                risk_level,
+                spec.read_only,
+            );
+            hermes_spec.parallel_safe = spec.concurrency_safe;
+            hermes_spec
+        })
+        .collect()
 }
 
 fn fabushi_goods_tool_specs() -> Vec<HermesToolSpec> {
@@ -4625,7 +4659,7 @@ const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
 pub const PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS: &[&str] =
     super::miniapp_studio_tools::MINIAPP_STUDIO_TOOL_NAMES;
 
-/// Books, Music, Catalog, and Fabushi Shop / Goods tools promoted via the `"creations"` scene.
+/// Books, Music, Code Scenes, Catalog, and Fabushi Shop / Goods tools promoted via the `"creations"` scene.
 pub const PROGRESSIVE_CREATIONS_SCENE_TOOLS: &[&str] = &[
     "create_book",
     "create_music",
@@ -4638,6 +4672,7 @@ pub const PROGRESSIVE_CREATIONS_SCENE_TOOLS: &[&str] = &[
     "fabushi_goods_update",
     "fabushi_goods_list",
     "fabushi_goods_delete",
+    fabushi_harness::scenes::tools::SCENE_TOOL_NAME_PUBLISH,
 ];
 
 fn compact_tool_summary(description: &str) -> String {
@@ -4801,6 +4836,35 @@ fn prompt_mentions_shop(prompt: &str, lower: &str) -> bool {
         "fabushi_goods",
         "storefront",
         "listing",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn prompt_mentions_scenes(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "代码场景",
+        "互动场景",
+        "发布场景",
+        "3d场景",
+        "3D场景",
+        "视界",
+        "着色器",
+        "粒子效果",
+        "沉浸刷",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "code scene",
+        "code_scene",
+        "fabushi_scene",
+        "three.js",
+        "threejs",
+        "webgl",
+        "webgl2",
+        "shader",
+        "interactive scene",
     ];
     EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
@@ -5077,6 +5141,7 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         if has_hydrated_creations
             || prompt_mentions_creations(prompt, &lower)
             || prompt_mentions_shop(prompt, &lower)
+            || prompt_mentions_scenes(prompt, &lower)
         {
             scenes.push(fabushi_harness::feed::goods_tools::GOODS_SCENE_NAME);
         }
@@ -5478,6 +5543,31 @@ pub fn build_progressive_tool_catalog(
                         "商店",
                         "小店",
                         "删除商品",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "fabushi_scene_publish" => {
+                tags.extend(
+                    [
+                        "scenes",
+                        "code_scene",
+                        "moments",
+                        "creations",
+                        "webgl",
+                        "webgl2",
+                        "threejs",
+                        "canvas",
+                        "shader",
+                        "3d",
+                        "interactive",
+                        "html",
+                        "代码场景",
+                        "互动场景",
+                        "发布场景",
+                        "动态",
+                        "视界",
                     ]
                     .into_iter()
                     .map(ToString::to_string),
@@ -6618,6 +6708,10 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
         .ok_or_else(|| format!("Arguments for '{spec_name}' must be a JSON object"))?;
     if fabushi_harness::is_goods_tool(spec_name) {
         fabushi_harness::feed::goods_tools::parse_goods_tool_call(spec_name, args)?;
+        return Ok(());
+    }
+    if fabushi_harness::is_scene_tool(spec_name) {
+        fabushi_harness::scenes::tools::parse_scene_tool_call(spec_name, args)?;
         return Ok(());
     }
     let Some(spec) = find_tool_spec_ref(spec_name) else {
@@ -7866,7 +7960,8 @@ async fn execute_platform_im_tool(
         crate::community_tools::normalize_community_tool_args(spec_name, &mut args);
     }
     let is_goods_tool = fabushi_harness::is_goods_tool(spec_name);
-    if is_goods_tool {
+    let is_scene_tool = fabushi_harness::is_scene_tool(spec_name);
+    if is_goods_tool || is_scene_tool {
         args = sanitize_tool_arguments(&args).value;
     }
 
@@ -7958,7 +8053,7 @@ async fn execute_platform_im_tool(
         );
     };
 
-    if !crate::community_tools::is_community_tool(spec_name) && !is_goods_tool {
+    if !crate::community_tools::is_community_tool(spec_name) && !is_goods_tool && !is_scene_tool {
         if let Some(ctx_chat_id) = ctx.chat_id {
             if let Some(obj) = args.as_object_mut() {
                 if let Some(explicit_val) = obj.get("chat_id").filter(|v| !v.is_null()) {
@@ -7991,6 +8086,7 @@ async fn execute_platform_im_tool(
         "fabushi_goods_update" => bridge.update_shop_goods(&args, caller).await,
         "fabushi_goods_list" => bridge.list_shop_goods(&args, caller).await,
         "fabushi_goods_delete" => bridge.delete_shop_goods(&args, caller).await,
+        "fabushi_scene_publish" => bridge.publish_code_scene(&args, caller).await,
         _ => bridge.execute_im_tool(spec_name, &args, caller).await,
     };
     drop(lease_guard);
@@ -8559,6 +8655,148 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("Shop goods bridge unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scene_publish_tool_progressive_scene_validation_and_bridge_dispatch() {
+        struct DefaultSceneBridge;
+        impl PlatformImBridge for DefaultSceneBridge {
+            fn execute_im_tool<'a>(
+                &'a self,
+                _tool_name: &'a str,
+                _args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSceneBridge {
+            calls: Mutex<Vec<(PlatformImCaller, Value)>>,
+        }
+        impl PlatformImBridge for RecordingSceneBridge {
+            fn execute_im_tool<'a>(
+                &'a self,
+                _tool_name: &'a str,
+                _args: &'a Value,
+                _caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+
+            fn publish_code_scene<'a>(
+                &'a self,
+                args: &'a Value,
+                caller: PlatformImCaller,
+            ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push((caller, args.clone()));
+                }
+                Box::pin(async {
+                    Ok(json!({
+                        "success": true,
+                        "scene_id": "scene_rec_1",
+                        "slug": "wave-garden"
+                    }))
+                })
+            }
+        }
+
+        let spec = find_tool_spec_ref("fabushi_scene_publish").expect("scene publish spec exists");
+        assert_eq!(
+            classify_tool_exposure_tier(spec),
+            ToolExposureTier::DirectScene {
+                scene: "creations".to_string()
+            }
+        );
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let recording = Arc::new(RecordingSceneBridge::default());
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_chat_and_bot(Some(202), Some(600_042))
+            .with_platform_im_bridge(recording.clone());
+
+        for prompt in [
+            "帮我写一个 Three.js 3D 代码场景并发布到动态",
+            "Create and publish a WebGL2 shader code scene",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"creations"),
+                "prompt `{prompt}` must activate creations scene, got {scenes:?}"
+            );
+        }
+
+        let all_specs = all_builtin_tool_specs();
+        let catalog = build_progressive_tool_catalog(&all_specs, &ctx);
+        for query in ["代码场景", "threejs webgl shader"] {
+            let hits = catalog.search(query, 10);
+            assert!(
+                hits.iter().any(|h| h.name == "fabushi_scene_publish"),
+                "BM25 query `{query}` expected fabushi_scene_publish, got {:?}",
+                hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>()
+            );
+        }
+
+        // Reject SSRF video_url fail-closed.
+        let bad_ssrf = HermesToolExecutor::execute(
+            "fabushi_scene_publish",
+            json!({
+                "title": "Bad Scene",
+                "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>",
+                "video_url": "http://127.0.0.1:9000/secret.mp4"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!bad_ssrf.success, "SSRF video_url must be rejected");
+
+        // Valid call strips untrusted trust keys, skips chat_id injection, and forwards caller.bot_id.
+        let ok = HermesToolExecutor::execute(
+            "fabushi_scene_publish",
+            json!({
+                "title": "Wave Garden",
+                "runtime_kind": "three_js_webgl2",
+                "html_bundle": "<!doctype html><html><body><canvas id='c'></canvas></body></html>",
+                "walletBalance": 999_999,
+                "approveNode": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(ok.success, "scene publish failed: {}", ok.output);
+
+        let recorded = recording.calls.lock().expect("lock calls");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0.bot_id, Some(600_042));
+        assert!(recorded[0].1.get("walletBalance").is_none());
+        assert!(recorded[0].1.get("approveNode").is_none());
+        assert!(
+            recorded[0].1.get("chat_id").is_none(),
+            "fabushi_scene_publish must not receive spurious chat_id injection"
+        );
+
+        // Default PlatformImBridge method fails closed cleanly.
+        let ctx_default = HermesToolContext::new(tmp.path())
+            .with_platform_im_bridge(Arc::new(DefaultSceneBridge));
+        let unavail = HermesToolExecutor::execute(
+            "fabushi_scene_publish",
+            json!({
+                "title": "Wave Garden",
+                "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>"
+            }),
+            &ctx_default,
+        )
+        .await;
+        assert!(!unavail.success);
+        assert!(
+            unavail
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Code scene publish bridge unavailable")
         );
     }
 

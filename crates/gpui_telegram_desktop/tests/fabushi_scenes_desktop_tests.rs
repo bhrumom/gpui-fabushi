@@ -1,110 +1,248 @@
-//! Desktop integration tests for Fabushi Code Scenes ("视界 · 代码场景").
+//! Desktop integration tests for the Unified Douyin-style Immersive Browse Stage & Code Scenes.
 //!
 //! Verifies:
-//! 1. Douyin-style `Scenes` entry is pinned on the 52px `PageRail` (`AppleSidebarSection::Scenes`),
-//!    pinnable in `RailMoreMenu`, and upgrades legacy v2 default pin configs automatically.
-//! 2. `ScenesWorkspaceState` opens directly on *The Pilot* (`the-pilot`, `RezAIT00/agent-demos`),
-//!    with real companion scenes for immediate vertical up/down Douyin switching.
-//! 3. Debounced wheel gestures, up/down wrapping, guest like/bookmark + `Saved` tab,
-//!    publish draft starter template, and workspace tab persistence (`PersistedActiveWorkspacePanel::Scenes`).
+//! 1. Fresh `ScenesWorkspaceState::new()` contains ZERO fake/builtin seed scenes, and
+//!    `merge_server_scenes(vec![])` keeps 0 scenes without re-injecting fake data.
+//! 2. Polymorphic `ImmersiveFeedItem` filtering (`All`, `CodeScenes`, `Games`, `Books`, `Moments`),
+//!    vertical up/down & debounced wheel navigation, focus-by-id, and caption expand/collapse reset.
+//! 3. Bot author binding & canonical avatar enrichment on Code Scenes and `PublishSceneDraft`.
+//! 4. Pending dynamic bundle buffering when `LocalSceneRuntimeServer` is not yet ready.
 
-use fabushi_harness::scenes::SCENE_SLUG_THE_PILOT;
-use gpui_telegram_desktop::theme::IconName;
-use gpui_telegram_desktop::views::app_shell::tab_session_store::PersistedActiveWorkspacePanel;
-use gpui_telegram_desktop::views::apple_sidebar::{
-    AppleSidebarSection, DEFAULT_PINNED_SECTIONS, PAGE_RAIL_PINS_FILE, PINNABLE_SECTIONS,
-    load_page_rail_pins,
+use fabushi_harness::scenes::DynamicSceneRegistration;
+use gpui_telegram_desktop::views::scenes::{
+    ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
+    PublishSceneDraft, ScenesWorkspaceState,
 };
-use gpui_telegram_desktop::views::nav_rail::NavDestination;
-use gpui_telegram_desktop::views::scenes::{PublishSceneDraft, ScenesWorkspaceState};
-use gpui_telegram_desktop::views::shell::ActiveWorkspacePanel;
-use gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneFeedTab;
+use gpui_telegram_proto::fabushi_scenes_contracts::{
+    CodeSceneDto, CodeSceneRuntimeKind, DEFAULT_SCENE_ASPECT_RATIO,
+};
+use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
-#[test]
-fn scenes_entry_pinned_on_page_rail_and_migrates_v2_defaults() {
-    assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
-    assert!(PINNABLE_SECTIONS.contains(&AppleSidebarSection::Scenes));
-    assert!(AppleSidebarSection::Scenes.is_pinnable());
-    assert_eq!(AppleSidebarSection::Scenes.icon_name(), IconName::HubScenes);
-    assert_eq!(AppleSidebarSection::Scenes.localized_label("zh-CN"), "视界");
-    assert_eq!(AppleSidebarSection::Scenes.localized_label("en"), "Scenes");
-    assert_eq!(
-        AppleSidebarSection::Scenes.element_id(),
-        "apple-sidebar-nav-scenes"
-    );
-    assert_eq!(NavDestination::Scenes.icon_name(), IconName::HubScenes);
-    assert!(!IconName::HubScenes.embedded_bytes().is_empty());
+fn sample_bot_author(bot_id: i64, name: &str, handle: &str) -> ImmersiveAuthorInfo {
+    ImmersiveAuthorInfo {
+        actor_id: format!("bot:{bot_id}"),
+        is_bot: true,
+        bot_id: Some(bot_id),
+        display_name: name.to_string(),
+        handle: handle.to_string(),
+        avatar_seed: format!("bot:{bot_id}"),
+        avatar_shape: Some("star".to_string()),
+        avatar_color: "#38BDF8".to_string(),
+        avatar_url: None,
+    }
+}
 
-    // Legacy v2 default pins automatically receive Scenes right after Community
-    let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        tmp.path().join(PAGE_RAIL_PINS_FILE),
-        r#"{"version":2,"pinned_sections":["workflows","community","remote_computer"]}"#,
-    )
-    .expect("write v2 pins");
-    let migrated = load_page_rail_pins(tmp.path());
-    assert_eq!(
-        migrated,
-        vec![
-            AppleSidebarSection::Workflows,
-            AppleSidebarSection::Community,
-            AppleSidebarSection::Scenes,
-            AppleSidebarSection::RemoteComputer,
-        ]
-    );
+fn sample_bot_scene(id: &str, slug: &str, title: &str, bot_id: i64, ts: i64) -> CodeSceneDto {
+    CodeSceneDto {
+        id: id.to_string(),
+        slug: slug.to_string(),
+        title: title.to_string(),
+        subtitle: "Interactive WebGL2 scene".to_string(),
+        description: "Published by a verified Bot".to_string(),
+        author_name: "Shader Bot".to_string(),
+        author_handle: "@shader_bot".to_string(),
+        author_actor_id: format!("bot:{bot_id}"),
+        author_kind: "bot".to_string(),
+        author_bot_id: Some(bot_id),
+        author_avatar_shape: Some("star".to_string()),
+        author_avatar_color: Some("#38BDF8".to_string()),
+        author_avatar_url: None,
+        runtime_kind: CodeSceneRuntimeKind::ThreeJsWebgl2,
+        aspect_ratio: DEFAULT_SCENE_ASPECT_RATIO.to_string(),
+        duration_secs: 45,
+        tags: vec!["ThreeJS".to_string(), "WebGL2".to_string()],
+        controls_hint: "Drag to orbit".to_string(),
+        tech_stack: vec!["Three.js r180".to_string()],
+        source_repo_url: None,
+        video_url: None,
+        cover_image_url: None,
+        bundle_url: Some(format!("/api/v1/fabushi/scenes/{id}/bundle")),
+        is_builtin: false,
+        featured: false,
+        pinned_order: 0,
+        likes_count: 5,
+        bookmarks_count: 2,
+        views_count: 14,
+        comments_count: 1,
+        liked_by_me: false,
+        bookmarked_by_me: false,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        visibility: ContentVisibility::Public,
+        moderation_status: Some("approved".to_string()),
+        moderation_summary: None,
+    }
 }
 
 #[test]
-fn scenes_workspace_state_starts_on_the_pilot_and_switches_douyin_style() {
+fn fresh_state_and_empty_server_merge_contain_zero_fake_scenes() {
     let mut state = ScenesWorkspaceState::new();
-    assert!(state.visible_count() >= 4);
+    assert_eq!(state.visible_count(), 0);
+    assert_eq!(state.total_count(), 0);
+    assert!(state.active_item().is_none());
+    assert!(state.active_scene().is_none());
 
-    let first = state.active_scene().expect("first scene");
-    assert_eq!(first.slug, SCENE_SLUG_THE_PILOT);
-    assert!(
-        first
-            .source_repo_url
-            .as_deref()
-            .unwrap_or("")
-            .contains("RezAIT00/agent-demos/tree/main/prompts/the-pilot")
-    );
-    assert!(
-        first
-            .video_url
-            .as_deref()
-            .unwrap_or("")
-            .contains("the-pilot_share.mp4")
-    );
+    state.merge_server_scenes(Vec::new());
+    assert_eq!(state.visible_count(), 0);
+    assert!(state.all_scenes.is_empty());
+}
 
-    // Wheel down switches to scene #2; immediate second wheel within debounce window is ignored.
+#[test]
+fn polymorphic_feed_filtering_navigation_caption_toggle_and_bot_binding() {
+    let mut state = ScenesWorkspaceState::new();
+    let shader_bot = sample_bot_author(4001, "Shader Studio Bot", "@shader_bot");
+    let writer_bot = sample_bot_author(4002, "Novel Bot", "@novel_bot");
+    state.set_bot_avatar_entries(vec![shader_bot.clone(), writer_bot.clone()]);
+
+    state.merge_server_scenes(vec![sample_bot_scene(
+        "scene_wave",
+        "wave-garden",
+        "Wave Garden",
+        4001,
+        3_000,
+    )]);
+
+    state.set_external_items(vec![
+        ImmersiveFeedItem {
+            id: "game_orbit".to_string(),
+            title: "Orbit Runner".to_string(),
+            description: "Zero-gravity arcade game".to_string(),
+            tags: vec!["Game".to_string()],
+            author: shader_bot.clone(),
+            likes_count: 9,
+            comments_count: 2,
+            bookmarks_count: 3,
+            is_liked: false,
+            is_bookmarked: false,
+            created_at: 2_000,
+            payload: ImmersiveItemPayload::Game {
+                id: "game_orbit".to_string(),
+                launch_url: Some("https://example.com/orbit".to_string()),
+                app_id: Some("com.fabushi.orbit".to_string()),
+                package_id: None,
+                subtitle: "60fps arcade".to_string(),
+                cover_url: None,
+                rating_text: Some("4.9".to_string()),
+                install_count: 42,
+                is_installed: true,
+            },
+        },
+        ImmersiveFeedItem {
+            id: "book_nebula".to_string(),
+            title: "Nebula Chronicles".to_string(),
+            description: "A sci-fi novella".to_string(),
+            tags: vec!["SciFi".to_string()],
+            author: writer_bot.clone(),
+            likes_count: 7,
+            comments_count: 1,
+            bookmarks_count: 4,
+            is_liked: false,
+            is_bookmarked: false,
+            created_at: 1_500,
+            payload: ImmersiveItemPayload::Book {
+                id: "book_nebula".to_string(),
+                creation_id: "cr_nebula".to_string(),
+                subtitle: "Chapter 1-12".to_string(),
+                excerpt: "Across the silent ring of Europa...".to_string(),
+                cover_url: None,
+                chapter_count: 12,
+                read_progress_pct: 25,
+                is_favorited: false,
+            },
+        },
+        ImmersiveFeedItem {
+            id: "post_1".to_string(),
+            title: "Daily Shader Notes".to_string(),
+            description: "Sharing a quick raymarch insight".to_string(),
+            tags: vec!["GLSL".to_string()],
+            author: shader_bot.clone(),
+            likes_count: 3,
+            comments_count: 0,
+            bookmarks_count: 1,
+            is_liked: false,
+            is_bookmarked: false,
+            created_at: 1_000,
+            payload: ImmersiveItemPayload::MomentPost {
+                post_id: "post_1".to_string(),
+                media_urls: Vec::new(),
+                tags: vec!["GLSL".to_string()],
+            },
+        },
+    ]);
+
+    assert_eq!(state.visible_count(), 4);
+    let first = state.active_item().expect("first item");
+    assert_eq!(first.id, "scene_wave");
+    assert!(first.author.is_bot);
+    assert_eq!(first.author.bot_id, Some(4001));
+    assert_eq!(first.author.display_name, "Shader Studio Bot");
+
+    // Expand caption, then wheel-step down -> moves to game_orbit and auto-collapses caption.
+    state.caption_expanded = true;
     assert!(state.handle_wheel_step(48.0));
     assert_eq!(state.active_index, 1);
+    assert!(!state.caption_expanded);
+    assert_eq!(state.active_item().unwrap().id, "game_orbit");
+    // Debounce suppresses immediate duplicate wheel event.
     assert!(!state.handle_wheel_step(48.0));
     assert_eq!(state.active_index, 1);
 
-    // Explicit step_prev returns cleanly to The Pilot.
-    assert!(state.step_prev());
-    assert_eq!(state.active_index, 0);
-    assert!(state.is_active_the_pilot());
-
-    // Bookmark + Saved tab
-    let likes_before = state.active_scene().unwrap().likes_count;
-    state.toggle_active_like_local();
-    assert_eq!(state.active_scene().unwrap().likes_count, likes_before + 1);
-    state.toggle_active_bookmark_local();
-    state.set_tab(CodeSceneFeedTab::Saved);
+    // Filter to Books & focus specific creation.
+    state.set_filter(ImmersiveFeedFilter::Books, Some("book_nebula"));
     assert_eq!(state.visible_count(), 1);
-    assert_eq!(state.active_scene().unwrap().slug, SCENE_SLUG_THE_PILOT);
+    let book = state.active_item().unwrap();
+    assert_eq!(book.id, "book_nebula");
+    assert_eq!(book.author.bot_id, Some(4002));
 
-    // Publish starter template builds a valid scene request
+    // Filter to Moments.
+    state.set_filter(ImmersiveFeedFilter::Moments, None);
+    assert_eq!(state.visible_count(), 1);
+    assert_eq!(state.active_item().unwrap().id, "post_1");
+
+    // Optimistic like & bookmark toggle works on Moments items too.
+    state.toggle_active_like_local();
+    assert!(state.active_item().unwrap().is_liked);
+    assert_eq!(state.active_item().unwrap().likes_count, 4);
+    state.toggle_active_bookmark_local();
+    assert!(state.active_item().unwrap().is_bookmarked);
+    assert_eq!(state.active_item().unwrap().bookmarks_count, 2);
+
+    // Back to All + step_prev wraps cleanly.
+    state.set_filter(ImmersiveFeedFilter::All, Some("scene_wave"));
+    assert_eq!(state.active_index, 0);
+    assert!(state.step_prev());
+    assert_eq!(state.active_index, 3);
+}
+
+#[test]
+fn publish_draft_binds_bot_identity_and_buffers_pending_bundles() {
+    let bot = sample_bot_author(4001, "Shader Studio Bot", "@shader_bot");
     let mut draft = PublishSceneDraft::default();
+    draft.select_identity(&bot);
     draft.load_starter_template();
-    let req = draft.build_request().expect("starter publish request");
-    assert!(req.html_bundle.contains("WebGLRenderer"));
+    let req = draft.build_request().expect("valid starter publish request");
+    assert_eq!(req.author_kind.as_deref(), Some("bot"));
+    assert_eq!(req.author_bot_id, Some(4001));
+    assert_eq!(req.author_avatar_shape.as_deref(), Some("star"));
+    assert!(req.html_bundle.contains("/vendor/three@0.180.0/three.module.js"));
+    assert!(!req.html_bundle.contains("The Pilot"));
 
-    // Persisted workspace panel roundtrips cleanly
-    let persisted: PersistedActiveWorkspacePanel = ActiveWorkspacePanel::Scenes.into();
-    assert_eq!(persisted, PersistedActiveWorkspacePanel::Scenes);
-    let restored: ActiveWorkspacePanel = persisted.into();
-    assert_eq!(restored, ActiveWorkspacePanel::Scenes);
+    // Pending dynamic bundle buffering prevents 404 drops while runtime server is starting.
+    let mut state = ScenesWorkspaceState::new();
+    state.queue_pending_dynamic_bundle(
+        "scene_wave",
+        DynamicSceneRegistration {
+            slug: "wave-garden".to_string(),
+            title: "Wave Garden".to_string(),
+            html_bundle: req.html_bundle,
+            video_url: None,
+            cover_image_url: None,
+        },
+    );
+    assert!(state.hydrated_bundle_ids.contains("scene_wave"));
+    let drained = state.drain_pending_dynamic_bundles();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, "scene_wave");
+    assert_eq!(drained[0].1.slug, "wave-garden");
+    assert!(state.drain_pending_dynamic_bundles().is_empty());
 }

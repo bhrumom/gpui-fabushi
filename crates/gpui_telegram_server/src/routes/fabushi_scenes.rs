@@ -1,8 +1,8 @@
-//! Canonical HTTP routes for Fabushi Code Scenes ("视界 · 代码场景" / `/api/v1/fabushi/scenes/*`).
+//! Canonical HTTP routes for Fabushi Code Scenes ("动态 · 代码场景" / `/api/v1/fabushi/scenes/*`).
 //!
 //! Public guest-readable feed (`GET /api/v1/fabushi/scenes`, `/bundle`, `/comments`,
-//! `/vendor/three.module.js`, `/assets/{slug}/poster.jpg`) paired with `AuthBearer`-gated
-//! publishing (`POST /api/v1/fabushi/scenes`), likes, bookmarks, comments, and owner deletion.
+//! `/vendor/{file}`) paired with `AuthBearer`-gated publishing (`POST /api/v1/fabushi/scenes`),
+//! host-verified Bot/Human actor attribution, likes, bookmarks, comments, and owner deletion.
 
 use std::sync::Arc;
 
@@ -15,18 +15,21 @@ use axum::{
     routing::{get, post},
 };
 use fabushi_harness::scenes::{
-    builtin_scene_poster_by_slug, bundled_three_r180_module_js, sanitize_scene_slug,
-    validate_scene_html_bundle, validate_scene_resource_url,
+    resolve_vendor_three_asset, sanitize_scene_slug, validate_scene_html_bundle,
+    validate_scene_resource_url,
 };
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CreateCodeSceneRequest, CreateSceneCommentRequest, DEFAULT_SCENE_ASPECT_RATIO,
-    DeleteCodeSceneResponse, MAX_SCENE_COMMENT_CHARS, MAX_SCENE_CONTROLS_HINT_CHARS,
-    MAX_SCENE_DESCRIPTION_CHARS, MAX_SCENE_SUBTITLE_CHARS, MAX_SCENE_TAG_CHARS, MAX_SCENE_TAGS,
-    MAX_SCENE_TECH_STACK, MAX_SCENE_TITLE_CHARS, SceneCommentMutationResponse,
-    SceneCommentsResponse, SceneMutationResponse, ScenesListQuery, ScenesListResponse,
+    DEFAULT_SCENE_AUTHOR_KIND, DeleteCodeSceneResponse, MAX_SCENE_COMMENT_CHARS,
+    MAX_SCENE_CONTROLS_HINT_CHARS, MAX_SCENE_DESCRIPTION_CHARS, MAX_SCENE_SUBTITLE_CHARS,
+    MAX_SCENE_TAG_CHARS, MAX_SCENE_TAGS, MAX_SCENE_TECH_STACK, MAX_SCENE_TITLE_CHARS,
+    SceneCommentMutationResponse, SceneCommentsResponse, SceneMutationResponse, ScenesListQuery,
+    ScenesListResponse,
 };
 
+use crate::db::miniapp_store::BOTFATHER_USER_ID;
+use crate::db::moments_store::{OFFICIAL_DEFAULT_BOT_USER_ID, extract_server_media_id};
 use crate::db::scenes_store::NewCodeSceneInput;
 use crate::routes::hermes::caller_is_admin;
 use crate::routes::{err_resp, map_telegram_err};
@@ -35,6 +38,8 @@ use crate::server::{AppState, AuthBearer, OptionalAuthBearer};
 /// Maximum JSON request body size for publishing a code scene (3 MiB to hold up to 2 MiB HTML + JSON escaping).
 const MAX_SCENE_PUBLISH_BODY_BYTES: usize = 3 * 1024 * 1024;
 const MAX_SCENE_COMMENT_BODY_BYTES: usize = 16 * 1024;
+const MAX_AUTHOR_NAME_CHARS: usize = 120;
+const MAX_AVATAR_SHAPE_CHARS: usize = 48;
 
 /// Builds the Axum router mounting all canonical `/api/v1/fabushi/scenes/*` routes.
 pub fn router() -> Router<Arc<AppState>> {
@@ -46,12 +51,8 @@ pub fn router() -> Router<Arc<AppState>> {
             ),
         )
         .route(
-            "/api/v1/fabushi/scenes/vendor/three.module.js",
-            get(scenes_vendor_three),
-        )
-        .route(
-            "/api/v1/fabushi/scenes/assets/{slug}/poster.jpg",
-            get(scenes_asset_poster),
+            "/api/v1/fabushi/scenes/vendor/{file}",
+            get(scenes_vendor_asset),
         )
         .route(
             "/api/v1/fabushi/scenes/{id}",
@@ -72,34 +73,423 @@ pub fn router() -> Router<Arc<AppState>> {
         )
 }
 
-fn resolve_verified_human_author(state: &AppState, user_id: UserId) -> (String, String, String) {
+struct VerifiedSceneAuthor {
+    author_name: String,
+    author_handle: String,
+    author_actor_id: String,
+    author_kind: String,
+    author_bot_id: Option<i64>,
+    author_avatar_shape: Option<String>,
+    author_avatar_color: Option<String>,
+    author_avatar_url: Option<String>,
+}
+
+fn first_non_empty(candidates: &[Option<&str>]) -> Option<String> {
+    candidates
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_handle(raw: Option<&str>, fallback: String) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!("@{}", u.trim_start_matches('@')),
+        None => fallback,
+    }
+}
+
+fn ensure_caller_can_reference_media(
+    state: &AppState,
+    caller_uid: UserId,
+    url: Option<&str>,
+    field_name: &str,
+) -> Result<(), Response> {
+    let Some(media_id) = url.and_then(extract_server_media_id) else {
+        return Ok(());
+    };
+    let allowed = state
+        .db
+        .user_can_access_media(caller_uid, media_id)
+        .map_err(map_telegram_err)?;
+    if !allowed {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            &format!("Caller cannot reference {field_name} media file"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_scene_url(
+    state: &AppState,
+    caller_uid: UserId,
+    raw: Option<&str>,
+    field_name: &str,
+    err_code: &str,
+) -> Result<Option<String>, Response> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let valid = validate_scene_resource_url(trimmed, field_name)
+        .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, err_code, &msg))?;
+    ensure_caller_can_reference_media(state, caller_uid, Some(&valid), field_name)?;
+    Ok(Some(valid))
+}
+
+fn resolve_verified_human_author(state: &AppState, user_id: UserId) -> VerifiedSceneAuthor {
     let uid = user_id.0;
     let actor_id = format!("user:{uid}");
-    if let Ok(Some(contact)) = state.db.miniapp_get_user_contact_row(user_id) {
-        let display = format!(
-            "{} {}",
-            contact.first_name.trim(),
-            contact.last_name.as_deref().unwrap_or("").trim()
-        )
-        .trim()
-        .to_string();
-        let name = if !display.is_empty() {
-            display
-        } else if let Some(u) = contact.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            u.to_string()
+    let user_rec = state.db.get_user(user_id).ok().flatten();
+    let saved_profile = state.db.get_moment_profile(&actor_id).ok().flatten();
+
+    let (author_name, author_handle) =
+        if let Ok(Some(contact)) = state.db.miniapp_get_user_contact_row(user_id) {
+            let display = format!(
+                "{} {}",
+                contact.first_name.trim(),
+                contact.last_name.as_deref().unwrap_or("").trim()
+            )
+            .trim()
+            .to_string();
+            let name = first_non_empty(&[
+                (!display.is_empty()).then_some(display.as_str()),
+                contact.username.as_deref(),
+                saved_profile.as_ref().map(|p| p.display_name.as_str()),
+            ])
+            .unwrap_or_else(|| format!("Creator {uid}"));
+            let handle = normalize_handle(contact.username.as_deref(), format!("@user_{uid}"));
+            (name, handle)
         } else {
-            format!("Creator {uid}")
+            let user_display = user_rec.as_ref().map(|u| {
+                format!(
+                    "{} {}",
+                    u.first_name.trim(),
+                    u.last_name.as_deref().unwrap_or("").trim()
+                )
+                .trim()
+                .to_string()
+            });
+            let name = first_non_empty(&[
+                user_display.as_deref(),
+                user_rec.as_ref().and_then(|u| u.username.as_deref()),
+                saved_profile.as_ref().map(|p| p.display_name.as_str()),
+            ])
+            .unwrap_or_else(|| format!("Creator {uid}"));
+            let handle = normalize_handle(
+                user_rec.as_ref().and_then(|u| u.username.as_deref()),
+                format!("@user_{uid}"),
+            );
+            (name, handle)
         };
-        let handle = contact
-            .username
+
+    let author_avatar_url = user_rec
+        .as_ref()
+        .and_then(|u| u.profile_photo_file_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|fid| format!("/api/v1/media/{fid}"))
+        .or_else(|| saved_profile.as_ref().and_then(|p| p.avatar_url.clone()));
+    let author_avatar_color = saved_profile
+        .and_then(|p| p.avatar_color)
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| Some("#6366F1".to_string()));
+
+    VerifiedSceneAuthor {
+        author_name: author_name.chars().take(MAX_AUTHOR_NAME_CHARS).collect(),
+        author_handle,
+        author_actor_id: actor_id,
+        author_kind: DEFAULT_SCENE_AUTHOR_KIND.to_string(),
+        author_bot_id: None,
+        author_avatar_shape: None,
+        author_avatar_color,
+        author_avatar_url,
+    }
+}
+
+/// Resolves and verifies the acting Human or owned-Bot author strictly from authenticated state,
+/// matching `routes/fabushi_moments.rs::resolve_verified_actor` and rejecting spoofed/unowned
+/// `author_bot_id` claims with HTTP 403 Forbidden.
+fn resolve_verified_scene_author(
+    state: &AppState,
+    caller_uid: UserId,
+    req: &CreateCodeSceneRequest,
+) -> Result<VerifiedSceneAuthor, Response> {
+    let caller_i64 = caller_uid.0 as i64;
+    let is_admin = caller_is_admin(state, caller_uid);
+    let kind_wants_bot = req
+        .author_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|k| k.eq_ignore_ascii_case("bot") || k.eq_ignore_ascii_case("agent"));
+
+    if req.author_bot_id.is_some() || kind_wants_bot {
+        let Some(bot_id) = req.author_bot_id.filter(|&id| id > 0) else {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_bot_id",
+                "A positive author_bot_id is required when publishing a code scene as a bot",
+            ));
+        };
+
+        let is_official_default_bot = bot_id == OFFICIAL_DEFAULT_BOT_USER_ID;
+        let actor_id = format!("bot:{bot_id}");
+        let db_bot = state
+            .db
+            .get_bot_by_user_id(bot_id)
+            .map_err(map_telegram_err)?;
+        let runtime_bot = state.fabushi_bots.get_by_user_id(bot_id);
+        let bot_user = state
+            .db
+            .get_user(UserId(bot_id as u64))
+            .map_err(map_telegram_err)?;
+        let fallback_shape = req
+            .author_avatar_shape
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|u| format!("@{}", u.trim_start_matches('@')))
-            .unwrap_or_else(|| format!("@user_{uid}"));
-        return (name, handle, actor_id);
+            .map(|s| s.chars().take(MAX_AVATAR_SHAPE_CHARS).collect::<String>());
+
+        if let Some(ref rec) = db_bot {
+            if rec.owner_user_id != caller_i64 && !is_admin && !is_official_default_bot {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Caller does not own this bot",
+                ));
+            }
+            let rt_prof = runtime_bot.as_ref().map(|inst| inst.profile());
+            let saved_profile = state
+                .db
+                .get_moment_profile_for_viewer(&actor_id, caller_i64)
+                .map_err(map_telegram_err)?;
+            let author_name = first_non_empty(&[
+                Some(rec.display_name.as_str()),
+                rt_prof.as_ref().map(|p| p.name.as_str()),
+                bot_user.as_ref().map(|u| u.first_name.as_str()),
+                Some(rec.username.as_str()),
+            ])
+            .unwrap_or_else(|| {
+                if is_official_default_bot {
+                    "Fabushi AI".to_string()
+                } else {
+                    format!("Bot {bot_id}")
+                }
+            });
+            let author_handle = normalize_handle(
+                Some(rec.username.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| bot_user.as_ref().and_then(|u| u.username.as_deref())),
+                format!("@bot_{bot_id}"),
+            );
+            let author_avatar_shape = first_non_empty(&[
+                Some(rec.avatar_shape.as_str()),
+                rt_prof.as_ref().map(|p| p.avatar_shape.as_str()),
+                fallback_shape.as_deref(),
+            ]);
+            let author_avatar_color = first_non_empty(&[
+                Some(rec.avatar_color.as_str()),
+                rt_prof.as_ref().map(|p| p.avatar_color.as_str()),
+                saved_profile
+                    .as_ref()
+                    .and_then(|p| p.avatar_color.as_deref()),
+            ])
+            .or_else(|| Some("#6366F1".to_string()));
+            let user_photo_url = bot_user
+                .as_ref()
+                .and_then(|u| u.profile_photo_file_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|fid| format!("/api/v1/media/{fid}"));
+            let author_avatar_url = match user_photo_url {
+                Some(url) => Some(url),
+                None => validate_optional_scene_url(
+                    state,
+                    caller_uid,
+                    req.author_avatar_url.as_deref(),
+                    "author_avatar_url",
+                    "invalid_author_avatar_url",
+                )?
+                .or_else(|| saved_profile.and_then(|p| p.avatar_url)),
+            };
+            return Ok(VerifiedSceneAuthor {
+                author_name: author_name.chars().take(MAX_AUTHOR_NAME_CHARS).collect(),
+                author_handle,
+                author_actor_id: actor_id,
+                author_kind: "bot".to_string(),
+                author_bot_id: Some(bot_id),
+                author_avatar_shape,
+                author_avatar_color,
+                author_avatar_url,
+            });
+        }
+
+        if let Some(ref inst) = runtime_bot {
+            if inst.settings().owner_user_id != caller_i64 && !is_admin && !is_official_default_bot
+            {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Caller does not own this bot",
+                ));
+            }
+            let prof = inst.profile();
+            let saved_profile = state
+                .db
+                .get_moment_profile_for_viewer(&actor_id, caller_i64)
+                .map_err(map_telegram_err)?;
+            let author_name = first_non_empty(&[
+                Some(prof.name.as_str()),
+                bot_user.as_ref().map(|u| u.first_name.as_str()),
+            ])
+            .unwrap_or_else(|| {
+                if is_official_default_bot {
+                    "Fabushi AI".to_string()
+                } else {
+                    format!("Bot {bot_id}")
+                }
+            });
+            let author_handle = normalize_handle(
+                bot_user.as_ref().and_then(|u| u.username.as_deref()),
+                format!("@bot_{bot_id}"),
+            );
+            let author_avatar_shape =
+                first_non_empty(&[Some(prof.avatar_shape.as_str()), fallback_shape.as_deref()]);
+            let author_avatar_color = first_non_empty(&[
+                Some(prof.avatar_color.as_str()),
+                saved_profile
+                    .as_ref()
+                    .and_then(|p| p.avatar_color.as_deref()),
+            ])
+            .or_else(|| Some("#6366F1".to_string()));
+            let author_avatar_url = validate_optional_scene_url(
+                state,
+                caller_uid,
+                req.author_avatar_url.as_deref(),
+                "author_avatar_url",
+                "invalid_author_avatar_url",
+            )?
+            .or_else(|| saved_profile.and_then(|p| p.avatar_url));
+            return Ok(VerifiedSceneAuthor {
+                author_name: author_name.chars().take(MAX_AUTHOR_NAME_CHARS).collect(),
+                author_handle,
+                author_actor_id: actor_id,
+                author_kind: "bot".to_string(),
+                author_bot_id: Some(bot_id),
+                author_avatar_shape,
+                author_avatar_color,
+                author_avatar_url,
+            });
+        }
+
+        // Unregistered desktop-local bot: block restricted system bots, human accounts, and
+        // bot actor IDs already claimed by another user.
+        let is_restricted_system_bot = bot_id == BOTFATHER_USER_ID as i64
+            || ((777_000..778_000).contains(&bot_id) && !is_official_default_bot);
+        if is_restricted_system_bot && !is_admin {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Cannot impersonate an official system bot",
+            ));
+        }
+        if bot_user.as_ref().is_some_and(|u| !u.is_bot) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Target id belongs to a human account, not a caller-owned bot",
+            ));
+        }
+        if !is_official_default_bot {
+            let existing_owner = state
+                .db
+                .get_scene_actor_owner(&actor_id)
+                .map_err(map_telegram_err)?
+                .or(state
+                    .db
+                    .get_moment_actor_owner(&actor_id)
+                    .map_err(map_telegram_err)?)
+                .or(state
+                    .db
+                    .get_shop_seller_owner(&actor_id)
+                    .map_err(map_telegram_err)?);
+            if let Some(existing_owner) = existing_owner {
+                if existing_owner != caller_i64 && !is_admin {
+                    return Err(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "This bot actor_id is owned by another user",
+                    ));
+                }
+            }
+        }
+
+        let saved_profile = state
+            .db
+            .get_moment_profile_for_viewer(&actor_id, caller_i64)
+            .map_err(map_telegram_err)?;
+        let author_name = first_non_empty(&[
+            saved_profile.as_ref().map(|p| p.display_name.as_str()),
+            bot_user.as_ref().map(|u| u.first_name.as_str()),
+        ])
+        .unwrap_or_else(|| {
+            if is_official_default_bot {
+                "Fabushi AI".to_string()
+            } else {
+                format!("Bot {bot_id}")
+            }
+        });
+        let author_handle = normalize_handle(
+            bot_user.as_ref().and_then(|u| u.username.as_deref()),
+            if is_official_default_bot {
+                "@fabushi_ai".to_string()
+            } else {
+                format!("@bot_{bot_id}")
+            },
+        );
+        let author_avatar_shape = first_non_empty(&[
+            fallback_shape.as_deref(),
+            saved_profile
+                .as_ref()
+                .and_then(|p| p.avatar_shape.as_deref()),
+        ]);
+        let author_avatar_color = first_non_empty(&[saved_profile
+            .as_ref()
+            .and_then(|p| p.avatar_color.as_deref())])
+        .or_else(|| Some("#6366F1".to_string()));
+        let user_photo_url = bot_user
+            .as_ref()
+            .and_then(|u| u.profile_photo_file_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|fid| format!("/api/v1/media/{fid}"));
+        let author_avatar_url = match validate_optional_scene_url(
+            state,
+            caller_uid,
+            req.author_avatar_url.as_deref(),
+            "author_avatar_url",
+            "invalid_author_avatar_url",
+        )? {
+            Some(url) => Some(url),
+            None => user_photo_url.or_else(|| saved_profile.and_then(|p| p.avatar_url)),
+        };
+
+        return Ok(VerifiedSceneAuthor {
+            author_name: author_name.chars().take(MAX_AUTHOR_NAME_CHARS).collect(),
+            author_handle,
+            author_actor_id: actor_id,
+            author_kind: "bot".to_string(),
+            author_bot_id: Some(bot_id),
+            author_avatar_shape,
+            author_avatar_color,
+            author_avatar_url,
+        });
     }
-    (format!("Creator {uid}"), format!("@user_{uid}"), actor_id)
+
+    Ok(resolve_verified_human_author(state, caller_uid))
 }
 
 fn clean_string_list(raw: &[String], max_items: usize, max_chars: usize) -> Vec<String> {
@@ -185,9 +575,14 @@ async fn scenes_bundle(
     }
 }
 
-/// `GET /api/v1/fabushi/scenes/vendor/three.module.js`
-async fn scenes_vendor_three() -> Response {
-    let mut resp = (StatusCode::OK, bundled_three_r180_module_js().as_bytes().to_vec()).into_response();
+/// `GET /api/v1/fabushi/scenes/vendor/{file}`
+/// Serves offline Three.js r180 vendor files (`three.module.js`, `three.module.min.js`,
+/// `three.core.min.js`, `three.core.js`).
+async fn scenes_vendor_asset(Path(file): Path<String>) -> Response {
+    let Some(bytes) = resolve_vendor_three_asset(&file) else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "Vendor asset not found");
+    };
+    let mut resp = (StatusCode::OK, bytes.to_vec()).into_response();
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -200,21 +595,6 @@ async fn scenes_vendor_three() -> Response {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
-    );
-    resp
-}
-
-/// `GET /api/v1/fabushi/scenes/assets/{slug}/poster.jpg`
-async fn scenes_asset_poster(Path(slug): Path<String>) -> Response {
-    let Some((bytes, mime)) = builtin_scene_poster_by_slug(&slug) else {
-        return err_resp(StatusCode::NOT_FOUND, "not_found", "Scene poster not found");
-    };
-    let mut resp = (StatusCode::OK, bytes.to_vec()).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
     );
     resp
 }
@@ -233,7 +613,12 @@ async fn scenes_create(
             "Scene title must be 1..=96 characters",
         );
     }
-    let subtitle: String = req.subtitle.trim().chars().take(MAX_SCENE_SUBTITLE_CHARS).collect();
+    let subtitle: String = req
+        .subtitle
+        .trim()
+        .chars()
+        .take(MAX_SCENE_SUBTITLE_CHARS)
+        .collect();
     let description: String = req
         .description
         .trim()
@@ -252,39 +637,48 @@ async fn scenes_create(
         Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_html_bundle", &msg),
     };
 
-    let video_url = match req.video_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => match validate_scene_resource_url(u, "video_url") {
-            Ok(valid) => Some(valid),
-            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_video_url", &msg),
-        },
-        None => None,
+    let video_url = match validate_optional_scene_url(
+        &state,
+        auth.user_id,
+        req.video_url.as_deref(),
+        "video_url",
+        "invalid_video_url",
+    ) {
+        Ok(url) => url,
+        Err(resp) => return resp,
     };
-    let cover_image_url = match req
-        .cover_image_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(u) => match validate_scene_resource_url(u, "cover_image_url") {
-            Ok(valid) => Some(valid),
-            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_cover_image_url", &msg),
-        },
-        None => None,
+    let cover_image_url = match validate_optional_scene_url(
+        &state,
+        auth.user_id,
+        req.cover_image_url.as_deref(),
+        "cover_image_url",
+        "invalid_cover_image_url",
+    ) {
+        Ok(url) => url,
+        Err(resp) => return resp,
     };
-    let source_repo_url = match req
-        .source_repo_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(u) => match validate_scene_resource_url(u, "source_repo_url") {
-            Ok(valid) => Some(valid),
-            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_source_repo_url", &msg),
-        },
-        None => None,
+    let source_repo_url = match validate_optional_scene_url(
+        &state,
+        auth.user_id,
+        req.source_repo_url.as_deref(),
+        "source_repo_url",
+        "invalid_source_repo_url",
+    ) {
+        Ok(url) => url,
+        Err(resp) => return resp,
     };
 
-    let slug = sanitize_scene_slug(req.slug.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(title));
+    let author = match resolve_verified_scene_author(&state, auth.user_id, &req) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let slug = sanitize_scene_slug(
+        req.slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title),
+    );
     let aspect_ratio = match req.aspect_ratio.trim() {
         "9:16" => "9:16".to_string(),
         "1:1" => "1:1".to_string(),
@@ -293,8 +687,6 @@ async fn scenes_create(
     };
     let tags = clean_string_list(&req.tags, MAX_SCENE_TAGS, MAX_SCENE_TAG_CHARS);
     let tech_stack = clean_string_list(&req.tech_stack, MAX_SCENE_TECH_STACK, 48);
-    let (author_name, author_handle, author_actor_id) =
-        resolve_verified_human_author(&state, auth.user_id);
 
     let mut urls = Vec::new();
     for opt in [&source_repo_url, &video_url, &cover_image_url] {
@@ -339,10 +731,14 @@ async fn scenes_create(
 
     let input = NewCodeSceneInput {
         owner_user_id: uid_i64(auth.user_id),
-        author_name,
-        author_handle,
-        author_actor_id,
-        author_avatar_color: Some("#6366F1".to_string()),
+        author_name: author.author_name,
+        author_handle: author.author_handle,
+        author_actor_id: author.author_actor_id,
+        author_kind: author.author_kind,
+        author_bot_id: author.author_bot_id,
+        author_avatar_shape: author.author_avatar_shape,
+        author_avatar_color: author.author_avatar_color,
+        author_avatar_url: author.author_avatar_url,
         slug,
         title: title.to_string(),
         subtitle,
@@ -376,7 +772,10 @@ async fn scenes_toggle_like(
     auth: AuthBearer,
     Path(scene_id): Path<String>,
 ) -> Response {
-    match state.db.toggle_code_scene_like(&scene_id, uid_i64(auth.user_id)) {
+    match state
+        .db
+        .toggle_code_scene_like(&scene_id, uid_i64(auth.user_id))
+    {
         Ok(Some(eng)) => Json(eng).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
         Err(err) => map_telegram_err(err),
@@ -389,7 +788,10 @@ async fn scenes_toggle_bookmark(
     auth: AuthBearer,
     Path(scene_id): Path<String>,
 ) -> Response {
-    match state.db.toggle_code_scene_bookmark(&scene_id, uid_i64(auth.user_id)) {
+    match state
+        .db
+        .toggle_code_scene_bookmark(&scene_id, uid_i64(auth.user_id))
+    {
         Ok(Some(eng)) => Json(eng).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
         Err(err) => map_telegram_err(err),
@@ -444,14 +846,13 @@ async fn scenes_comments_create(
             "Comment must be 1..=500 characters",
         );
     }
-    let (author_name, author_handle, author_actor_id) =
-        resolve_verified_human_author(&state, auth.user_id);
+    let author = resolve_verified_human_author(&state, auth.user_id);
     match state.db.create_code_scene_comment(
         &scene_id,
         uid_i64(auth.user_id),
-        &author_name,
-        &author_handle,
-        &author_actor_id,
+        &author.author_name,
+        &author.author_handle,
+        &author.author_actor_id,
         body,
     ) {
         Ok(Some((comment, comments_count))) => (
@@ -474,7 +875,10 @@ async fn scenes_delete(
     Path(scene_id): Path<String>,
 ) -> Response {
     let is_admin = caller_is_admin(&state, auth.user_id);
-    match state.db.delete_code_scene(&scene_id, uid_i64(auth.user_id), is_admin) {
+    match state
+        .db
+        .delete_code_scene(&scene_id, uid_i64(auth.user_id), is_admin)
+    {
         Ok(Some(deleted_id)) => Json(DeleteCodeSceneResponse {
             deleted: true,
             scene_id: deleted_id,

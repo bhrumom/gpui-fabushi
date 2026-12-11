@@ -891,6 +891,8 @@ mod tests {
             featured_rank: Some(1),
             deep_link: "tg://apple/games/cr_game_7".to_string(),
             payload: None,
+            creator_bot_name: None,
+            creator_avatar_url: None,
         }]);
         assert_eq!(
             store

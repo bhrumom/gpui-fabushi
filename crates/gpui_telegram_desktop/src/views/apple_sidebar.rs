@@ -82,30 +82,21 @@ const LEGACY_V1_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 5] = [
     AppleSidebarSection::AppStore,
 ];
 
-/// Legacy v2 default pinned sections before Code Scenes (`视界`) was promoted into the default rail.
-const LEGACY_V2_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
-    AppleSidebarSection::Workflows,
-    AppleSidebarSection::Community,
-    AppleSidebarSection::RemoteComputer,
-];
-
 /// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
-/// exposing `Workflows`, `Community` (`动态`), `Scenes` (`视界` — Douyin-style vertical code
-/// scenes), and `RemoteComputer` (`远程电脑`) in 1 click.
-pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 4] = [
+/// exposing `Workflows`, `Community` (`动态` — hosting Code Scenes & Douyin-style browse),
+/// and `RemoteComputer` (`远程电脑`) in 1 click.
+pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
-    AppleSidebarSection::Scenes,
     AppleSidebarSection::RemoteComputer,
 ];
 
-/// Complete ordered catalog of all 11 pinnable `RailMoreMenu` destinations
+/// Complete ordered catalog of all 10 pinnable `RailMoreMenu` destinations
 /// (excludes fixed `Chats`, bottom-rail `Marketplace`, retired `Schedule`/`McpTools`,
-/// Moments-hosted `Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
-pub const PINNABLE_SECTIONS: [AppleSidebarSection; 11] = [
+/// Moments-hosted `Scenes`/`Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
+pub const PINNABLE_SECTIONS: [AppleSidebarSection; 10] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
-    AppleSidebarSection::Scenes,
     AppleSidebarSection::MyCreations,
     AppleSidebarSection::Contacts,
     AppleSidebarSection::Calls,
@@ -168,13 +159,14 @@ impl AppleSidebarSection {
     }
 
     /// Returns `true` when this destination may be pinned/unpinned in `RailMoreMenu`.
-    /// Fixed `Chats`, bottom-rail `Marketplace`, Moments-hosted verticals (`Music`/`Books`/`Games`),
+    /// Fixed `Chats`, bottom-rail `Marketplace`, Moments-hosted verticals (`Scenes`/`Music`/`Books`/`Games`),
     /// Marketplace-hosted `AppStore`, and retired `Schedule`/`McpTools` are never pinnable on the top rail.
     pub const fn is_pinnable(self) -> bool {
         !matches!(
             self,
             Self::Chats
                 | Self::Marketplace
+                | Self::Scenes
                 | Self::Books
                 | Self::Music
                 | Self::Games
@@ -323,21 +315,9 @@ pub fn load_page_rail_pins(preferences_dir: &Path) -> Vec<AppleSidebarSection> {
         .collect();
     let is_legacy_v1_defaults =
         version < 2 && parsed.as_slice() == LEGACY_V1_DEFAULT_PINNED_SECTIONS.as_slice();
-    let is_legacy_v2_defaults =
-        version < 3 && parsed.as_slice() == LEGACY_V2_DEFAULT_PINNED_SECTIONS.as_slice();
     let mut pins = sanitize_pinned_sections(parsed);
     if is_legacy_v1_defaults && !pins.contains(&AppleSidebarSection::Workflows) {
         pins.insert(0, AppleSidebarSection::Workflows);
-    }
-    if (is_legacy_v1_defaults || is_legacy_v2_defaults)
-        && !pins.contains(&AppleSidebarSection::Scenes)
-    {
-        let insert_at = pins
-            .iter()
-            .position(|s| *s == AppleSidebarSection::Community)
-            .map(|idx| idx + 1)
-            .unwrap_or(pins.len());
-        pins.insert(insert_at, AppleSidebarSection::Scenes);
     }
     pins
 }
@@ -373,7 +353,7 @@ pub fn save_page_rail_prefs(
 ) -> std::io::Result<()> {
     let path = preferences_dir.join(PAGE_RAIL_PINS_FILE);
     let payload = PageRailPinsPersisted {
-        version: 3,
+        version: 4,
         pinned_sections: sanitize_pinned_sections(pins.to_vec()),
         hidden_bottom_items: sanitize_hidden_bottom_items(hidden.to_vec()),
     };

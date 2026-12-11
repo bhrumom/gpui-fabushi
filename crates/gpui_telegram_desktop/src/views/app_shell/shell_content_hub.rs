@@ -489,8 +489,9 @@ impl AppShell {
             ActiveWorkspacePanel::ContentHub(sec) => {
                 (AppleSidebarSection::from_content_hub_section(sec), true)
             }
-            ActiveWorkspacePanel::Community => (AppleSidebarSection::Community, true),
-            ActiveWorkspacePanel::Scenes => (AppleSidebarSection::Scenes, true),
+            ActiveWorkspacePanel::Community | ActiveWorkspacePanel::Scenes => {
+                (AppleSidebarSection::Community, true)
+            }
             ActiveWorkspacePanel::RemoteComputers => (AppleSidebarSection::RemoteComputer, true),
             _ => (AppleSidebarSection::Chats, false),
         };
@@ -519,8 +520,9 @@ impl AppShell {
                 ActiveWorkspacePanel::ContentHub(sec) => {
                     Some(AppleSidebarSection::from_content_hub_section(sec))
                 }
-                ActiveWorkspacePanel::Community => Some(AppleSidebarSection::Community),
-                ActiveWorkspacePanel::Scenes => Some(AppleSidebarSection::Scenes),
+                ActiveWorkspacePanel::Community | ActiveWorkspacePanel::Scenes => {
+                    Some(AppleSidebarSection::Community)
+                }
                 ActiveWorkspacePanel::Calls => Some(AppleSidebarSection::Calls),
                 ActiveWorkspacePanel::TaskCenter => Some(AppleSidebarSection::Tasks),
                 ActiveWorkspacePanel::McpTools => None,
@@ -609,6 +611,7 @@ impl AppShell {
             return;
         }
         if let Some(moments_tab) = match section {
+            AppleSidebarSection::Scenes => Some(MomentsFeedTab::CodeScenes),
             AppleSidebarSection::Books => Some(MomentsFeedTab::Books),
             AppleSidebarSection::Music => Some(MomentsFeedTab::Music),
             AppleSidebarSection::Games => Some(MomentsFeedTab::Games),
@@ -635,10 +638,6 @@ impl AppShell {
                 hcx.notify();
             });
             self.open_community_workspace(cx);
-            return;
-        }
-        if section == AppleSidebarSection::Scenes {
-            self.open_scenes_workspace(cx);
             return;
         }
         if let Some(hub_section) = section.to_content_hub_section() {

@@ -215,6 +215,20 @@ pub(crate) fn build_scenes_list_path(query: &ScenesListQuery) -> String {
     if let Some(tag) = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("tag={}", percent_encode_rfc3986(tag)));
     }
+    if let Some(author_bot_id) = query.author_bot_id {
+        parts.push(format!("author_bot_id={author_bot_id}"));
+    }
+    if let Some(author_actor_id) = query
+        .author_actor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!(
+            "author_actor_id={}",
+            percent_encode_rfc3986(author_actor_id)
+        ));
+    }
     if let Some(limit) = query.limit {
         parts.push(format!("limit={limit}"));
     }
@@ -236,15 +250,17 @@ mod tests {
     fn builds_encoded_scenes_list_path() {
         let q = ScenesListQuery {
             tab: Some("featured".to_string()),
-            q: Some("the pilot".to_string()),
+            q: Some("wave garden".to_string()),
             tag: Some("ThreeJS".to_string()),
+            author_bot_id: Some(600_042),
+            author_actor_id: Some("bot:600042".to_string()),
             limit: Some(20),
             offset: Some(0),
         };
         let path = build_scenes_list_path(&q);
         assert_eq!(
             path,
-            "/api/v1/fabushi/scenes?tab=featured&q=the%20pilot&tag=ThreeJS&limit=20&offset=0"
+            "/api/v1/fabushi/scenes?tab=featured&q=wave%20garden&tag=ThreeJS&author_bot_id=600042&author_actor_id=bot%3A600042&limit=20&offset=0"
         );
     }
 }

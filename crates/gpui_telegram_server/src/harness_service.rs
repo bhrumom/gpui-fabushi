@@ -1076,6 +1076,10 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
             ToolExposureTier::DirectScene {
                 scene: "personal_feed".to_string(),
             }
+        } else if fabushi_harness::is_scene_tool(&spec.name) {
+            ToolExposureTier::DirectScene {
+                scene: fabushi_harness::SCENE_TOOL_SCENE_NAME.to_string(),
+            }
         } else {
             ToolExposureTier::Deferred
         };
@@ -1091,6 +1095,7 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
         });
     }
     let _ = fabushi_harness::register_moment_tools_into_catalog(&mut catalog);
+    let _ = fabushi_harness::register_scene_tools_into_catalog(&mut catalog);
     catalog
 }
 

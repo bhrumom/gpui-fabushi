@@ -45,6 +45,7 @@ use super::moments_header::{
     render_x_underline_tabs_bar, resolve_moment_image_source,
 };
 use super::moments_music_tab::render_moments_music_tab;
+use super::moments_scenes_tab::render_moments_scenes_tab;
 use super::moments_shop_tab::render_moments_shop_tab;
 use super::moments_state::{
     MomentsEntryContext, MomentsFeedTab, MomentsSubView, clean_moment_handle,
@@ -118,6 +119,14 @@ pub fn render_moments_surface(
                     }),
                 },
                 XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-code-scenes"),
+                    label: tr_str(lang, "代码场景", "Scenes").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::CodeScenes,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::CodeScenes, cx);
+                    }),
+                },
+                XUnderlineTabItem {
                     id: SharedString::from("moments-x-feed-tab-music"),
                     label: tr_str(lang, "音乐", "Music").to_string(),
                     active: active_feed_tab == MomentsFeedTab::Music,
@@ -188,10 +197,11 @@ pub fn render_moments_surface(
             // Underline Tabs Bar (WeChat Channels clean scrollable strip)
             feed_col = feed_col.child(render_x_underline_tabs_bar(feed_tabs, docked, &pal, cx));
 
-            // Dedicated vertical tabs (`音乐` / `图书` / `游戏` / `商品`) hide the post composer
+            // Dedicated vertical tabs (`代码场景` / `音乐` / `图书` / `游戏` / `商品`) hide the post composer
             // and render their clean showcase directly below the underline tabs bar.
             if active_feed_tab.is_vertical_tab() {
                 let vertical_body = match active_feed_tab {
+                    MomentsFeedTab::CodeScenes => render_moments_scenes_tab(ws, mode, cx),
                     MomentsFeedTab::Music => render_moments_music_tab(ws, mode, cx),
                     MomentsFeedTab::Books => render_moments_books_tab(ws, mode, cx),
                     MomentsFeedTab::Games => render_moments_games_tab(ws, mode, cx),
@@ -212,7 +222,8 @@ pub fn render_moments_surface(
                             MomentsFeedTab::ActorPosts => is_actor_post(p, &active_aid),
                             MomentsFeedTab::Media => !p.media.is_empty(),
                             MomentsFeedTab::Liked => moments.is_post_liked_by(p, &active_aid),
-                            MomentsFeedTab::Music
+                            MomentsFeedTab::CodeScenes
+                            | MomentsFeedTab::Music
                             | MomentsFeedTab::Books
                             | MomentsFeedTab::Games
                             | MomentsFeedTab::Shop => false,
@@ -2235,6 +2246,7 @@ fn render_moments_empty_state(
                 ),
             ),
             MomentsFeedTab::All
+            | MomentsFeedTab::CodeScenes
             | MomentsFeedTab::Music
             | MomentsFeedTab::Books
             | MomentsFeedTab::Games

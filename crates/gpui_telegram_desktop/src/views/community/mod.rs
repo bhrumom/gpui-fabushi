@@ -34,6 +34,7 @@ pub mod moments_composer;
 pub mod moments_games_tab;
 pub mod moments_header;
 pub mod moments_music_tab;
+pub mod moments_scenes_tab;
 pub mod moments_shop_tab;
 pub mod moments_state;
 pub mod moments_sync;
@@ -67,6 +68,7 @@ pub use editorial_feed_controls::{
 pub use editorial_feed_icons::{
     icon_badge_palette, render_editorial_icon_badge, FeedIconBadgePalette,
 };
+pub(crate) use moments_header::render_moment_actor_avatar;
 pub use moments_state::{
     MOMENT_COVER_PRESETS, MomentCoverPreset, MomentDraftMediaItem, MomentsBookItem,
     MomentsBookPublishDraft, MomentsEntryContext, MomentsFeedTab, MomentsGameItem,

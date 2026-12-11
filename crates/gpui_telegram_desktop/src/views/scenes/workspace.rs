@@ -1,54 +1,68 @@
-//! Douyin-style vertical swipeable interactive Code Scenes workspace (`ScenesWorkspace`).
+//! Unified Douyin-style Immersive Browse Stage & Code Scenes Runtime Host (`ScenesWorkspace`).
 //!
-//! Renders a full-bleed dark cinema stage centered on a 4:5 live WebGL2/Three.js viewport:
-//! - macOS: native GPU-accelerated `EmbeddedWkWebView` anchored strictly to the stage rect
-//!   with zero overlapping GPUI chrome and BGRA8 freeze-frame occlusion safety.
-//! - Windows & Linux: cross-platform `CefEngineSurface` (CEF 156 BGRA8 offscreen rendering)
-//!   backed by the shared `CefEngineHost`.
-//! - Headless / offline test mode: clean poster preview + full state-machine fidelity.
+//! Layout (macOS `WKWebView` z-order safe — zero overlapping GPUI chrome over live WebView):
+//! - Slim 44px top bar: `← 动态` back pill, category filters (`全部 · 代码场景 · 游戏 · 图书 · 图文`),
+//!   item counter `1/N`, and `+ 发布` CTA.
+//! - Center full-screen stage (`flex_1`, seamless `#05060B`): live interactive Code Scene WebView
+//!   (bundled offline Three.js r180 module + core) or full-screen Game / Book / Moment card.
+//! - Bottom-left Douyin caption bar (`70px`, strictly outside macOS `WKWebView` rect): clickable
+//!   `@BotName` + `BOT` badge + kind pill, title + 1-line description + click-to-expand sheet.
+//! - Right vertical Douyin action rail (`68px`, strictly outside macOS `WKWebView` rect):
+//!   canonical publishing Bot avatar (click -> Bot chat), Like, Comment, Bookmark, Share, Report,
+//!   plus compact vertical `↑` / `↓` switcher controls.
 
 use std::sync::Arc;
 
 use bot_browser::engine::CefEngineHost;
+#[cfg(not(target_os = "macos"))]
+use bot_browser::engine::EngineStatus;
 use fabushi_harness::scenes::{
-    DynamicSceneRegistration, LocalSceneRuntimeServer, SCENE_SLUG_THE_PILOT, SceneBridgeEvent,
-    SceneBridgeEventKind, SceneInteractionMode, builtin_scene_by_slug,
-    builtin_scene_poster_by_slug,
+    DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
+    SceneInteractionMode,
 };
-use futures::StreamExt;
-use futures::channel::mpsc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneCommentDto, CodeSceneDto, CodeSceneFeedTab, CodeScenePlaybackMode,
     CreateCodeSceneRequest, SceneEngagementResponse,
 };
+use gpui_telegram_proto::moderation_contracts::ModerationContentDomain;
 
 #[cfg(target_os = "macos")]
-use crate::components::bots::{EmbeddedWkWebView, WkWebViewConfig};
+use crate::components::bots::{EmbeddedWkWebView, WkWebViewConfig, WkWebViewEvent};
 use crate::components::ui::{pop_last_char, sanitize_paste_text};
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette};
+use crate::views::browser::engine_surface::CefEngineSurface;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
-use crate::views::browser::CefEngineSurface;
 
 use super::render_overlays::{
-    format_scene_count, parse_avatar_hex, render_comments_drawer, render_left_cinema_info_panel,
+    format_scene_count, render_comments_drawer, render_immersive_author_avatar,
     render_publish_scene_modal,
 };
-use super::state::{SceneInputField, ScenesWorkspaceState};
+use super::render_stage::{
+    render_code_scene_status_overlay, render_douyin_bottom_caption_bar, render_empty_stage,
+    render_expanded_caption_sheet, render_polymorphic_gpui_stage,
+};
+use super::state::{
+    ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
+    SceneInputField, ScenesWorkspaceState,
+};
 
-/// Typed events emitted by [`ScenesWorkspace`] to `AppShell` (`shell_scenes.rs`).
+/// Cross-shell events emitted by [`ScenesWorkspace`] to `AppShell` (`shell_scenes.rs`).
 #[derive(Debug, Clone)]
 pub enum ScenesWorkspaceEvent {
+    CloseToMoments,
     RefreshFeed {
         tab: CodeSceneFeedTab,
     },
     ToggleLike {
-        scene_id: String,
+        item_id: String,
+        payload: ImmersiveItemPayload,
     },
     ToggleBookmark {
-        scene_id: String,
+        item_id: String,
+        payload: ImmersiveItemPayload,
     },
     RecordView {
         scene_id: String,
@@ -68,13 +82,26 @@ pub enum ScenesWorkspaceEvent {
         video_url: Option<String>,
         cover_image_url: Option<String>,
     },
-    ShareSceneToChat {
+    OpenBotChat {
+        actor_id: String,
+        bot_id: Option<i64>,
+        display_name: Option<String>,
+    },
+    OpenBook {
+        creation_id: String,
+    },
+    LaunchGame {
+        game_id: String,
+    },
+    ShareItemToChat {
+        item_id: String,
         title: String,
         summary: String,
         url: Option<String>,
     },
-    ReportScene {
-        scene_id: String,
+    ReportItem {
+        domain: ModerationContentDomain,
+        target_id: String,
         title: String,
     },
     OpenExternalUrl(String),
@@ -84,26 +111,15 @@ pub enum ScenesWorkspaceEvent {
     },
 }
 
-fn decode_jpeg_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let mut rgba = decoded.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    // GPUI 0.2.2 expects BGRA8 pixel layout in RenderImage.
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
-}
+impl EventEmitter<ScenesWorkspaceEvent> for ScenesWorkspace {}
 
 fn is_headless_test_env() -> bool {
-    std::env::var("GPUI_OFFLINE_TEST").is_ok()
+    std::env::var("GPUI_TEST_HEADLESS").is_ok()
+        || std::env::var("CI").is_ok()
         || std::env::var("GPUI_MINIAPP_HEADLESS_CHILD").is_ok()
 }
 
-/// Full-bleed Douyin-style vertical interactive Code Scenes GPUI workspace.
+/// Unified Douyin-style Immersive Browse Stage & Code Scenes workspace.
 pub struct ScenesWorkspace {
     pub state: ScenesWorkspaceState,
     pub palette: TdesktopThemePalette,
@@ -111,12 +127,10 @@ pub struct ScenesWorkspace {
     pub is_authenticated: bool,
     pub externally_occluded: bool,
     pub popover_passthrough: bool,
-    pub focus_handle: FocusHandle,
-    tokio_handle: Option<tokio::runtime::Handle>,
+    focus_handle: FocusHandle,
     runtime_server: Option<Arc<LocalSceneRuntimeServer>>,
-    runtime_starting: bool,
+    runtime_server_starting: bool,
     loaded_stage_url: String,
-    the_pilot_poster_image: Option<Arc<RenderImage>>,
     #[cfg(target_os = "macos")]
     wkwebview: Option<EmbeddedWkWebView>,
     #[cfg(target_os = "macos")]
@@ -128,39 +142,26 @@ pub struct ScenesWorkspace {
     cef_tab_id: Option<u64>,
 }
 
-impl EventEmitter<ScenesWorkspaceEvent> for ScenesWorkspace {}
-
-impl Focusable for ScenesWorkspace {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
 impl ScenesWorkspace {
     pub fn new(
         palette: TdesktopThemePalette,
-        language_id: impl Into<String>,
-        tokio_handle: Option<tokio::runtime::Handle>,
+        language_id: String,
         cef_host: Option<Arc<CefEngineHost>>,
         cx: &mut Context<Self>,
     ) -> Self {
         #[cfg(target_os = "macos")]
         let _ = cef_host;
-        let the_pilot_poster_image = builtin_scene_poster_by_slug(SCENE_SLUG_THE_PILOT)
-            .and_then(|(bytes, _)| decode_jpeg_to_render_image(bytes));
         let mut ws = Self {
             state: ScenesWorkspaceState::new(),
             palette,
-            language_id: language_id.into(),
+            language_id,
             is_authenticated: false,
             externally_occluded: false,
             popover_passthrough: false,
             focus_handle: cx.focus_handle(),
-            tokio_handle,
             runtime_server: None,
-            runtime_starting: false,
+            runtime_server_starting: false,
             loaded_stage_url: String::new(),
-            the_pilot_poster_image,
             #[cfg(target_os = "macos")]
             wkwebview: None,
             #[cfg(target_os = "macos")]
@@ -177,81 +178,147 @@ impl ScenesWorkspace {
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette, cx: &mut Context<Self>) {
         self.palette = palette;
-        if let Some(ref surf) = self.cef_surface {
-            let lang = self.language_id.clone();
-            surf.update(cx, |s, scx| s.set_palette(palette, lang, scx));
-        }
         cx.notify();
     }
 
-    pub fn set_language(&mut self, language_id: impl Into<String>, cx: &mut Context<Self>) {
-        self.language_id = language_id.into();
-        if let Some(ref surf) = self.cef_surface {
-            let pal = self.palette;
-            let lang = self.language_id.clone();
-            surf.update(cx, |s, scx| s.set_palette(pal, lang, scx));
-        }
-        cx.notify();
-    }
-
-    pub fn set_authenticated(&mut self, authenticated: bool) {
-        self.is_authenticated = authenticated;
-    }
-
-    pub fn has_focused_text_input(&self) -> bool {
-        self.state.active_input != SceneInputField::None
-    }
-
-    pub fn blur_text_input(&mut self, cx: &mut Context<Self>) {
-        if self.state.active_input != SceneInputField::None {
-            self.state.active_input = SceneInputField::None;
+    pub fn set_language(&mut self, lang: String, cx: &mut Context<Self>) {
+        if self.language_id != lang {
+            self.language_id = lang;
             cx.notify();
         }
     }
+
+    pub fn set_authenticated(&mut self, is_authenticated: bool) {
+        self.is_authenticated = is_authenticated;
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Interface Contract with Moments (`CommunityWorkspace` / `shell_community.rs`)
+    // -------------------------------------------------------------------------
+
+    pub fn set_external_moments_items(
+        &mut self,
+        items: Vec<ImmersiveFeedItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_external_items(items);
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
+    pub fn set_available_publish_identities(
+        &mut self,
+        identities: Vec<ImmersiveAuthorInfo>,
+        active_actor_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .set_publish_identities(identities, active_actor_id.as_deref());
+        cx.notify();
+    }
+
+    pub fn set_bot_avatar_resolver_entries(
+        &mut self,
+        bots: Vec<ImmersiveAuthorInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_bot_avatar_entries(bots);
+        cx.notify();
+    }
+
+    pub fn set_filter_and_focus(
+        &mut self,
+        filter: ImmersiveFeedFilter,
+        focus_item_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_filter(filter, focus_item_id.as_deref());
+        self.loaded_stage_url.clear();
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
+    pub fn current_code_scenes(&self) -> Vec<CodeSceneDto> {
+        self.state.all_scenes.clone()
+    }
+
+    pub fn open_publish_modal_for_actor(
+        &mut self,
+        actor_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(aid) = actor_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ident) = self
+                .state
+                .available_publish_identities
+                .iter()
+                .find(|i| i.actor_id == aid)
+                .cloned()
+            {
+                self.state.publish_draft.select_identity(&ident);
+            }
+        }
+        self.open_publish_modal(cx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Occlusion & Native WebView Lifecycle
+    // -------------------------------------------------------------------------
 
     pub fn is_stage_occluded(&self) -> bool {
         self.externally_occluded
             || self.state.comments_drawer_open
             || self.state.publish_modal_open
+            || self.state.caption_expanded
     }
 
-    /// Synchronizes external shell occlusion state (Settings, Modals, Account Popover, etc.).
+    fn should_display_native_webview(&self) -> bool {
+        !self.is_stage_occluded()
+            && self.state.stage_error.is_none()
+            && self.active_stage_url().is_some()
+    }
+
     pub fn set_externally_occluded(
         &mut self,
         occluded: bool,
         popover_passthrough: bool,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.externally_occluded != occluded
-            || self.popover_passthrough != popover_passthrough;
+        let was_occluded = self.is_stage_occluded();
         self.externally_occluded = occluded;
         self.popover_passthrough = popover_passthrough;
-
-        let hide_stage = self.is_stage_occluded();
-        #[cfg(target_os = "macos")]
-        let allow_first_responder = !popover_passthrough && !self.has_focused_text_input();
-        #[cfg(target_os = "macos")]
-        if let Some(ref mut wv) = self.wkwebview {
-            if hide_stage {
-                let _ = wv.request_bgra_snapshot();
-                wv.set_allow_first_responder(false);
-                wv.set_hidden(true);
-            } else {
-                wv.set_popover_passthrough(popover_passthrough);
-                wv.set_allow_first_responder(allow_first_responder);
-            }
-        }
-        if let Some(ref surf) = self.cef_surface {
-            surf.update(cx, |s, _| {
-                s.set_interactive_enabled(!hide_stage && !popover_passthrough);
-            });
-        }
-        if changed {
-            cx.notify();
-        }
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, popover_passthrough);
+        cx.notify();
     }
 
-    /// Hides native WebView / CEF surfaces cleanly when navigating away from `ActiveWorkspacePanel::Scenes`.
+    fn apply_native_occlusion_transition(
+        &mut self,
+        was_occluded: bool,
+        now_occluded: bool,
+        popover_passthrough: bool,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let should_display = !now_occluded && self.should_display_native_webview();
+            if let Some(ref mut wv) = self.wkwebview {
+                if now_occluded {
+                    if !was_occluded && !wv.is_hidden() {
+                        let _ = wv.request_bgra_snapshot();
+                    }
+                    wv.set_popover_passthrough(popover_passthrough);
+                    wv.set_allow_first_responder(false);
+                    wv.set_hidden(true);
+                } else {
+                    wv.set_popover_passthrough(false);
+                    wv.set_hidden(!should_display);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (was_occluded, now_occluded, popover_passthrough);
+    }
+
     pub fn hide_native_surfaces(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.wkwebview {
@@ -259,89 +326,78 @@ impl ScenesWorkspace {
             wv.set_media_playback_suspended(true);
             wv.set_hidden(true);
         }
-        if let Some(ref surf) = self.cef_surface {
-            surf.update(cx, |s, scx| {
-                s.set_interactive_enabled(false);
-                s.set_visible(false, scx);
-            });
-        }
+        cx.notify();
     }
 
-    /// Resumes playback when returning to `ActiveWorkspacePanel::Scenes`.
     pub fn on_panel_shown(&mut self, cx: &mut Context<Self>) {
+        self.externally_occluded = false;
         self.ensure_runtime_server_started(cx);
         #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.wkwebview {
             wv.set_media_playback_suspended(false);
         }
-        if let Some(ref surf) = self.cef_surface {
-            let interactive = !self.is_stage_occluded();
-            surf.update(cx, |s, scx| {
-                s.set_visible(true, scx);
-                s.set_interactive_enabled(interactive);
-            });
-        }
-        self.request_active_scene_hydration(cx);
+        self.sync_active_stage(cx);
         cx.notify();
     }
 
+    // -------------------------------------------------------------------------
+    // Local Loopback Runtime Server & Pending Dynamic Bundle Buffering
+    // -------------------------------------------------------------------------
+
     fn ensure_runtime_server_started(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_server.is_some() || self.runtime_starting || is_headless_test_env() {
+        if self.runtime_server.is_some() || self.runtime_server_starting {
             return;
         }
-        self.runtime_starting = true;
-        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
-        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
-        let (ev_tx, mut ev_rx) = mpsc::unbounded::<SceneBridgeEvent>();
-
-        handle.spawn(async move {
-            match LocalSceneRuntimeServer::start().await {
-                Ok(server) => {
-                    let server_arc = Arc::new(server);
-                    let mut rx = server_arc.subscribe_events();
-                    let _ = ready_tx.send(Ok(Arc::clone(&server_arc)));
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) => {
-                                if ev_tx.unbounded_send(ev).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
-                }
-            }
-        });
-
+        self.runtime_server_starting = true;
+        let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            if let Ok(Ok(server_arc)) = ready_rx.await {
+            let started = handle.spawn(LocalSceneRuntimeServer::start()).await;
+            let Ok(Ok(server)) = started else {
+                let err_msg = match started {
+                    Ok(Err(e)) => e,
+                    Err(e) => format!("runtime task failed: {e}"),
+                    Ok(Ok(_)) => unreachable!(),
+                };
                 let _ = weak.update(app, |this, cx| {
-                    this.runtime_server = Some(server_arc);
-                    this.runtime_starting = false;
-                    this.sync_active_scene_to_stage(cx);
-                    cx.notify();
-                });
-            } else {
-                let _ = weak.update(app, |this, cx| {
-                    this.runtime_starting = false;
+                    this.runtime_server_starting = false;
+                    this.state.stage_error = Some(err_msg);
                     cx.notify();
                 });
                 return;
+            };
+            let server_arc = Arc::new(server);
+            let mut events_rx = server_arc.subscribe_events();
+            let weak_events = weak.clone();
+            let registered = weak
+                .update(app, |this, cx| {
+                    this.runtime_server_starting = false;
+                    // Flush all bundles that arrived while the server was starting (zero drops!).
+                    for (scene_id, entry) in this.state.drain_pending_dynamic_bundles() {
+                        server_arc.register_dynamic_scene(entry);
+                        this.state.hydrated_bundle_ids.insert(scene_id);
+                    }
+                    this.runtime_server = Some(Arc::clone(&server_arc));
+                    this.sync_active_stage(cx);
+                    cx.notify();
+                })
+                .is_ok();
+            if !registered {
+                return;
             }
-            while let Some(ev) = ev_rx.next().await {
-                let alive = weak
-                    .update(app, |this, cx| {
-                        this.handle_scene_bridge_event(ev, cx);
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
+            loop {
+                match events_rx.recv().await {
+                    Ok(ev) => {
+                        let alive = weak_events
+                            .update(app, |this, cx| {
+                                this.handle_scene_bridge_event(ev, cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         })
@@ -352,30 +408,42 @@ impl ScenesWorkspace {
         match ev.kind {
             SceneBridgeEventKind::SwipeNext => {
                 if !self.is_stage_occluded() {
-                    self.go_next_scene(cx);
+                    self.go_next_item(cx);
                 }
             }
             SceneBridgeEventKind::SwipePrev => {
                 if !self.is_stage_occluded() {
-                    self.go_prev_scene(cx);
+                    self.go_prev_item(cx);
                 }
             }
             SceneBridgeEventKind::Ready => {
                 self.state.scene_ready = true;
+                self.state.stage_loading = false;
                 cx.notify();
             }
             SceneBridgeEventKind::ModeChanged => {
-                let mode = SceneInteractionMode::parse_str(&ev.detail);
-                if self.state.interaction_mode != mode {
-                    self.state.interaction_mode = mode;
-                    cx.notify();
+                self.state.interaction_mode = SceneInteractionMode::parse_str(&ev.detail);
+                cx.notify();
+            }
+            SceneBridgeEventKind::Error => {
+                let msg = if ev.detail.trim().is_empty() {
+                    "Scene runtime error".to_string()
+                } else {
+                    ev.detail
+                };
+                self.state.stage_loading = false;
+                self.state.stage_error = Some(msg);
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut wv) = self.wkwebview {
+                    wv.set_hidden(true);
                 }
+                cx.notify();
             }
         }
     }
 
-    /// Registers a server-fetched or freshly published HTML scene bundle into the local loopback
-    /// runtime server and reloads the stage if it is currently selected.
+    /// Registers a fetched or freshly published scene bundle into the loopback runtime (or buffers
+    /// it in `pending_dynamic_scenes` if the runtime server is still starting).
     pub fn register_dynamic_bundle(
         &mut self,
         scene_id: &str,
@@ -383,37 +451,63 @@ impl ScenesWorkspace {
         cx: &mut Context<Self>,
     ) {
         let slug = entry.slug.clone();
-        self.state.hydrated_bundle_ids.insert(scene_id.to_string());
+        self.state.fetching_bundle_ids.remove(scene_id);
+        self.state.stage_error = None;
         if let Some(ref srv) = self.runtime_server {
             srv.register_dynamic_scene(entry);
+            self.state.hydrated_bundle_ids.insert(scene_id.to_string());
+        } else {
+            self.state.queue_pending_dynamic_bundle(scene_id, entry);
         }
         if self
             .state
             .active_scene()
-            .is_some_and(|s| s.slug == slug || s.id == scene_id)
+            .is_some_and(|s| s.id == scene_id || s.slug == slug)
         {
             self.loaded_stage_url.clear();
-            self.sync_active_scene_to_stage(cx);
+            self.sync_active_stage(cx);
         }
         cx.notify();
     }
 
-    /// Computes the active loopback runtime URL for the currently selected scene & playback mode.
+    /// Records a bundle download failure cleanly so the stage shows an honest error + Retry button.
+    pub fn on_bundle_fetch_failed(
+        &mut self,
+        scene_id: &str,
+        err: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.fetching_bundle_ids.remove(scene_id);
+        if self
+            .state
+            .active_scene()
+            .is_some_and(|s| s.id == scene_id)
+        {
+            self.state.stage_loading = false;
+            self.state.stage_error = Some(err);
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut wv) = self.wkwebview {
+                wv.set_hidden(true);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Returns the loopback URL ONLY when the active item is a `CodeScene` whose HTML bundle is
+    /// already registered in `LocalSceneRuntimeServer` (eliminating all 404 navigation races!).
     pub fn active_stage_url(&self) -> Option<String> {
         let srv = self.runtime_server.as_ref()?;
         let scene = self.state.active_scene()?;
-        let video_mode = self.state.playback_mode == CodeScenePlaybackMode::Video
-            && scene.video_url.is_some();
-        Some(srv.scene_url(
-            &scene.slug,
-            video_mode,
-            true,
-            self.state.interaction_mode,
-        ))
+        if !srv.has_dynamic_scene(&scene.slug) {
+            return None;
+        }
+        let video_mode =
+            self.state.playback_mode == CodeScenePlaybackMode::Video && scene.video_url.is_some();
+        Some(srv.scene_url(&scene.slug, video_mode, true, self.state.interaction_mode))
     }
 
     fn request_active_scene_hydration(&mut self, cx: &mut Context<Self>) {
-        let Some(scene) = self.state.active_scene().cloned() else {
+        let Some(scene) = self.state.active_scene() else {
             return;
         };
         if self.state.recorded_view_ids.insert(scene.id.clone()) {
@@ -421,10 +515,20 @@ impl ScenesWorkspace {
                 scene_id: scene.id.clone(),
             });
         }
-        if !scene.is_builtin
-            && builtin_scene_by_slug(&scene.slug).is_none()
-            && !self.state.hydrated_bundle_ids.contains(&scene.id)
-        {
+        let already_registered = self
+            .runtime_server
+            .as_ref()
+            .is_some_and(|srv| srv.has_dynamic_scene(&scene.slug))
+            || self
+                .state
+                .pending_dynamic_scenes
+                .contains_key(&scene.slug.trim().to_ascii_lowercase());
+        if already_registered {
+            return;
+        }
+        if self.state.fetching_bundle_ids.insert(scene.id.clone()) {
+            self.state.stage_loading = true;
+            self.state.stage_error = None;
             cx.emit(ScenesWorkspaceEvent::FetchSceneBundle {
                 scene_id: scene.id,
                 slug: scene.slug,
@@ -435,27 +539,80 @@ impl ScenesWorkspace {
         }
     }
 
-    pub fn sync_active_scene_to_stage(&mut self, cx: &mut Context<Self>) {
-        self.request_active_scene_hydration(cx);
-        let Some(url) = self.active_stage_url() else {
+    pub fn sync_active_stage(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.state.active_item() else {
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut wv) = self.wkwebview {
+                wv.set_hidden(true);
+            }
             return;
         };
-        if self.loaded_stage_url == url {
+        if !item.uses_live_webview() {
+            self.state.stage_loading = false;
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut wv) = self.wkwebview {
+                wv.set_allow_first_responder(false);
+                wv.set_hidden(true);
+            }
+            return;
+        }
+
+        self.request_active_scene_hydration(cx);
+        let Some(url) = self.active_stage_url() else {
+            // Bundle is still hydrating or runtime server is starting — keep native WebView hidden
+            // so GPUI renders the crisp loading / error state cleanly without a black box.
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut wv) = self.wkwebview {
+                wv.set_hidden(true);
+            }
+            return;
+        };
+
+        if self.loaded_stage_url == url && self.state.stage_error.is_none() {
             return;
         }
         self.loaded_stage_url = url.clone();
         self.state.scene_ready = false;
+        self.state.stage_loading = true;
+        self.state.stage_error = None;
 
         #[cfg(target_os = "macos")]
         {
             self.wkwebview_freeze_image = None;
             if let Some(ref mut wv) = self.wkwebview {
-                wv.load_url(&url);
+                if !wv.load_url(&url) {
+                    self.loaded_stage_url.clear();
+                    self.state.stage_loading = false;
+                    self.state.stage_error =
+                        Some("WKWebView rejected loopback scene URL".to_string());
+                }
             }
         }
-
         #[cfg(not(target_os = "macos"))]
-        self.ensure_cef_surface_loaded(&url, cx);
+        {
+            self.ensure_cef_surface_loaded(&url, cx);
+        }
+    }
+
+    pub fn reload_active_code_scene(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = self.state.active_scene() else {
+            return;
+        };
+        self.state.stage_error = None;
+        self.state.scene_ready = false;
+        self.state.stage_loading = true;
+        self.loaded_stage_url.clear();
+
+        let has_bundle = self
+            .runtime_server
+            .as_ref()
+            .is_some_and(|srv| srv.has_dynamic_scene(&scene.slug));
+        if !has_bundle {
+            self.state.hydrated_bundle_ids.remove(&scene.id);
+            self.state.fetching_bundle_ids.remove(&scene.id);
+        }
+        self.sync_active_stage(cx);
+        cx.notify();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -463,43 +620,58 @@ impl ScenesWorkspace {
         if is_headless_test_env() {
             return;
         }
-        let Some(ref host) = self.cef_host else {
+        let Some(host) = self.cef_host.clone() else {
+            self.state.stage_loading = false;
+            self.state.stage_error =
+                Some("Browser engine unavailable on this platform".to_string());
             return;
         };
-        if let Some(tab_id) = self.cef_tab_id {
-            let _ = host.navigate(tab_id, url, false);
-            host.focus_tab(tab_id);
+        let tid = if let Some(existing_tid) = self.cef_tab_id {
+            let _ = host.navigate(existing_tid, url, false);
+            host.focus_tab(existing_tid);
+            existing_tid
         } else {
-            let tab_id = host.open_tab(url, false, false);
-            host.focus_tab(tab_id);
-            self.cef_tab_id = Some(tab_id);
-            let host_clone = Arc::clone(host);
-            let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+            let new_tid = host.open_tab(url, false, false);
+            host.focus_tab(new_tid);
+            self.cef_tab_id = Some(new_tid);
+            new_tid
+        };
+        if let Some(ref surf) = self.cef_surface {
+            let pal = self.palette;
+            let lang = self.language_id.clone();
+            surf.update(cx, |s, scx| {
+                s.set_tab_id(tid, scx);
+                s.set_palette(pal, lang, scx);
+            });
+        } else {
+            let host_clone = Arc::clone(&host);
+            let handle = resolve_browser_tokio_handle(None);
             let pal = self.palette;
             let lang = self.language_id.clone();
             let surf = cx.new(move |scx| {
-                CefEngineSurface::new(host_clone, tab_id, Some(handle), pal, lang, scx)
+                CefEngineSurface::new(host_clone, tid, Some(handle), pal, lang, scx)
             });
             self.cef_surface = Some(surf);
+        }
+        match host.status() {
+            EngineStatus::NotInstalled | EngineStatus::Unsupported | EngineStatus::Failed(_) => {
+                // Let CefEngineSurface display its honest status/install/retry prompt cleanly.
+                self.state.stage_loading = false;
+            }
+            _ => {}
         }
     }
 
     #[cfg(target_os = "macos")]
     fn sync_native_wkwebview(
         &mut self,
-        window: &mut Window,
+        window: &Window,
         bounds: Bounds<Pixels>,
         show_native: bool,
         cx: &mut Context<Self>,
     ) {
-        if EmbeddedWkWebView::is_headless_or_offline_test_env() {
+        if is_headless_test_env() {
             return;
-        }
-        if let Some(ref mut wv) = self.wkwebview {
-            if !wv.matches_window(window) {
-                wv.destroy();
-                self.wkwebview = None;
-            }
         }
         if self.wkwebview.is_none() && show_native {
             let cfg = WkWebViewConfig {
@@ -515,29 +687,40 @@ impl ScenesWorkspace {
                 allow_file_urls: false,
                 is_dark_mode: true,
                 downloads_dir: None,
+                disable_navigation_gestures: true,
             };
-            if let Some((mut wv, mut wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg)
+            if let Some((mut wv, mut wakeup_rx)) =
+                EmbeddedWkWebView::attach_with_config(window, cfg)
             {
                 if let Some(url) = self.active_stage_url() {
-                    self.loaded_stage_url = url.clone();
-                    wv.load_url(&url);
+                    if wv.load_url(&url) {
+                        self.loaded_stage_url = url;
+                    }
                 }
                 self.wkwebview = Some(wv);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     while wakeup_rx.recv().await.is_some() {
                         let alive = weak
                             .update(app, |this, cx| {
-                                if let Some(ref wv) = this.wkwebview {
-                                    if let Some(snap) = wv.take_pending_bgra_snapshot() {
-                                        if let Some(buf) = image::RgbaImage::from_raw(
-                                            snap.width,
-                                            snap.height,
-                                            snap.bgra,
-                                        ) {
-                                            this.wkwebview_freeze_image = Some(Arc::new(
-                                                RenderImage::new(vec![image::Frame::new(buf)]),
-                                            ));
-                                        }
+                                let (events, snap_opt) = if let Some(ref wv) = this.wkwebview {
+                                    // ALWAYS drain queued events to re-arm `wakeup_pending` and
+                                    // observe NavigationFailed / LoadingChanged / WebContent crash!
+                                    (wv.drain_webview_events(), wv.take_pending_bgra_snapshot())
+                                } else {
+                                    (Vec::new(), None)
+                                };
+                                for ev in events {
+                                    this.handle_wkwebview_event(ev);
+                                }
+                                if let Some(snap) = snap_opt {
+                                    if let Some(rgba) = image::RgbaImage::from_raw(
+                                        snap.width,
+                                        snap.height,
+                                        snap.bgra,
+                                    ) {
+                                        this.wkwebview_freeze_image = Some(Arc::new(
+                                            RenderImage::new(vec![image::Frame::new(rgba)]),
+                                        ));
                                     }
                                 }
                                 cx.notify();
@@ -552,94 +735,124 @@ impl ScenesWorkspace {
                 .detach();
             }
         }
+
         let desired_url = if show_native {
             self.active_stage_url()
         } else {
             None
         };
         let popover_passthrough = self.popover_passthrough;
-        let allow_first_responder = !popover_passthrough && !self.has_focused_text_input();
+        let allow_first_responder =
+            show_native && self.state.interaction_mode == SceneInteractionMode::Explore;
+        let mut load_failed = false;
+
         if let Some(ref mut wv) = self.wkwebview {
             if show_native {
                 if let Some(url) = desired_url {
                     if self.loaded_stage_url != url {
-                        self.loaded_stage_url = url.clone();
-                        wv.load_url(&url);
+                        if wv.load_url(&url) {
+                            self.loaded_stage_url = url;
+                            self.state.stage_loading = true;
+                            self.state.stage_error = None;
+                        } else {
+                            load_failed = true;
+                        }
                     }
                 }
                 wv.set_popover_passthrough(popover_passthrough);
-                wv.set_allow_first_responder(allow_first_responder);
+                wv.sync_bounds(bounds, !load_failed);
+                wv.set_allow_first_responder(allow_first_responder && !load_failed);
             } else {
                 wv.set_allow_first_responder(false);
+                wv.sync_bounds(bounds, false);
             }
-            wv.sync_bounds(bounds, show_native);
+        }
+        if load_failed {
+            self.state.stage_loading = false;
+            self.state.stage_error = Some("WKWebView failed to load scene URL".to_string());
         }
     }
 
-    /// Dispatches a live scene control (`toggle_pause`, `replay`, `explore`, `gesture`, `play`)
-    /// directly into the active WebGL2 scene.
-    pub fn send_scene_command(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
-        match cmd {
-            "toggle_pause" => {
-                self.state.is_paused = !self.state.is_paused;
+    #[cfg(target_os = "macos")]
+    fn handle_wkwebview_event(&mut self, ev: WkWebViewEvent) {
+        match ev {
+            WkWebViewEvent::LoadingChanged { is_loading } => {
+                self.state.stage_loading = is_loading;
             }
-            "explore" => {
-                self.state.interaction_mode = SceneInteractionMode::Explore;
-                self.state.is_paused = false;
+            WkWebViewEvent::NavigationFailed { error, .. } => {
+                self.state.stage_loading = false;
+                self.state.stage_error = Some(error);
+                if let Some(ref mut wv) = self.wkwebview {
+                    wv.set_hidden(true);
+                }
             }
-            "replay" => {
-                self.state.is_paused = false;
-                self.state.interaction_mode = SceneInteractionMode::Browse;
+            WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
+                self.state.stage_loading = false;
+                self.state.stage_error = Some(reason);
+                if let Some(ref mut wv) = self.wkwebview {
+                    wv.set_hidden(true);
+                }
             }
             _ => {}
         }
+    }
 
-        #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.wkwebview {
-            let js = format!(
-                "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.command({cmd:?});"
-            );
-            wv.evaluate_js(&js);
-        }
+    // -------------------------------------------------------------------------
+    // User Actions & Navigation
+    // -------------------------------------------------------------------------
 
-        #[cfg(not(target_os = "macos"))]
-        if let (Some(host), Some(tab_id)) = (&self.cef_host, self.cef_tab_id) {
-            let (text, named) = match cmd {
-                "toggle_pause" | "play" => (Some(" ".to_string()), Some("Space".to_string())),
-                "replay" => (Some("t".to_string()), None),
-                "explore" => (Some("e".to_string()), None),
-                "gesture" => (Some("g".to_string()), None),
-                _ => (None, None),
-            };
-            if text.is_some() || named.is_some() {
-                host.send_key(tab_id, true, text.clone(), named.clone(), 0);
-                host.send_key(tab_id, false, text, named, 0);
-            }
+    pub fn close_to_moments(&mut self, cx: &mut Context<Self>) {
+        self.hide_native_surfaces(cx);
+        cx.emit(ScenesWorkspaceEvent::CloseToMoments);
+    }
+
+    pub fn go_next_item(&mut self, cx: &mut Context<Self>) {
+        if self.state.step_next() {
+            self.loaded_stage_url.clear();
+            self.sync_active_stage(cx);
+            cx.notify();
         }
+    }
+
+    pub fn go_prev_item(&mut self, cx: &mut Context<Self>) {
+        if self.state.step_prev() {
+            self.loaded_stage_url.clear();
+            self.sync_active_stage(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn step_media_slide(&mut self, delta: i32, count: usize, cx: &mut Context<Self>) {
+        if count <= 1 {
+            return;
+        }
+        let cur = self.state.active_media_slide % count;
+        self.state.active_media_slide = if delta >= 0 {
+            (cur + 1) % count
+        } else if cur == 0 {
+            count - 1
+        } else {
+            cur - 1
+        };
         cx.notify();
     }
 
-    pub fn toggle_interaction_mode(&mut self, cx: &mut Context<Self>) {
-        let next = match self.state.interaction_mode {
-            SceneInteractionMode::Browse => SceneInteractionMode::Explore,
-            SceneInteractionMode::Explore => SceneInteractionMode::Browse,
-        };
-        self.state.interaction_mode = next;
-        #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.wkwebview {
-            let js = format!(
-                "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.setInteractionMode({:?});",
-                next.as_str()
-            );
-            wv.evaluate_js(&js);
+    pub fn toggle_caption_expanded(&mut self, cx: &mut Context<Self>) {
+        let was_occluded = self.is_stage_occluded();
+        self.state.caption_expanded = !self.state.caption_expanded;
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, self.popover_passthrough);
+        cx.notify();
+    }
+
+    pub fn close_caption_expanded(&mut self, cx: &mut Context<Self>) {
+        if !self.state.caption_expanded {
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        if next == SceneInteractionMode::Explore {
-            self.send_scene_command("explore", cx);
-        } else {
-            self.loaded_stage_url.clear();
-            self.sync_active_scene_to_stage(cx);
-        }
+        let was_occluded = self.is_stage_occluded();
+        self.state.caption_expanded = false;
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, self.popover_passthrough);
         cx.notify();
     }
 
@@ -655,84 +868,142 @@ impl ScenesWorkspace {
             CodeScenePlaybackMode::Video => CodeScenePlaybackMode::CodeScene,
         };
         self.loaded_stage_url.clear();
-        self.sync_active_scene_to_stage(cx);
+        self.sync_active_stage(cx);
         cx.notify();
     }
 
-    pub fn go_next_scene(&mut self, cx: &mut Context<Self>) {
-        if self.state.step_next() {
-            self.loaded_stage_url.clear();
-            self.sync_active_scene_to_stage(cx);
-            cx.notify();
+    pub fn toggle_interaction_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.interaction_mode = match self.state.interaction_mode {
+            SceneInteractionMode::Browse => SceneInteractionMode::Explore,
+            SceneInteractionMode::Explore => SceneInteractionMode::Browse,
+        };
+        let mode_str = self.state.interaction_mode.as_str();
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.wkwebview {
+            wv.evaluate_js(&format!(
+                "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.setInteractionMode('{mode_str}');"
+            ));
         }
-    }
-
-    pub fn go_prev_scene(&mut self, cx: &mut Context<Self>) {
-        if self.state.step_prev() {
-            self.loaded_stage_url.clear();
-            self.sync_active_scene_to_stage(cx);
-            cx.notify();
-        }
-    }
-
-    pub fn select_scene_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let dir = if index >= self.state.active_index { 1 } else { -1 };
-        if self.state.select_index_with_dir(index, dir) {
-            self.loaded_stage_url.clear();
-            self.sync_active_scene_to_stage(cx);
-            cx.notify();
-        }
-    }
-
-    pub fn select_feed_tab(&mut self, tab: CodeSceneFeedTab, cx: &mut Context<Self>) {
-        self.state.set_tab(tab);
-        self.loaded_stage_url.clear();
-        self.sync_active_scene_to_stage(cx);
-        cx.emit(ScenesWorkspaceEvent::RefreshFeed { tab });
+        #[cfg(not(target_os = "macos"))]
+        let _ = mode_str;
         cx.notify();
+    }
+
+    pub fn send_scene_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        match cmd {
+            "toggle_pause" => self.state.is_paused = !self.state.is_paused,
+            "replay" | "restart" => self.state.is_paused = false,
+            "explore" | "interact" => self.state.interaction_mode = SceneInteractionMode::Explore,
+            _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.wkwebview {
+            if let Ok(cmd_lit) = serde_json::to_string(cmd) {
+                wv.evaluate_js(&format!(
+                    "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.command({cmd_lit});"
+                ));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let (Some(host), Some(tid)) = (self.cef_host.as_ref(), self.cef_tab_id) {
+            let (text, named) = match cmd {
+                "toggle_pause" | "pause" | "resume" | "play" => {
+                    (Some(" ".to_string()), Some("Space".to_string()))
+                }
+                "replay" | "restart" => (Some("r".to_string()), None),
+                "explore" | "interact" => (Some("e".to_string()), None),
+                "gesture" => (Some("g".to_string()), None),
+                _ => (None, None),
+            };
+            if text.is_some() || named.is_some() {
+                host.send_key(tid, true, text.clone(), named.clone(), 0);
+                host.send_key(tid, false, text, named, 0);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn emit_open_bot_chat(
+        &mut self,
+        actor_id: String,
+        bot_id: Option<i64>,
+        display_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_native_surfaces(cx);
+        cx.emit(ScenesWorkspaceEvent::OpenBotChat {
+            actor_id,
+            bot_id,
+            display_name,
+        });
+    }
+
+    pub fn emit_open_book(&mut self, creation_id: String, cx: &mut Context<Self>) {
+        cx.emit(ScenesWorkspaceEvent::OpenBook { creation_id });
+    }
+
+    pub fn emit_launch_game(&mut self, game_id: String, cx: &mut Context<Self>) {
+        cx.emit(ScenesWorkspaceEvent::LaunchGame { game_id });
     }
 
     pub fn handle_like_click(&mut self, cx: &mut Context<Self>) {
-        if let Some(scene_id) = self.state.toggle_active_like_local() {
+        if let Some(item) = self.state.toggle_active_like_local() {
             if self.is_authenticated {
-                cx.emit(ScenesWorkspaceEvent::ToggleLike { scene_id });
+                cx.emit(ScenesWorkspaceEvent::ToggleLike {
+                    item_id: item.id,
+                    payload: item.payload,
+                });
             }
             cx.notify();
         }
     }
 
     pub fn handle_bookmark_click(&mut self, cx: &mut Context<Self>) {
-        if let Some(scene_id) = self.state.toggle_active_bookmark_local() {
+        if let Some(item) = self.state.toggle_active_bookmark_local() {
             if self.is_authenticated {
-                cx.emit(ScenesWorkspaceEvent::ToggleBookmark { scene_id });
+                cx.emit(ScenesWorkspaceEvent::ToggleBookmark {
+                    item_id: item.id,
+                    payload: item.payload,
+                });
             }
             cx.notify();
         }
     }
 
     pub fn handle_share_click(&mut self, cx: &mut Context<Self>) {
-        let Some(scene) = self.state.active_scene().cloned() else {
+        let Some(item) = self.state.active_item() else {
             return;
         };
-        let summary = if scene.subtitle.trim().is_empty() {
-            scene.description.chars().take(120).collect()
+        let url = item
+            .code_scene()
+            .and_then(|s| s.source_repo_url.clone().or_else(|| s.video_url.clone()));
+        let summary = if item.description.trim().is_empty() {
+            item.title.clone()
         } else {
-            scene.subtitle.clone()
+            format!("{} — {}", item.title, item.description)
         };
-        cx.emit(ScenesWorkspaceEvent::ShareSceneToChat {
-            title: scene.title,
+        if let Some(ref u) = url {
+            cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
+        }
+        cx.emit(ScenesWorkspaceEvent::ShareItemToChat {
+            item_id: item.id,
+            title: item.title,
             summary,
-            url: scene.source_repo_url.or(scene.video_url),
+            url,
         });
     }
 
     pub fn handle_report_click(&mut self, cx: &mut Context<Self>) {
-        let Some(scene) = self.state.active_scene().cloned() else {
+        let Some(item) = self.state.active_item() else {
             return;
         };
-        cx.emit(ScenesWorkspaceEvent::ReportScene {
-            scene_id: scene.id,
-            title: scene.title,
+        let (domain, target_id) = item.moderation_domain_and_target();
+        cx.emit(ScenesWorkspaceEvent::ReportItem {
+            domain,
+            target_id,
+            title: item.title,
         });
     }
 
@@ -741,43 +1012,58 @@ impl ScenesWorkspace {
     }
 
     pub fn open_comments_drawer(&mut self, cx: &mut Context<Self>) {
-        let Some(scene_id) = self.state.active_scene().map(|s| s.id.clone()) else {
+        let Some(item) = self.state.active_item() else {
             return;
         };
+        let was_occluded = self.is_stage_occluded();
         self.state.comments_drawer_open = true;
-        self.state.comments_loading = true;
-        self.set_externally_occluded(self.externally_occluded, self.popover_passthrough, cx);
-        cx.emit(ScenesWorkspaceEvent::LoadComments { scene_id });
+        self.state.caption_expanded = false;
+        self.state.active_input = SceneInputField::None;
+        self.apply_native_occlusion_transition(was_occluded, true, self.popover_passthrough);
+        if let Some(scene) = item.code_scene() {
+            self.state.comments_loading = true;
+            cx.emit(ScenesWorkspaceEvent::LoadComments {
+                scene_id: scene.id.clone(),
+            });
+        } else {
+            self.state.comments_loading = false;
+            self.state.comments.clear();
+        }
         cx.notify();
     }
 
     pub fn close_comments_drawer(&mut self, cx: &mut Context<Self>) {
+        let was_occluded = self.is_stage_occluded();
         self.state.comments_drawer_open = false;
-        if self.state.active_input == SceneInputField::CommentDraft {
-            self.state.active_input = SceneInputField::None;
-        }
-        self.set_externally_occluded(self.externally_occluded, self.popover_passthrough, cx);
+        self.state.active_input = SceneInputField::None;
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, self.popover_passthrough);
         cx.notify();
     }
 
     pub fn open_publish_modal(&mut self, cx: &mut Context<Self>) {
         if !self.is_authenticated {
             cx.emit(ScenesWorkspaceEvent::RequireAuth {
-                zh_reason: "登录后即可上架自定义代码场景到视界",
-                en_reason: "Sign in to publish custom code scenes to the feed",
+                zh_reason: "登录后即可发布互动代码场景",
+                en_reason: "Sign in to publish an interactive code scene",
             });
             return;
         }
+        let was_occluded = self.is_stage_occluded();
         self.state.publish_modal_open = true;
+        self.state.comments_drawer_open = false;
+        self.state.caption_expanded = false;
         self.state.publish_draft.error_message = None;
-        self.set_externally_occluded(self.externally_occluded, self.popover_passthrough, cx);
+        self.apply_native_occlusion_transition(was_occluded, true, self.popover_passthrough);
         cx.notify();
     }
 
     pub fn close_publish_modal(&mut self, cx: &mut Context<Self>) {
+        let was_occluded = self.is_stage_occluded();
         self.state.publish_modal_open = false;
         self.state.active_input = SceneInputField::None;
-        self.set_externally_occluded(self.externally_occluded, self.popover_passthrough, cx);
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, self.popover_passthrough);
         cx.notify();
     }
 
@@ -806,12 +1092,12 @@ impl ScenesWorkspace {
         }
         if !self.is_authenticated {
             cx.emit(ScenesWorkspaceEvent::RequireAuth {
-                zh_reason: "登录后即可发表场景评论",
+                zh_reason: "登录后即可发表评论",
                 en_reason: "Sign in to post a comment",
             });
             return;
         }
-        let Some(scene_id) = self.state.active_scene().map(|s| s.id.clone()) else {
+        let Some(scene_id) = self.state.active_scene().map(|s| s.id) else {
             return;
         };
         self.state.comment_draft.clear();
@@ -844,12 +1130,7 @@ impl ScenesWorkspace {
         }
     }
 
-    /// Handles text input & keyboard navigation shortcuts when `ScenesWorkspace` is active.
-    pub fn handle_key_event(
-        &mut self,
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn handle_key_event(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
@@ -907,7 +1188,6 @@ impl ScenesWorkspace {
             return false;
         }
 
-        // Non-input Douyin keyboard controls
         if key == "escape" {
             if self.state.publish_modal_open {
                 self.close_publish_modal(cx);
@@ -917,21 +1197,26 @@ impl ScenesWorkspace {
                 self.close_comments_drawer(cx);
                 return true;
             }
+            if self.state.caption_expanded {
+                self.close_caption_expanded(cx);
+                return true;
+            }
             if self.state.interaction_mode == SceneInteractionMode::Explore {
                 self.toggle_interaction_mode(cx);
                 return true;
             }
-            return false;
+            self.close_to_moments(cx);
+            return true;
         }
 
         if !mods.platform && !mods.control && !mods.alt {
             match key {
                 "down" | "pagedown" | "j" => {
-                    self.go_next_scene(cx);
+                    self.go_next_item(cx);
                     return true;
                 }
                 "up" | "pageup" | "k" => {
-                    self.go_prev_scene(cx);
+                    self.go_prev_item(cx);
                     return true;
                 }
                 "space" => {
@@ -942,8 +1227,8 @@ impl ScenesWorkspace {
                     self.send_scene_command("gesture", cx);
                     return true;
                 }
-                "t" => {
-                    self.send_scene_command("replay", cx);
+                "r" | "t" => {
+                    self.send_scene_command("restart", cx);
                     return true;
                 }
                 "e" => {
@@ -956,9 +1241,13 @@ impl ScenesWorkspace {
         false
     }
 
+    // -------------------------------------------------------------------------
+    // Server Sync Callbacks
+    // -------------------------------------------------------------------------
+
     pub fn apply_server_scenes(&mut self, scenes: Vec<CodeSceneDto>, cx: &mut Context<Self>) {
         self.state.merge_server_scenes(scenes);
-        self.sync_active_scene_to_stage(cx);
+        self.sync_active_stage(cx);
         cx.notify();
     }
 
@@ -1005,8 +1294,9 @@ impl ScenesWorkspace {
         html_bundle: String,
         cx: &mut Context<Self>,
     ) {
+        let was_occluded = self.is_stage_occluded();
         self.state.publish_draft.submitting = false;
-        self.state.publish_draft.reset();
+        self.state.publish_draft.reset_keeping_identity();
         self.state.publish_modal_open = false;
         self.state.active_input = SceneInputField::None;
         self.register_dynamic_bundle(
@@ -1022,8 +1312,9 @@ impl ScenesWorkspace {
         );
         self.state.upsert_and_focus_scene(scene);
         self.loaded_stage_url.clear();
-        self.set_externally_occluded(self.externally_occluded, self.popover_passthrough, cx);
-        self.sync_active_scene_to_stage(cx);
+        let now_occluded = self.is_stage_occluded();
+        self.apply_native_occlusion_transition(was_occluded, now_occluded, self.popover_passthrough);
+        self.sync_active_stage(cx);
         cx.notify();
     }
 
@@ -1033,231 +1324,140 @@ impl ScenesWorkspace {
         cx.notify();
     }
 
-    fn render_top_cinema_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    // -------------------------------------------------------------------------
+    // Clean Authentic Douyin UI Renderers
+    // -------------------------------------------------------------------------
+
+    fn render_slim_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = &self.language_id;
-        let active_tab = self.state.active_tab;
+        let active_filter = self.state.active_filter;
         let visible_count = self.state.visible_count();
         let active_idx = self.state.active_index;
-        let is_explore = self.state.interaction_mode == SceneInteractionMode::Explore;
-        let info_open = self.state.info_panel_visible;
-        let active_scene = self.state.active_scene();
-        let has_video = active_scene.is_some_and(|s| s.video_url.is_some());
-        let is_video_mode = self.state.playback_mode == CodeScenePlaybackMode::Video && has_video;
-
-        let tabs = [
-            (CodeSceneFeedTab::ForYou, tr_str(lang, "推荐", "For You")),
-            (CodeSceneFeedTab::Featured, tr_str(lang, "精选", "Featured")),
-            (CodeSceneFeedTab::Latest, tr_str(lang, "最新", "Latest")),
-            (CodeSceneFeedTab::Saved, tr_str(lang, "收藏", "Saved")),
-        ];
 
         div()
-            .id("scenes-top-bar")
-            .h(px(52.0))
+            .id("scenes-slim-top-bar")
+            .h(px(44.0))
             .w_full()
             .flex_shrink_0()
-            .px(px(16.0))
-            .bg(rgb(0x0B0C14))
+            .px(px(14.0))
+            .bg(rgb(0x06070C))
             .border_b_1()
-            .border_color(rgba(0xFFFFFF14))
+            .border_color(rgba(0xFFFFFF12))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(
-                // Left: Brand + Douyin feed tabs
+                // Left: ← 动态 back button
+                div()
+                    .id("scenes-back-to-moments-btn")
+                    .px(px(10.0))
+                    .h(px(28.0))
+                    .rounded(px(999.0))
+                    .bg(rgba(0xFFFFFF10))
+                    .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_to_moments(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::BackArrow.path())
+                            .size(px(14.0))
+                            .text_color(rgb(0xF8FAFC)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .child(tr_str(lang, "动态", "Moments")),
+                    ),
+            )
+            .child(
+                // Center: Compact polymorphic Douyin filter tabs
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
+                    .gap(px(4.0))
+                    .children(ImmersiveFeedFilter::ALL_FILTERS.into_iter().map(|filter| {
+                        let selected = active_filter == filter;
                         div()
-                            .id("scenes-toggle-info-btn")
+                            .id(SharedString::from(format!("scenes-filter-{}", filter.as_str())))
                             .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(9.0))
-                            .bg(if info_open {
-                                rgba(0xFFFFFF16)
-                            } else {
-                                rgba(0xFFFFFF0A)
-                            })
-                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                            .h(px(26.0))
+                            .rounded(px(999.0))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.info_panel_visible = !this.state.info_panel_visible;
-                                cx.notify();
+                            .bg(if selected {
+                                rgba(0xFE2C5528)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgba(0xFE2C5588)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(rgba(0xFFFFFF14)))
+                            .text_size(px(12.0))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if selected {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(0x94A3B8)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_filter_and_focus(filter, None, cx);
                             }))
-                            .child(
-                                svg()
-                                    .path(IconName::HubScenes.path())
-                                    .size(px(15.0))
-                                    .text_color(rgb(0xFE2C55)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child(tr_str(lang, "视界", "Scenes")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(tabs.into_iter().map(|(tab, label)| {
-                                let selected = active_tab == tab;
-                                div()
-                                    .id(SharedString::from(format!("scenes-tab-{}", tab.as_str())))
-                                    .px(px(10.0))
-                                    .h(px(28.0))
-                                    .rounded(px(999.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .bg(if selected {
-                                        rgba(0xFE2C5528)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .border_1()
-                                    .border_color(if selected {
-                                        rgba(0xFE2C5588)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(rgba(0xFFFFFF14)))
-                                    .text_size(px(12.0))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected {
-                                        rgb(0xFFFFFF)
-                                    } else {
-                                        rgb(0x94A3B8)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_feed_tab(tab, cx);
-                                    }))
-                                    .child(label)
-                            })),
-                    )
-                    .when(visible_count > 0, |el| {
-                        el.child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(999.0))
-                                .bg(rgba(0xFFFFFF0D))
-                                .text_size(px(11.0))
-                                .text_color(rgb(0x94A3B8))
-                                .child(format!("{} / {}", active_idx + 1, visible_count)),
-                        )
-                    }),
+                            .child(filter.label(lang))
+                    })),
             )
             .child(
-                // Right: Mode toggles & Publish CTA
+                // Right: Item counter + compact + 发布 button
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .when(has_video, |el| {
+                    .when(visible_count > 0, |el| {
                         el.child(
                             div()
-                                .id("scenes-top-playback-toggle")
-                                .px(px(10.0))
-                                .h(px(30.0))
+                                .px(px(8.0))
+                                .py(px(2.5))
                                 .rounded(px(999.0))
-                                .cursor_pointer()
-                                .bg(if is_video_mode {
-                                    rgba(0x38BDF824)
-                                } else {
-                                    rgba(0x25F4EE22)
-                                })
-                                .border_1()
-                                .border_color(if is_video_mode {
-                                    rgba(0x38BDF888)
-                                } else {
-                                    rgba(0x25F4EE66)
-                                })
-                                .hover(|s| s.bg(rgba(0xFFFFFF20)))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_video_mode {
-                                    rgb(0x7DD3FC)
-                                } else {
-                                    rgb(0x5EEAD4)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_playback_mode(cx);
-                                }))
-                                .child(if is_video_mode {
-                                    tr_str(lang, "🎬 高清视频 · 切代码场景", "🎬 Video · Switch to Live Code")
-                                } else {
-                                    tr_str(lang, "⚡ 实时代码场景 · 切视频", "⚡ Live Code · Switch to Video")
-                                }),
+                                .bg(rgba(0xFFFFFF0D))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x94A3B8))
+                                .child(format!("{}/{}", active_idx + 1, visible_count)),
                         )
                     })
                     .child(
                         div()
-                            .id("scenes-top-interaction-toggle")
-                            .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(999.0))
-                            .cursor_pointer()
-                            .bg(if is_explore {
-                                rgba(0xA855F72E)
-                            } else {
-                                rgba(0xFFFFFF10)
-                            })
-                            .border_1()
-                            .border_color(if is_explore {
-                                rgba(0xA855F799)
-                            } else {
-                                rgba(0xFFFFFF1C)
-                            })
-                            .hover(|s| s.bg(rgba(0xFFFFFF1E)))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xF1F5F9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_interaction_mode(cx);
-                            }))
-                            .child(if is_explore {
-                                tr_str(lang, "🕹 自由交互中", "🕹 Explore Mode")
-                            } else {
-                                tr_str(lang, "↕ 滚轮上下切屏", "↕ Swipe Feed Mode")
-                            }),
-                    )
-                    .child(
-                        div()
                             .id("scenes-publish-open-btn")
-                            .px(px(12.0))
-                            .h(px(30.0))
+                            .px(px(11.0))
+                            .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgb(0xFE2C55))
                             .hover(|s| s.bg(rgb(0xE11D48)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_publish_modal(cx);
                             }))
-                            .child(tr_str(lang, "+ 上架场景", "+ Publish Scene")),
+                            .child(tr_str(lang, "+ 发布", "+ Publish")),
                     ),
             )
             .into_any_element()
@@ -1265,17 +1465,16 @@ impl ScenesWorkspace {
 
     fn render_right_douyin_rail(
         &self,
-        scene: &CodeSceneDto,
+        item: &ImmersiveFeedItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = &self.language_id;
-        let avatar_hex = parse_avatar_hex(scene.author_avatar_color.as_deref());
-        let liked = scene.liked_by_me;
-        let bookmarked = scene.bookmarked_by_me;
-        let has_video = scene.video_url.is_some();
-        let is_video = self.state.playback_mode == CodeScenePlaybackMode::Video && has_video;
+        let liked = item.is_liked;
+        let bookmarked = item.is_bookmarked;
         let count = self.state.visible_count();
-        let idx = self.state.active_index;
+        let actor_id = item.author.actor_id.clone();
+        let bot_id = item.author.bot_id;
+        let display_name = Some(item.author.display_name.clone()).filter(|s| !s.trim().is_empty());
 
         let action_btn = |id: &'static str,
                           icon: IconName,
@@ -1286,26 +1485,26 @@ impl ScenesWorkspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .child(
                     div()
                         .id(id)
-                        .w(px(44.0))
-                        .h(px(44.0))
+                        .w(px(42.0))
+                        .h(px(42.0))
                         .rounded_full()
                         .bg(rgba(bg_rgba))
                         .hover(|s| s.bg(rgba(0xFFFFFF28)))
                         .border_1()
-                        .border_color(rgba(0xFFFFFF1A))
+                        .border_color(rgba(0xFFFFFF18))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(svg().path(icon.path()).size(px(20.0)).text_color(rgb(icon_color))),
+                        .child(svg().path(icon.path()).size(px(19.0)).text_color(rgb(icon_color))),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(0xCBD5E1))
                         .child(label),
@@ -1314,79 +1513,77 @@ impl ScenesWorkspace {
 
         div()
             .id("scenes-douyin-right-rail")
-            .w(px(76.0))
+            .w(px(68.0))
             .h_full()
             .flex_shrink_0()
-            .py(px(16.0))
+            .py(px(14.0))
+            .bg(rgb(0x06070C))
+            .border_l_1()
+            .border_color(rgba(0xFFFFFF10))
             .flex()
             .flex_col()
             .items_center()
             .justify_between()
             .child(
-                // Top: Up/Down vertical Douyin switch pair
+                // Top: subtle Up/Down vertical switch buttons
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("scenes-switch-prev-btn")
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded_full()
-                            .bg(rgba(0xFFFFFF16))
-                            .hover(|s| s.bg(rgba(0xFE2C5544)))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF24))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.go_prev_scene(cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::ArrowUp.path())
-                                    .size(px(19.0))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x94A3B8))
-                            .child(format!("{}/{}", idx + 1, count.max(1))),
-                    )
-                    .child(
-                        div()
-                            .id("scenes-switch-next-btn")
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded_full()
-                            .bg(rgba(0xFFFFFF16))
-                            .hover(|s| s.bg(rgba(0xFE2C5544)))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF24))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.go_next_scene(cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::ChevronDown.path())
-                                    .size(px(20.0))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    ),
+                    .gap(px(8.0))
+                    .when(count > 1, |el| {
+                        el.child(
+                            div()
+                                .id("scenes-switch-prev-btn")
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded_full()
+                                .bg(rgba(0xFFFFFF12))
+                                .hover(|s| s.bg(rgba(0xFE2C5544)))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF1E))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.go_prev_item(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::ArrowUp.path())
+                                        .size(px(16.0))
+                                        .text_color(rgb(0xFFFFFF)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("scenes-switch-next-btn")
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded_full()
+                                .bg(rgba(0xFFFFFF12))
+                                .hover(|s| s.bg(rgba(0xFE2C5544)))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF1E))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.go_next_item(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::ChevronDown.path())
+                                        .size(px(17.0))
+                                        .text_color(rgb(0xFFFFFF)),
+                                ),
+                        )
+                    }),
             )
             .child(
-                // Bottom: Iconic Douyin Creator Avatar + Like + Comment + Collect + Share + Mode
+                // Bottom: Iconic Douyin Publishing Bot Avatar + Like + Comment + Bookmark + Share + Report
                 div()
                     .flex()
                     .flex_col()
@@ -1394,26 +1591,51 @@ impl ScenesWorkspace {
                     .gap(px(14.0))
                     .child(
                         div()
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded_full()
-                            .bg(rgb(avatar_hex))
-                            .border_2()
-                            .border_color(rgb(0xFFFFFF))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
+                            .id("scenes-rail-author-avatar")
+                            .relative()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_open_bot_chat(
+                                    actor_id.clone(),
+                                    bot_id,
+                                    display_name.clone(),
+                                    cx,
+                                );
+                            }))
                             .child(
-                                scene
-                                    .author_name
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('F')
-                                    .to_string(),
-                            ),
+                                div()
+                                    .rounded_full()
+                                    .p(px(2.0))
+                                    .border_2()
+                                    .border_color(if item.author.is_bot {
+                                        rgb(0x38BDF8)
+                                    } else {
+                                        rgb(0xFFFFFF)
+                                    })
+                                    .child(render_immersive_author_avatar(&item.author, 42.0)),
+                            )
+                            .when(item.author.is_bot, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(-5.0))
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .bg(rgb(0x0284C7))
+                                                .text_size(px(8.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child("BOT"),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1428,7 +1650,7 @@ impl ScenesWorkspace {
                                 IconName::HeartReaction,
                                 if liked { 0xFE2C55 } else { 0xF8FAFC },
                                 if liked { 0xFE2C5530 } else { 0xFFFFFF14 },
-                                format_scene_count(scene.likes_count),
+                                format_scene_count(item.likes_count as i64),
                             )),
                     )
                     .child(
@@ -1444,7 +1666,7 @@ impl ScenesWorkspace {
                                 IconName::CommunityThread,
                                 0xF8FAFC,
                                 0xFFFFFF14,
-                                format_scene_count(scene.comments_count),
+                                format_scene_count(item.comments_count as i64),
                             )),
                     )
                     .child(
@@ -1460,7 +1682,7 @@ impl ScenesWorkspace {
                                 IconName::Bookmark,
                                 if bookmarked { 0xFBBF24 } else { 0xF8FAFC },
                                 if bookmarked { 0xFBBF242E } else { 0xFFFFFF14 },
-                                format_scene_count(scene.bookmarks_count),
+                                format_scene_count(item.bookmarks_count as i64),
                             )),
                     )
                     .child(
@@ -1491,231 +1713,40 @@ impl ScenesWorkspace {
                                 "scenes-action-report",
                                 IconName::ShieldMod,
                                 0xFCA5A5,
-                                0xEF444422,
+                                0xEF444420,
                                 tr_str(lang, "举报", "Report").to_string(),
                             )),
-                    )
-                    .when(has_video, |el| {
-                        el.child(
-                            div()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_playback_mode(cx);
-                                    }),
-                                )
-                                .child(action_btn(
-                                    "scenes-action-mode-switch",
-                                    IconName::WorkflowFilm,
-                                    if is_video { 0x38BDF8 } else { 0x5EEAD4 },
-                                    if is_video { 0x38BDF82A } else { 0x25F4EE26 },
-                                    if is_video {
-                                        tr_str(lang, "视频", "Video").to_string()
-                                    } else {
-                                        tr_str(lang, "代码", "Code").to_string()
-                                    },
-                                )),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_bottom_controls_bar(
-        &self,
-        scene: &CodeSceneDto,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let lang = &self.language_id;
-        let paused = self.state.is_paused;
-        let tags_line: String = scene
-            .tags
-            .iter()
-            .take(5)
-            .map(|t| format!("#{t}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        div()
-            .id("scenes-bottom-controls-bar")
-            .h(px(54.0))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(18.0))
-            .bg(rgb(0x0B0C14))
-            .border_t_1()
-            .border_color(rgba(0xFFFFFF14))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xF8FAFC))
-                            .child(scene.author_handle.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(0x94A3B8))
-                            .truncate()
-                            .child(format!("{}  {}", scene.title, tags_line)),
-                    ),
-            )
-            .child(
-                // Direct live code-scene controls (never obscured by WKWebView!)
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("scenes-ctrl-pause")
-                            .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0xFFFFFF12))
-                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xF8FAFC))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_scene_command("toggle_pause", cx);
-                            }))
-                            .child(if paused {
-                                tr_str(lang, "▶ 继续", "▶ Play")
-                            } else {
-                                tr_str(lang, "⏸ 暂停", "⏸ Pause")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("scenes-ctrl-replay")
-                            .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0xFFFFFF12))
-                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xF8FAFC))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_scene_command("replay", cx);
-                            }))
-                            .child(tr_str(lang, "↻ 重播", "↻ Replay")),
-                    )
-                    .child(
-                        div()
-                            .id("scenes-ctrl-gesture")
-                            .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0x25F4EE1E))
-                            .hover(|s| s.bg(rgba(0x25F4EE32)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0x5EEAD4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_scene_command("gesture", cx);
-                            }))
-                            .child(tr_str(lang, "✋ 触发互动 (G)", "✋ Gesture (G)")),
-                    )
-                    .child(
-                        div()
-                            .id("scenes-ctrl-explore")
-                            .px(px(10.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0xA855F726))
-                            .hover(|s| s.bg(rgba(0xA855F73C)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xE9D5FF))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_scene_command("explore", cx);
-                            }))
-                            .child(tr_str(lang, "🧭 自由探索 (E)", "🧭 Explore (E)")),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_vertical_stage(
+    fn render_code_scene_live_stage(
         &self,
         scene: &CodeSceneDto,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let lang = &self.language_id;
-        let show_native = !self.is_stage_occluded();
-        let vp = window.viewport_size();
-        let vp_h = f32::from(vp.height).max(480.0);
-        let vp_w = f32::from(vp.width).max(640.0);
-        let avail_h = (vp_h - 52.0 - 54.0 - 28.0).max(320.0);
-        let info_w = if self.state.info_panel_visible && vp_w >= 980.0 {
-            308.0
-        } else {
-            0.0
-        };
-        let avail_w = (vp_w - 52.0 - info_w - 76.0 - 44.0).max(260.0);
-        let ratio = match scene.aspect_ratio.as_str() {
-            "9:16" => 9.0 / 16.0,
-            "1:1" => 1.0,
-            "16:9" => 16.0 / 9.0,
-            _ => 4.0 / 5.0,
-        };
-        let mut stage_h = avail_h;
-        let mut stage_w = stage_h * ratio;
-        if stage_w > avail_w {
-            stage_w = avail_w;
-            stage_h = (stage_w / ratio).max(240.0);
-        }
+        let show_native = self.should_display_native_webview();
+        let has_ready_url = self.active_stage_url().is_some();
+        let stage_error = self.state.stage_error.clone();
 
-        let poster_fallback = if scene.slug == SCENE_SLUG_THE_PILOT {
-            self.the_pilot_poster_image.clone()
+        #[cfg(target_os = "macos")]
+        let freeze_img = if self.is_stage_occluded() {
+            self.wkwebview_freeze_image.clone()
         } else {
             None
         };
-
-        #[cfg(target_os = "macos")]
-        let freeze_img = self.wkwebview_freeze_image.clone().or(poster_fallback);
         #[cfg(not(target_os = "macos"))]
-        let freeze_img = poster_fallback;
+        let freeze_img: Option<Arc<RenderImage>> = None;
 
         let entity = cx.entity().clone();
 
         div()
-            .id("scenes-vertical-stage-frame")
-            .w(px(stage_w))
-            .h(px(stage_h))
+            .id("scenes-fullscreen-live-stage")
+            .size_full()
             .relative()
-            .rounded(px(18.0))
+            .bg(rgb(0x05060B))
             .overflow_hidden()
-            .bg(rgb(0x05060C))
-            .border_1()
-            .border_color(rgba(0xFFFFFF22))
-            .flex()
-            .items_center()
-            .justify_center()
             .when_some(freeze_img, |el, img_handle| {
                 el.child(
                     img(ImageSource::Render(img_handle))
@@ -1723,6 +1754,19 @@ impl ScenesWorkspace {
                         .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover),
+                )
+            })
+            .when(stage_error.is_some() || !has_ready_url, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(render_code_scene_status_overlay(
+                            self,
+                            &scene.title,
+                            stage_error.as_deref(),
+                            cx,
+                        )),
                 )
             })
             .when(
@@ -1746,7 +1790,7 @@ impl ScenesWorkspace {
                     )
                 },
             )
-            .when(cfg!(not(target_os = "macos")), |el| {
+            .when(cfg!(not(target_os = "macos")) && stage_error.is_none(), |el| {
                 if let Some(ref cef_surf) = self.cef_surface {
                     el.child(
                         div()
@@ -1756,35 +1800,7 @@ impl ScenesWorkspace {
                             .child(cef_surf.clone()),
                     )
                 } else {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bg(rgba(0x05060CAA))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.0))
-                            .p(px(20.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child(scene.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0xCBD5E1))
-                                    .child(tr_str(
-                                        lang,
-                                        "正在初始化实时 WebGL2 代码场景引擎...",
-                                        "Initializing live WebGL2 code scene runtime...",
-                                    )),
-                            ),
-                    )
+                    el
                 }
             })
             .into_any_element()
@@ -1792,18 +1808,15 @@ impl ScenesWorkspace {
 }
 
 impl Render for ScenesWorkspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.language_id.clone();
-        let active_scene = self.state.active_scene().cloned();
-        let vp_w = f32::from(window.viewport_size().width);
-        let show_info = self.state.info_panel_visible && vp_w >= 980.0;
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_item = self.state.active_item();
 
         div()
             .id("fabushi-scenes-workspace")
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
-            .bg(rgb(0x07080F))
+            .bg(rgb(0x05060B))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1824,81 +1837,60 @@ impl Render for ScenesWorkspace {
                 };
                 if this.state.handle_wheel_step(dy) {
                     this.loaded_stage_url.clear();
-                    this.sync_active_scene_to_stage(cx);
+                    this.sync_active_stage(cx);
                     cx.notify();
                     cx.stop_propagation();
                 }
             }))
-            .child(self.render_top_cinema_bar(cx))
+            .child(self.render_slim_top_bar(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
                     .flex()
-                    .items_center()
-                    .justify_center()
                     .overflow_hidden()
                     .map(|row| {
-                        let Some(ref scene) = active_scene else {
-                            return row.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .p(px(32.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xE2E8F0))
-                                            .child(tr_str(
-                                                &lang,
-                                                "当前分类暂无收藏场景",
-                                                "No saved code scenes yet",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("scenes-empty-back-foryou")
-                                            .px(px(14.0))
-                                            .py(px(8.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgb(0xFE2C55))
-                                            .cursor_pointer()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xFFFFFF))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_feed_tab(CodeSceneFeedTab::ForYou, cx);
-                                            }))
-                                            .child(tr_str(&lang, "返回推荐流", "Back to For You")),
-                                    ),
-                            );
+                        let Some(ref item) = active_item else {
+                            return row.child(render_empty_stage(self, cx));
                         };
-                        row.when(show_info, |r| {
-                            r.child(render_left_cinema_info_panel(self, scene, cx))
-                        })
-                        .child(
+                        row.child(
+                            // Center full-screen stage + bottom-left Douyin caption bar
                             div()
                                 .flex_1()
+                                .min_w(px(0.0))
                                 .h_full()
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .p(px(12.0))
-                                .child(self.render_vertical_stage(scene, window, cx)),
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .child(match &item.payload {
+                                            ImmersiveItemPayload::CodeScene(scene) => {
+                                                self.render_code_scene_live_stage(scene, cx)
+                                            }
+                                            _ => render_polymorphic_gpui_stage(self, item, cx),
+                                        }),
+                                )
+                                .child(render_douyin_bottom_caption_bar(self, item, cx)),
                         )
-                        .child(self.render_right_douyin_rail(scene, cx))
+                        .child(self.render_right_douyin_rail(item, cx))
                     }),
             )
-            .when_some(active_scene.as_ref(), |el, scene| {
-                el.child(self.render_bottom_controls_bar(scene, cx))
+            .when(self.state.caption_expanded, |el| {
+                if let Some(ref item) = active_item {
+                    el.child(render_expanded_caption_sheet(self, item, cx))
+                } else {
+                    el
+                }
             })
             .when(self.state.comments_drawer_open, |el| {
-                if let Some(ref scene) = active_scene {
-                    el.child(render_comments_drawer(self, scene, cx))
+                if let Some(ref item) = active_item {
+                    el.child(render_comments_drawer(self, item, cx))
                 } else {
                     el
                 }

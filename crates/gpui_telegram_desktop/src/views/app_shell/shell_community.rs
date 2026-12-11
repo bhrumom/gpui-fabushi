@@ -20,6 +20,7 @@ use gpui_telegram_proto::creations::{
     InstrumentSpec, MusicPayload, MusicTrack, MusicUserState, NoteEvent, SyncedLyricLine,
     SynthWaveform, UserCreationDto,
 };
+use gpui_telegram_proto::fabushi_scenes_contracts::{CodeSceneDto, CodeSceneFeedTab};
 use gpui_telegram_proto::fabushi_shop_contracts::{
     CreateShopGoodsRequest, DEFAULT_SHOP_CURRENCY, DEFAULT_SHOP_GOODS_CATEGORY,
     DEFAULT_SHOP_SELLER_KIND, FabushiShopGoodsDto, FabushiShopGoodsStatus, ShopGoodsListQuery,
@@ -43,12 +44,15 @@ use crate::views::community::{
     EditorialBotProfile, EditorialFeedDisplayMode, MomentsBookItem, MomentsEntryContext,
     MomentsFeedTab, MomentsGameItem, MomentsGameSource, MomentsIdentityOption,
     MomentsMusicAlbumItem, MomentsMusicTrackItem, MomentsProfileTab, MomentsSubView,
-    clean_moment_handle,
+    clean_moment_handle, effective_post_author_id,
 };
 use crate::views::content_hub::apple_primitives::parse_hex_color;
 use crate::views::content_hub::{ContentHubInputTarget, ContentHubSection, MarketplaceNavTab};
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::SidePanelPaneKind;
+use crate::views::scenes::{
+    ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
+};
 use crate::views::settings::sections::BillingCenterTab;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
@@ -769,6 +773,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Entity<CommunityWorkspace> {
         self.leave_browser_panel_if_active(cx);
+        self.leave_scenes_panel_if_active(cx);
         self.cleanup_settings_panel_if_active(cx);
         let was_outside = self.active_panel != ActiveWorkspacePanel::Community;
         if was_outside {
@@ -832,6 +837,10 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let (human, identities) = self.build_moments_identity_catalog(cx);
         let cw = self.ensure_community_workspace_background(cx);
+        let existing_scenes = self
+            .scenes_workspace
+            .as_ref()
+            .map(|sw| sw.read(cx).current_code_scenes());
         cw.update(cx, |w, wcx| {
             w.set_editorial_display_mode(EditorialFeedDisplayMode::Standalone, wcx);
             w.sync_theme_and_locale(pal, lang, wcx);
@@ -849,6 +858,9 @@ impl AppShell {
                 None,
                 wcx,
             );
+            if let Some(scenes) = existing_scenes {
+                w.set_code_scenes(scenes, false, wcx);
+            }
             w.refresh_editorial_feed(wcx);
             w.sync_moments_from_server(wcx);
         });
@@ -863,7 +875,7 @@ impl AppShell {
         cw
     }
 
-    /// Opens Moments (`动态`) directly on a vertical tab (`Music`, `Books`, `Games`, or `Shop`),
+    /// Opens Moments (`动态`) directly on a vertical tab (`CodeScenes`, `Music`, `Books`, `Games`, or `Shop`),
     /// immediately syncing cached snapshots and triggering background network refresh.
     pub fn open_moments_vertical_tab(
         &mut self,
@@ -876,6 +888,9 @@ impl AppShell {
         });
         self.sync_moments_vertical_snapshots(cx);
         match tab {
+            MomentsFeedTab::CodeScenes => {
+                self.refresh_moments_code_scenes(cx);
+            }
             MomentsFeedTab::Music => {
                 self.refresh_my_creations(cx);
                 self.refresh_content_hub_catalog(ContentHubSection::Music, cx);
@@ -1032,6 +1047,7 @@ impl AppShell {
 
         let (music_tracks, music_albums, books, games) = {
             let h = self.content_hub.read(cx);
+            let sb = self.sidebar.read(cx);
             let resolve_creation_bot_id = |c: &UserCreationDto| -> Option<i64> {
                 if let Some(bid) = c.creator_bot_user_id.filter(|&id| id > 0) {
                     return Some(bid);
@@ -1093,6 +1109,100 @@ impl AppShell {
                     }
                 };
 
+            #[derive(Default)]
+            struct ResolvedBotMeta {
+                bot_id: Option<i64>,
+                bot_username: Option<String>,
+                bot_display_name: Option<String>,
+                bot_avatar_url: Option<String>,
+                bot_avatar_seed: Option<String>,
+                bot_avatar_shape: Option<String>,
+                bot_avatar_color: Option<String>,
+            }
+
+            let resolve_bot_meta = |bot_id_opt: Option<i64>,
+                                    fallback_username: Option<&str>,
+                                    fallback_display_name: Option<&str>,
+                                    fallback_avatar_url: Option<&str>|
+             -> ResolvedBotMeta {
+                let Some(bid) = bot_id_opt.filter(|&id| id > 0) else {
+                    return ResolvedBotMeta::default();
+                };
+                let fb_match = self
+                    .miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|b| b.bot_user_id == bid);
+                let mb_match = self
+                    .miniapps
+                    .my_bots
+                    .iter()
+                    .find(|b| b.bot_user_id == bid);
+                let chat_id = fb_match
+                    .and_then(|fb| fb.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64))
+                    .or_else(|| {
+                        self.session_sync
+                            .chat_peer_user_ids
+                            .iter()
+                            .find(|(_, pid)| **pid == bid as u64)
+                            .map(|(&cid, _)| cid)
+                    });
+                let (seed, shape, color) = self
+                    .resolve_bot_avatar_spec(chat_id.unwrap_or(bid as u64), Some(bid as u64), &sb)
+                    .unwrap_or_else(|| {
+                        if let Some(fb) = fb_match {
+                            let s = if !fb.agent_id.trim().is_empty() {
+                                fb.agent_id.clone()
+                            } else {
+                                format!("bot-{bid}")
+                            };
+                            (s, fb.avatar_shape.clone(), fb.avatar_color.clone())
+                        } else if let Some(mb) = mb_match {
+                            (
+                                format!("bot-{bid}"),
+                                mb.avatar_shape.clone(),
+                                mb.avatar_color.clone(),
+                            )
+                        } else {
+                            (format!("bot-{bid}"), String::new(), String::new())
+                        }
+                    });
+                let bot_username = fb_match
+                    .and_then(|fb| clean_moment_handle(&fb.username))
+                    .or_else(|| mb_match.and_then(|mb| clean_moment_handle(&mb.username)))
+                    .or_else(|| fallback_username.and_then(clean_moment_handle));
+                let bot_display_name = fb_match
+                    .map(|fb| fb.display_name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        mb_match
+                            .map(|mb| mb.display_name.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        fallback_display_name
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| bot_username.clone());
+                let bot_avatar_url = fallback_avatar_url
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                ResolvedBotMeta {
+                    bot_id: Some(bid),
+                    bot_username,
+                    bot_display_name,
+                    bot_avatar_url,
+                    bot_avatar_seed: (!seed.trim().is_empty()).then_some(seed),
+                    bot_avatar_shape: (!shape.trim().is_empty()).then_some(shape),
+                    bot_avatar_color: (!color.trim().is_empty()).then_some(color),
+                }
+            };
+
             let mut music_tracks: Vec<MomentsMusicTrackItem> = Vec::new();
             let mut music_albums: Vec<MomentsMusicAlbumItem> = Vec::new();
             let mut seen_music_cids: HashSet<String> = HashSet::new();
@@ -1104,16 +1214,28 @@ impl AppShell {
                 }
             }
 
-            let mut push_music_creation = |c: &UserCreationDto, is_mine: bool, catalog_plays: u64| {
+            let mut push_music_creation = |c: &UserCreationDto,
+                                           is_mine: bool,
+                                           catalog_plays: u64,
+                                           catalog_bot_id: Option<i64>,
+                                           catalog_bot_name: Option<&str>,
+                                           catalog_avatar_url: Option<&str>| {
                 if !seen_music_cids.insert(c.creation_id.clone()) {
                     return;
                 }
-                let creator_bot_user_id = resolve_creation_bot_id(c);
+                let creator_bot_user_id = resolve_creation_bot_id(c)
+                    .or_else(|| catalog_bot_id.filter(|&id| id > 0));
                 let creator_actor_id =
                     crate::views::community::moments_state::canonical_creation_actor_id(
                         c.owner_user_id,
                         creator_bot_user_id,
                     );
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    None,
+                    catalog_bot_name.or(Some(c.author_display_name.as_str())),
+                    catalog_avatar_url,
+                );
                 let st_opt = h.my_creation_states.get(&c.creation_id);
                 let loved = st_opt.is_some_and(|s| s.favorite);
                 let local_plays = st_opt
@@ -1207,6 +1329,13 @@ impl AppShell {
                             owner_user_id: c.owner_user_id,
                             creator_bot_user_id,
                             creator_actor_id: creator_actor_id.clone(),
+                            bot_id: bot_meta.bot_id,
+                            bot_username: bot_meta.bot_username,
+                            bot_display_name: bot_meta.bot_display_name,
+                            bot_avatar_url: bot_meta.bot_avatar_url,
+                            bot_avatar_seed: bot_meta.bot_avatar_seed,
+                            bot_avatar_shape: bot_meta.bot_avatar_shape,
+                            bot_avatar_color: bot_meta.bot_avatar_color,
                         });
                         music_albums.push(MomentsMusicAlbumItem {
                             creation_id: c.creation_id.clone(),
@@ -1251,6 +1380,13 @@ impl AppShell {
                                 owner_user_id: c.owner_user_id,
                                 creator_bot_user_id,
                                 creator_actor_id: creator_actor_id.clone(),
+                                bot_id: bot_meta.bot_id,
+                                bot_username: bot_meta.bot_username.clone(),
+                                bot_display_name: bot_meta.bot_display_name.clone(),
+                                bot_avatar_url: bot_meta.bot_avatar_url.clone(),
+                                bot_avatar_seed: bot_meta.bot_avatar_seed.clone(),
+                                bot_avatar_shape: bot_meta.bot_avatar_shape.clone(),
+                                bot_avatar_color: bot_meta.bot_avatar_color.clone(),
                             });
                         }
                         music_albums.push(MomentsMusicAlbumItem {
@@ -1292,6 +1428,13 @@ impl AppShell {
                         owner_user_id: c.owner_user_id,
                         creator_bot_user_id,
                         creator_actor_id: creator_actor_id.clone(),
+                        bot_id: bot_meta.bot_id,
+                        bot_username: bot_meta.bot_username,
+                        bot_display_name: bot_meta.bot_display_name,
+                        bot_avatar_url: bot_meta.bot_avatar_url,
+                        bot_avatar_seed: bot_meta.bot_avatar_seed,
+                        bot_avatar_shape: bot_meta.bot_avatar_shape,
+                        bot_avatar_color: bot_meta.bot_avatar_color,
                     });
                     music_albums.push(MomentsMusicAlbumItem {
                         creation_id: c.creation_id.clone(),
@@ -1314,20 +1457,35 @@ impl AppShell {
 
             for c in &h.my_creations {
                 if c.deleted_at_ms.is_none() && c.kind == CreationKind::Music {
-                    let cat_plays = h
+                    let cat_match = h
                         .music_catalog
                         .iter()
-                        .find(|m| m.creation_id == c.creation_id)
+                        .find(|m| m.creation_id == c.creation_id);
+                    let cat_plays = cat_match
                         .map(|m| m.engagement_count.max(0) as u64)
                         .unwrap_or(0);
-                    push_music_creation(c, true, cat_plays);
+                    push_music_creation(
+                        c,
+                        true,
+                        cat_plays,
+                        cat_match.and_then(|m| m.creator_bot_user_id),
+                        cat_match.and_then(|m| m.creator_bot_name.as_deref()),
+                        cat_match.and_then(|m| m.creator_avatar_url.as_deref()),
+                    );
                 }
             }
             for item in &h.music_catalog {
                 let tmp = catalog_item_to_temp_creation(item);
                 let is_mine = my_music_ids.contains(&item.creation_id)
                     || viewer_uid.is_some_and(|u| u == item.owner_user_id);
-                push_music_creation(&tmp, is_mine, item.engagement_count.max(0) as u64);
+                push_music_creation(
+                    &tmp,
+                    is_mine,
+                    item.engagement_count.max(0) as u64,
+                    item.creator_bot_user_id,
+                    item.creator_bot_name.as_deref(),
+                    item.creator_avatar_url.as_deref(),
+                );
             }
 
             // ── Books (my_creations + books_catalog, deduplicated by creation_id) ──
@@ -1340,21 +1498,34 @@ impl AppShell {
                 }
             }
 
-            let mut push_book_creation = |c: &UserCreationDto, is_mine: bool, read_count: u64| {
+            let mut push_book_creation = |c: &UserCreationDto,
+                                          is_mine: bool,
+                                          read_count: u64,
+                                          catalog_bot_id: Option<i64>,
+                                          catalog_bot_name: Option<&str>,
+                                          catalog_avatar_url: Option<&str>| {
                 if !seen_book_cids.insert(c.creation_id.clone()) {
                     return;
                 }
-                let creator_bot_user_id = resolve_creation_bot_id(c);
+                let creator_bot_user_id = resolve_creation_bot_id(c)
+                    .or_else(|| catalog_bot_id.filter(|&id| id > 0));
                 let creator_actor_id =
                     crate::views::community::moments_state::canonical_creation_actor_id(
                         c.owner_user_id,
                         creator_bot_user_id,
                     );
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    None,
+                    catalog_bot_name.or(Some(c.author_display_name.as_str())),
+                    catalog_avatar_url,
+                );
                 let active_reader = h
                     .book_reader
                     .as_ref()
                     .filter(|r| r.creation_id == c.creation_id);
                 let st_opt = h.my_creation_states.get(&c.creation_id);
+                let favorited = st_opt.is_some_and(|s| s.favorite);
                 let book_st = st_opt
                     .and_then(|s| serde_json::from_value::<BookUserState>(s.state_json.clone()).ok());
                 let (progress_percent, finished) = if let Some(r) = active_reader {
@@ -1425,6 +1596,7 @@ impl AppShell {
                     estimated_read_mins,
                     progress_percent,
                     finished,
+                    favorited,
                     cover_image_url,
                     cover_emoji: if c.cover.icon_emoji.trim().is_empty() {
                         "📖".to_string()
@@ -1439,25 +1611,47 @@ impl AppShell {
                     owner_user_id: c.owner_user_id,
                     creator_bot_user_id,
                     creator_actor_id,
+                    bot_id: bot_meta.bot_id,
+                    bot_username: bot_meta.bot_username,
+                    bot_display_name: bot_meta.bot_display_name,
+                    bot_avatar_url: bot_meta.bot_avatar_url,
+                    bot_avatar_seed: bot_meta.bot_avatar_seed,
+                    bot_avatar_shape: bot_meta.bot_avatar_shape,
+                    bot_avatar_color: bot_meta.bot_avatar_color,
                 });
             };
 
             for c in &h.my_creations {
                 if c.deleted_at_ms.is_none() && c.kind == CreationKind::Book {
-                    let reads = h
+                    let cat_match = h
                         .books_catalog
                         .iter()
-                        .find(|b| b.creation_id == c.creation_id)
+                        .find(|b| b.creation_id == c.creation_id);
+                    let reads = cat_match
                         .map(|b| b.engagement_count.max(0) as u64)
                         .unwrap_or(0);
-                    push_book_creation(c, true, reads);
+                    push_book_creation(
+                        c,
+                        true,
+                        reads,
+                        cat_match.and_then(|b| b.creator_bot_user_id),
+                        cat_match.and_then(|b| b.creator_bot_name.as_deref()),
+                        cat_match.and_then(|b| b.creator_avatar_url.as_deref()),
+                    );
                 }
             }
             for item in &h.books_catalog {
                 let tmp = catalog_item_to_temp_creation(item);
                 let is_mine = my_book_ids.contains(&item.creation_id)
                     || viewer_uid.is_some_and(|u| u == item.owner_user_id);
-                push_book_creation(&tmp, is_mine, item.engagement_count.max(0) as u64);
+                push_book_creation(
+                    &tmp,
+                    is_mine,
+                    item.engagement_count.max(0) as u64,
+                    item.creator_bot_user_id,
+                    item.creator_bot_name.as_deref(),
+                    item.creator_avatar_url.as_deref(),
+                );
             }
 
             // ── Games (Unified category=="game" MiniApps + legacy CreationKind::Game) ──
@@ -1487,6 +1681,12 @@ impl AppShell {
                         owner_user_id.unwrap_or(0),
                         creator_bot_user_id,
                     );
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    paired_bot_un.as_deref(),
+                    Some(rec.manifest.author.name.as_str()),
+                    None,
+                );
                 games.push(MomentsGameItem {
                     id: rec.app_id.clone(),
                     title: rec.name.clone(),
@@ -1516,6 +1716,13 @@ impl AppShell {
                     creator_bot_user_id,
                     creator_actor_id,
                     creator_bot_username: paired_bot_un,
+                    bot_id: bot_meta.bot_id,
+                    bot_username: bot_meta.bot_username,
+                    bot_display_name: bot_meta.bot_display_name,
+                    bot_avatar_url: bot_meta.bot_avatar_url,
+                    bot_avatar_seed: bot_meta.bot_avatar_seed,
+                    bot_avatar_shape: bot_meta.bot_avatar_shape,
+                    bot_avatar_color: bot_meta.bot_avatar_color,
                 });
             }
 
@@ -1542,6 +1749,12 @@ impl AppShell {
                         owner_user_id.unwrap_or(0),
                         creator_bot_user_id,
                     );
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    paired_bot_un.as_deref(),
+                    Some(rec.manifest.author.name.as_str()),
+                    None,
+                );
                 games.push(MomentsGameItem {
                     id: rec.app_id.clone(),
                     title: rec.name.clone(),
@@ -1571,6 +1784,13 @@ impl AppShell {
                     creator_bot_user_id,
                     creator_actor_id,
                     creator_bot_username: paired_bot_un,
+                    bot_id: bot_meta.bot_id,
+                    bot_username: bot_meta.bot_username,
+                    bot_display_name: bot_meta.bot_display_name,
+                    bot_avatar_url: bot_meta.bot_avatar_url,
+                    bot_avatar_seed: bot_meta.bot_avatar_seed,
+                    bot_avatar_shape: bot_meta.bot_avatar_shape,
+                    bot_avatar_color: bot_meta.bot_avatar_color,
                 });
             }
 
@@ -1614,6 +1834,12 @@ impl AppShell {
                         owner_user_id.unwrap_or(0),
                         creator_bot_user_id,
                     );
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    paired_bot_un.as_deref(),
+                    Some(developer.as_str()),
+                    None,
+                );
                 games.push(MomentsGameItem {
                     id: item.id.clone(),
                     title: item.name.clone(),
@@ -1638,6 +1864,13 @@ impl AppShell {
                     creator_bot_user_id,
                     creator_actor_id,
                     creator_bot_username: paired_bot_un,
+                    bot_id: bot_meta.bot_id,
+                    bot_username: bot_meta.bot_username,
+                    bot_display_name: bot_meta.bot_display_name,
+                    bot_avatar_url: bot_meta.bot_avatar_url,
+                    bot_avatar_seed: bot_meta.bot_avatar_seed,
+                    bot_avatar_shape: bot_meta.bot_avatar_shape,
+                    bot_avatar_color: bot_meta.bot_avatar_color,
                 });
             }
 
@@ -1668,6 +1901,12 @@ impl AppShell {
                 let creator_actor_id = creator_bot_user_id.map(|bid| format!("bot:{bid}"));
                 let creator_bot_username =
                     crate::views::community::moments_state::clean_moment_handle(&m.bot_username);
+                let bot_meta = resolve_bot_meta(
+                    creator_bot_user_id,
+                    Some(m.bot_username.as_str()),
+                    Some(m.bot_display_name.as_str()),
+                    None,
+                );
                 games.push(MomentsGameItem {
                     id: id_str,
                     title: m.title.clone(),
@@ -1696,6 +1935,13 @@ impl AppShell {
                     creator_bot_user_id,
                     creator_actor_id,
                     creator_bot_username,
+                    bot_id: bot_meta.bot_id,
+                    bot_username: bot_meta.bot_username,
+                    bot_display_name: bot_meta.bot_display_name,
+                    bot_avatar_url: bot_meta.bot_avatar_url,
+                    bot_avatar_seed: bot_meta.bot_avatar_seed,
+                    bot_avatar_shape: bot_meta.bot_avatar_shape,
+                    bot_avatar_color: bot_meta.bot_avatar_color,
                 });
             }
 
@@ -1703,12 +1949,28 @@ impl AppShell {
                 if c.deleted_at_ms.is_none() && c.kind == CreationKind::Game {
                     let key = c.creation_id.trim().to_ascii_lowercase();
                     if seen_game_ids.insert(key) {
-                        let creator_bot_user_id = resolve_creation_bot_id(c);
+                        let cat_match = h
+                            .games_catalog
+                            .iter()
+                            .find(|g| g.creation_id == c.creation_id);
+                        let creator_bot_user_id = resolve_creation_bot_id(c).or_else(|| {
+                            cat_match
+                                .and_then(|g| g.creator_bot_user_id)
+                                .filter(|&id| id > 0)
+                        });
                         let creator_actor_id =
                             crate::views::community::moments_state::canonical_creation_actor_id(
                                 c.owner_user_id,
                                 creator_bot_user_id,
                             );
+                        let bot_meta = resolve_bot_meta(
+                            creator_bot_user_id,
+                            None,
+                            cat_match
+                                .and_then(|g| g.creator_bot_name.as_deref())
+                                .or(Some(c.author_display_name.as_str())),
+                            cat_match.and_then(|g| g.creator_avatar_url.as_deref()),
+                        );
                         games.push(MomentsGameItem {
                             id: c.creation_id.clone(),
                             title: c.title.clone(),
@@ -1733,6 +1995,13 @@ impl AppShell {
                             creator_bot_user_id,
                             creator_actor_id,
                             creator_bot_username: None,
+                            bot_id: bot_meta.bot_id,
+                            bot_username: bot_meta.bot_username,
+                            bot_display_name: bot_meta.bot_display_name,
+                            bot_avatar_url: bot_meta.bot_avatar_url,
+                            bot_avatar_seed: bot_meta.bot_avatar_seed,
+                            bot_avatar_shape: bot_meta.bot_avatar_shape,
+                            bot_avatar_color: bot_meta.bot_avatar_color,
                         });
                     }
                 }
@@ -1741,12 +2010,21 @@ impl AppShell {
                 let key = item.creation_id.trim().to_ascii_lowercase();
                 if seen_game_ids.insert(key) {
                     let tmp = catalog_item_to_temp_creation(item);
-                    let creator_bot_user_id = resolve_creation_bot_id(&tmp);
+                    let creator_bot_user_id = resolve_creation_bot_id(&tmp)
+                        .or_else(|| item.creator_bot_user_id.filter(|&id| id > 0));
                     let creator_actor_id =
                         crate::views::community::moments_state::canonical_creation_actor_id(
                             item.owner_user_id,
                             creator_bot_user_id,
                         );
+                    let bot_meta = resolve_bot_meta(
+                        creator_bot_user_id,
+                        None,
+                        item.creator_bot_name
+                            .as_deref()
+                            .or(Some(item.author_display_name.as_str())),
+                        item.creator_avatar_url.as_deref(),
+                    );
                     games.push(MomentsGameItem {
                         id: item.creation_id.clone(),
                         title: item.title.clone(),
@@ -1771,6 +2049,13 @@ impl AppShell {
                         creator_bot_user_id,
                         creator_actor_id,
                         creator_bot_username: None,
+                        bot_id: bot_meta.bot_id,
+                        bot_username: bot_meta.bot_username,
+                        bot_display_name: bot_meta.bot_display_name,
+                        bot_avatar_url: bot_meta.bot_avatar_url,
+                        bot_avatar_seed: bot_meta.bot_avatar_seed,
+                        bot_avatar_shape: bot_meta.bot_avatar_shape,
+                        bot_avatar_color: bot_meta.bot_avatar_color,
                     });
                 }
             }
@@ -1791,6 +2076,9 @@ impl AppShell {
             }
         });
         self.sync_moments_active_media_status(cx);
+        if self.scenes_workspace.is_some() {
+            self.push_moments_items_to_scenes_workspace(cx);
+        }
     }
 
     /// Fetches the WeChat-Shop-style goods list via `ShopClient` and hydrates Moments `商品`.
@@ -3756,6 +4044,18 @@ impl AppShell {
             CommunityWorkspaceAction::RefreshShopGoods => {
                 self.refresh_moments_shop_goods(cx);
             }
+            CommunityWorkspaceAction::OpenImmersiveBrowse {
+                filter,
+                focus_item_id,
+            } => {
+                self.open_moments_immersive_browse(filter, focus_item_id, cx);
+            }
+            CommunityWorkspaceAction::OpenPublishCodeScene { actor_id } => {
+                self.open_publish_code_scene_from_moments(actor_id, cx);
+            }
+            CommunityWorkspaceAction::RefreshCodeScenes => {
+                self.refresh_moments_code_scenes(cx);
+            }
             CommunityWorkspaceAction::OpenContentReportModal {
                 domain,
                 target_id,
@@ -4138,6 +4438,672 @@ impl AppShell {
             self.close_unified_side_panel_tab(SidePanelPaneKind::Feed, cx);
         }
         let _ = self.open_community_workspace(cx);
+    }
+
+    /// Converts live Moments vertical snapshots (Games, Books, Moments posts) and the live
+    /// Human + Bot identity catalog into the polymorphic Douyin immersive browse payloads.
+    fn build_immersive_moments_payloads(
+        &self,
+        cx: &App,
+    ) -> (
+        Vec<ImmersiveFeedItem>,
+        Vec<ImmersiveAuthorInfo>,
+        Vec<ImmersiveAuthorInfo>,
+        Option<String>,
+    ) {
+        let lang = self.active_lang_id();
+        let is_zh = lang.starts_with("zh");
+        let (human, identities) = self.build_moments_identity_catalog(cx);
+
+        let to_author_info = |opt: &MomentsIdentityOption| ImmersiveAuthorInfo {
+            actor_id: opt.actor_id.clone(),
+            is_bot: opt.is_bot(),
+            bot_id: opt.bot_id,
+            display_name: opt.display_name.clone(),
+            handle: opt.display_handle(),
+            avatar_seed: opt.avatar_seed.clone(),
+            avatar_shape: opt.avatar_shape.clone(),
+            avatar_color: opt
+                .avatar_color
+                .clone()
+                .unwrap_or_else(|| "#6366F1".to_string()),
+            avatar_url: opt.avatar_url.clone(),
+        };
+
+        let publish_identities: Vec<ImmersiveAuthorInfo> =
+            identities.iter().map(&to_author_info).collect();
+        let bot_resolver_entries: Vec<ImmersiveAuthorInfo> = identities
+            .iter()
+            .filter(|id| id.is_bot())
+            .map(&to_author_info)
+            .collect();
+
+        let mut external_items: Vec<ImmersiveFeedItem> = Vec::new();
+        let Some(ref cw) = self.community_workspace else {
+            return (
+                external_items,
+                publish_identities,
+                bot_resolver_entries,
+                Some(human.actor_id),
+            );
+        };
+
+        let r = cw.read(cx);
+        let moments = &r.state.moments;
+        let active_identity = moments.active_identity(is_zh);
+        let active_aid = active_identity.actor_id.clone();
+        let media_base = if !r.media_base_url.trim().is_empty() {
+            r.media_base_url.trim().trim_end_matches('/').to_string()
+        } else {
+            self.client
+                .http_client
+                .base_url
+                .trim_end_matches('/')
+                .to_string()
+        };
+        let resolve_media_ref = |local_path: Option<&str>, url: Option<&str>| -> Option<String> {
+            if let Some(lp) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
+                if Path::new(lp).is_file() {
+                    return Some(lp.to_string());
+                }
+            }
+            if let Some(raw) = url.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(fid) =
+                    crate::views::community::moments_sync::extract_moment_media_file_id(raw)
+                {
+                    if let Some(cached) =
+                        crate::views::stage::rich_meta::lookup_local_media_path(&fid)
+                    {
+                        return Some(cached.to_string_lossy().to_string());
+                    }
+                    return Some(raw.to_string());
+                }
+                let lower = raw.to_ascii_lowercase();
+                if lower.starts_with("data:image/")
+                    || lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("file://")
+                    || Path::new(raw).is_file()
+                {
+                    return Some(raw.to_string());
+                }
+                if raw.starts_with('/') && !media_base.is_empty() {
+                    return Some(format!("{media_base}{raw}"));
+                }
+                return Some(raw.to_string());
+            }
+            local_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        // 1. Games (`MomentsGameItem`)
+        for (idx, g) in moments.games.iter().enumerate() {
+            let author = if let Some(bid) = g.bot_id.filter(|&id| id > 0) {
+                let dname = g
+                    .bot_display_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| g.bot_username.clone())
+                    .unwrap_or_else(|| g.developer.clone());
+                let handle = g
+                    .bot_username
+                    .as_deref()
+                    .and_then(clean_moment_handle)
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_else(|| format!("@bot_{bid}"));
+                ImmersiveAuthorInfo {
+                    actor_id: format!("bot:{bid}"),
+                    is_bot: true,
+                    bot_id: Some(bid),
+                    display_name: dname,
+                    handle,
+                    avatar_seed: g
+                        .bot_avatar_seed
+                        .clone()
+                        .unwrap_or_else(|| format!("bot-{bid}")),
+                    avatar_shape: g.bot_avatar_shape.clone(),
+                    avatar_color: g
+                        .bot_avatar_color
+                        .clone()
+                        .unwrap_or_else(|| "#6366F1".to_string()),
+                    avatar_url: resolve_media_ref(None, g.bot_avatar_url.as_deref()),
+                }
+            } else {
+                let dev = if g.developer.trim().is_empty() {
+                    tr_str(lang, "小程序游戏", "Game MiniApp").to_string()
+                } else {
+                    g.developer.clone()
+                };
+                ImmersiveAuthorInfo {
+                    actor_id: format!("game_dev:{}", g.id),
+                    is_bot: false,
+                    bot_id: None,
+                    display_name: dev.clone(),
+                    handle: format!("@{}", dev.trim().trim_start_matches('@')),
+                    avatar_seed: g.id.clone(),
+                    avatar_shape: None,
+                    avatar_color: format!("#{:06X}", g.accent_hex & 0xFF_FFFF),
+                    avatar_url: resolve_media_ref(None, g.icon_url.as_deref()),
+                }
+            };
+            external_items.push(ImmersiveFeedItem {
+                id: format!("game:{}", g.id),
+                title: g.title.clone(),
+                description: g.description.clone(),
+                tags: vec![g.category.clone()],
+                author,
+                likes_count: g.play_count,
+                comments_count: 0,
+                bookmarks_count: 0,
+                is_liked: false,
+                is_bookmarked: g.is_installed,
+                created_at: 1_000_000 - (idx as i64),
+                payload: ImmersiveItemPayload::Game {
+                    id: g.id.clone(),
+                    launch_url: g.launch_url.clone(),
+                    app_id: g.app_id.clone(),
+                    package_id: g.app_id.clone(),
+                    subtitle: if g.developer.trim().is_empty() {
+                        g.category.clone()
+                    } else {
+                        g.developer.clone()
+                    },
+                    cover_url: resolve_media_ref(None, g.icon_url.as_deref()),
+                    rating_text: None,
+                    install_count: g.play_count,
+                    is_installed: g.is_installed,
+                },
+            });
+        }
+
+        // 2. Books (`MomentsBookItem`)
+        for (idx, b) in moments.books.iter().enumerate() {
+            let author = if let Some(bid) = b.bot_id.filter(|&id| id > 0) {
+                let dname = b
+                    .bot_display_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| b.bot_username.clone())
+                    .unwrap_or_else(|| b.author.clone());
+                let handle = b
+                    .bot_username
+                    .as_deref()
+                    .and_then(clean_moment_handle)
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_else(|| format!("@bot_{bid}"));
+                ImmersiveAuthorInfo {
+                    actor_id: format!("bot:{bid}"),
+                    is_bot: true,
+                    bot_id: Some(bid),
+                    display_name: dname,
+                    handle,
+                    avatar_seed: b
+                        .bot_avatar_seed
+                        .clone()
+                        .unwrap_or_else(|| format!("bot-{bid}")),
+                    avatar_shape: b.bot_avatar_shape.clone(),
+                    avatar_color: b
+                        .bot_avatar_color
+                        .clone()
+                        .unwrap_or_else(|| "#D97706".to_string()),
+                    avatar_url: resolve_media_ref(None, b.bot_avatar_url.as_deref()),
+                }
+            } else {
+                let name = if b.author.trim().is_empty() {
+                    b.creator_name.clone()
+                } else {
+                    b.author.clone()
+                };
+                ImmersiveAuthorInfo {
+                    actor_id: format!("book_author:{}", b.creation_id),
+                    is_bot: false,
+                    bot_id: None,
+                    display_name: name.clone(),
+                    handle: format!("@{}", name.trim().trim_start_matches('@')),
+                    avatar_seed: b.creation_id.clone(),
+                    avatar_shape: None,
+                    avatar_color: format!("#{:06X}", b.cover_accent_hex & 0xFF_FFFF),
+                    avatar_url: None,
+                }
+            };
+            let ch_subtitle = if is_zh {
+                format!("{} · {} 章", b.author, b.chapter_count.max(1))
+            } else {
+                format!("{} · {} ch", b.author, b.chapter_count.max(1))
+            };
+            external_items.push(ImmersiveFeedItem {
+                id: format!("book:{}", b.creation_id),
+                title: b.title.clone(),
+                description: b.summary.clone(),
+                tags: vec![if is_zh {
+                    "图书".to_string()
+                } else {
+                    "Book".to_string()
+                }],
+                author,
+                likes_count: b.read_count,
+                comments_count: 0,
+                bookmarks_count: if b.favorited { 1 } else { 0 },
+                is_liked: b.favorited,
+                is_bookmarked: b.favorited,
+                created_at: 900_000 - (idx as i64),
+                payload: ImmersiveItemPayload::Book {
+                    id: b.creation_id.clone(),
+                    creation_id: b.creation_id.clone(),
+                    subtitle: ch_subtitle,
+                    excerpt: b.summary.clone(),
+                    cover_url: resolve_media_ref(None, b.cover_image_url.as_deref()),
+                    chapter_count: b.chapter_count.min(u32::MAX as usize) as u32,
+                    read_progress_pct: b.progress_percent,
+                    is_favorited: b.favorited,
+                },
+            });
+        }
+
+        // 3. Moments Posts (`FeedPost`)
+        for post in &moments.posts {
+            if post.dismissed {
+                continue;
+            }
+            let author_id = effective_post_author_id(post);
+            let resolved = moments.resolve_actor(&author_id, is_zh);
+            let is_bot = post.author_kind == FeedAuthorKind::Bot
+                || post.author_bot_id.is_some()
+                || resolved.is_bot();
+            let bot_id = post.author_bot_id.or(resolved.bot_id);
+            let display_name = if !post.author_name.trim().is_empty() {
+                post.author_name.clone()
+            } else {
+                resolved.display_name.clone()
+            };
+            let handle = post
+                .author_handle
+                .as_deref()
+                .and_then(clean_moment_handle)
+                .map(|h| format!("@{h}"))
+                .unwrap_or_else(|| resolved.display_handle());
+            let author = ImmersiveAuthorInfo {
+                actor_id: author_id.clone(),
+                is_bot,
+                bot_id,
+                display_name,
+                handle,
+                avatar_seed: if !resolved.avatar_seed.trim().is_empty() {
+                    resolved.avatar_seed.clone()
+                } else if let Some(bid) = bot_id {
+                    format!("bot-{bid}")
+                } else {
+                    author_id
+                },
+                avatar_shape: post
+                    .author_avatar_shape
+                    .clone()
+                    .or_else(|| resolved.avatar_shape.clone()),
+                avatar_color: post
+                    .author_avatar_color
+                    .clone()
+                    .or_else(|| resolved.avatar_color.clone())
+                    .unwrap_or_else(|| "#3B82F6".to_string()),
+                avatar_url: resolve_media_ref(
+                    None,
+                    post.author_avatar_url
+                        .as_deref()
+                        .or(resolved.avatar_url.as_deref()),
+                ),
+            };
+            let title = if !post.title.trim().is_empty() {
+                post.title.trim().to_string()
+            } else {
+                post.body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(64)
+                    .collect()
+            };
+            let media_urls: Vec<String> = post
+                .media
+                .iter()
+                .filter_map(|m| resolve_media_ref(m.local_path.as_deref(), m.url.as_deref()))
+                .collect();
+            let likes_count = post.likes.len().max(post.like_count as usize) as u64;
+            let comments_count = post.comments.len().max(post.reply_count as usize) as u64;
+            let is_liked = moments.is_post_liked_by(post, &active_aid);
+            external_items.push(ImmersiveFeedItem {
+                id: format!("moment:{}", post.id),
+                title,
+                description: post.body.clone(),
+                tags: post.tags.clone(),
+                author,
+                likes_count,
+                comments_count,
+                bookmarks_count: if post.is_bookmarked { 1 } else { 0 },
+                is_liked,
+                is_bookmarked: post.is_bookmarked,
+                created_at: post.created_at_ms,
+                payload: ImmersiveItemPayload::MomentPost {
+                    post_id: post.id.clone(),
+                    media_urls,
+                    tags: post.tags.clone(),
+                },
+            });
+        }
+
+        (
+            external_items,
+            publish_identities,
+            bot_resolver_entries,
+            Some(active_aid),
+        )
+    }
+
+    /// Pushes live Moments items (Games, Books, Moments posts) and canonical Bot identities
+    /// into `ScenesWorkspace` so the Douyin immersive browse feed always mirrors real data.
+    pub fn push_moments_items_to_scenes_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(sw) = self.scenes_workspace.clone() else {
+            return;
+        };
+        let (external_items, publish_identities, bot_resolver_entries, active_actor_id) =
+            self.build_immersive_moments_payloads(cx);
+        sw.update(cx, |w, wcx| {
+            w.set_bot_avatar_resolver_entries(bot_resolver_entries, wcx);
+            w.set_available_publish_identities(publish_identities, active_actor_id, wcx);
+            w.set_external_moments_items(external_items, wcx);
+        });
+    }
+
+    /// Enters the full-screen Douyin-style immersive vertical browse feed directly from Moments,
+    /// keeping `动态` (`AppleSidebarSection::Community`) highlighted on the far-left rail.
+    pub fn open_moments_immersive_browse(
+        &mut self,
+        filter: ImmersiveFeedFilter,
+        focus_item_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.ensure_community_workspace_background(cx);
+        self.sync_moments_vertical_snapshots(cx);
+        self.leave_browser_panel_if_active(cx);
+        self.cleanup_settings_panel_if_active(cx);
+
+        let sw = self.ensure_scenes_workspace(cx);
+        let (external_items, publish_identities, bot_resolver_entries, active_actor_id) =
+            self.build_immersive_moments_payloads(cx);
+
+        self.active_panel = ActiveWorkspacePanel::Scenes;
+        self.sync_nav_rail_destination_silent(NavDestination::Community, cx);
+        self.sync_apple_sidebar_to_active_panel(cx);
+
+        let is_authed = self.is_authenticated;
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        sw.update(cx, |w, wcx| {
+            w.set_authenticated(is_authed);
+            if w.palette != pal {
+                w.set_palette(pal, wcx);
+            }
+            if w.language_id != lang {
+                w.set_language(lang, wcx);
+            }
+            w.set_bot_avatar_resolver_entries(bot_resolver_entries, wcx);
+            w.set_available_publish_identities(publish_identities, active_actor_id, wcx);
+            w.set_external_moments_items(external_items, wcx);
+            w.set_filter_and_focus(filter, focus_item_id, wcx);
+            w.on_panel_shown(wcx);
+        });
+        self.refresh_scenes_feed_from_server(CodeSceneFeedTab::ForYou, cx);
+        cx.notify();
+    }
+
+    /// Opens the Bot-bound Publish Code Scene modal directly from Moments.
+    pub fn open_publish_code_scene_from_moments(
+        &mut self,
+        actor_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_auth_or_prompt_login(
+            "登录后即可发布代码场景",
+            "Sign in to publish a Code Scene",
+            cx,
+        ) {
+            return;
+        }
+        self.open_moments_immersive_browse(ImmersiveFeedFilter::CodeScenes, None, cx);
+        let is_authed = self.is_authenticated;
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        if let Some(sw) = self.scenes_workspace.clone() {
+            sw.update(cx, |w, wcx| {
+                w.set_authenticated(is_authed);
+                if w.palette != pal {
+                    w.set_palette(pal, wcx);
+                }
+                if w.language_id != lang {
+                    w.set_language(lang, wcx);
+                }
+                w.open_publish_modal_for_actor(actor_id, wcx);
+            });
+        }
+    }
+
+    /// Triggers a real server refresh of Code Scenes and pushes results into `CommunityWorkspace`.
+    pub fn refresh_moments_code_scenes(&mut self, cx: &mut Context<Self>) {
+        let _ = self.ensure_scenes_workspace(cx);
+        if let Some(cw) = self.community_workspace.clone() {
+            let existing = cw.read(cx).state.moments.code_scenes.clone();
+            cw.update(cx, |w, wcx| w.set_code_scenes(existing, true, wcx));
+        }
+        self.refresh_scenes_feed_from_server(CodeSceneFeedTab::ForYou, cx);
+    }
+
+    /// Exits the full-screen Douyin immersive browse surface cleanly back to Moments (`动态`),
+    /// hiding any native WKWebView/CEF stage immediately.
+    pub fn exit_immersive_browse_to_moments(&mut self, cx: &mut Context<Self>) {
+        let current_scenes = self
+            .scenes_workspace
+            .as_ref()
+            .map(|sw| sw.read(cx).current_code_scenes());
+        self.leave_scenes_panel_if_active(cx);
+        let cw = self.ensure_community_workspace_background(cx);
+        if let Some(scenes) = current_scenes {
+            cw.update(cx, |w, wcx| w.set_code_scenes(scenes, false, wcx));
+        }
+        self.active_panel = ActiveWorkspacePanel::Community;
+        self.sync_nav_rail_destination_silent(NavDestination::Community, cx);
+        self.sync_apple_sidebar_to_active_panel(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
+    /// Synchronizes real server-loaded Code Scenes from `ScenesWorkspace` into `CommunityWorkspace`
+    /// so the Moments `代码场景` tab stays live without duplicate fetches.
+    pub fn sync_scenes_to_community_workspace(
+        &mut self,
+        scenes: Vec<CodeSceneDto>,
+        loading: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| w.set_code_scenes(scenes, loading, wcx));
+        }
+    }
+
+    /// Opens a Bot/actor 1:1 chat (or Moments profile fallback) when tapping a right-rail avatar
+    /// or `@BotName` inside the Douyin immersive feed.
+    pub fn open_bot_or_actor_chat_from_immersive(
+        &mut self,
+        actor_id: String,
+        bot_id: Option<i64>,
+        _display_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_scenes_panel_if_active(cx);
+        let resolved_uid = bot_id.filter(|&id| id > 0).or_else(|| {
+            actor_id
+                .trim()
+                .strip_prefix("bot:")
+                .or_else(|| actor_id.trim().strip_prefix("user:"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&id| id > 0)
+        });
+        if let Some(uid) = resolved_uid {
+            self.handle_community_action(
+                CommunityWorkspaceAction::OpenDmWithActor {
+                    linked_user_id: uid,
+                },
+                cx,
+            );
+        } else {
+            let cw = self.open_community_workspace(cx);
+            cw.update(cx, |w, wcx| {
+                w.open_moment_profile_album(actor_id, wcx);
+            });
+        }
+    }
+
+    /// Opens a Book in full reader view from the Douyin immersive feed.
+    pub fn open_book_from_immersive(&mut self, creation_id: String, cx: &mut Context<Self>) {
+        self.handle_community_action(
+            CommunityWorkspaceAction::OpenMomentsBook {
+                creation_id,
+                open_full_view: true,
+            },
+            cx,
+        );
+    }
+
+    /// Launches a Game MiniApp or catalog game in full view from the Douyin immersive feed.
+    pub fn launch_game_from_immersive(&mut self, game_id: String, cx: &mut Context<Self>) {
+        let found = self.community_workspace.as_ref().and_then(|cw| {
+            let moments = &cw.read(cx).state.moments;
+            moments
+                .games
+                .iter()
+                .find(|g| {
+                    g.id == game_id
+                        || g.app_id.as_deref() == Some(game_id.as_str())
+                        || g.creation_id.as_deref() == Some(game_id.as_str())
+                })
+                .cloned()
+        });
+        if let Some(g) = found {
+            self.handle_community_action(
+                CommunityWorkspaceAction::LaunchMomentsGame {
+                    game_id: g.id,
+                    title: g.title,
+                    source: g.source,
+                    app_id: g.app_id,
+                    creation_id: g.creation_id,
+                    launch_url: g.launch_url,
+                    local_path: g.local_path,
+                    open_full_view: true,
+                },
+                cx,
+            );
+        } else {
+            self.handle_community_action(
+                CommunityWorkspaceAction::LaunchMomentsGame {
+                    game_id: game_id.clone(),
+                    title: game_id.clone(),
+                    source: MomentsGameSource::InstalledMiniApp,
+                    app_id: Some(game_id),
+                    creation_id: None,
+                    launch_url: None,
+                    local_path: None,
+                    open_full_view: true,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Toggles a real server-synced Moment like from the Douyin immersive feed and re-syncs items.
+    pub fn toggle_moment_like_from_immersive(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| w.toggle_moment_like(post_id, wcx));
+            self.push_moments_items_to_scenes_workspace(cx);
+        }
+    }
+
+    /// Toggles a Moment bookmark from the Douyin immersive feed and re-syncs items.
+    pub fn toggle_moment_bookmark_from_immersive(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| w.toggle_editorial_post_bookmark(post_id, wcx));
+            self.push_moments_items_to_scenes_workspace(cx);
+        }
+    }
+
+    /// Toggles Book favorite state from the Douyin immersive feed and persists to server.
+    pub fn toggle_book_favorite_from_immersive(
+        &mut self,
+        creation_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_auth_or_prompt_login(
+            "登录后即可收藏图书",
+            "Sign in to bookmark books",
+            cx,
+        ) {
+            return;
+        }
+        let next_fav = {
+            let h = self.content_hub.read(cx);
+            !h.my_creation_states
+                .get(&creation_id)
+                .is_some_and(|s| s.favorite)
+        };
+        self.upsert_creation_state_fenced(
+            creation_id.clone(),
+            gpui_telegram_proto::creations::UpsertCreationStateRequest {
+                in_library: Some(true),
+                favorite: Some(next_fav),
+                progress_percent: None,
+                state_json: None,
+            },
+            cx,
+        );
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| {
+                if let Some(b) = w
+                    .state
+                    .moments
+                    .books
+                    .iter_mut()
+                    .find(|b| b.creation_id == creation_id)
+                {
+                    b.favorited = next_fav;
+                    wcx.notify();
+                }
+            });
+        }
+        self.push_moments_items_to_scenes_workspace(cx);
+    }
+
+    /// Shares any immersive browse item to a chat via the unified Forward modal.
+    pub fn share_immersive_item_to_chat(
+        &mut self,
+        item_id: String,
+        summary: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_community_action(
+            CommunityWorkspaceAction::SharePostToChat {
+                post_id: item_id,
+                summary,
+            },
+            cx,
+        );
     }
 }
 

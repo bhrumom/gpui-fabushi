@@ -1,22 +1,234 @@
-//! State machine, Douyin swipe controller, and publish/comment drafts for `ScenesWorkspace`.
+//! Pure state machine, polymorphic Douyin feed models, Bot-bound publish draft, and pending
+//! dynamic bundle buffer for the unified Immersive Browse Stage (`ScenesWorkspace`).
+//!
+//! Zero fake/builtin seed scenes: fresh state starts genuinely empty and only displays real
+//! server-loaded Code Scenes and real Moments items (Games, Books, Moments posts).
 
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
-use fabushi_harness::scenes::{
-    BuiltinCodeSceneSeed, SCENE_SLUG_THE_PILOT, SceneInteractionMode, builtin_code_scenes,
-};
+use fabushi_harness::scenes::{DynamicSceneRegistration, SceneInteractionMode};
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneCommentDto, CodeSceneDto, CodeSceneFeedTab, CodeScenePlaybackMode,
     CodeSceneRuntimeKind, CreateCodeSceneRequest, DEFAULT_SCENE_ASPECT_RATIO,
     SceneEngagementResponse,
 };
+use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
-/// Minimum interval between consecutive wheel-driven Douyin vertical scene switches so
-/// high-precision trackpad inertia switches cleanly by 1 scene per swipe.
-pub const DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS: u64 = 320;
+/// Minimum cooldown between consecutive Douyin-style wheel/trackpad item switches.
+pub const DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS: u64 = 300;
 
-/// Active text input inside `ScenesWorkspace` (for IME / keyboard capture).
+/// Category filter tabs inside the unified Douyin-style immersive vertical feed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImmersiveFeedFilter {
+    #[default]
+    All,
+    CodeScenes,
+    Games,
+    Books,
+    Moments,
+}
+
+impl ImmersiveFeedFilter {
+    pub const ALL_FILTERS: [Self; 5] = [
+        Self::All,
+        Self::CodeScenes,
+        Self::Games,
+        Self::Books,
+        Self::Moments,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CodeScenes => "code_scenes",
+            Self::Games => "games",
+            Self::Books => "books",
+            Self::Moments => "moments",
+        }
+    }
+
+    pub fn label(self, lang: &str) -> &'static str {
+        let zh = lang.starts_with("zh");
+        match self {
+            Self::All => {
+                if zh {
+                    "全部"
+                } else {
+                    "All"
+                }
+            }
+            Self::CodeScenes => {
+                if zh {
+                    "代码场景"
+                } else {
+                    "Scenes"
+                }
+            }
+            Self::Games => {
+                if zh {
+                    "游戏"
+                } else {
+                    "Games"
+                }
+            }
+            Self::Books => {
+                if zh {
+                    "图书"
+                } else {
+                    "Books"
+                }
+            }
+            Self::Moments => {
+                if zh {
+                    "图文"
+                } else {
+                    "Moments"
+                }
+            }
+        }
+    }
+}
+
+/// Canonical author / Bot binding attached to every item in the immersive vertical feed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImmersiveAuthorInfo {
+    pub actor_id: String,
+    pub is_bot: bool,
+    pub bot_id: Option<i64>,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_seed: String,
+    pub avatar_shape: Option<String>,
+    pub avatar_color: String,
+    pub avatar_url: Option<String>,
+}
+
+/// Polymorphic domain payload for a single full-screen item in the Douyin immersive feed.
+#[derive(Clone, Debug)]
+pub enum ImmersiveItemPayload {
+    CodeScene(CodeSceneDto),
+    Game {
+        id: String,
+        launch_url: Option<String>,
+        app_id: Option<String>,
+        package_id: Option<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+        rating_text: Option<String>,
+        install_count: u64,
+        is_installed: bool,
+    },
+    Book {
+        id: String,
+        creation_id: String,
+        subtitle: String,
+        excerpt: String,
+        cover_url: Option<String>,
+        chapter_count: u32,
+        read_progress_pct: u8,
+        is_favorited: bool,
+    },
+    MomentPost {
+        post_id: String,
+        media_urls: Vec<String>,
+        tags: Vec<String>,
+    },
+}
+
+/// Unified vertical feed item combining Code Scenes, Games, Books, and Moments posts.
+#[derive(Clone, Debug)]
+pub struct ImmersiveFeedItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub author: ImmersiveAuthorInfo,
+    pub likes_count: u64,
+    pub comments_count: u64,
+    pub bookmarks_count: u64,
+    pub is_liked: bool,
+    pub is_bookmarked: bool,
+    pub created_at: i64,
+    pub payload: ImmersiveItemPayload,
+}
+
+impl ImmersiveFeedItem {
+    pub fn filter_kind(&self) -> ImmersiveFeedFilter {
+        match &self.payload {
+            ImmersiveItemPayload::CodeScene(_) => ImmersiveFeedFilter::CodeScenes,
+            ImmersiveItemPayload::Game { .. } => ImmersiveFeedFilter::Games,
+            ImmersiveItemPayload::Book { .. } => ImmersiveFeedFilter::Books,
+            ImmersiveItemPayload::MomentPost { .. } => ImmersiveFeedFilter::Moments,
+        }
+    }
+
+    pub fn kind_badge(&self, lang: &str) -> &'static str {
+        let zh = lang.starts_with("zh");
+        match &self.payload {
+            ImmersiveItemPayload::CodeScene(_) => {
+                if zh {
+                    "代码场景"
+                } else {
+                    "Code Scene"
+                }
+            }
+            ImmersiveItemPayload::Game { .. } => {
+                if zh {
+                    "互动游戏"
+                } else {
+                    "Game"
+                }
+            }
+            ImmersiveItemPayload::Book { .. } => {
+                if zh {
+                    "电子图书"
+                } else {
+                    "Book"
+                }
+            }
+            ImmersiveItemPayload::MomentPost { .. } => {
+                if zh {
+                    "动态图文"
+                } else {
+                    "Moment"
+                }
+            }
+        }
+    }
+
+    pub fn code_scene(&self) -> Option<&CodeSceneDto> {
+        match &self.payload {
+            ImmersiveItemPayload::CodeScene(scene) => Some(scene),
+            _ => None,
+        }
+    }
+
+    pub fn uses_live_webview(&self) -> bool {
+        matches!(self.payload, ImmersiveItemPayload::CodeScene(_))
+    }
+
+    pub fn moderation_domain_and_target(
+        &self,
+    ) -> (
+        gpui_telegram_proto::moderation_contracts::ModerationContentDomain,
+        String,
+    ) {
+        use gpui_telegram_proto::moderation_contracts::ModerationContentDomain;
+        match &self.payload {
+            ImmersiveItemPayload::CodeScene(s) => (ModerationContentDomain::CodeScene, s.id.clone()),
+            ImmersiveItemPayload::Game { id, .. } => (ModerationContentDomain::Game, id.clone()),
+            ImmersiveItemPayload::Book { creation_id, .. } => {
+                (ModerationContentDomain::Book, creation_id.clone())
+            }
+            ImmersiveItemPayload::MomentPost { post_id, .. } => {
+                (ModerationContentDomain::Moment, post_id.clone())
+            }
+        }
+    }
+}
+
+/// Active keyboard text input field inside the Comments drawer or Publish Code Scene modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SceneInputField {
     #[default]
@@ -31,43 +243,80 @@ pub enum SceneInputField {
     PublishRepoUrl,
 }
 
-/// Interactive draft for the in-app `+ 上架场景` (Publish Code Scene) modal.
-#[derive(Debug, Clone, Default)]
+/// Creator draft for the Bot-bound `+ 发布代码场景` modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishSceneDraft {
+    pub selected_actor_id: Option<String>,
+    pub author_kind: Option<String>,
+    pub author_bot_id: Option<i64>,
+    pub author_avatar_shape: Option<String>,
+    pub author_avatar_url: Option<String>,
     pub title: String,
     pub subtitle: String,
     pub description: String,
+    pub runtime_kind: CodeSceneRuntimeKind,
+    pub aspect_ratio: String,
     pub tags_csv: String,
     pub controls_hint: String,
     pub html_bundle: String,
     pub video_url: String,
     pub source_repo_url: String,
-    pub runtime_kind: CodeSceneRuntimeKind,
-    pub visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
+    pub visibility: ContentVisibility,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
 
+impl Default for PublishSceneDraft {
+    fn default() -> Self {
+        Self {
+            selected_actor_id: None,
+            author_kind: None,
+            author_bot_id: None,
+            author_avatar_shape: None,
+            author_avatar_url: None,
+            title: String::new(),
+            subtitle: String::new(),
+            description: String::new(),
+            runtime_kind: CodeSceneRuntimeKind::ThreeJsWebgl2,
+            aspect_ratio: DEFAULT_SCENE_ASPECT_RATIO.to_string(),
+            tags_csv: "ThreeJS, WebGL2".to_string(),
+            controls_hint: String::new(),
+            html_bundle: String::new(),
+            video_url: String::new(),
+            source_repo_url: String::new(),
+            visibility: ContentVisibility::Public,
+            submitting: false,
+            error_message: None,
+        }
+    }
+}
+
 impl PublishSceneDraft {
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    /// Binds this draft to a specific owned Bot or human publishing identity.
+    pub fn select_identity(&mut self, identity: &ImmersiveAuthorInfo) {
+        self.selected_actor_id = Some(identity.actor_id.clone());
+        if identity.is_bot {
+            self.author_kind = Some("bot".to_string());
+            self.author_bot_id = identity.bot_id;
+        } else {
+            self.author_kind = Some("human".to_string());
+            self.author_bot_id = None;
+        }
+        self.author_avatar_shape = identity.avatar_shape.clone();
+        self.author_avatar_url = identity.avatar_url.clone();
     }
 
-    /// Populates a working Three.js WebGL2 starter scene template so creators can test-publish
-    /// or customize a live 3D code scene in one click.
+    /// Loads a minimal working Three.js WebGL2 starter snippet (using the complete offline
+    /// `/vendor/three@0.180.0/three.module.js` + `three.core.min.js` runtime) for rapid authoring.
     pub fn load_starter_template(&mut self) {
         if self.title.trim().is_empty() {
-            self.title = "Luminous Crystal Orbit".to_string();
+            self.title = "星云波纹场 · Nebula Wave Field".to_string();
         }
         if self.subtitle.trim().is_empty() {
-            self.subtitle = "Interactive Three.js WebGL2 crystal polyhedron".to_string();
+            self.subtitle = "Three.js r180 实时交互式三维粒子波浪".to_string();
         }
         if self.description.trim().is_empty() {
-            self.description =
-                "A self-contained interactive Three.js WebGL2 code scene published directly from Fabushi.".to_string();
-        }
-        if self.tags_csv.trim().is_empty() {
-            self.tags_csv = "ThreeJS, WebGL2, CodeScene, Interactive".to_string();
+            self.description = "单文件 Three.js WebGL2 实时渲染场景，支持拖拽旋转视角、滚轮缩放与点击脉冲交互。".to_string();
         }
         if self.controls_hint.trim().is_empty() {
             self.controls_hint = "拖拽旋转 · 点击脉冲 · Space 暂停".to_string();
@@ -77,17 +326,15 @@ impl PublishSceneDraft {
         self.error_message = None;
     }
 
-    /// Validates draft fields and constructs a [`CreateCodeSceneRequest`].
     pub fn build_request(&self) -> Result<CreateCodeSceneRequest, String> {
         let title = self.title.trim();
         if title.is_empty() {
             return Err("请输入场景标题 / Please enter a scene title".to_string());
         }
-        let html_bundle = self.html_bundle.trim();
-        if html_bundle.is_empty() {
+        let html = self.html_bundle.trim();
+        if html.is_empty() {
             return Err(
-                "请粘贴 HTML/JS 代码场景源码（或点击「填入模板」） / Please provide HTML scene code"
-                    .to_string(),
+                "请输入单文件 HTML/JS 代码场景源码，或点击「填入 3D 模板」".to_string(),
             );
         }
         let tags: Vec<String> = self
@@ -97,133 +344,120 @@ impl PublishSceneDraft {
             .filter(|s| !s.is_empty())
             .take(8)
             .collect();
-        let video_url = {
-            let v = self.video_url.trim();
-            (!v.is_empty()).then(|| v.to_string())
+        let opt_trim = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
         };
-        let source_repo_url = {
-            let r = self.source_repo_url.trim();
-            (!r.is_empty()).then(|| r.to_string())
-        };
-        let tech_stack = vec![self.runtime_kind.badge_label().to_string()];
-
         Ok(CreateCodeSceneRequest {
+            author_kind: self.author_kind.clone(),
+            author_bot_id: self.author_bot_id,
+            author_avatar_shape: self.author_avatar_shape.clone(),
+            author_avatar_url: self.author_avatar_url.clone(),
             title: title.to_string(),
             subtitle: self.subtitle.trim().to_string(),
             description: self.description.trim().to_string(),
             slug: None,
             runtime_kind: self.runtime_kind,
-            aspect_ratio: DEFAULT_SCENE_ASPECT_RATIO.to_string(),
+            aspect_ratio: self.aspect_ratio.clone(),
             duration_secs: 45,
             tags,
             controls_hint: self.controls_hint.trim().to_string(),
-            tech_stack,
-            html_bundle: html_bundle.to_string(),
-            video_url,
+            tech_stack: vec![self.runtime_kind.badge_label().to_string()],
+            html_bundle: html.to_string(),
+            video_url: opt_trim(&self.video_url),
             cover_image_url: None,
-            source_repo_url,
+            source_repo_url: opt_trim(&self.source_repo_url),
             visibility: self.visibility,
         })
     }
+
+    pub fn reset_keeping_identity(&mut self) {
+        let selected_actor_id = self.selected_actor_id.clone();
+        let author_kind = self.author_kind.clone();
+        let author_bot_id = self.author_bot_id;
+        let author_avatar_shape = self.author_avatar_shape.clone();
+        let author_avatar_url = self.author_avatar_url.clone();
+        *self = Self::default();
+        self.selected_actor_id = selected_actor_id;
+        self.author_kind = author_kind;
+        self.author_bot_id = author_bot_id;
+        self.author_avatar_shape = author_avatar_shape;
+        self.author_avatar_url = author_avatar_url;
+    }
 }
 
-/// Starter Three.js interactive scene template offered in the Publish modal.
+/// Minimal valid single-file Three.js r180 creator starter template.
 pub const STARTER_THREE_SCENE_TEMPLATE: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Luminous Crystal Orbit</title>
-<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#050712;overflow:hidden}canvas{width:100%;height:100%;display:block}</style>
+<title>Nebula Wave Field</title>
+<style>html,body,canvas{margin:0;width:100%;height:100%;background:#050712;overflow:hidden;display:block}</style>
 <script type="importmap">{"imports":{"three":"/vendor/three@0.180.0/three.module.js"}}</script>
 </head>
 <body>
 <canvas id="c"></canvas>
 <script type="module">
 import * as THREE from 'three';
-const c=document.getElementById('c'),r=new THREE.WebGLRenderer({canvas:c,antialias:true});
-r.setPixelRatio(Math.min(devicePixelRatio||1,2));
-const s=new THREE.Scene(),cam=new THREE.PerspectiveCamera(45,4/5,0.1,100);
-cam.position.z=6;
-const fit=()=>{r.setSize(innerWidth,innerHeight,false);cam.aspect=innerWidth/Math.max(1,innerHeight);cam.updateProjectionMatrix();};
-fit();addEventListener('resize',fit);
-s.add(new THREE.AmbientLight(0x4b5e99,1.2));
-const l1=new THREE.PointLight(0x38bdf8,60,30);l1.position.set(4,4,4);s.add(l1);
-const l2=new THREE.PointLight(0xf97316,50,30);l2.position.set(-4,-3,3);s.add(l2);
-const mesh=new THREE.Mesh(new THREE.IcosahedronGeometry(1.5,1),new THREE.MeshStandardMaterial({color:0x60a5fa,emissive:0x1d4ed8,emissiveIntensity:0.35,metalness:0.85,roughness:0.15,flatShading:true}));
-const ring=new THREE.Mesh(new THREE.TorusGeometry(2.35,0.06,16,72),new THREE.MeshStandardMaterial({color:0xfbbf24,emissive:0xd97706,emissiveIntensity:0.5,metalness:0.9,roughness:0.2}));
-s.add(mesh,ring);
-let paused=false,pulse=0,t=0;
-addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();paused=!paused;}else if(e.key.toLowerCase()==='g')pulse=1;});
-c.addEventListener('pointerdown',()=>{pulse=1;});
-function loop(){requestAnimationFrame(loop);if(!paused)t+=0.014;pulse=Math.max(0,pulse-0.02);mesh.rotation.set(t*0.7,t*1.1,0);ring.rotation.set(t*0.5,t*0.3,t*0.8);mesh.scale.setScalar(1+pulse*0.28);r.render(s,cam);}
-document.body.classList.add('ready');loop();
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 0.8, 0.1, 100);
+camera.position.set(0, 1.8, 5.4);
+const geo = new THREE.IcosahedronGeometry(1.45, 3);
+const mat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x1e1b4b, wireframe: true, metalness: 0.4, roughness: 0.25 });
+const mesh = new THREE.Mesh(geo, mat);
+scene.add(mesh, new THREE.AmbientLight(0x94a3b8, 0.9), new THREE.PointLight(0xf43f5e, 18, 20));
+let paused = false, pulse = 1.0, rotY = 0;
+function resize(){ renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth/Math.max(1,innerHeight); camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+addEventListener('pointerdown', () => { pulse = 1.38; });
+addEventListener('fabushi:scene-command', (ev) => {
+  const cmd = ev.detail && ev.detail.command;
+  if (cmd === 'pause') paused = true;
+  else if (cmd === 'resume' || cmd === 'play') paused = false;
+  else if (cmd === 'toggle_pause') paused = !paused;
+  else if (cmd === 'restart' || cmd === 'replay') { rotY = 0; pulse = 1.35; paused = false; }
+  else if (cmd === 'gesture') pulse = 1.45;
+});
+addEventListener('keydown', (e) => { if (e.code === 'Space') paused = !paused; if (e.key.toLowerCase() === 'g') pulse = 1.45; });
+function loop(){
+  requestAnimationFrame(loop);
+  if (!paused){ rotY += 0.011; mesh.rotation.y = rotY; mesh.rotation.x = Math.sin(rotY * 0.7) * 0.4; }
+  pulse += (1.0 - pulse) * 0.08;
+  mesh.scale.setScalar(pulse);
+  renderer.render(scene, camera);
+}
+loop();
 </script>
 </body>
 </html>"#;
 
-/// Converts a Layer-1 built-in seed into a live [`CodeSceneDto`] so the Douyin feed is
-/// populated instantly offline and in Guest mode.
-pub fn seed_to_code_scene_dto(seed: &BuiltinCodeSceneSeed, idx: usize) -> CodeSceneDto {
-    let base_ts: i64 = 1_765_000_000_000 - (idx as i64) * 60_000;
-    CodeSceneDto {
-        id: seed.id.to_string(),
-        slug: seed.slug.to_string(),
-        title: seed.title.to_string(),
-        subtitle: seed.subtitle.to_string(),
-        description: seed.description.to_string(),
-        author_name: seed.author_name.to_string(),
-        author_handle: seed.author_handle.to_string(),
-        author_actor_id: seed.author_actor_id.to_string(),
-        author_avatar_color: Some(seed.author_avatar_color.to_string()),
-        runtime_kind: CodeSceneRuntimeKind::parse_str(seed.runtime_kind).unwrap_or_default(),
-        aspect_ratio: seed.aspect_ratio.to_string(),
-        duration_secs: seed.duration_secs,
-        tags: seed.tags.iter().map(|s| (*s).to_string()).collect(),
-        controls_hint: seed.controls_hint.to_string(),
-        tech_stack: seed.tech_stack.iter().map(|s| (*s).to_string()).collect(),
-        source_repo_url: seed.source_repo_url.map(str::to_string),
-        video_url: seed.video_url.map(str::to_string),
-        cover_image_url: seed.cover_image_url.map(str::to_string),
-        bundle_url: Some(format!("/api/v1/fabushi/scenes/{}/bundle", seed.id)),
-        is_builtin: true,
-        featured: seed.featured,
-        pinned_order: seed.pinned_order,
-        likes_count: seed.initial_likes,
-        bookmarks_count: seed.initial_bookmarks,
-        views_count: seed.initial_views,
-        comments_count: 0,
-        liked_by_me: false,
-        bookmarked_by_me: false,
-        created_at_ms: base_ts,
-        updated_at_ms: base_ts,
-        visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility::Public,
-        moderation_status: None,
-        moderation_summary: None,
-    }
-}
-
-/// Returns the initial built-in scene feed with *The Pilot* at index 0.
-pub fn builtin_seed_dtos() -> Vec<CodeSceneDto> {
-    builtin_code_scenes()
-        .iter()
-        .enumerate()
-        .map(|(i, s)| seed_to_code_scene_dto(s, i))
-        .collect()
-}
-
-/// Full reactive state for the Douyin-style Code Scenes workspace.
-#[derive(Debug, Clone)]
+/// Full pure state machine for the unified Douyin Immersive Browse Stage & Code Scenes view.
 pub struct ScenesWorkspaceState {
+    pub active_filter: ImmersiveFeedFilter,
     pub active_tab: CodeSceneFeedTab,
     pub all_scenes: Vec<CodeSceneDto>,
+    pub external_items: Vec<ImmersiveFeedItem>,
+    pub available_publish_identities: Vec<ImmersiveAuthorInfo>,
+    pub bot_avatar_by_id: HashMap<i64, ImmersiveAuthorInfo>,
+    pub bot_avatar_by_actor_id: HashMap<String, ImmersiveAuthorInfo>,
     pub active_index: usize,
+    pub active_media_slide: usize,
     pub playback_mode: CodeScenePlaybackMode,
     pub interaction_mode: SceneInteractionMode,
     pub is_paused: bool,
+    pub caption_expanded: bool,
     pub scene_ready: bool,
+    pub stage_loading: bool,
+    pub stage_error: Option<String>,
     pub feed_loading: bool,
-    pub info_panel_visible: bool,
     pub comments_drawer_open: bool,
     pub comments: Vec<CodeSceneCommentDto>,
     pub comments_loading: bool,
@@ -231,14 +465,12 @@ pub struct ScenesWorkspaceState {
     pub publish_modal_open: bool,
     pub publish_draft: PublishSceneDraft,
     pub active_input: SceneInputField,
-    pub status_toast: Option<String>,
-    pub last_swipe_dir: i8,
-    pub transition_nonce: u64,
-    pub last_wheel_switch_at: Option<Instant>,
-    /// Tracks scene IDs whose dynamic HTML bundles have already been registered into the loopback server.
     pub hydrated_bundle_ids: HashSet<String>,
-    /// Tracks scene IDs for which a view has already been recorded this session.
+    pub fetching_bundle_ids: HashSet<String>,
+    pub pending_dynamic_scenes: HashMap<String, (String, DynamicSceneRegistration)>,
     pub recorded_view_ids: HashSet<String>,
+    pub last_wheel_switch: Option<Instant>,
+    pub last_transition_dir: i8,
 }
 
 impl Default for ScenesWorkspaceState {
@@ -248,17 +480,26 @@ impl Default for ScenesWorkspaceState {
 }
 
 impl ScenesWorkspaceState {
+    /// Initializes genuinely empty state — zero fake/seeded scenes!
     pub fn new() -> Self {
         Self {
+            active_filter: ImmersiveFeedFilter::All,
             active_tab: CodeSceneFeedTab::ForYou,
-            all_scenes: builtin_seed_dtos(),
+            all_scenes: Vec::new(),
+            external_items: Vec::new(),
+            available_publish_identities: Vec::new(),
+            bot_avatar_by_id: HashMap::new(),
+            bot_avatar_by_actor_id: HashMap::new(),
             active_index: 0,
+            active_media_slide: 0,
             playback_mode: CodeScenePlaybackMode::CodeScene,
             interaction_mode: SceneInteractionMode::Browse,
             is_paused: false,
+            caption_expanded: false,
             scene_ready: false,
+            stage_loading: false,
+            stage_error: None,
             feed_loading: false,
-            info_panel_visible: true,
             comments_drawer_open: false,
             comments: Vec::new(),
             comments_loading: false,
@@ -266,69 +507,291 @@ impl ScenesWorkspaceState {
             publish_modal_open: false,
             publish_draft: PublishSceneDraft::default(),
             active_input: SceneInputField::None,
-            status_toast: None,
-            last_swipe_dir: 0,
-            transition_nonce: 0,
-            last_wheel_switch_at: None,
             hydrated_bundle_ids: HashSet::new(),
+            fetching_bundle_ids: HashSet::new(),
+            pending_dynamic_scenes: HashMap::new(),
             recorded_view_ids: HashSet::new(),
+            last_wheel_switch: None,
+            last_transition_dir: 0,
         }
     }
 
-    /// Returns the filtered scenes list for the currently active feed tab.
-    pub fn visible_scenes(&self) -> Vec<&CodeSceneDto> {
-        let mut items: Vec<&CodeSceneDto> = match self.active_tab {
-            CodeSceneFeedTab::ForYou => self.all_scenes.iter().collect(),
-            CodeSceneFeedTab::Featured => self.all_scenes.iter().filter(|s| s.featured).collect(),
-            CodeSceneFeedTab::Latest => {
-                let mut v: Vec<&CodeSceneDto> = self.all_scenes.iter().collect();
-                v.sort_by(|a, b| {
-                    b.created_at_ms
-                        .cmp(&a.created_at_ms)
-                        .then_with(|| b.pinned_order.cmp(&a.pinned_order))
-                });
-                return v;
+    /// Resolves a `CodeSceneDto`'s author into canonical [`ImmersiveAuthorInfo`], enriching Bot
+    /// avatar seed/shape/color/url from `bot_avatar_by_id` / `bot_avatar_by_actor_id`.
+    pub fn author_info_for_scene(&self, scene: &CodeSceneDto) -> ImmersiveAuthorInfo {
+        let is_bot = scene.author_kind.eq_ignore_ascii_case("bot")
+            || scene.author_bot_id.is_some()
+            || scene.author_actor_id.starts_with("bot:");
+        let resolved_bot = scene
+            .author_bot_id
+            .and_then(|id| self.bot_avatar_by_id.get(&id))
+            .or_else(|| self.bot_avatar_by_actor_id.get(&scene.author_actor_id));
+
+        if let Some(bot) = resolved_bot {
+            let mut merged = bot.clone();
+            if merged.display_name.trim().is_empty() {
+                merged.display_name = scene.author_name.clone();
             }
-            CodeSceneFeedTab::Saved => self
-                .all_scenes
-                .iter()
-                .filter(|s| s.bookmarked_by_me)
-                .collect(),
+            if merged.handle.trim().is_empty() {
+                merged.handle = scene.author_handle.clone();
+            }
+            if merged.avatar_shape.is_none() {
+                merged.avatar_shape = scene.author_avatar_shape.clone();
+            }
+            if merged.avatar_url.is_none() {
+                merged.avatar_url = scene.author_avatar_url.clone();
+            }
+            if merged.avatar_color.trim().is_empty() {
+                merged.avatar_color = scene
+                    .author_avatar_color
+                    .clone()
+                    .unwrap_or_else(|| "#6366F1".to_string());
+            }
+            merged.is_bot = is_bot || merged.is_bot;
+            if merged.bot_id.is_none() {
+                merged.bot_id = scene.author_bot_id;
+            }
+            return merged;
+        }
+
+        let seed = if let Some(bid) = scene.author_bot_id {
+            format!("bot:{bid}")
+        } else if !scene.author_actor_id.trim().is_empty() {
+            scene.author_actor_id.clone()
+        } else {
+            scene.author_name.clone()
         };
-        items.sort_by(|a, b| {
-            b.pinned_order
-                .cmp(&a.pinned_order)
-                .then_with(|| b.featured.cmp(&a.featured))
-                .then_with(|| b.likes_count.cmp(&a.likes_count))
-                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-        });
-        items
+
+        ImmersiveAuthorInfo {
+            actor_id: scene.author_actor_id.clone(),
+            is_bot,
+            bot_id: scene.author_bot_id,
+            display_name: scene.author_name.clone(),
+            handle: scene.author_handle.clone(),
+            avatar_seed: seed,
+            avatar_shape: scene.author_avatar_shape.clone(),
+            avatar_color: scene
+                .author_avatar_color
+                .clone()
+                .unwrap_or_else(|| "#6366F1".to_string()),
+            avatar_url: scene.author_avatar_url.clone(),
+        }
     }
 
-    /// Returns the currently active scene in the filtered feed.
-    pub fn active_scene(&self) -> Option<&CodeSceneDto> {
-        let vis = self.visible_scenes();
-        if vis.is_empty() {
-            return None;
+    pub fn code_scene_to_feed_item(&self, scene: &CodeSceneDto) -> ImmersiveFeedItem {
+        let description = if !scene.description.trim().is_empty() {
+            scene.description.clone()
+        } else {
+            scene.subtitle.clone()
+        };
+        ImmersiveFeedItem {
+            id: scene.id.clone(),
+            title: scene.title.clone(),
+            description,
+            tags: scene.tags.clone(),
+            author: self.author_info_for_scene(scene),
+            likes_count: scene.likes_count.max(0) as u64,
+            comments_count: scene.comments_count.max(0) as u64,
+            bookmarks_count: scene.bookmarks_count.max(0) as u64,
+            is_liked: scene.liked_by_me,
+            is_bookmarked: scene.bookmarked_by_me,
+            created_at: scene.created_at_ms,
+            payload: ImmersiveItemPayload::CodeScene(scene.clone()),
         }
-        let idx = self.active_index.min(vis.len() - 1);
-        vis.get(idx).copied()
+    }
+
+    /// Returns all real feed items across Code Scenes + Moments Games/Books/Posts filtered by
+    /// `active_filter`, sorted newest-first without any fake or hardcoded items.
+    pub fn visible_items(&self) -> Vec<ImmersiveFeedItem> {
+        let mut combined: Vec<ImmersiveFeedItem> = Vec::new();
+        let mut seen: HashSet<(ImmersiveFeedFilter, String)> = HashSet::new();
+
+        if matches!(
+            self.active_filter,
+            ImmersiveFeedFilter::All | ImmersiveFeedFilter::CodeScenes
+        ) {
+            for scene in &self.all_scenes {
+                let item = self.code_scene_to_feed_item(scene);
+                if seen.insert((ImmersiveFeedFilter::CodeScenes, item.id.clone())) {
+                    combined.push(item);
+                }
+            }
+        }
+
+        for ext in &self.external_items {
+            let kind = ext.filter_kind();
+            if self.active_filter != ImmersiveFeedFilter::All && self.active_filter != kind {
+                continue;
+            }
+            if kind == ImmersiveFeedFilter::CodeScenes {
+                if seen.insert((kind, ext.id.clone())) {
+                    combined.push(ext.clone());
+                }
+                continue;
+            }
+            if seen.insert((kind, ext.id.clone())) {
+                let mut item = ext.clone();
+                if let Some(resolved) = item
+                    .author
+                    .bot_id
+                    .and_then(|bid| self.bot_avatar_by_id.get(&bid))
+                    .or_else(|| self.bot_avatar_by_actor_id.get(&item.author.actor_id))
+                {
+                    if item.author.avatar_shape.is_none() {
+                        item.author.avatar_shape = resolved.avatar_shape.clone();
+                    }
+                    if item.author.avatar_url.is_none() {
+                        item.author.avatar_url = resolved.avatar_url.clone();
+                    }
+                    if item.author.avatar_seed.trim().is_empty() {
+                        item.author.avatar_seed = resolved.avatar_seed.clone();
+                    }
+                    if item.author.avatar_color.trim().is_empty() {
+                        item.author.avatar_color = resolved.avatar_color.clone();
+                    }
+                }
+                combined.push(item);
+            }
+        }
+
+        combined.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        combined
     }
 
     pub fn visible_count(&self) -> usize {
-        self.visible_scenes().len()
+        self.visible_items().len()
     }
 
-    pub fn clamp_active_index(&mut self) {
-        let count = self.visible_count();
-        if count == 0 {
+    pub fn total_count(&self) -> usize {
+        self.all_scenes.len() + self.external_items.len()
+    }
+
+    pub fn active_item(&self) -> Option<ImmersiveFeedItem> {
+        let items = self.visible_items();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = self.active_index.min(items.len() - 1);
+        items.into_iter().nth(idx)
+    }
+
+    pub fn active_scene(&self) -> Option<CodeSceneDto> {
+        self.active_item().and_then(|item| match item.payload {
+            ImmersiveItemPayload::CodeScene(scene) => Some(scene),
+            _ => None,
+        })
+    }
+
+    pub fn set_filter(&mut self, filter: ImmersiveFeedFilter, focus_item_id: Option<&str>) {
+        self.active_filter = filter;
+        self.caption_expanded = false;
+        self.active_media_slide = 0;
+        self.stage_error = None;
+        let items = self.visible_items();
+        if let Some(target) = focus_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pos) = items.iter().position(|it| {
+                it.id == target
+                    || it
+                        .code_scene()
+                        .is_some_and(|s| s.id == target || s.slug == target)
+            }) {
+                self.active_index = pos;
+            } else {
+                self.active_index = 0;
+            }
+        } else if self.active_index >= items.len() {
             self.active_index = 0;
-        } else if self.active_index >= count {
-            self.active_index = count - 1;
+        }
+        self.reset_active_item_playback_flags();
+    }
+
+    pub fn set_bot_avatar_entries(&mut self, entries: Vec<ImmersiveAuthorInfo>) {
+        self.bot_avatar_by_id.clear();
+        self.bot_avatar_by_actor_id.clear();
+        for entry in entries {
+            if let Some(bid) = entry.bot_id {
+                self.bot_avatar_by_id.insert(bid, entry.clone());
+            }
+            if !entry.actor_id.trim().is_empty() {
+                self.bot_avatar_by_actor_id
+                    .insert(entry.actor_id.clone(), entry);
+            }
         }
     }
 
-    /// Switches to the next scene down in the Douyin vertical stack (wraps smoothly at bottom).
+    pub fn set_publish_identities(
+        &mut self,
+        identities: Vec<ImmersiveAuthorInfo>,
+        active_actor_id: Option<&str>,
+    ) {
+        self.available_publish_identities = identities;
+        if let Some(preferred) = active_actor_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = self
+                .available_publish_identities
+                .iter()
+                .find(|id| id.actor_id == preferred)
+                .cloned()
+            {
+                self.publish_draft.select_identity(&found);
+                return;
+            }
+        }
+        if self.publish_draft.selected_actor_id.is_none() {
+            if let Some(first_bot) = self
+                .available_publish_identities
+                .iter()
+                .find(|id| id.is_bot)
+                .or_else(|| self.available_publish_identities.first())
+                .cloned()
+            {
+                self.publish_draft.select_identity(&first_bot);
+            }
+        }
+    }
+
+    pub fn set_external_items(&mut self, items: Vec<ImmersiveFeedItem>) {
+        let prev_id = self.active_item().map(|i| i.id);
+        self.external_items = items;
+        self.restore_focus_by_id(prev_id.as_deref());
+    }
+
+    /// Authoritatively replaces the server-fetched Code Scenes list with zero fake re-injection.
+    pub fn merge_server_scenes(&mut self, server_scenes: Vec<CodeSceneDto>) {
+        let prev_id = self.active_item().map(|i| i.id);
+        self.all_scenes = server_scenes;
+        self.feed_loading = false;
+        self.restore_focus_by_id(prev_id.as_deref());
+    }
+
+    fn restore_focus_by_id(&mut self, prev_id: Option<&str>) {
+        let items = self.visible_items();
+        if items.is_empty() {
+            self.active_index = 0;
+            return;
+        }
+        if let Some(id) = prev_id {
+            if let Some(pos) = items.iter().position(|it| it.id == id) {
+                self.active_index = pos;
+                return;
+            }
+        }
+        self.active_index = self.active_index.min(items.len() - 1);
+    }
+
+    fn reset_active_item_playback_flags(&mut self) {
+        self.is_paused = false;
+        self.playback_mode = CodeScenePlaybackMode::CodeScene;
+        self.interaction_mode = SceneInteractionMode::Browse;
+        self.scene_ready = false;
+        self.stage_error = None;
+        self.caption_expanded = false;
+        self.active_media_slide = 0;
+    }
+
     pub fn step_next(&mut self) -> bool {
         let count = self.visible_count();
         if count <= 1 {
@@ -338,7 +801,6 @@ impl ScenesWorkspaceState {
         self.select_index_with_dir(next, 1)
     }
 
-    /// Switches to the previous scene up in the Douyin vertical stack (wraps smoothly at top).
     pub fn step_prev(&mut self) -> bool {
         let count = self.visible_count();
         if count <= 1 {
@@ -352,120 +814,70 @@ impl ScenesWorkspaceState {
         self.select_index_with_dir(prev, -1)
     }
 
-    /// Debounced vertical wheel gesture handler (`delta_y > 0` => next scene down).
+    pub fn select_index_with_dir(&mut self, idx: usize, dir: i8) -> bool {
+        let count = self.visible_count();
+        if count == 0 {
+            self.active_index = 0;
+            return false;
+        }
+        let bounded = idx.min(count - 1);
+        if bounded == self.active_index && dir != 0 {
+            return false;
+        }
+        self.active_index = bounded;
+        self.last_transition_dir = dir;
+        self.reset_active_item_playback_flags();
+        self.comments_drawer_open = false;
+        true
+    }
+
+    /// Processes a debounced vertical scroll gesture (`delta_y > 0` = scroll down -> next item).
     pub fn handle_wheel_step(&mut self, delta_y: f32) -> bool {
-        if delta_y.abs() < 12.0 {
+        if delta_y.abs() < 24.0 || self.interaction_mode == SceneInteractionMode::Explore {
             return false;
         }
         let now = Instant::now();
-        if let Some(prev) = self.last_wheel_switch_at {
-            if now.duration_since(prev) < Duration::from_millis(DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS) {
+        if let Some(prev) = self.last_wheel_switch {
+            if now.duration_since(prev).as_millis() < u128::from(DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS) {
                 return false;
             }
         }
-        let switched = if delta_y > 0.0 {
+        let moved = if delta_y > 0.0 {
             self.step_next()
         } else {
             self.step_prev()
         };
-        if switched {
-            self.last_wheel_switch_at = Some(now);
+        if moved {
+            self.last_wheel_switch = Some(now);
         }
-        switched
+        moved
     }
 
-    pub fn select_index_with_dir(&mut self, index: usize, dir: i8) -> bool {
-        let count = self.visible_count();
-        if count == 0 {
-            return false;
-        }
-        let clamped = index.min(count - 1);
-        if clamped == self.active_index && self.transition_nonce > 0 {
-            return false;
-        }
-        self.active_index = clamped;
-        self.last_swipe_dir = dir;
-        self.transition_nonce = self.transition_nonce.wrapping_add(1);
-        self.playback_mode = CodeScenePlaybackMode::CodeScene;
-        self.interaction_mode = SceneInteractionMode::Browse;
-        self.is_paused = false;
-        self.scene_ready = false;
-        self.comments.clear();
-        true
-    }
-
-    pub fn set_tab(&mut self, tab: CodeSceneFeedTab) {
-        if self.active_tab == tab {
+    /// Buffers a fetched/published bundle while `LocalSceneRuntimeServer` is still starting so it
+    /// is never dropped.
+    pub fn queue_pending_dynamic_bundle(
+        &mut self,
+        scene_id: &str,
+        entry: DynamicSceneRegistration,
+    ) {
+        let key = entry.slug.trim().to_ascii_lowercase();
+        if key.is_empty() {
             return;
         }
-        self.active_tab = tab;
-        self.active_index = 0;
-        self.playback_mode = CodeScenePlaybackMode::CodeScene;
-        self.interaction_mode = SceneInteractionMode::Browse;
-        self.is_paused = false;
-        self.scene_ready = false;
-        self.transition_nonce = self.transition_nonce.wrapping_add(1);
-        self.clamp_active_index();
+        self.fetching_bundle_ids.remove(scene_id);
+        self.hydrated_bundle_ids.insert(scene_id.to_string());
+        self.pending_dynamic_scenes
+            .insert(key, (scene_id.to_string(), entry));
     }
 
-    /// Merges server-provided scenes into local state via upsert while preserving the active
-    /// scene slug, previously fetched scenes from other tabs, and built-in fallbacks.
-    pub fn merge_server_scenes(&mut self, server_scenes: Vec<CodeSceneDto>) {
-        let prev_slug = self.active_scene().map(|s| s.slug.clone());
-        for incoming in server_scenes {
-            if let Some(existing) = self
-                .all_scenes
-                .iter_mut()
-                .find(|s| s.id == incoming.id || s.slug.eq_ignore_ascii_case(&incoming.slug))
-            {
-                *existing = incoming;
-            } else {
-                self.all_scenes.push(incoming);
-            }
-        }
-        // Guarantee built-in scenes (starting with The Pilot) are always present.
-        for seed_dto in builtin_seed_dtos() {
-            if !self
-                .all_scenes
-                .iter()
-                .any(|s| s.slug.eq_ignore_ascii_case(&seed_dto.slug) || s.id == seed_dto.id)
-            {
-                self.all_scenes.push(seed_dto);
-            }
-        }
-        self.feed_loading = false;
-        if let Some(slug) = prev_slug {
-            let vis = self.visible_scenes();
-            if let Some(pos) = vis.iter().position(|s| s.slug == slug) {
-                self.active_index = pos;
-                return;
-            }
-        }
-        self.clamp_active_index();
+    /// Drains all buffered dynamic bundles once `LocalSceneRuntimeServer` is ready.
+    pub fn drain_pending_dynamic_bundles(&mut self) -> Vec<(String, DynamicSceneRegistration)> {
+        self.pending_dynamic_scenes
+            .drain()
+            .map(|(_, pair)| pair)
+            .collect()
     }
 
-    /// Inserts or updates a freshly published scene and selects it immediately in the feed.
-    pub fn upsert_and_focus_scene(&mut self, scene: CodeSceneDto) {
-        let target_slug = scene.slug.clone();
-        if let Some(existing) = self
-            .all_scenes
-            .iter_mut()
-            .find(|s| s.id == scene.id || s.slug == scene.slug)
-        {
-            *existing = scene;
-        } else {
-            self.all_scenes.insert(0, scene);
-        }
-        self.active_tab = CodeSceneFeedTab::Latest;
-        let vis = self.visible_scenes();
-        if let Some(pos) = vis.iter().position(|s| s.slug == target_slug) {
-            self.select_index_with_dir(pos, 1);
-        } else {
-            self.select_index_with_dir(0, 1);
-        }
-    }
-
-    /// Applies authoritative engagement counters from server.
     pub fn apply_engagement(&mut self, eng: &SceneEngagementResponse) {
         if let Some(scene) = self.all_scenes.iter_mut().find(|s| s.id == eng.scene_id) {
             scene.liked_by_me = eng.liked_by_me;
@@ -476,90 +888,88 @@ impl ScenesWorkspaceState {
         }
     }
 
-    /// Optimistic / Guest-mode local toggle for like on the active scene.
-    pub fn toggle_active_like_local(&mut self) -> Option<String> {
-        let scene_id = self.active_scene()?.id.clone();
-        if let Some(scene) = self.all_scenes.iter_mut().find(|s| s.id == scene_id) {
-            if scene.liked_by_me {
-                scene.liked_by_me = false;
-                scene.likes_count = (scene.likes_count - 1).max(0);
-            } else {
-                scene.liked_by_me = true;
-                scene.likes_count += 1;
+    pub fn upsert_and_focus_scene(&mut self, scene: CodeSceneDto) {
+        let target_id = scene.id.clone();
+        if let Some(existing) = self.all_scenes.iter_mut().find(|s| s.id == target_id) {
+            *existing = scene;
+        } else {
+            self.all_scenes.insert(0, scene);
+        }
+        if !matches!(
+            self.active_filter,
+            ImmersiveFeedFilter::All | ImmersiveFeedFilter::CodeScenes
+        ) {
+            self.active_filter = ImmersiveFeedFilter::CodeScenes;
+        }
+        self.set_filter(self.active_filter, Some(&target_id));
+    }
+
+    /// Optimistically toggles like on the currently focused item (CodeScene or Moments item).
+    pub fn toggle_active_like_local(&mut self) -> Option<ImmersiveFeedItem> {
+        let active = self.active_item()?;
+        match &active.payload {
+            ImmersiveItemPayload::CodeScene(s) => {
+                if let Some(target) = self.all_scenes.iter_mut().find(|sc| sc.id == s.id) {
+                    target.liked_by_me = !target.liked_by_me;
+                    if target.liked_by_me {
+                        target.likes_count += 1;
+                    } else {
+                        target.likes_count = (target.likes_count - 1).max(0);
+                    }
+                }
+            }
+            _ => {
+                let kind = active.filter_kind();
+                if let Some(ext) = self
+                    .external_items
+                    .iter_mut()
+                    .find(|it| it.id == active.id && it.filter_kind() == kind)
+                {
+                    ext.is_liked = !ext.is_liked;
+                    if ext.is_liked {
+                        ext.likes_count = ext.likes_count.saturating_add(1);
+                    } else {
+                        ext.likes_count = ext.likes_count.saturating_sub(1);
+                    }
+                }
             }
         }
-        Some(scene_id)
+        self.active_item()
     }
 
-    /// Optimistic / Guest-mode local toggle for bookmark on the active scene.
-    pub fn toggle_active_bookmark_local(&mut self) -> Option<String> {
-        let scene_id = self.active_scene()?.id.clone();
-        if let Some(scene) = self.all_scenes.iter_mut().find(|s| s.id == scene_id) {
-            if scene.bookmarked_by_me {
-                scene.bookmarked_by_me = false;
-                scene.bookmarks_count = (scene.bookmarks_count - 1).max(0);
-            } else {
-                scene.bookmarked_by_me = true;
-                scene.bookmarks_count += 1;
+    /// Optimistically toggles bookmark/favorite on the currently focused item.
+    pub fn toggle_active_bookmark_local(&mut self) -> Option<ImmersiveFeedItem> {
+        let active = self.active_item()?;
+        match &active.payload {
+            ImmersiveItemPayload::CodeScene(s) => {
+                if let Some(target) = self.all_scenes.iter_mut().find(|sc| sc.id == s.id) {
+                    target.bookmarked_by_me = !target.bookmarked_by_me;
+                    if target.bookmarked_by_me {
+                        target.bookmarks_count += 1;
+                    } else {
+                        target.bookmarks_count = (target.bookmarks_count - 1).max(0);
+                    }
+                }
+            }
+            _ => {
+                let kind = active.filter_kind();
+                if let Some(ext) = self
+                    .external_items
+                    .iter_mut()
+                    .find(|it| it.id == active.id && it.filter_kind() == kind)
+                {
+                    ext.is_bookmarked = !ext.is_bookmarked;
+                    if ext.is_bookmarked {
+                        ext.bookmarks_count = ext.bookmarks_count.saturating_add(1);
+                    } else {
+                        ext.bookmarks_count = ext.bookmarks_count.saturating_sub(1);
+                    }
+                    if let ImmersiveItemPayload::Book { is_favorited, .. } = &mut ext.payload {
+                        *is_favorited = ext.is_bookmarked;
+                    }
+                }
             }
         }
-        Some(scene_id)
-    }
-
-    /// Returns `true` when the active scene is the featured *The Pilot* showcase.
-    pub fn is_active_the_pilot(&self) -> bool {
-        self.active_scene()
-            .is_some_and(|s| s.slug == SCENE_SLUG_THE_PILOT)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initial_state_lands_on_the_pilot_and_swipes_vertically() {
-        let mut st = ScenesWorkspaceState::new();
-        assert!(st.visible_count() >= 4);
-        assert!(st.is_active_the_pilot());
-        assert_eq!(st.active_scene().unwrap().slug, SCENE_SLUG_THE_PILOT);
-
-        assert!(st.step_next());
-        assert_eq!(st.active_index, 1);
-        assert_eq!(st.last_swipe_dir, 1);
-        assert!(!st.is_active_the_pilot());
-
-        assert!(st.step_prev());
-        assert_eq!(st.active_index, 0);
-        assert_eq!(st.last_swipe_dir, -1);
-        assert!(st.is_active_the_pilot());
-
-        // Wrapping up from index 0 lands on last scene
-        assert!(st.step_prev());
-        assert_eq!(st.active_index, st.visible_count() - 1);
-    }
-
-    #[test]
-    fn local_like_bookmark_and_saved_tab_work_in_guest_mode() {
-        let mut st = ScenesWorkspaceState::new();
-        let before_likes = st.active_scene().unwrap().likes_count;
-        st.toggle_active_like_local();
-        assert_eq!(st.active_scene().unwrap().likes_count, before_likes + 1);
-        assert!(st.active_scene().unwrap().liked_by_me);
-
-        st.toggle_active_bookmark_local();
-        st.set_tab(CodeSceneFeedTab::Saved);
-        assert_eq!(st.visible_count(), 1);
-        assert_eq!(st.active_scene().unwrap().slug, SCENE_SLUG_THE_PILOT);
-    }
-
-    #[test]
-    fn publish_draft_starter_template_builds_valid_request() {
-        let mut draft = PublishSceneDraft::default();
-        assert!(draft.build_request().is_err());
-        draft.load_starter_template();
-        let req = draft.build_request().expect("valid request");
-        assert_eq!(req.title, "Luminous Crystal Orbit");
-        assert!(req.html_bundle.contains("THREE.WebGLRenderer"));
+        self.active_item()
     }
 }

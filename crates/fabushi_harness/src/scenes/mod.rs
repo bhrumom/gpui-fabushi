@@ -1,27 +1,36 @@
 //! Unified Fabushi Code Scenes runtime kernel (`fabushi_harness::scenes`).
 //!
-//! Single authoritative Layer-1 engine shared by Desktop and Server:
-//! - Curated built-in interactive WebGL2/Three.js code scenes (headlined by *The Pilot*
-//!   from `RezAIT00/agent-demos/prompts/the-pilot`, bundled offline with Three.js r180)
+//! Single authoritative Layer-1 engine shared by Desktop, Server, and Agents:
+//! - Complete offline Three.js r180 ES module pair (`three.module.min.js` + `three.core.min.js`)
 //! - Fail-closed URL & HTML bundle validation
 //! - Sandboxed loopback scene runtime server (`127.0.0.1:0` with 128-bit CSPRNG path token)
-//!   supporting both live interactive code playback and 4:5 HD video toggle, plus Douyin-style
-//!   vertical swipe bridge events.
+//!   supporting live interactive HTML/Canvas/WebGL/Three.js scenes, video toggle, vertical swipe
+//!   bridge events, and JS/WebGL error telemetry
+//! - Host-verified `fabushi_scene_publish` Bot tool specification & argument validator
 
-pub mod builtin_html;
-pub mod catalog;
+pub mod runtime_html;
 pub mod runtime_server;
+pub mod tools;
+pub mod vendor;
 
-pub use builtin_html::{
+pub use runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
-};
-pub use catalog::{
-    BuiltinCodeSceneSeed, SCENE_SLUG_CYBER_INK, SCENE_SLUG_ORBITAL_PENDULUM, SCENE_SLUG_THE_PILOT,
-    SCENE_SLUG_TORUS_CATHEDRAL, builtin_code_scenes, builtin_scene_by_slug,
-    builtin_scene_html_by_slug, builtin_scene_poster_by_slug, bundled_three_r180_module_js,
 };
 pub use runtime_server::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
+};
+pub use tools::{
+    MAX_SCENE_TOOL_CONTROLS_HINT_CHARS, MAX_SCENE_TOOL_DESCRIPTION_CHARS,
+    MAX_SCENE_TOOL_DURATION_SECS, MAX_SCENE_TOOL_SUBTITLE_CHARS, MAX_SCENE_TOOL_TAG_CHARS,
+    MAX_SCENE_TOOL_TAGS, MAX_SCENE_TOOL_TECH_STACK, MAX_SCENE_TOOL_TITLE_CHARS,
+    ParsedSceneToolCall, SCENE_TOOL_NAME_PUBLISH, SCENE_TOOL_NAMES, SCENE_TOOL_SCENE_NAME,
+    ScenePublishArgs, SceneToolSpec, is_scene_tool, normalize_scene_runtime_kind,
+    parse_scene_publish_args, parse_scene_tool_call, register_scene_tools_into_catalog,
+    scene_tool_specs,
+};
+pub use vendor::{
+    THREE_R180_VENDOR_PREFIX, bundled_three_r180_core_js, bundled_three_r180_module_js,
+    resolve_vendor_three_asset, three_core_js_bytes, three_module_js_bytes,
 };
 
 /// Maximum accepted scene HTML bundle size (2 MiB).
@@ -86,7 +95,7 @@ pub fn validate_scene_resource_url(raw: &str, field_name: &str) -> Result<String
     Ok(trimmed.to_string())
 }
 
-/// Validates a user-submitted HTML scene bundle before storing or rendering it.
+/// Validates a user-submitted or Bot-submitted HTML scene bundle before storing or rendering it.
 pub fn validate_scene_html_bundle(html: &str) -> Result<String, String> {
     let trimmed = html.trim();
     if trimmed.is_empty() {
@@ -113,7 +122,9 @@ pub fn validate_scene_html_bundle(html: &str) -> Result<String, String> {
     }
     // Block raw file:// links or host-bridge injection attempts inside untrusted community scenes.
     if lower.contains("file:///") || lower.contains("fabushi-app://") {
-        return Err("html_bundle may not reference local file:// or fabushi-app:// URIs".to_string());
+        return Err(
+            "html_bundle may not reference local file:// or fabushi-app:// URIs".to_string(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -124,7 +135,10 @@ mod tests {
 
     #[test]
     fn sanitize_slug_normalizes_and_bounds() {
-        assert_eq!(sanitize_scene_slug("The Pilot! (5-Tier Mech)"), "the-pilot-5-tier-mech");
+        assert_eq!(
+            sanitize_scene_slug("Harmonic Wave Field (WebGL2)!"),
+            "harmonic-wave-field-webgl2"
+        );
         assert_eq!(sanitize_scene_slug("   ---   "), "code-scene");
         let long = "a".repeat(120);
         assert_eq!(sanitize_scene_slug(&long).len(), MAX_SCENE_SLUG_LEN);
@@ -133,21 +147,17 @@ mod tests {
     #[test]
     fn validate_scene_url_blocks_ssrf_and_allows_public_and_safe_assets() {
         assert!(
-            validate_scene_resource_url(
-                "https://github.com/RezAIT00/agent-demos/tree/main/prompts/the-pilot",
-                "source_repo_url"
-            )
-            .is_ok()
+            validate_scene_resource_url("https://example.com/demos/wave-garden", "source_repo_url")
+                .is_ok()
         );
         assert!(
-            validate_scene_resource_url(
-                "/api/v1/fabushi/scenes/assets/the-pilot/poster.jpg",
-                "cover_image_url"
-            )
-            .is_ok()
+            validate_scene_resource_url("/api/v1/media/scenes/wave-poster.jpg", "cover_image_url")
+                .is_ok()
         );
         assert!(validate_scene_resource_url("http://127.0.0.1:8080/x", "video_url").is_err());
-        assert!(validate_scene_resource_url("http://169.254.169.254/latest", "video_url").is_err());
+        assert!(
+            validate_scene_resource_url("http://169.254.169.254/latest", "video_url").is_err()
+        );
         assert!(validate_scene_resource_url("file:///etc/passwd", "video_url").is_err());
         assert!(
             validate_scene_resource_url("/api/v1/fabushi/scenes/assets/../secret", "cover")
@@ -157,9 +167,16 @@ mod tests {
 
     #[test]
     fn validate_html_bundle_accepts_scene_and_rejects_invalid() {
-        assert!(validate_scene_html_bundle("<!doctype html><html><body><canvas></canvas></body></html>").is_ok());
+        assert!(
+            validate_scene_html_bundle(
+                "<!doctype html><html><body><canvas></canvas></body></html>"
+            )
+            .is_ok()
+        );
         assert!(validate_scene_html_bundle("").is_err());
         assert!(validate_scene_html_bundle("plain text without markup").is_err());
-        assert!(validate_scene_html_bundle("<script>fetch('file:///etc/passwd')</script>").is_err());
+        assert!(
+            validate_scene_html_bundle("<script>fetch('file:///etc/passwd')</script>").is_err()
+        );
     }
 }

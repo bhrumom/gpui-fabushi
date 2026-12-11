@@ -516,6 +516,7 @@ async fn private_visibility_bypasses_ai_moderation_with_zero_quota_and_isolates_
             cover_image_url: None,
             html_bundle: "<!doctype html><html><body><canvas></canvas></body></html>".to_string(),
             visibility: ContentVisibility::Private,
+            ..Default::default()
         }).unwrap()),
     )
     .await;
@@ -1162,6 +1163,7 @@ async fn verifier_regression_guards_private_leaks_signal_report_and_creation_dra
             cover_image_url: None,
             html_bundle: "<!doctype html><html><body><canvas></canvas></body></html>".to_string(),
             visibility: ContentVisibility::Private,
+            ..Default::default()
         }).unwrap()),
     )
     .await;

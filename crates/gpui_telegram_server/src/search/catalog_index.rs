@@ -21,7 +21,8 @@ const PUBLIC_CATALOG_COLS: &str = r#"
     genres_text, tags_text, searchable_text, cover_json, age_rating,
     snapshot_json, published_version, featured_rank,
     rating_avg, rating_count, engagement_count, save_or_install_count,
-    popularity_score, published_at_ms, updated_at_ms
+    popularity_score, published_at_ms, updated_at_ms,
+    creator_bot_user_id, creator_bot_name, creator_avatar_url
 "#;
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,9 @@ struct PublicCatalogRow {
     popularity_score: f64,
     published_at_ms: i64,
     updated_at_ms: i64,
+    creator_bot_user_id: Option<i64>,
+    creator_bot_name: Option<String>,
+    creator_avatar_url: Option<String>,
 }
 
 impl PublicCatalogRow {
@@ -85,6 +89,9 @@ impl PublicCatalogRow {
             popularity_score: row.get(22)?,
             published_at_ms: row.get(23)?,
             updated_at_ms: row.get(24)?,
+            creator_bot_user_id: row.get(25)?,
+            creator_bot_name: row.get(26)?,
+            creator_avatar_url: row.get(27)?,
         })
     }
 
@@ -100,10 +107,14 @@ impl PublicCatalogRow {
 
     fn to_dto(&self) -> PublicCatalogItemDto {
         let snap = serde_json::from_str::<UserCreationDto>(&self.snapshot_json).ok();
-        let creator_bot_user_id = snap
+        let snap_bot_id = snap
             .as_ref()
             .and_then(|s| s.creator_bot_user_id)
             .filter(|&id| id > 0);
+        let creator_bot_user_id = self
+            .creator_bot_user_id
+            .filter(|&id| id > 0)
+            .or(snap_bot_id);
         let creator_chat_id = snap
             .as_ref()
             .and_then(|s| s.creator_chat_id)
@@ -134,6 +145,8 @@ impl PublicCatalogRow {
             featured_rank: self.featured_rank,
             deep_link: self.kind.deep_link_uri(&self.creation_id),
             payload,
+            creator_bot_name: self.creator_bot_name.clone(),
+            creator_avatar_url: self.creator_avatar_url.clone(),
         }
     }
 
@@ -517,6 +530,7 @@ impl PublicCatalogSearchService {
                            p.snapshot_json, p.published_version, p.featured_rank,
                            p.rating_avg, p.rating_count, p.engagement_count, p.save_or_install_count,
                            p.popularity_score, p.published_at_ms, p.updated_at_ms,
+                           p.creator_bot_user_id, p.creator_bot_name, p.creator_avatar_url,
                            bm25(public_catalog_fts, 0.0, 0.0, 10.0, 5.0, 3.0, 4.0, 4.0, 5.0, 1.0) AS bm25_rank
                     FROM public_catalog_fts
                     JOIN public_catalog_entries p ON p.creation_id = public_catalog_fts.creation_id
@@ -530,7 +544,7 @@ impl PublicCatalogSearchService {
                 if let Ok(mut stmt) = conn.prepare(&fts_sql) {
                     let map_fts_row = |row: &Row<'_>| -> rusqlite::Result<(PublicCatalogRow, f64)> {
                         let rec = PublicCatalogRow::from_row(row)?;
-                        let rank: f64 = row.get(25)?;
+                        let rank: f64 = row.get(28)?;
                         let bonus = if rank.is_finite() { (-rank).max(0.5) } else { 0.5 };
                         Ok((rec, bonus))
                     };

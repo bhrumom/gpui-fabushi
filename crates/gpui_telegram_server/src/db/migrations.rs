@@ -148,6 +148,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             68,
             crate::db::miniapp_auth_payments_store::MIGRATION_V68_MINIAPP_ENTITLEMENTS,
         ),
+        (
+            69,
+            crate::db::scenes_store::MIGRATION_V69_SCENES_BOT_BINDING_AND_CLEANUP,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

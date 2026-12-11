@@ -8,6 +8,7 @@ use fabushi_harness::feed::{
     DEFAULT_COVER_PRESET, FeedAuthorKind, FeedMomentComment, FeedMomentProfile, FeedPost,
     MAX_MOMENT_TAGS, MomentActorIdentity, MomentRankMode, UserRecommendationBrief,
 };
+use gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneDto;
 use gpui_telegram_proto::fabushi_shop_contracts::{
     DEFAULT_SHOP_GOODS_CATEGORY, FabushiShopGoodsDto, FabushiShopGoodsStatus,
 };
@@ -43,6 +44,8 @@ pub enum MomentsProfileTab {
     #[default]
     Posts,
     Media,
+    /// Integrated Code Scenes (`代码场景`) tab.
+    CodeScenes,
     /// Integrated Music (`音乐`) works & albums tab.
     Music,
     /// Integrated Books (`图书`) library & reader tab.
@@ -55,10 +58,13 @@ pub enum MomentsProfileTab {
 }
 
 impl MomentsProfileTab {
-    /// Returns `true` for the four integrated vertical tabs (`Music`, `Books`, `Games`, `Shop`)
+    /// Returns `true` for the five integrated vertical tabs (`CodeScenes`, `Music`, `Books`, `Games`, `Shop`)
     /// that replace the post composer and post timeline with dedicated vertical surfaces.
     pub const fn is_vertical_tab(self) -> bool {
-        matches!(self, Self::Music | Self::Books | Self::Games | Self::Shop)
+        matches!(
+            self,
+            Self::CodeScenes | Self::Music | Self::Books | Self::Games | Self::Shop
+        )
     }
 
     /// Maps a [`MomentsFeedTab`] onto the corresponding [`MomentsProfileTab`] so deep links
@@ -66,6 +72,7 @@ impl MomentsProfileTab {
     pub const fn from_feed_tab(tab: MomentsFeedTab) -> Self {
         match tab {
             MomentsFeedTab::Media => Self::Media,
+            MomentsFeedTab::CodeScenes => Self::CodeScenes,
             MomentsFeedTab::Music => Self::Music,
             MomentsFeedTab::Books => Self::Books,
             MomentsFeedTab::Games => Self::Games,
@@ -84,6 +91,8 @@ pub enum MomentsFeedTab {
     All,
     /// Posts containing image attachments (1–9 photos).
     Media,
+    /// Integrated Code Scenes (`代码场景`) tab.
+    CodeScenes,
     /// Integrated Music (`音乐`) works & albums tab.
     Music,
     /// Integrated Books (`图书`) library & reader tab.
@@ -99,14 +108,17 @@ pub enum MomentsFeedTab {
 }
 
 impl MomentsFeedTab {
-    /// Returns `true` for the four integrated vertical tabs (`Music`, `Books`, `Games`, `Shop`)
+    /// Returns `true` for the five integrated vertical tabs (`CodeScenes`, `Music`, `Books`, `Games`, `Shop`)
     /// that replace the post composer and post timeline with dedicated vertical surfaces.
     pub const fn is_vertical_tab(self) -> bool {
-        matches!(self, Self::Music | Self::Books | Self::Games | Self::Shop)
+        matches!(
+            self,
+            Self::CodeScenes | Self::Music | Self::Books | Self::Games | Self::Shop
+        )
     }
 }
 
-/// Ownership filter shared by the Moments `音乐` and `图书` tabs (`全部作品` / `我的作品`).
+/// Ownership filter shared by the Moments `音乐`, `图书`, and `代码场景` tabs (`全部作品` / `我的作品`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MomentsWorksFilter {
     #[default]
@@ -154,6 +166,13 @@ pub struct MomentsMusicTrackItem {
     pub owner_user_id: i64,
     pub creator_bot_user_id: Option<i64>,
     pub creator_actor_id: Option<String>,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub bot_display_name: Option<String>,
+    pub bot_avatar_url: Option<String>,
+    pub bot_avatar_seed: Option<String>,
+    pub bot_avatar_shape: Option<String>,
+    pub bot_avatar_color: Option<String>,
 }
 
 /// Lightweight album card ViewModel pushed from `AppShell` into the Moments `音乐` tab (`专辑`).
@@ -200,6 +219,7 @@ pub struct MomentsBookItem {
     pub estimated_read_mins: u32,
     pub progress_percent: u8,
     pub finished: bool,
+    pub favorited: bool,
     pub cover_image_url: Option<String>,
     pub cover_emoji: String,
     pub cover_accent_hex: u32,
@@ -210,6 +230,13 @@ pub struct MomentsBookItem {
     pub owner_user_id: i64,
     pub creator_bot_user_id: Option<i64>,
     pub creator_actor_id: Option<String>,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub bot_display_name: Option<String>,
+    pub bot_avatar_url: Option<String>,
+    pub bot_avatar_seed: Option<String>,
+    pub bot_avatar_shape: Option<String>,
+    pub bot_avatar_color: Option<String>,
 }
 
 /// Inline `发表图书` form draft inside the Moments `图书` tab.
@@ -260,6 +287,13 @@ pub struct MomentsGameItem {
     pub creator_bot_user_id: Option<i64>,
     pub creator_actor_id: Option<String>,
     pub creator_bot_username: Option<String>,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub bot_display_name: Option<String>,
+    pub bot_avatar_url: Option<String>,
+    pub bot_avatar_seed: Option<String>,
+    pub bot_avatar_shape: Option<String>,
+    pub bot_avatar_color: Option<String>,
 }
 
 /// Inline WeChat-Shop-style publish/edit goods form state inside the Moments `商品` tab.
@@ -575,6 +609,10 @@ pub struct MomentsUiState {
     pub games: Vec<MomentsGameItem>,
     pub active_game_id: Option<String>,
     pub games_filter: MomentsGamesFilter,
+    // Integrated Code Scenes (`代码场景`) tab snapshot & filter
+    pub code_scenes: Vec<gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneDto>,
+    pub code_scenes_loading: bool,
+    pub code_scenes_filter: MomentsWorksFilter,
     // Integrated WeChat-Shop-style Goods (`商品`) tab snapshot & inline editor
     pub shop_goods: Vec<FabushiShopGoodsDto>,
     pub shop_filter: MomentsShopFilter,
@@ -844,7 +882,8 @@ impl MomentsUiState {
                     MomentsProfileTab::Posts => is_actor_post(p, actor_id),
                     MomentsProfileTab::Media => is_actor_post(p, actor_id) && !p.media.is_empty(),
                     MomentsProfileTab::Likes => self.is_post_liked_by(p, actor_id),
-                    MomentsProfileTab::Music
+                    MomentsProfileTab::CodeScenes
+                    | MomentsProfileTab::Music
                     | MomentsProfileTab::Books
                     | MomentsProfileTab::Games
                     | MomentsProfileTab::Shop => false,
@@ -1085,6 +1124,26 @@ impl MomentsUiState {
             })
             .collect()
     }
+
+    /// Filters published Code Scenes for the current view (strictly actor-scoped on Bot/Profile
+    /// homepages; global + optional `Mine` filter on Global Moments).
+    pub fn visible_code_scenes(&self, is_zh: bool) -> Vec<&CodeSceneDto> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.code_scenes
+            .iter()
+            .filter(|scene| {
+                if let Some(ref actor) = scoped {
+                    code_scene_belongs_to_actor(scene, actor)
+                } else {
+                    self.code_scenes_filter == MomentsWorksFilter::All
+                        || self.is_controlled_actor(&scene.author_actor_id)
+                        || scene
+                            .author_bot_id
+                            .is_some_and(|bid| self.is_controlled_actor(&format!("bot:{bid}")))
+                }
+            })
+            .collect()
+    }
 }
 
 /// Normalizes actor IDs across Moments (`bot:<id>` / `user:<id>`) and Community/ATProto
@@ -1280,6 +1339,30 @@ pub fn shop_goods_belongs_to_actor(
         seller_bot_id,
         (goods.owner_user_id > 0).then_some(goods.owner_user_id),
         None,
+    )
+}
+
+pub fn code_scene_belongs_to_actor(
+    scene: &CodeSceneDto,
+    actor: &MomentsIdentityOption,
+) -> bool {
+    let author_bot_id = scene.author_bot_id.filter(|&id| id > 0);
+    let author_actor_id = (!scene.author_actor_id.trim().is_empty())
+        .then_some(scene.author_actor_id.as_str());
+    let author_handle = (!scene.author_handle.trim().is_empty())
+        .then_some(scene.author_handle.as_str());
+    if scene.author_kind.eq_ignore_ascii_case("bot")
+        && author_bot_id.is_none()
+        && author_actor_id.is_none()
+    {
+        return false;
+    }
+    work_belongs_to_actor(
+        actor,
+        author_actor_id,
+        author_bot_id,
+        author_actor_id.and_then(parse_user_id_from_actor_id),
+        author_handle,
     )
 }
 
@@ -1579,6 +1662,10 @@ mod tests {
             MomentsProfileTab::Media
         );
         assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::CodeScenes),
+            MomentsProfileTab::CodeScenes
+        );
+        assert_eq!(
             MomentsProfileTab::from_feed_tab(MomentsFeedTab::Music),
             MomentsProfileTab::Music
         );
@@ -1606,6 +1693,7 @@ mod tests {
         assert!(!MomentsFeedTab::Media.is_vertical_tab());
         assert!(!MomentsFeedTab::ActorPosts.is_vertical_tab());
         assert!(!MomentsFeedTab::Liked.is_vertical_tab());
+        assert!(MomentsFeedTab::CodeScenes.is_vertical_tab());
         assert!(MomentsFeedTab::Music.is_vertical_tab());
         assert!(MomentsFeedTab::Books.is_vertical_tab());
         assert!(MomentsFeedTab::Games.is_vertical_tab());
@@ -1640,6 +1728,13 @@ mod tests {
             owner_user_id: 42,
             creator_bot_user_id: None,
             creator_actor_id: Some("user:42".into()),
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let game = MomentsGameItem {
             id: "fapp_snake".into(),
@@ -1661,6 +1756,13 @@ mod tests {
             creator_bot_user_id: None,
             creator_actor_id: Some("user:42".into()),
             creator_bot_username: None,
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let goods = FabushiShopGoodsDto {
             id: "fgoods_9".into(),
@@ -1768,6 +1870,13 @@ mod tests {
             owner_user_id: 42,
             creator_bot_user_id: Some(600_011),
             creator_actor_id: Some("bot:600011".into()),
+            bot_id: Some(600_011),
+            bot_username: Some("bot_eleven".into()),
+            bot_display_name: Some("11".into()),
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let album_eleven = MomentsMusicAlbumItem {
             creation_id: "cr_eleven_lamp".into(),
@@ -1805,6 +1914,13 @@ mod tests {
             owner_user_id: 42,
             creator_bot_user_id: None,
             creator_actor_id: Some("user:42".into()),
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let track_other_public = MomentsMusicTrackItem {
             creation_id: "cr_other_99".into(),
@@ -1826,6 +1942,13 @@ mod tests {
             owner_user_id: 99,
             creator_bot_user_id: None,
             creator_actor_id: Some("user:99".into()),
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
 
         let book_eleven = MomentsBookItem {
@@ -1838,6 +1961,7 @@ mod tests {
             estimated_read_mins: 2,
             progress_percent: 0,
             finished: false,
+            favorited: false,
             cover_image_url: None,
             cover_emoji: "📖".into(),
             cover_accent_hex: 0xD97706,
@@ -1848,6 +1972,13 @@ mod tests {
             owner_user_id: 42,
             creator_bot_user_id: Some(600_011),
             creator_actor_id: Some("bot:600011".into()),
+            bot_id: Some(600_011),
+            bot_username: Some("bot_eleven".into()),
+            bot_display_name: Some("11".into()),
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let book_human = MomentsBookItem {
             creation_id: "cr_book_human".into(),
@@ -1859,6 +1990,7 @@ mod tests {
             estimated_read_mins: 3,
             progress_percent: 0,
             finished: false,
+            favorited: false,
             cover_image_url: None,
             cover_emoji: "📖".into(),
             cover_accent_hex: 0xD97706,
@@ -1869,6 +2001,13 @@ mod tests {
             owner_user_id: 42,
             creator_bot_user_id: None,
             creator_actor_id: Some("user:42".into()),
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
 
         let game_eleven = MomentsGameItem {
@@ -1891,6 +2030,13 @@ mod tests {
             creator_bot_user_id: Some(600_011),
             creator_actor_id: Some("bot:600011".into()),
             creator_bot_username: Some("bot_eleven".into()),
+            bot_id: Some(600_011),
+            bot_username: Some("bot_eleven".into()),
+            bot_display_name: Some("11".into()),
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
         let game_store_unattributed = MomentsGameItem {
             id: "com.store.chess".into(),
@@ -1912,6 +2058,13 @@ mod tests {
             creator_bot_user_id: None,
             creator_actor_id: None,
             creator_bot_username: None,
+            bot_id: None,
+            bot_username: None,
+            bot_display_name: None,
+            bot_avatar_url: None,
+            bot_avatar_seed: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
         };
 
         let goods_eleven = FabushiShopGoodsDto {
@@ -1938,6 +2091,72 @@ mod tests {
             status: FabushiShopGoodsStatus::OnSale,
             ..Default::default()
         };
+        let make_scene = |id: &str,
+                          slug: &str,
+                          title: &str,
+                          author_actor_id: &str,
+                          author_kind: &str,
+                          author_bot_id: Option<i64>,
+                          author_name: &str,
+                          author_handle: &str| CodeSceneDto {
+            id: id.into(),
+            slug: slug.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            description: String::new(),
+            author_name: author_name.into(),
+            author_handle: author_handle.into(),
+            author_actor_id: author_actor_id.into(),
+            author_kind: author_kind.into(),
+            author_bot_id,
+            author_avatar_shape: None,
+            author_avatar_color: None,
+            author_avatar_url: None,
+            runtime_kind: Default::default(),
+            aspect_ratio: "4:5".into(),
+            duration_secs: 0,
+            tags: Vec::new(),
+            controls_hint: String::new(),
+            tech_stack: Vec::new(),
+            source_repo_url: None,
+            video_url: None,
+            cover_image_url: None,
+            bundle_url: None,
+            is_builtin: false,
+            featured: false,
+            pinned_order: 0,
+            likes_count: 0,
+            bookmarks_count: 0,
+            views_count: 0,
+            comments_count: 0,
+            liked_by_me: false,
+            bookmarked_by_me: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            visibility: Default::default(),
+            moderation_status: None,
+            moderation_summary: None,
+        };
+        let scene_eleven = make_scene(
+            "scene_11",
+            "scene-11",
+            "十一的星环",
+            "bot:600011",
+            "bot",
+            Some(600_011),
+            "11",
+            "@bot_eleven",
+        );
+        let scene_human = make_scene(
+            "scene_human",
+            "scene-human",
+            "Owner Shader",
+            "user:42",
+            "human",
+            None,
+            "Owner",
+            "@owner",
+        );
 
         let mut st = MomentsUiState {
             entry_context: MomentsEntryContext::Bot {
@@ -1949,6 +2168,7 @@ mod tests {
             identities: vec![human.clone(), bot_eleven.clone(), bot_wechat.clone()],
             active_identity_id: "user:42".into(),
             bound_bot_identity: Some(bot_wechat.clone()),
+            code_scenes: vec![scene_eleven.clone(), scene_human.clone()],
             music_tracks: vec![
                 track_eleven.clone(),
                 track_human.clone(),
@@ -1962,25 +2182,33 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. WeChat Bot homepage MUST NOT show 11's private music/books/games/goods or human works.
+        // 1. WeChat Bot homepage MUST NOT show 11's private music/books/games/goods/scenes or human works.
         assert_eq!(
             st.scoped_works_actor(true).map(|a| a.actor_id),
             Some("bot:600022".to_string())
         );
         assert!(st.can_author_works_in_current_view(true));
         assert_eq!(st.works_author_identity(true).actor_id, "bot:600022");
+        assert!(st.visible_code_scenes(true).is_empty());
         assert!(st.visible_music_tracks(true).is_empty());
         assert!(st.visible_music_albums(true).is_empty());
         assert!(st.visible_books(true).is_empty());
         assert!(st.actor_scoped_games(true).is_empty());
         assert!(st.actor_scoped_shop_goods(true).is_empty());
 
-        // 2. Switching to Bot 11's homepage shows strictly Bot 11's music, book, game, and goods.
+        // 2. Switching to Bot 11's homepage shows strictly Bot 11's scenes, music, book, game, and goods.
         st.entry_context = MomentsEntryContext::Bot {
             chat_id: 1101,
             bot_user_id: 600_011,
         };
         st.bound_bot_identity = Some(bot_eleven.clone());
+        assert_eq!(
+            st.visible_code_scenes(true)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["scene_11"]
+        );
         assert_eq!(
             st.visible_music_tracks(true)
                 .iter()
@@ -2020,6 +2248,13 @@ mod tests {
         assert!(st.can_author_works_in_current_view(true));
         assert_eq!(st.works_author_identity(true).actor_id, "user:42");
         assert_eq!(
+            st.visible_code_scenes(true)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["scene_human"]
+        );
+        assert_eq!(
             st.visible_music_tracks(true)
                 .iter()
                 .map(|t| t.creation_id.as_str())
@@ -2046,6 +2281,7 @@ mod tests {
             actor_id: "user:99".into(),
         };
         assert!(!st.can_author_works_in_current_view(true));
+        assert!(st.visible_code_scenes(true).is_empty());
         assert_eq!(
             st.visible_music_tracks(true)
                 .iter()
@@ -2066,6 +2302,7 @@ mod tests {
         st.sub_view = MomentsSubView::Feed;
         st.music_filter = MomentsWorksFilter::All;
         assert!(st.scoped_works_actor(true).is_none());
+        assert_eq!(st.visible_code_scenes(true).len(), 2);
         assert_eq!(st.visible_music_tracks(true).len(), 3);
         assert_eq!(st.actor_scoped_games(true).len(), 2);
         st.music_filter = MomentsWorksFilter::Mine;

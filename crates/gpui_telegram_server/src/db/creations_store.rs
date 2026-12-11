@@ -772,6 +772,87 @@ fn owner_can_publish_media_tx(
     Ok(false)
 }
 
+fn resolve_catalog_creator_metadata_tx(
+    tx: &Transaction<'_>,
+    snapshot: &UserCreationDto,
+) -> (Option<i64>, Option<String>, Option<String>) {
+    let bot_id = snapshot.creator_bot_user_id.filter(|&id| id > 0);
+    let creator_bot_name = bot_id.and_then(|bid| {
+        let from_registry: Option<(String, String)> = tx
+            .query_row(
+                "SELECT display_name, username FROM bots_registry WHERE bot_user_id = ?1 LIMIT 1",
+                params![bid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((display_name, username)) = from_registry {
+            let trimmed_disp = display_name.trim();
+            if !trimmed_disp.is_empty() {
+                return Some(trimmed_disp.to_string());
+            }
+            let trimmed_user = username.trim();
+            if !trimmed_user.is_empty() {
+                return Some(trimmed_user.to_string());
+            }
+        }
+        let from_user: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT first_name, username FROM users WHERE user_id = ?1 LIMIT 1",
+                params![bid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((first_name, username)) = from_user {
+            let trimmed_first = first_name.trim();
+            if !trimmed_first.is_empty() {
+                return Some(trimmed_first.to_string());
+            }
+            if let Some(u) = username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(u.to_string());
+            }
+        }
+        None
+    });
+
+    let avatar_user_id = bot_id.unwrap_or(snapshot.owner_user_id);
+    let creator_avatar_url = tx
+        .query_row(
+            "SELECT profile_photo_file_id FROM users WHERE user_id = ?1 LIMIT 1",
+            params![avatar_user_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|fid| format!("/api/v1/media/{fid}"))
+        .or_else(|| {
+            let actor_id = match bot_id {
+                Some(bid) => format!("bot:{bid}"),
+                None => format!("user:{}", snapshot.owner_user_id),
+            };
+            tx.query_row(
+                "SELECT avatar_url FROM fabushi_moments_profiles WHERE actor_id = ?1 LIMIT 1",
+                params![actor_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        });
+
+    (bot_id, creator_bot_name, creator_avatar_url)
+}
+
 fn upsert_public_catalog_tx(
     tx: &Transaction<'_>,
     snapshot: &UserCreationDto,
@@ -792,6 +873,8 @@ fn upsert_public_catalog_tx(
         snapshot.engagement_count,
         snapshot.save_or_install_count,
     );
+    let (creator_bot_user_id, creator_bot_name, creator_avatar_url) =
+        resolve_catalog_creator_metadata_tx(tx, snapshot);
 
     // CRITICAL: Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so FTS5 triggers stay exact.
     tx.execute(
@@ -802,14 +885,16 @@ fn upsert_public_catalog_tx(
             genres_text, tags_text, searchable_text, cover_json, age_rating,
             snapshot_json, published_version, featured_rank,
             rating_avg, rating_count, engagement_count, save_or_install_count,
-            popularity_score, published_at_ms, updated_at_ms
+            popularity_score, published_at_ms, updated_at_ms,
+            creator_bot_user_id, creator_bot_name, creator_avatar_url
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, NULL,
             ?18, ?19, ?20, ?21,
-            ?22, ?23, ?24
+            ?22, ?23, ?24,
+            ?25, ?26, ?27
         )
         ON CONFLICT(creation_id) DO UPDATE SET
             owner_user_id = excluded.owner_user_id,
@@ -834,7 +919,10 @@ fn upsert_public_catalog_tx(
             save_or_install_count = excluded.save_or_install_count,
             popularity_score = excluded.popularity_score,
             published_at_ms = excluded.published_at_ms,
-            updated_at_ms = excluded.updated_at_ms
+            updated_at_ms = excluded.updated_at_ms,
+            creator_bot_user_id = excluded.creator_bot_user_id,
+            creator_bot_name = excluded.creator_bot_name,
+            creator_avatar_url = excluded.creator_avatar_url
         "#,
         params![
             snapshot.creation_id,
@@ -861,6 +949,9 @@ fn upsert_public_catalog_tx(
             popularity,
             published_at_ms,
             now_ms,
+            creator_bot_user_id,
+            creator_bot_name,
+            creator_avatar_url,
         ],
     )
     .map_db()?;

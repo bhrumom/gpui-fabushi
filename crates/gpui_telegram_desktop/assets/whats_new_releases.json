@@ -1,5 +1,70 @@
 [
   {
+    "version": "2.50.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.50.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "动态（Moments）全面整合「代码场景」垂直标签页与统一抖音式全屏沉浸刷入口（「视界 · 刷一刷」与各标签页「沉浸刷」）：收拢原左侧独立「视界」入口至动态体系内，一处即可上下滑动沉浸浏览真实发布的代码场景、游戏、图书与图文动态，并完整继承 Bot 与个人主页作品隔离规则。",
+            "全链路打通智能体（Bot）身份绑定与 `fabushi_scene_publish` 代码场景发布工具：服务端 Migration V69 与公共目录同步补齐 Bot 创作者元数据（头像、昵称、句柄、主机鉴权防冒充），动态页、图书/游戏/代码场景卡片及发布弹窗全面支持选择并展示真实发布 Bot，点击头像即可直达对应 Bot 会话或主页。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "重塑抖音式极简全屏视界布局：彻底移除遮挡画面的 308px 左侧不透明信息面板，还原全屏主舞台、右侧真实发布 Bot 头像与真实点赞/评论/收藏/分享/举报/上下切换交互栏，以及底部紧凑标题栏与点击展开详情抽屉（切换内容自动收起）。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全栈彻底清除内置演示与假数据场景：删除 `fabushi_harness` 内置演示 HTML 与封面、服务端默认种子注入（Migration V69 自动清理历史内置演示行）及桌面端硬编码占位场景，空状态诚实呈现引导操作，所有列表与互动数据均来自真实发布内容。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "根治代码场景 WebGL / WebView 渲染与加载故障：补齐离线 Three.js r180 完整配套包（`three.core.min.js` + `three.module.min.js` 及本地回环与服务端 `/api/v1/fabushi/scenes/vendor/{file}` 双端托管），消除动态 HTML 包尚未注册即导航导致的白屏/404 竞态，修复 macOS `WKWebView` 事件泵未消费与回退/缩放手势劫持 3D 拖拽的问题，并补齐前端错误遥测与场景安全 CSP。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Integrated the Code Scenes tab directly into Moments alongside a unified Douyin-style full-screen vertical browse entry (`Swipe Feed` / `沉浸刷`): retired the standalone left-rail Scenes icon into Moments so users can swipe seamlessly across real published Code Scenes, Games, Books, and Moments posts in one immersive feed with full per-Bot and user homepage isolation.",
+            "Delivered end-to-end Bot creator binding and the host-verified `fabushi_scene_publish` Bot tool: server Migration V69 and the public catalog persist verified Bot identity (avatar, name, handle, and spoof-proof ownership checks), surfacing clickable Bot avatars and attribution across Code Scenes, Games, Books, Moments, and the publish modal."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the immersive viewer into an authentic, uncluttered Douyin layout: removed the bulky 308px opaque left info card in favor of a full-screen stage, a right-rail vertical action stack led by the publishing Bot's real clickable avatar (with live Like, Comment, Bookmark, Share, Report, and Up/Down controls), and a sleek bottom caption strip that expands into a detail sheet on click."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Eliminated all fake, mocked, and pre-seeded Code Scenes across the entire stack: removed built-in demo assets from `fabushi_harness`, purged legacy seeded rows in server SQLite Migration V69, and removed desktop fallback placeholders so fresh feeds show an honest empty state until real content is published."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Code Scene rendering and runtime reliability end-to-end: bundled the missing matching offline Three.js r180 core (`three.core.min.js` paired with `three.module.min.js` on both local loopback and `/api/v1/fabushi/scenes/vendor/{file}`), eliminated the dynamic bundle registration race before WebView navigation, fixed macOS `WKWebView` event draining and navigation/magnification gesture hijacking during 3D drag, and added runtime error telemetry with scene-safe CSP."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.49.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.49.0",

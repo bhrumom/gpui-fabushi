@@ -101,8 +101,8 @@ macro_rules! mirror_unit_enum {
 }
 mirror_unit_enum!(pub enum PersistedContentHubSection <=> ContentHubSection { default Marketplace; Books, Music, Games, AppStore, MyCreations });
 mirror_unit_enum!(pub enum PersistedFullViewBotDockMode <=> FullViewBotDockMode { default MinimizedIcon; ComposerBar, ExpandedChat });
-mirror_unit_enum!(pub enum PersistedMomentsFeedTab <=> MomentsFeedTab { default All; Media, Music, Books, Games, Shop, ActorPosts, Liked });
-mirror_unit_enum!(pub enum PersistedMomentsProfileTab <=> MomentsProfileTab { default Posts; Media, Music, Books, Games, Shop, Likes });
+mirror_unit_enum!(pub enum PersistedMomentsFeedTab <=> MomentsFeedTab { default All; Media, CodeScenes, Music, Books, Games, Shop, ActorPosts, Liked });
+mirror_unit_enum!(pub enum PersistedMomentsProfileTab <=> MomentsProfileTab { default Posts; Media, CodeScenes, Music, Books, Games, Shop, Likes });
 mirror_unit_enum!(pub enum PersistedMomentsWorksFilter <=> MomentsWorksFilter { default All; Mine });
 mirror_unit_enum!(pub enum PersistedMomentsGamesFilter <=> MomentsGamesFilter { default All; Installed, Store });
 mirror_unit_enum!(pub enum PersistedMomentsShopFilter <=> MomentsShopFilter { default OnSale; OffShelf, All });

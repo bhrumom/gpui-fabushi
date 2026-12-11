@@ -293,7 +293,10 @@ impl AppShell {
                 self.open_community_workspace(cx);
             }
             NavDestination::Scenes => {
-                self.open_scenes_workspace(cx);
+                let _ = self.open_moments_vertical_tab(
+                    crate::views::community::MomentsFeedTab::CodeScenes,
+                    cx,
+                );
             }
             NavDestination::OrcaBots => {
                 let _ = self.open_orca_bots_workspace(cx);

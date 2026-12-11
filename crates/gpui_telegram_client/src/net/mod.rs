@@ -270,7 +270,7 @@ pub use scenes_client::ScenesClient;
 pub use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneCommentDto, CodeSceneDto, CodeSceneFeedTab, CodeScenePlaybackMode,
     CodeSceneRuntimeKind, CreateCodeSceneRequest, CreateSceneCommentRequest,
-    DeleteCodeSceneResponse, SCENE_SLUG_THE_PILOT, SceneCommentMutationResponse,
+    DEFAULT_SCENE_AUTHOR_KIND, DeleteCodeSceneResponse, SceneCommentMutationResponse,
     SceneCommentsResponse, SceneEngagementResponse, SceneMutationResponse, ScenesListQuery,
     ScenesListResponse,
 };

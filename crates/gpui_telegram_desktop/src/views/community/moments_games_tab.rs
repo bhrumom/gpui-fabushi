@@ -10,11 +10,12 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::i18n::tr_str;
-use crate::theme::TdesktopThemePalette;
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
+use crate::views::scenes::ImmersiveFeedFilter;
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 use super::editorial_feed_controls::EditorialFeedDisplayMode;
-use super::moments_header::resolve_moment_image_source;
+use super::moments_header::{render_moment_actor_avatar, resolve_moment_image_source};
 use super::moments_state::{
     MomentsGameItem, MomentsGameSource, MomentsGamesFilter, format_moments_play_count,
 };
@@ -61,7 +62,7 @@ pub(super) fn render_moments_games_tab(
         .flex_col()
         .bg(ob.bg_canvas());
 
-    // 1. Clean top action row (`创作游戏小程序   应用商店` + `刷新`)
+    // 1. Clean top action row (`创作游戏小程序   沉浸刷   应用商店` + `刷新`)
     root = root.child(
         div()
             .w_full()
@@ -79,7 +80,7 @@ pub(super) fn render_moments_games_tab(
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .when(can_author, |row| {
                         row.child(
                             div()
@@ -104,6 +105,39 @@ pub(super) fn render_moments_games_tab(
                                 .child(tr_str(lang, "创作游戏小程序", "Create Game MiniApp")),
                         )
                     })
+                    .child(
+                        div()
+                            .id("moments-games-immersive-btn")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded_full()
+                            .bg(ob.accent_soft())
+                            .border_1()
+                            .border_color(ob.accent())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.accent_text())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::OpenImmersiveBrowse {
+                                            filter: ImmersiveFeedFilter::Games,
+                                            focus_item_id: None,
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::HubScenes, 11.5, ob.accent_text()))
+                            .child(tr_str(lang, "沉浸刷", "Swipe")),
+                    )
                     .child(
                         div()
                             .id("moments-games-open-store-btn")
@@ -472,10 +506,79 @@ fn render_game_row(
                     div()
                         .w_full()
                         .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(ob.text_muted())
-                        .child(meta_line),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(game.bot_id.filter(|&id| id > 0), |row, bid| {
+                            let bname = game
+                                .bot_display_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or(game.bot_username.as_deref().filter(|s| !s.trim().is_empty()))
+                                .unwrap_or(game.developer.as_str())
+                                .to_string();
+                            let bseed = game
+                                .bot_avatar_seed
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("bot-{bid}"));
+                            let bot_av = render_moment_actor_avatar(
+                                &format!("bot:{bid}"),
+                                fabushi_harness::feed::FeedAuthorKind::Bot,
+                                &bname,
+                                &bseed,
+                                game.bot_avatar_shape.as_deref(),
+                                game.bot_avatar_color.as_deref(),
+                                game.bot_avatar_url.as_deref(),
+                                media_base_url,
+                                16.0,
+                                pal,
+                            );
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("moments-game-bot-{idx}")))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .hover(|s| s.opacity(0.82))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.emit_action(
+                                                CommunityWorkspaceAction::OpenDmWithActor {
+                                                    linked_user_id: bid,
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(bot_av)
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(0.5))
+                                            .rounded(px(3.5))
+                                            .bg(ob.accent_soft())
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ob.accent_text())
+                                            .child("BOT"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_muted())
+                                .child(meta_line),
+                        ),
                 ),
         )
         .child(

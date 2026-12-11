@@ -21,6 +21,7 @@ use super::moments_header::{
     render_x_underline_tabs_bar,
 };
 use super::moments_music_tab::render_moments_music_tab;
+use super::moments_scenes_tab::render_moments_scenes_tab;
 use super::moments_shop_tab::render_moments_shop_tab;
 use super::moments_state::MomentsProfileTab;
 use super::moments_view::render_moment_feed_card;
@@ -64,6 +65,14 @@ pub(super) fn render_moments_profile_album(
             active: active_tab == MomentsProfileTab::Media,
             on_select: Box::new(|this, cx| {
                 this.set_moment_profile_tab(MomentsProfileTab::Media, cx);
+            }),
+        },
+        XUnderlineTabItem {
+            id: SharedString::from("moments-x-profile-tab-code-scenes"),
+            label: tr_str(lang, "代码场景", "Scenes").to_string(),
+            active: active_tab == MomentsProfileTab::CodeScenes,
+            on_select: Box::new(|this, cx| {
+                this.set_moment_profile_tab(MomentsProfileTab::CodeScenes, cx);
             }),
         },
         XUnderlineTabItem {
@@ -125,6 +134,7 @@ pub(super) fn render_moments_profile_album(
 
     if active_tab.is_vertical_tab() {
         let vertical_body = match active_tab {
+            MomentsProfileTab::CodeScenes => render_moments_scenes_tab(ws, mode, cx),
             MomentsProfileTab::Music => render_moments_music_tab(ws, mode, cx),
             MomentsProfileTab::Books => render_moments_books_tab(ws, mode, cx),
             MomentsProfileTab::Games => render_moments_games_tab(ws, mode, cx),
@@ -191,6 +201,7 @@ fn render_x_profile_empty_state(
     let ob = pal.openbot_palette();
     let (icon, title, subtitle) = match tab {
         MomentsProfileTab::Posts
+        | MomentsProfileTab::CodeScenes
         | MomentsProfileTab::Music
         | MomentsProfileTab::Books
         | MomentsProfileTab::Games

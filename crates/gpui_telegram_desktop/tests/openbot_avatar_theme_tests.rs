@@ -1153,16 +1153,18 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
     assert!((OPENBOT_PAGE_RAIL_WIDTH - 52.0).abs() < f32::EPSILON);
     assert!((EXPANDED_WIDTH - 52.0).abs() < f32::EPSILON);
     assert!((COLLAPSED_WIDTH - 52.0).abs() < f32::EPSILON);
-    assert_eq!(DEFAULT_PINNED_SECTIONS.len(), 4);
+    assert_eq!(DEFAULT_PINNED_SECTIONS.len(), 3);
     assert_eq!(DEFAULT_PINNED_SECTIONS[0], AppleSidebarSection::Workflows);
-    assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
+    assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Community));
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::RemoteComputer));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Music));
-    assert_eq!(PINNABLE_SECTIONS.len(), 11);
+    assert_eq!(PINNABLE_SECTIONS.len(), 10);
     assert!(!AppleSidebarSection::Chats.is_pinnable());
     assert!(!AppleSidebarSection::Marketplace.is_pinnable());
     assert!(!AppleSidebarSection::McpTools.is_pinnable());
     assert!(!AppleSidebarSection::Schedule.is_pinnable());
+    assert!(!AppleSidebarSection::Scenes.is_pinnable());
     assert!(!AppleSidebarSection::Books.is_pinnable());
     assert!(!AppleSidebarSection::Music.is_pinnable());
     assert!(!AppleSidebarSection::Games.is_pinnable());
@@ -1185,6 +1187,7 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
         AppleSidebarSection::Chats,
         AppleSidebarSection::McpTools,
         AppleSidebarSection::Schedule,
+        AppleSidebarSection::Scenes,
         AppleSidebarSection::Music,
         AppleSidebarSection::Books,
         AppleSidebarSection::Games,

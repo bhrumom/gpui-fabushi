@@ -1,14 +1,15 @@
-//! Canonical wire contracts for Fabushi Code Scenes ("视界 · 代码场景" / `/api/v1/fabushi/scenes/*`).
+//! Canonical wire contracts for Fabushi Code Scenes ("动态 · 代码场景" / `/api/v1/fabushi/scenes/*`).
 //!
-//! Powers the Douyin/TikTok-style vertical swipeable interactive code-scene feed across
-//! Desktop, Server, Client, and CLI.
+//! Powers Bot-bound and human-published interactive HTML/Canvas/WebGL/Three.js code scenes inside
+//! Moments ("动态") and the unified Douyin-style immersive vertical browse feed across Desktop,
+//! Server, Client, Agent, and CLI.
 
 use serde::{Deserialize, Serialize};
 
 use crate::moderation_contracts::ContentVisibility;
 
-/// Canonical built-in slug for the featured flagship scene *The Pilot*.
-pub const SCENE_SLUG_THE_PILOT: &str = "the-pilot";
+/// Default author category when omitted on wire payloads (`"human"` or `"bot"`).
+pub const DEFAULT_SCENE_AUTHOR_KIND: &str = "human";
 
 /// Maximum title length (in Unicode scalar values) for a published code scene.
 pub const MAX_SCENE_TITLE_CHARS: usize = 96;
@@ -28,8 +29,16 @@ pub const MAX_SCENE_TECH_STACK: usize = 8;
 pub const MAX_SCENE_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum comment body length.
 pub const MAX_SCENE_COMMENT_CHARS: usize = 500;
-/// Default scene aspect ratio (`4:5`, matching vertical cinematic shorts like *The Pilot*).
+/// Default scene aspect ratio (`4:5`).
 pub const DEFAULT_SCENE_ASPECT_RATIO: &str = "4:5";
+
+fn default_aspect_ratio() -> String {
+    DEFAULT_SCENE_ASPECT_RATIO.to_string()
+}
+
+fn default_author_kind() -> String {
+    DEFAULT_SCENE_AUTHOR_KIND.to_string()
+}
 
 /// Interactive runtime technology powering a code-built scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -83,7 +92,7 @@ pub enum CodeScenePlaybackMode {
     Video,
 }
 
-/// Top-level Douyin-style feed filter tab.
+/// Feed filter tab for listing code scenes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeSceneFeedTab {
@@ -115,7 +124,7 @@ impl CodeSceneFeedTab {
     }
 }
 
-/// Wire DTO describing a published interactive code-built scene in the vertical feed.
+/// Wire DTO describing a published interactive code-built scene.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeSceneDto {
     pub id: String,
@@ -128,8 +137,16 @@ pub struct CodeSceneDto {
     pub author_name: String,
     pub author_handle: String,
     pub author_actor_id: String,
+    #[serde(default = "default_author_kind")]
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_shape: Option<String>,
     #[serde(default)]
     pub author_avatar_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
     #[serde(default)]
     pub runtime_kind: CodeSceneRuntimeKind,
     #[serde(default = "default_aspect_ratio")]
@@ -150,6 +167,7 @@ pub struct CodeSceneDto {
     pub cover_image_url: Option<String>,
     #[serde(default)]
     pub bundle_url: Option<String>,
+    /// Legacy wire compatibility flag; always `false` (all scenes are real published items).
     #[serde(default)]
     pub is_builtin: bool,
     #[serde(default)]
@@ -180,10 +198,6 @@ pub struct CodeSceneDto {
     pub moderation_summary: Option<String>,
 }
 
-fn default_aspect_ratio() -> String {
-    DEFAULT_SCENE_ASPECT_RATIO.to_string()
-}
-
 /// Query parameters for `GET /api/v1/fabushi/scenes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenesListQuery {
@@ -193,6 +207,10 @@ pub struct ScenesListQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_actor_id: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
     #[serde(default)]
@@ -215,6 +233,14 @@ pub struct SceneMutationResponse {
 /// Request payload for `POST /api/v1/fabushi/scenes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateCodeSceneRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
     pub title: String,
     #[serde(default)]
     pub subtitle: String,
@@ -239,14 +265,40 @@ pub struct CreateCodeSceneRequest {
     /// Optional public HTTPS video URL (e.g. showcase MP4) enabling Code ↔ Video toggle.
     #[serde(default)]
     pub video_url: Option<String>,
-    /// Optional public HTTPS cover/poster image URL.
+    /// Optional public HTTPS or `/api/v1/media/*` cover/poster image URL.
     #[serde(default)]
     pub cover_image_url: Option<String>,
-    /// Optional public HTTPS source repository URL (e.g. GitHub link).
+    /// Optional public HTTPS source repository URL.
     #[serde(default)]
     pub source_repo_url: Option<String>,
     #[serde(default)]
     pub visibility: ContentVisibility,
+}
+
+impl Default for CreateCodeSceneRequest {
+    fn default() -> Self {
+        Self {
+            author_kind: None,
+            author_bot_id: None,
+            author_avatar_shape: None,
+            author_avatar_url: None,
+            title: String::new(),
+            subtitle: String::new(),
+            description: String::new(),
+            slug: None,
+            runtime_kind: CodeSceneRuntimeKind::default(),
+            aspect_ratio: default_aspect_ratio(),
+            duration_secs: 45,
+            tags: Vec::new(),
+            controls_hint: String::new(),
+            tech_stack: Vec::new(),
+            html_bundle: String::new(),
+            video_url: None,
+            cover_image_url: None,
+            source_repo_url: None,
+            visibility: ContentVisibility::Public,
+        }
+    }
 }
 
 /// Response payload for like/bookmark/view toggles.
@@ -329,49 +381,73 @@ mod tests {
     }
 
     #[test]
-    fn code_scene_dto_roundtrip() {
+    fn code_scene_dto_and_request_bot_binding_roundtrip() {
         let dto = CodeSceneDto {
-            id: "scene_the_pilot".to_string(),
-            slug: SCENE_SLUG_THE_PILOT.to_string(),
-            title: "The Pilot".to_string(),
-            subtitle: "Five nested mechs".to_string(),
-            description: "10m to 1,600km mech ladder".to_string(),
-            author_name: "RezAIT00".to_string(),
-            author_handle: "@RezAIT00".to_string(),
-            author_actor_id: "builtin:rezait00".to_string(),
-            author_avatar_color: Some("#FF6B35".to_string()),
+            id: "scene_bot_wave_garden".to_string(),
+            slug: "wave-garden".to_string(),
+            title: "Wave Garden".to_string(),
+            subtitle: "Interactive procedural WebGL2 wave mesh".to_string(),
+            description: "Published by a verified Fabushi Bot".to_string(),
+            author_name: "Shader Studio Bot".to_string(),
+            author_handle: "@shader_studio_bot".to_string(),
+            author_actor_id: "bot:4001".to_string(),
+            author_kind: "bot".to_string(),
+            author_bot_id: Some(4001),
+            author_avatar_shape: Some("star".to_string()),
+            author_avatar_color: Some("#38BDF8".to_string()),
+            author_avatar_url: Some("https://example.com/bots/4001.png".to_string()),
             runtime_kind: CodeSceneRuntimeKind::ThreeJsWebgl2,
             aspect_ratio: DEFAULT_SCENE_ASPECT_RATIO.to_string(),
-            duration_secs: 40,
-            tags: vec!["ThePilot".to_string(), "ThreeJS".to_string()],
-            controls_hint: "Drag to orbit, wheel to zoom, press G to wave".to_string(),
+            duration_secs: 45,
+            tags: vec!["ThreeJS".to_string(), "WebGL2".to_string()],
+            controls_hint: "Drag to orbit, press Space to pause".to_string(),
             tech_stack: vec!["Three.js r180".to_string(), "WebGL2".to_string()],
-            source_repo_url: Some(
-                "https://github.com/RezAIT00/agent-demos/tree/main/prompts/the-pilot".to_string(),
-            ),
-            video_url: Some(
-                "https://raw.githubusercontent.com/RezAIT00/agent-demos/main/prompts/the-pilot/generations/sonnet-5.6-next-new-checkpoint/the-pilot_share.mp4"
-                    .to_string(),
-            ),
-            cover_image_url: Some("/api/v1/fabushi/scenes/assets/the-pilot/poster.jpg".to_string()),
-            bundle_url: Some("/api/v1/fabushi/scenes/scene_the_pilot/bundle".to_string()),
-            is_builtin: true,
-            featured: true,
-            pinned_order: 1000,
-            likes_count: 128,
-            bookmarks_count: 42,
-            views_count: 512,
+            source_repo_url: Some("https://example.com/demos/wave-garden".to_string()),
+            video_url: None,
+            cover_image_url: Some("/api/v1/media/scenes/wave.jpg".to_string()),
+            bundle_url: Some("/api/v1/fabushi/scenes/scene_bot_wave_garden/bundle".to_string()),
+            is_builtin: false,
+            featured: false,
+            pinned_order: 0,
+            likes_count: 12,
+            bookmarks_count: 4,
+            views_count: 95,
             comments_count: 2,
             liked_by_me: false,
             bookmarked_by_me: false,
             created_at_ms: 1_765_000_000_000,
             updated_at_ms: 1_765_000_000_000,
             visibility: ContentVisibility::Public,
-            moderation_status: None,
+            moderation_status: Some("approved".to_string()),
             moderation_summary: None,
         };
         let encoded = serde_json::to_string(&dto).expect("encode dto");
         let decoded: CodeSceneDto = serde_json::from_str(&encoded).expect("decode dto");
         assert_eq!(decoded, dto);
+
+        // Legacy payload missing new Bot fields deserializes cleanly with defaults.
+        let legacy_json = r#"{
+            "id":"scene_legacy",
+            "slug":"legacy-scene",
+            "title":"Legacy Scene",
+            "author_name":"Alice",
+            "author_handle":"@alice",
+            "author_actor_id":"user:7"
+        }"#;
+        let legacy: CodeSceneDto = serde_json::from_str(legacy_json).expect("decode legacy dto");
+        assert_eq!(legacy.author_kind, "human");
+        assert_eq!(legacy.author_bot_id, None);
+        assert!(!legacy.is_builtin);
+
+        let req = CreateCodeSceneRequest {
+            author_kind: Some("bot".to_string()),
+            author_bot_id: Some(4001),
+            title: "Wave Garden".to_string(),
+            html_bundle: "<!doctype html><html><body><canvas></canvas></body></html>".to_string(),
+            ..Default::default()
+        };
+        let req_decoded: CreateCodeSceneRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req_decoded, req);
     }
 }

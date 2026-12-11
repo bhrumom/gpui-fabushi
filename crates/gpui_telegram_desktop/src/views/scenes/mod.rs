@@ -1,8 +1,19 @@
-//! Fabushi Code Scenes ("视界 · 代码场景") — Douyin-style vertical interactive code-scene feed.
+//! Unified Douyin-style Immersive Browse Stage & Code Scenes Runtime Host.
+//!
+//! Powered by `fabushi_harness::scenes::LocalSceneRuntimeServer` (sandboxed loopback runtime with
+//! offline Three.js r180 module + core pair), native `EmbeddedWkWebView` on macOS (with z-order
+//! safe rails + BGRA8 freeze-frame occlusion), and `CefEngineSurface` on Windows/Linux.
+//! Surfaces real published Code Scenes, Games, Books, and Moments posts bound to their publishing
+//! Bots — with zero hardcoded fake/seed data.
 
 pub mod render_overlays;
+pub mod render_stage;
 pub mod state;
 pub mod workspace;
 
-pub use state::{PublishSceneDraft, SceneInputField, ScenesWorkspaceState, builtin_seed_dtos};
+pub use state::{
+    DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS, ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem,
+    ImmersiveItemPayload, PublishSceneDraft, STARTER_THREE_SCENE_TEMPLATE, SceneInputField,
+    ScenesWorkspaceState,
+};
 pub use workspace::{ScenesWorkspace, ScenesWorkspaceEvent};

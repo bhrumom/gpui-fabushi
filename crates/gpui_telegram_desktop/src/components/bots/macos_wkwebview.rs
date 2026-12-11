@@ -535,6 +535,7 @@ pub struct WkWebViewConfig {
     pub allow_file_urls: bool,
     pub is_dark_mode: bool,
     pub downloads_dir: Option<PathBuf>,
+    pub disable_navigation_gestures: bool,
 }
 
 impl WkWebViewConfig {
@@ -552,6 +553,7 @@ impl WkWebViewConfig {
             allow_file_urls: false,
             is_dark_mode: true,
             downloads_dir: None,
+            disable_navigation_gestures: false,
         }
     }
 
@@ -575,6 +577,7 @@ impl WkWebViewConfig {
             allow_file_urls: false,
             is_dark_mode: true,
             downloads_dir: None,
+            disable_navigation_gestures: false,
         }
     }
 
@@ -613,6 +616,7 @@ impl WkWebViewConfig {
             allow_file_urls: false,
             is_dark_mode: true,
             downloads_dir: None,
+            disable_navigation_gestures: false,
         }
     }
 
@@ -635,6 +639,7 @@ impl WkWebViewConfig {
             allow_file_urls: false,
             is_dark_mode: true,
             downloads_dir: None,
+            disable_navigation_gestures: false,
         }
     }
 
@@ -645,6 +650,11 @@ impl WkWebViewConfig {
 
     pub fn with_downloads_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.downloads_dir = dir;
+        self
+    }
+
+    pub fn with_disable_navigation_gestures(mut self, disable: bool) -> Self {
+        self.disable_navigation_gestures = disable;
         self
     }
 }
@@ -5440,18 +5450,25 @@ impl EmbeddedWkWebView {
                 let _: () = msg_send![webview, setValue: no_num forKey: draws_bg_key];
                 let _: () = msg_send![draws_bg_key, release];
             } else {
-                // Native browser gestures: two-finger swipe back/forward & pinch magnification.
+                // Native browser gestures: two-finger swipe back/forward & pinch magnification
+                // (disabled for interactive Code Scenes so 3D drag/zoom gestures are never hijacked).
+                let gestures_flag: BOOL = if config.disable_navigation_gestures {
+                    NO
+                } else {
+                    YES
+                };
                 let responds_gestures: BOOL = msg_send![
                     webview,
                     respondsToSelector: sel!(setAllowsBackForwardNavigationGestures:)
                 ];
                 if responds_gestures != NO {
-                    let _: () = msg_send![webview, setAllowsBackForwardNavigationGestures: YES];
+                    let _: () =
+                        msg_send![webview, setAllowsBackForwardNavigationGestures: gestures_flag];
                 }
                 let responds_mag: BOOL =
                     msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
                 if responds_mag != NO {
-                    let _: () = msg_send![webview, setAllowsMagnification: YES];
+                    let _: () = msg_send![webview, setAllowsMagnification: gestures_flag];
                 }
             }
 

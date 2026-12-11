@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use fabushi_harness::scenes::SCENE_SLUG_THE_PILOT;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use gpui_telegram_server::config::ServerConfig;
+use gpui_telegram_server::db::miniapp_store::BOTFATHER_USER_ID;
 use gpui_telegram_server::server::{AppState, build_router_with_state};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -30,13 +30,13 @@ fn boot_scenes_test_server() -> (TempDir, Arc<AppState>, Router) {
     (dir, state, router)
 }
 
-async fn send_raw(
+async fn send_raw_with_headers(
     app: &Router,
     method: Method,
     uri: &str,
     bearer: Option<&str>,
     body: Option<Vec<u8>>,
-) -> (StatusCode, Vec<u8>) {
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = bearer {
         builder = builder.header("authorization", format!("Bearer {tok}"));
@@ -53,10 +53,11 @@ async fn send_raw(
         .await
         .unwrap();
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();
-    (status, bytes.to_vec())
+    (status, headers, bytes.to_vec())
 }
 
 async fn send_json(
@@ -66,7 +67,7 @@ async fn send_json(
     bearer: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let (st, raw) = send_raw(
+    let (st, _headers, raw) = send_raw_with_headers(
         app,
         method,
         uri,
@@ -79,7 +80,7 @@ async fn send_json(
     (st, val)
 }
 
-async fn register_user(app: &Router, username: &str) -> String {
+async fn register_user(app: &Router, username: &str) -> (u64, String) {
     let (st, v) = send_json(
         app,
         Method::POST,
@@ -97,38 +98,31 @@ async fn register_user(app: &Router, username: &str) -> String {
         st == StatusCode::OK || st == StatusCode::CREATED,
         "register failed ({st}): {v}"
     );
-    v["access_token"]
+    let uid = v["user"]["id"]
+        .as_u64()
+        .or_else(|| v["user_id"].as_u64())
+        .expect("registered user id");
+    let token = v["access_token"]
         .as_str()
         .or_else(|| v["token"].as_str())
         .expect("access token")
-        .to_string()
+        .to_string();
+    (uid, token)
 }
 
 #[tokio::test]
-async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_lifecycle() {
-    let (_dir, _state, app) = boot_scenes_test_server();
+async fn scenes_feed_starts_empty_serves_vendor_pair_and_enforces_bot_ownership() {
+    let (_dir, state, app) = boot_scenes_test_server();
 
-    // 1. Guest feed lists The Pilot pinned first + companion curated scenes.
+    // 1. Fresh DB starts with zero scenes (zero fake built-in seeds).
     let (st, list) = send_json(&app, Method::GET, "/api/v1/fabushi/scenes", None, None).await;
     assert_eq!(st, StatusCode::OK);
     let scenes = list["scenes"].as_array().expect("scenes array");
-    assert!(scenes.len() >= 4);
-    assert_eq!(scenes[0]["slug"], SCENE_SLUG_THE_PILOT);
-    assert!(
-        scenes[0]["source_repo_url"]
-            .as_str()
-            .unwrap_or("")
-            .contains("RezAIT00/agent-demos")
-    );
-    assert!(
-        scenes[0]["video_url"]
-            .as_str()
-            .unwrap_or("")
-            .contains("the-pilot_share.mp4")
-    );
+    assert!(scenes.is_empty(), "fresh DB must contain zero fake scenes");
+    assert_eq!(list["total"], 0);
 
-    // 2. Guest fetches full The Pilot HTML bundle, local Three.js vendor module, and Frame 0 poster.
-    let (st_b, bundle_bytes) = send_raw(
+    // Legacy fake built-in bundle and poster routes return honest 404.
+    let (st_old_bundle, _, _) = send_raw_with_headers(
         &app,
         Method::GET,
         "/api/v1/fabushi/scenes/the-pilot/bundle",
@@ -136,21 +130,9 @@ async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_li
         None,
     )
     .await;
-    assert_eq!(st_b, StatusCode::OK);
-    assert!(bundle_bytes.len() > 300_000);
+    assert_eq!(st_old_bundle, StatusCode::NOT_FOUND);
 
-    let (st_v, vendor_bytes) = send_raw(
-        &app,
-        Method::GET,
-        "/api/v1/fabushi/scenes/vendor/three.module.js",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st_v, StatusCode::OK);
-    assert!(vendor_bytes.len() > 250_000);
-
-    let (st_p, poster_bytes) = send_raw(
+    let (st_old_poster, _, _) = send_raw_with_headers(
         &app,
         Method::GET,
         "/api/v1/fabushi/scenes/assets/the-pilot/poster.jpg",
@@ -158,8 +140,43 @@ async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_li
         None,
     )
     .await;
-    assert_eq!(st_p, StatusCode::OK);
-    assert_eq!(&poster_bytes[..2], &[0xFF, 0xD8]);
+    assert_eq!(st_old_poster, StatusCode::NOT_FOUND);
+
+    // 2. Offline Three.js r180 vendor module + core files serve HTTP 200 text/javascript.
+    for (asset, min_bytes) in [
+        ("three.module.js", 250_000usize),
+        ("three.module.min.js", 250_000usize),
+        ("three.core.min.js", 300_000usize),
+        ("three.core.js", 300_000usize),
+    ] {
+        let uri = format!("/api/v1/fabushi/scenes/vendor/{asset}");
+        let (st_v, headers_v, bytes_v) =
+            send_raw_with_headers(&app, Method::GET, &uri, None, None).await;
+        assert_eq!(st_v, StatusCode::OK, "vendor asset `{asset}` must return 200");
+        let ct = headers_v
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with("text/javascript"),
+            "vendor asset `{asset}` must have text/javascript content-type, got `{ct}`"
+        );
+        assert!(
+            bytes_v.len() > min_bytes,
+            "vendor asset `{asset}` payload unexpectedly small: {} bytes",
+            bytes_v.len()
+        );
+    }
+
+    let (st_unknown_vendor, _, _) = send_raw_with_headers(
+        &app,
+        Method::GET,
+        "/api/v1/fabushi/scenes/vendor/does-not-exist.js",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_unknown_vendor, StatusCode::NOT_FOUND);
 
     // 3. Unauthenticated publish is rejected.
     let (st_unauth, _) = send_json(
@@ -175,9 +192,9 @@ async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_li
     .await;
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
-    // 4. Authenticated user publishes a scene; SSRF loopback video URL is rejected fail-closed.
-    let tok_alice = register_user(&app, "scene_alice").await;
-    let tok_bob = register_user(&app, "scene_bob").await;
+    // 4. Authenticated human user publishes a scene; SSRF loopback video URL is rejected fail-closed.
+    let (alice_uid, tok_alice) = register_user(&app, "scene_alice").await;
+    let (_bob_uid, tok_bob) = register_user(&app, "scene_bob").await;
 
     let (st_ssrf, _) = send_json(
         &app,
@@ -208,9 +225,103 @@ async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_li
     )
     .await;
     assert_eq!(st_pub, StatusCode::CREATED);
-    let scene_id = created["scene"]["id"].as_str().expect("scene id").to_string();
+    assert_eq!(created["scene"]["author_kind"], "human");
+    assert!(created["scene"]["author_bot_id"].is_null());
+    assert_eq!(created["scene"]["is_builtin"], false);
+    assert_eq!(created["scene"]["views_count"], 0);
+    let scene_id = created["scene"]["id"]
+        .as_str()
+        .expect("scene id")
+        .to_string();
 
-    // 5. Like, bookmark, saved tab, and comments work end-to-end.
+    // 5. Alice creates an owned Bot and publishes a Bot-bound Code Scene.
+    let alice_bot = state
+        .db
+        .create_registered_bot(
+            alice_uid as i64,
+            "shader_studio_bot",
+            "Shader Studio Bot",
+            "Interactive WebGL scene creator",
+            "Builds real-time Three.js and WebGL2 scenes",
+            "Creative graphics bot",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("register alice bot");
+
+    let (st_bot_pub, bot_created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/scenes",
+        Some(&tok_alice),
+        Some(json!({
+            "author_kind": "bot",
+            "author_bot_id": alice_bot.bot_user_id,
+            "author_avatar_shape": "star",
+            "title": "Solar Orbit WebGL",
+            "subtitle": "Bot-authored orbital simulation",
+            "tags": ["ThreeJS", "Bot"],
+            "html_bundle": "<!doctype html><html><body><canvas id='orb'></canvas></body></html>"
+        })),
+    )
+    .await;
+    assert_eq!(st_bot_pub, StatusCode::CREATED, "bot publish failed: {bot_created}");
+    assert_eq!(bot_created["scene"]["author_kind"], "bot");
+    assert_eq!(bot_created["scene"]["author_bot_id"], alice_bot.bot_user_id);
+    assert_eq!(
+        bot_created["scene"]["author_actor_id"],
+        format!("bot:{}", alice_bot.bot_user_id)
+    );
+    assert_eq!(bot_created["scene"]["author_name"], "Shader Studio Bot");
+    assert_eq!(bot_created["scene"]["author_handle"], "@shader_studio_bot");
+    assert_eq!(bot_created["scene"]["is_builtin"], false);
+
+    // 6. Spoofed / unowned Bot IDs MUST be rejected with HTTP 403 Forbidden.
+    for spoofed_bot_id in [
+        alice_bot.bot_user_id,
+        BOTFATHER_USER_ID as i64,
+        alice_uid as i64,
+    ] {
+        let (st_spoof, spoof_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/scenes",
+            Some(&tok_bob),
+            Some(json!({
+                "author_kind": "bot",
+                "author_bot_id": spoofed_bot_id,
+                "title": "Spoofed Bot Scene",
+                "html_bundle": "<!doctype html><html><body><canvas></canvas></body></html>"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_spoof,
+            StatusCode::FORBIDDEN,
+            "spoofed author_bot_id={spoofed_bot_id} must return 403, got {st_spoof}: {spoof_body}"
+        );
+    }
+
+    // 7. Filtering by `author_bot_id` returns only that Bot's scenes.
+    let (st_bot_list, bot_list) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/fabushi/scenes?author_bot_id={}", alice_bot.bot_user_id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_bot_list, StatusCode::OK);
+    assert_eq!(bot_list["total"], 1);
+    let filtered = bot_list["scenes"].as_array().expect("filtered scenes");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["author_bot_id"], alice_bot.bot_user_id);
+    assert_eq!(filtered[0]["title"], "Solar Orbit WebGL");
+
+    // 8. Like, bookmark, saved tab, and comments work end-to-end.
     let (st_like, eng) = send_json(
         &app,
         Method::POST,
@@ -256,7 +367,7 @@ async fn scenes_feed_lists_the_pilot_and_supports_full_publish_and_engagement_li
     assert_eq!(st_cmt, StatusCode::CREATED);
     assert_eq!(cmt_resp["comments_count"], 1);
 
-    // 6. Non-owner cannot delete; owner deletes cleanly.
+    // 9. Non-owner cannot delete; owner deletes cleanly.
     let (st_del_bob, _) = send_json(
         &app,
         Method::DELETE,

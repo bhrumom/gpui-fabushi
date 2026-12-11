@@ -1249,6 +1249,7 @@ fn interest_vector_recency_negative_repulsion_tag_affinity_decay_and_snapshot_ex
                     co_author_actor_id: None,
                     reposted_post_id: None,
                     status: PostStatus::Published,
+                    visibility: gpui_telegram_proto::ContentVisibility::Public,
                 },
                 ts,
             )

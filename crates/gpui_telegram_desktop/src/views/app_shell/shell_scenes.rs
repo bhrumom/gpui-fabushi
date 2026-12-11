@@ -1,34 +1,34 @@
-//! `AppShell` orchestration for the Douyin-style Code Scenes workspace (`ScenesWorkspace`).
-//!
-//! Handles lazy creation, panel navigation, async server feed/like/bookmark/comment/publish
-//! synchronization, dynamic HTML bundle hydration, chat sharing, and native WebView occlusion.
+//! AppShell lifecycle, server synchronization, and Moments bridge handlers for the unified
+//! Douyin-style Immersive Browse Stage & Code Scenes (`ScenesWorkspace`).
 
 use std::sync::Arc;
 
 use fabushi_harness::scenes::DynamicSceneRegistration;
-use gpui::{AppContext, AsyncApp, Context, Entity, WeakEntity};
+use gpui::*;
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneFeedTab, CreateCodeSceneRequest, ScenesListQuery,
 };
 
 use crate::i18n::tr_str;
-use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::apple_sidebar::AppleSidebarSection;
+use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 use crate::views::nav_rail::NavDestination;
-use crate::views::scenes::{ScenesWorkspace, ScenesWorkspaceEvent};
+use crate::views::scenes::{
+    ImmersiveItemPayload, ScenesWorkspace, ScenesWorkspaceEvent,
+};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 impl AppShell {
-    /// Lazily initializes `ScenesWorkspace` and wires all event subscriptions.
+    /// Lazily constructs and subscribes the singleton [`ScenesWorkspace`] entity.
     pub fn ensure_scenes_workspace(&mut self, cx: &mut Context<Self>) -> Entity<ScenesWorkspace> {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
-        let is_auth = self.is_authenticated;
+        let is_authed = self.is_authenticated;
 
         if let Some(existing) = self.scenes_workspace.clone() {
             existing.update(cx, |w, wcx| {
-                w.set_authenticated(is_auth);
+                w.set_authenticated(is_authed);
                 if w.palette != pal {
                     w.set_palette(pal, wcx);
                 }
@@ -39,63 +39,67 @@ impl AppShell {
             return existing;
         }
 
-        let tokio_handle = Some(resolve_browser_tokio_handle(None));
         let cef_host = if cfg!(not(target_os = "macos")) {
             Some(self.ensure_cef_host())
         } else {
             None
         };
+
         let created = cx.new(|wcx| {
-            let mut w = ScenesWorkspace::new(pal, lang, tokio_handle, cef_host, wcx);
-            w.set_authenticated(is_auth);
-            w
+            let mut ws = ScenesWorkspace::new(pal, lang, cef_host, wcx);
+            ws.set_authenticated(is_authed);
+            ws
         });
 
-        cx.subscribe(&created, |this, _, event, cx| {
+        cx.subscribe(&created, |this, _entity, event: &ScenesWorkspaceEvent, cx| {
             this.handle_scenes_workspace_event(event.clone(), cx);
         })
         .detach();
-
         self.scenes_workspace = Some(created.clone());
         created
     }
 
-    /// Opens the Douyin-style Code Scenes workspace (`ActiveWorkspacePanel::Scenes`),
-    /// immediately presenting *The Pilot* and hydrating the latest server feed.
+    /// Opens the full-screen Douyin-style Immersive Browse Stage inside Moments (keeping the
+    /// left navigation rail highlighted on `Community` / "动态").
     pub fn open_scenes_workspace(&mut self, cx: &mut Context<Self>) {
-        self.leave_workspace_modal_panel_for_hub(cx);
-        self.dismiss_transient_popovers_for_hub(cx);
+        self.leave_browser_panel_if_active(cx);
         self.leave_community_panel_if_active(cx);
+        self.cleanup_settings_panel_if_active(cx);
 
         let sw = self.ensure_scenes_workspace(cx);
         self.active_panel = ActiveWorkspacePanel::Scenes;
-        self.last_handled_nav_dest = Some(NavDestination::Scenes);
-        self.sync_nav_rail_destination_silent(NavDestination::Scenes, cx);
-        self.sync_apple_sidebar_to_active_panel(cx);
-        self.apple_sidebar.update(cx, |sb, scx| {
-            sb.active_section = AppleSidebarSection::Scenes;
-            sb.highlight_active_section = true;
-            sb.settings_active = false;
-            scx.notify();
+        self.sync_nav_rail_destination_silent(NavDestination::Community, cx);
+        self.apple_sidebar.update(cx, |sb, sbx| {
+            sb.set_highlighted_destination(Some(AppleSidebarSection::Community));
+            sbx.notify();
         });
-
+        self.push_moments_items_to_scenes_workspace(cx);
         let active_tab = sw.read(cx).state.active_tab;
+        let is_authed = self.is_authenticated;
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
         sw.update(cx, |w, wcx| {
+            w.set_authenticated(is_authed);
+            w.set_palette(pal, wcx);
+            w.set_language(lang, wcx);
             w.on_panel_shown(wcx);
         });
         self.refresh_scenes_feed_from_server(active_tab, cx);
-        self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
 
-    /// Hides the native WebView / CEF surface inside `ScenesWorkspace` when navigating away.
+    /// Hides and media-suspends the Scenes native WebView when navigating away.
     pub fn leave_scenes_panel_if_active(&mut self, cx: &mut Context<Self>) {
         if let Some(sw) = self.scenes_workspace.clone() {
             sw.update(cx, |w, wcx| {
-                w.blur_text_input(wcx);
                 w.hide_native_surfaces(wcx);
             });
         }
+    }
+
+    /// Convenience alias used by Moments `代码场景` tab refresh actions.
+    pub fn refresh_scenes_from_server(&mut self, cx: &mut Context<Self>) {
+        self.refresh_scenes_feed_from_server(CodeSceneFeedTab::ForYou, cx);
     }
 
     fn handle_scenes_workspace_event(
@@ -104,20 +108,41 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ScenesWorkspaceEvent::CloseToMoments => {
+                self.exit_immersive_browse_to_moments(cx);
+            }
             ScenesWorkspaceEvent::RefreshFeed { tab } => {
                 self.refresh_scenes_feed_from_server(tab, cx);
             }
-            ScenesWorkspaceEvent::ToggleLike { scene_id } => {
-                self.sync_scene_like_to_server(scene_id, cx);
-            }
-            ScenesWorkspaceEvent::ToggleBookmark { scene_id } => {
-                self.sync_scene_bookmark_to_server(scene_id, cx);
-            }
+            ScenesWorkspaceEvent::ToggleLike { item_id, payload } => match payload {
+                ImmersiveItemPayload::CodeScene(_) => {
+                    self.sync_scene_like_to_server(item_id, cx);
+                }
+                ImmersiveItemPayload::MomentPost { post_id, .. } => {
+                    self.toggle_moment_like_from_immersive(post_id, cx);
+                }
+                ImmersiveItemPayload::Book { creation_id, .. } => {
+                    self.toggle_book_favorite_from_immersive(creation_id, cx);
+                }
+                ImmersiveItemPayload::Game { .. } => {}
+            },
+            ScenesWorkspaceEvent::ToggleBookmark { item_id, payload } => match payload {
+                ImmersiveItemPayload::CodeScene(_) => {
+                    self.sync_scene_bookmark_to_server(item_id, cx);
+                }
+                ImmersiveItemPayload::MomentPost { post_id, .. } => {
+                    self.toggle_moment_bookmark_from_immersive(post_id, cx);
+                }
+                ImmersiveItemPayload::Book { creation_id, .. } => {
+                    self.toggle_book_favorite_from_immersive(creation_id, cx);
+                }
+                ImmersiveItemPayload::Game { .. } => {}
+            },
             ScenesWorkspaceEvent::RecordView { scene_id } => {
                 self.sync_scene_view_to_server(scene_id, cx);
             }
             ScenesWorkspaceEvent::LoadComments { scene_id } => {
-                self.fetch_scene_comments_from_server(scene_id, cx);
+                self.load_scene_comments_from_server(scene_id, cx);
             }
             ScenesWorkspaceEvent::SubmitComment { scene_id, body } => {
                 self.submit_scene_comment_to_server(scene_id, body, cx);
@@ -132,7 +157,7 @@ impl AppShell {
                 video_url,
                 cover_image_url,
             } => {
-                self.fetch_dynamic_scene_bundle_from_server(
+                self.fetch_scene_bundle_from_server(
                     scene_id,
                     slug,
                     title,
@@ -141,22 +166,39 @@ impl AppShell {
                     cx,
                 );
             }
-            ScenesWorkspaceEvent::ShareSceneToChat {
+            ScenesWorkspaceEvent::OpenBotChat {
+                actor_id,
+                bot_id,
+                display_name,
+            } => {
+                self.open_bot_or_actor_chat_from_immersive(actor_id, bot_id, display_name, cx);
+            }
+            ScenesWorkspaceEvent::OpenBook { creation_id } => {
+                self.leave_scenes_panel_if_active(cx);
+                self.open_book_from_immersive(creation_id, cx);
+            }
+            ScenesWorkspaceEvent::LaunchGame { game_id } => {
+                self.leave_scenes_panel_if_active(cx);
+                self.launch_game_from_immersive(game_id, cx);
+            }
+            ScenesWorkspaceEvent::ShareItemToChat {
+                item_id,
                 title,
                 summary,
                 url,
             } => {
                 let share_text = match url {
-                    Some(u) => format!("🎬 Fabushi 视界代码场景 · {title}\n{summary}\n{u}"),
-                    None => format!("🎬 Fabushi 视界代码场景 · {title}\n{summary}"),
+                    Some(u) if !u.trim().is_empty() => format!("{title}\n{summary}\n{u}"),
+                    _ => format!("{title}\n{summary}"),
                 };
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(share_text));
-                let lang = self.active_lang_id().to_string();
-                self.show_toast(
-                    tr_str(&lang, "已复制场景分享卡片内容", "Scene share text copied").to_string(),
-                    2800,
-                    cx,
-                );
+                self.share_immersive_item_to_chat(item_id, share_text, cx);
+            }
+            ScenesWorkspaceEvent::ReportItem {
+                domain,
+                target_id,
+                title,
+            } => {
+                self.open_content_report_modal(domain, target_id, title, cx);
             }
             ScenesWorkspaceEvent::OpenExternalUrl(url) => {
                 let _ = open_external_url_in_system_browser(&url);
@@ -167,14 +209,6 @@ impl AppShell {
             } => {
                 let _ = self.require_auth_or_prompt_login(zh_reason, en_reason, cx);
             }
-            ScenesWorkspaceEvent::ReportScene { scene_id, title } => {
-                self.open_content_report_modal(
-                    gpui_telegram_proto::moderation_contracts::ModerationContentDomain::CodeScene,
-                    scene_id,
-                    title,
-                    cx,
-                );
-            }
         }
     }
 
@@ -183,6 +217,16 @@ impl AppShell {
         tab: CodeSceneFeedTab,
         cx: &mut Context<Self>,
     ) {
+        if let Some(sw) = self.scenes_workspace.clone() {
+            sw.update(cx, |w, wcx| {
+                w.state.feed_loading = true;
+                wcx.notify();
+            });
+            self.sync_scenes_to_community_workspace(sw.read(cx).current_code_scenes(), true, cx);
+        } else {
+            self.sync_scenes_to_community_workspace(Vec::new(), true, cx);
+        }
+
         let client = Arc::clone(&self.client);
         let token = self.client.token().filter(|t| !t.trim().is_empty());
         let query = ScenesListQuery {
@@ -193,22 +237,31 @@ impl AppShell {
         let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = handle
-                .spawn(async move {
-                    client
-                        .scenes()
-                        .list_scenes(token.as_deref(), &query)
-                        .await
-                })
+                .spawn(async move { client.scenes().list_scenes(token.as_deref(), &query).await })
                 .await;
-            if let Ok(Ok(resp)) = res {
-                let _ = weak.update(app, |shell, cx| {
+            let _ = weak.update(app, |shell, cx| match res {
+                Ok(Ok(resp)) => {
+                    let scenes = resp.scenes;
                     if let Some(sw) = shell.scenes_workspace.clone() {
                         sw.update(cx, |w, wcx| {
-                            w.apply_server_scenes(resp.scenes, wcx);
+                            w.apply_server_scenes(scenes.clone(), wcx);
                         });
                     }
-                });
-            }
+                    shell.sync_scenes_to_community_workspace(scenes, false, cx);
+                }
+                _ => {
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| {
+                            w.state.feed_loading = false;
+                            wcx.notify();
+                        });
+                        let cur = sw.read(cx).current_code_scenes();
+                        shell.sync_scenes_to_community_workspace(cur, false, cx);
+                    } else {
+                        shell.sync_scenes_to_community_workspace(Vec::new(), false, cx);
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -227,6 +280,8 @@ impl AppShell {
                 let _ = weak.update(app, |shell, cx| {
                     if let Some(sw) = shell.scenes_workspace.clone() {
                         sw.update(cx, |w, wcx| w.apply_server_engagement(&eng, wcx));
+                        let scenes = sw.read(cx).current_code_scenes();
+                        shell.sync_scenes_to_community_workspace(scenes, false, cx);
                     }
                 });
             }
@@ -248,6 +303,8 @@ impl AppShell {
                 let _ = weak.update(app, |shell, cx| {
                     if let Some(sw) = shell.scenes_workspace.clone() {
                         sw.update(cx, |w, wcx| w.apply_server_engagement(&eng, wcx));
+                        let scenes = sw.read(cx).current_code_scenes();
+                        shell.sync_scenes_to_community_workspace(scenes, false, cx);
                     }
                 });
             }
@@ -272,6 +329,8 @@ impl AppShell {
                 let _ = weak.update(app, |shell, cx| {
                     if let Some(sw) = shell.scenes_workspace.clone() {
                         sw.update(cx, |w, wcx| w.apply_server_engagement(&eng, wcx));
+                        let scenes = sw.read(cx).current_code_scenes();
+                        shell.sync_scenes_to_community_workspace(scenes, false, cx);
                     }
                 });
             }
@@ -279,7 +338,7 @@ impl AppShell {
         .detach();
     }
 
-    fn fetch_scene_comments_from_server(&mut self, scene_id: String, cx: &mut Context<Self>) {
+    fn load_scene_comments_from_server(&mut self, scene_id: String, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
         let token = self.client.token().filter(|t| !t.trim().is_empty());
         let handle = resolve_browser_tokio_handle(None);
@@ -313,6 +372,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let Some(token) = self.client.token().filter(|t| !t.trim().is_empty()) else {
+            let _ = self.require_auth_or_prompt_login(
+                "登录后即可发表场景评论",
+                "Sign in to post a comment",
+                cx,
+            );
             return;
         };
         let client = Arc::clone(&self.client);
@@ -332,6 +396,8 @@ impl AppShell {
                         sw.update(cx, |w, wcx| {
                             w.on_comment_created(resp.comment, resp.comments_count, wcx);
                         });
+                        let scenes = sw.read(cx).current_code_scenes();
+                        shell.sync_scenes_to_community_workspace(scenes, false, cx);
                     }
                 });
             }
@@ -346,8 +412,8 @@ impl AppShell {
     ) {
         let Some(token) = self.client.token().filter(|t| !t.trim().is_empty()) else {
             let _ = self.require_auth_or_prompt_login(
-                "登录后即可上架自定义代码场景",
-                "Sign in to publish custom code scenes",
+                "登录后即可发布互动代码场景",
+                "Sign in to publish an interactive code scene",
                 cx,
             );
             return;
@@ -367,9 +433,15 @@ impl AppShell {
                             sw.update(cx, |w, wcx| {
                                 w.on_scene_published(resp.scene, html_for_local, wcx);
                             });
+                            let scenes = sw.read(cx).current_code_scenes();
+                            shell.sync_scenes_to_community_workspace(scenes, false, cx);
                             shell.show_toast(
-                                tr_str(&lang, "代码场景已成功上架到视界", "Code scene published to Feed")
-                                    .to_string(),
+                                tr_str(
+                                    &lang,
+                                    "代码场景已成功发布到动态",
+                                    "Code scene published to Moments",
+                                )
+                                .to_string(),
                                 2800,
                                 cx,
                             );
@@ -377,8 +449,10 @@ impl AppShell {
                         Ok(Err(err)) => {
                             sw.update(cx, |w, wcx| w.on_publish_failed(err.to_string(), wcx));
                         }
-                        Err(join_err) => {
-                            sw.update(cx, |w, wcx| w.on_publish_failed(join_err.to_string(), wcx));
+                        Err(err) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_publish_failed(format!("publish task failed: {err}"), wcx)
+                            });
                         }
                     }
                 }
@@ -387,7 +461,7 @@ impl AppShell {
         .detach();
     }
 
-    fn fetch_dynamic_scene_bundle_from_server(
+    fn fetch_scene_bundle_from_server(
         &mut self,
         scene_id: String,
         slug: String,
@@ -398,8 +472,8 @@ impl AppShell {
     ) {
         let client = Arc::clone(&self.client);
         let token = self.client.token().filter(|t| !t.trim().is_empty());
-        let handle = resolve_browser_tokio_handle(None);
         let sid_req = scene_id.clone();
+        let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = handle
                 .spawn(async move {
@@ -409,25 +483,41 @@ impl AppShell {
                         .await
                 })
                 .await;
-            if let Ok(Ok(html_bundle)) = res {
-                let _ = weak.update(app, |shell, cx| {
-                    if let Some(sw) = shell.scenes_workspace.clone() {
-                        sw.update(cx, |w, wcx| {
-                            w.register_dynamic_bundle(
-                                &scene_id,
-                                DynamicSceneRegistration {
-                                    slug,
-                                    title,
-                                    html_bundle,
-                                    video_url,
-                                    cover_image_url,
-                                },
-                                wcx,
-                            );
-                        });
+            let _ = weak.update(app, |shell, cx| {
+                if let Some(sw) = shell.scenes_workspace.clone() {
+                    match res {
+                        Ok(Ok(html_bundle)) => {
+                            sw.update(cx, |w, wcx| {
+                                w.register_dynamic_bundle(
+                                    &scene_id,
+                                    DynamicSceneRegistration {
+                                        slug,
+                                        title,
+                                        html_bundle,
+                                        video_url,
+                                        cover_image_url,
+                                    },
+                                    wcx,
+                                );
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_bundle_fetch_failed(&scene_id, err.to_string(), wcx);
+                            });
+                        }
+                        Err(err) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_bundle_fetch_failed(
+                                    &scene_id,
+                                    format!("bundle fetch task failed: {err}"),
+                                    wcx,
+                                );
+                            });
+                        }
                     }
-                });
-            }
+                }
+            });
         })
         .detach();
     }

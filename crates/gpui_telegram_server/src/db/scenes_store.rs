@@ -1,17 +1,17 @@
-//! SQLite persistence for Fabushi Code Scenes ("视界 · 代码场景" / `/api/v1/fabushi/scenes/*`).
+//! SQLite persistence for Fabushi Code Scenes ("动态 · 代码场景" / `/api/v1/fabushi/scenes/*`).
 //!
 //! Migration V65 creates `fabushi_code_scenes`, `fabushi_code_scene_likes`,
-//! `fabushi_code_scene_bookmarks`, and `fabushi_code_scene_comments`. Built-in curated
-//! scenes from `fabushi_harness::scenes::catalog` (headlined by *The Pilot*) are seeded
-//! idempotently on first read/write so fresh and upgraded deployments immediately list
-//! *The Pilot* and companion interactive scenes.
+//! `fabushi_code_scene_bookmarks`, and `fabushi_code_scene_comments`.
+//! Migration V69 adds first-class Bot author binding columns (`author_kind`, `author_bot_id`,
+//! `author_avatar_shape`, `author_avatar_url`), purges all legacy fake built-in seed rows,
+//! and adds creator Bot attribution columns to `public_catalog_entries`.
 
 use chrono::Utc;
-use fabushi_harness::scenes::{builtin_code_scenes, builtin_scene_html_by_slug};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneCommentDto, CodeSceneDto, CodeSceneFeedTab, CodeSceneRuntimeKind,
-    DEFAULT_SCENE_ASPECT_RATIO, SceneEngagementResponse, ScenesListQuery,
+    DEFAULT_SCENE_ASPECT_RATIO, DEFAULT_SCENE_AUTHOR_KIND, SceneEngagementResponse,
+    ScenesListQuery,
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use uuid::Uuid;
@@ -102,14 +102,85 @@ CREATE INDEX IF NOT EXISTS idx_fabushi_code_scene_comments_scene
     ON fabushi_code_scene_comments(scene_id, deleted_at_ms, created_at_ms DESC);
 "#;
 
-/// Sanitized input for inserting a newly published community code scene.
+/// Additive SQLite migration V69:
+/// - Adds Bot author binding metadata columns to `fabushi_code_scenes`
+/// - Purges all legacy fake built-in scenes (`is_builtin = 1` or `scene_builtin_%`) and child rows
+/// - Adds creator Bot attribution columns to `public_catalog_entries` and backfills from `user_creations`
+pub const MIGRATION_V69_SCENES_BOT_BINDING_AND_CLEANUP: &str = r#"
+ALTER TABLE fabushi_code_scenes ADD COLUMN author_kind TEXT NOT NULL DEFAULT 'human';
+ALTER TABLE fabushi_code_scenes ADD COLUMN author_bot_id INTEGER;
+ALTER TABLE fabushi_code_scenes ADD COLUMN author_avatar_shape TEXT;
+ALTER TABLE fabushi_code_scenes ADD COLUMN author_avatar_url TEXT;
+CREATE INDEX IF NOT EXISTS idx_fabushi_code_scenes_author_bot
+    ON fabushi_code_scenes(author_bot_id, deleted_at_ms, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_fabushi_code_scenes_author_actor
+    ON fabushi_code_scenes(author_actor_id, deleted_at_ms, created_at_ms DESC);
+
+DELETE FROM fabushi_code_scene_likes
+WHERE scene_id IN (
+    SELECT id FROM fabushi_code_scenes
+    WHERE is_builtin = 1 OR id LIKE 'scene_builtin_%'
+);
+DELETE FROM fabushi_code_scene_bookmarks
+WHERE scene_id IN (
+    SELECT id FROM fabushi_code_scenes
+    WHERE is_builtin = 1 OR id LIKE 'scene_builtin_%'
+);
+DELETE FROM fabushi_code_scene_comments
+WHERE scene_id IN (
+    SELECT id FROM fabushi_code_scenes
+    WHERE is_builtin = 1 OR id LIKE 'scene_builtin_%'
+);
+DELETE FROM fabushi_code_scenes
+WHERE is_builtin = 1 OR id LIKE 'scene_builtin_%';
+
+ALTER TABLE public_catalog_entries ADD COLUMN creator_bot_user_id INTEGER;
+ALTER TABLE public_catalog_entries ADD COLUMN creator_bot_name TEXT;
+ALTER TABLE public_catalog_entries ADD COLUMN creator_avatar_url TEXT;
+
+UPDATE public_catalog_entries
+SET
+    creator_bot_user_id = (
+        SELECT uc.creator_bot_user_id
+        FROM user_creations uc
+        WHERE uc.creation_id = public_catalog_entries.creation_id
+    ),
+    creator_bot_name = (
+        SELECT COALESCE(
+            NULLIF(TRIM(b.display_name), ''),
+            NULLIF(TRIM(u.first_name), ''),
+            NULLIF(TRIM(b.username), '')
+        )
+        FROM user_creations uc
+        LEFT JOIN bots_registry b ON b.bot_user_id = uc.creator_bot_user_id
+        LEFT JOIN users u ON u.user_id = uc.creator_bot_user_id
+        WHERE uc.creation_id = public_catalog_entries.creation_id
+          AND uc.creator_bot_user_id IS NOT NULL
+    ),
+    creator_avatar_url = (
+        SELECT CASE
+            WHEN u.profile_photo_file_id IS NOT NULL AND TRIM(u.profile_photo_file_id) != ''
+                THEN '/api/v1/media/' || TRIM(u.profile_photo_file_id)
+            ELSE NULL
+        END
+        FROM user_creations uc
+        LEFT JOIN users u ON u.user_id = COALESCE(uc.creator_bot_user_id, uc.owner_user_id)
+        WHERE uc.creation_id = public_catalog_entries.creation_id
+    );
+"#;
+
+/// Sanitized input for inserting a newly published community or Bot-authored code scene.
 #[derive(Debug, Clone)]
 pub struct NewCodeSceneInput {
     pub owner_user_id: i64,
     pub author_name: String,
     pub author_handle: String,
     pub author_actor_id: String,
+    pub author_kind: String,
+    pub author_bot_id: Option<i64>,
+    pub author_avatar_shape: Option<String>,
     pub author_avatar_color: Option<String>,
+    pub author_avatar_url: Option<String>,
     pub slug: String,
     pub title: String,
     pub subtitle: String,
@@ -132,68 +203,13 @@ pub struct NewCodeSceneInput {
 }
 
 const SCENE_SELECT_COLS: &str = "s.id, s.slug, s.title, s.subtitle, s.description, \
-    s.author_name, s.author_handle, s.author_actor_id, s.author_avatar_color, \
+    s.author_name, s.author_handle, s.author_actor_id, s.author_kind, s.author_bot_id, \
+    s.author_avatar_shape, s.author_avatar_color, s.author_avatar_url, \
     s.runtime_kind, s.aspect_ratio, s.duration_secs, s.tags_json, s.controls_hint, \
     s.tech_stack_json, s.source_repo_url, s.video_url, s.cover_image_url, \
     s.is_builtin, s.featured, s.pinned_order, s.likes_count, s.bookmarks_count, \
     s.views_count, s.comments_count, s.created_at_ms, s.updated_at_ms, \
     s.visibility, s.moderation_status, s.moderation_summary";
-
-fn ensure_builtin_scenes_seeded_conn(conn: &Connection) -> Result<()> {
-    let base_ts: i64 = 1_765_000_000_000;
-    for (idx, seed) in builtin_code_scenes().iter().enumerate() {
-        let html = builtin_scene_html_by_slug(seed.slug).unwrap_or("");
-        let tags_json = serde_json::to_string(seed.tags).unwrap_or_else(|_| "[]".to_string());
-        let tech_json = serde_json::to_string(seed.tech_stack).unwrap_or_else(|_| "[]".to_string());
-        let ts = base_ts - (idx as i64) * 60_000;
-        conn.execute(
-            "INSERT OR IGNORE INTO fabushi_code_scenes (
-                id, slug, owner_user_id, author_name, author_handle, author_actor_id,
-                author_avatar_color, title, subtitle, description, runtime_kind,
-                aspect_ratio, duration_secs, tags_json, controls_hint, tech_stack_json,
-                source_repo_url, video_url, cover_image_url, html_bundle,
-                is_builtin, featured, pinned_order, likes_count, bookmarks_count,
-                views_count, comments_count, created_at_ms, updated_at_ms, deleted_at_ms
-             ) VALUES (
-                ?1, ?2, 0, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19,
-                1, ?20, ?21, ?22, ?23,
-                ?24, 0, ?25, ?25, NULL
-             )",
-            params![
-                seed.id,
-                seed.slug,
-                seed.author_name,
-                seed.author_handle,
-                seed.author_actor_id,
-                seed.author_avatar_color,
-                seed.title,
-                seed.subtitle,
-                seed.description,
-                seed.runtime_kind,
-                seed.aspect_ratio,
-                seed.duration_secs as i64,
-                tags_json,
-                seed.controls_hint,
-                tech_json,
-                seed.source_repo_url,
-                seed.video_url,
-                seed.cover_image_url,
-                html,
-                if seed.featured { 1i64 } else { 0i64 },
-                seed.pinned_order,
-                seed.initial_likes,
-                seed.initial_bookmarks,
-                seed.initial_views,
-                ts,
-            ],
-        )
-        .db_err("seed builtin code scene")?;
-    }
-    Ok(())
-}
 
 fn row_to_scene_dto(
     row: &rusqlite::Row<'_>,
@@ -202,14 +218,20 @@ fn row_to_scene_dto(
 ) -> rusqlite::Result<CodeSceneDto> {
     let id: String = row.get(0)?;
     let slug: String = row.get(1)?;
-    let runtime_raw: String = row.get(9)?;
-    let aspect_raw: String = row.get(10)?;
-    let duration_raw: i64 = row.get(11)?;
-    let tags_json: String = row.get(12)?;
-    let tech_json: String = row.get(14)?;
-    let is_builtin_i: i64 = row.get(18)?;
-    let featured_i: i64 = row.get(19)?;
-    let vis_raw: String = row.get(27)?;
+    let author_kind_raw: String = row.get(8)?;
+    let author_kind = if author_kind_raw.trim().is_empty() {
+        DEFAULT_SCENE_AUTHOR_KIND.to_string()
+    } else {
+        author_kind_raw
+    };
+    let runtime_raw: String = row.get(13)?;
+    let aspect_raw: String = row.get(14)?;
+    let duration_raw: i64 = row.get(15)?;
+    let tags_json: String = row.get(16)?;
+    let tech_json: String = row.get(18)?;
+    let is_builtin_i: i64 = row.get(22)?;
+    let featured_i: i64 = row.get(23)?;
+    let vis_raw: String = row.get(31)?;
     let bundle_url = Some(format!("/api/v1/fabushi/scenes/{id}/bundle"));
 
     Ok(CodeSceneDto {
@@ -221,7 +243,11 @@ fn row_to_scene_dto(
         author_name: row.get(5)?,
         author_handle: row.get(6)?,
         author_actor_id: row.get(7)?,
-        author_avatar_color: row.get(8)?,
+        author_kind,
+        author_bot_id: row.get(9)?,
+        author_avatar_shape: row.get(10)?,
+        author_avatar_color: row.get(11)?,
+        author_avatar_url: row.get(12)?,
         runtime_kind: CodeSceneRuntimeKind::parse_str(&runtime_raw).unwrap_or_default(),
         aspect_ratio: if aspect_raw.trim().is_empty() {
             DEFAULT_SCENE_ASPECT_RATIO.to_string()
@@ -230,27 +256,27 @@ fn row_to_scene_dto(
         },
         duration_secs: duration_raw.max(0) as u32,
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        controls_hint: row.get(13)?,
+        controls_hint: row.get(17)?,
         tech_stack: serde_json::from_str(&tech_json).unwrap_or_default(),
-        source_repo_url: row.get(15)?,
-        video_url: row.get(16)?,
-        cover_image_url: row.get(17)?,
+        source_repo_url: row.get(19)?,
+        video_url: row.get(20)?,
+        cover_image_url: row.get(21)?,
         bundle_url,
         is_builtin: is_builtin_i != 0,
         featured: featured_i != 0,
-        pinned_order: row.get(20)?,
-        likes_count: row.get(21)?,
-        bookmarks_count: row.get(22)?,
-        views_count: row.get(23)?,
-        comments_count: row.get(24)?,
+        pinned_order: row.get(24)?,
+        likes_count: row.get(25)?,
+        bookmarks_count: row.get(26)?,
+        views_count: row.get(27)?,
+        comments_count: row.get(28)?,
         liked_by_me,
         bookmarked_by_me,
-        created_at_ms: row.get(25)?,
-        updated_at_ms: row.get(26)?,
+        created_at_ms: row.get(29)?,
+        updated_at_ms: row.get(30)?,
         visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_raw)
             .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
-        moderation_status: row.get(28)?,
-        moderation_summary: row.get(29)?,
+        moderation_status: row.get(32)?,
+        moderation_summary: row.get(33)?,
     })
 }
 
@@ -280,15 +306,34 @@ fn load_user_flags(
 }
 
 impl ServerDatabase {
-    /// Lists code scenes for the Douyin-style feed (`for_you`, `featured`, `latest`, `saved`).
+    /// Returns the earliest `owner_user_id` recorded for `author_actor_id` in `fabushi_code_scenes`
+    /// to block cross-user hijacking of desktop-local bot actor IDs.
+    pub fn get_scene_actor_owner(&self, author_actor_id: &str) -> Result<Option<i64>> {
+        let key = author_actor_id.trim().to_string();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT owner_user_id FROM fabushi_code_scenes \
+                 WHERE author_actor_id = ?1 AND owner_user_id > 0 \
+                 ORDER BY created_at_ms ASC LIMIT 1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+            .db_err("lookup scene actor owner")
+        })
+    }
+
+    /// Lists code scenes for the feed (`for_you`, `featured`, `latest`, `saved`) with optional
+    /// Bot/actor attribution filters (`author_bot_id`, `author_actor_id`).
     pub fn list_code_scenes(
         &self,
         query: &ScenesListQuery,
         viewer_user_id: Option<i64>,
     ) -> Result<(Vec<CodeSceneDto>, usize)> {
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
-
             let tab = query
                 .tab
                 .as_deref()
@@ -324,6 +369,21 @@ impl ServerDatabase {
                     sql_params.push(SqlValue::Integer(viewer_user_id.unwrap_or(0)));
                 }
                 CodeSceneFeedTab::ForYou | CodeSceneFeedTab::Latest => {}
+            }
+
+            if let Some(bot_id) = query.author_bot_id {
+                where_parts.push("s.author_bot_id = ?".to_string());
+                sql_params.push(SqlValue::Integer(bot_id));
+            }
+
+            if let Some(actor_id) = query
+                .author_actor_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                where_parts.push("s.author_actor_id = ?".to_string());
+                sql_params.push(SqlValue::Text(actor_id.to_string()));
             }
 
             if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -400,7 +460,6 @@ impl ServerDatabase {
     ) -> Result<Option<CodeSceneDto>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let sql = format!(
                 "SELECT {SCENE_SELECT_COLS}, s.owner_user_id FROM fabushi_code_scenes s \
                  WHERE (s.id = ?1 OR s.slug = ?1) AND s.deleted_at_ms IS NULL \
@@ -409,7 +468,7 @@ impl ServerDatabase {
             let opt = conn
                 .query_row(&sql, [key], |row| {
                     let dto = row_to_scene_dto(row, false, false)?;
-                    let owner_uid: i64 = row.get(30)?;
+                    let owner_uid: i64 = row.get(34)?;
                     Ok((dto, owner_uid))
                 })
                 .optional()
@@ -445,7 +504,6 @@ impl ServerDatabase {
     ) -> Result<Option<(String, String)>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let row = conn
                 .query_row(
                     "SELECT slug, html_bundle, visibility, owner_user_id FROM fabushi_code_scenes \
@@ -476,10 +534,9 @@ impl ServerDatabase {
         })
     }
 
-    /// Publishes a new community code scene and returns its stored DTO.
+    /// Publishes a new community or Bot-authored code scene and returns its stored DTO.
     pub fn create_code_scene(&self, input: &NewCodeSceneInput) -> Result<CodeSceneDto> {
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let now_ms = Utc::now().timestamp_millis();
             let id = format!("scene_{}", Uuid::new_v4().simple());
             let mut slug = input.slug.clone();
@@ -494,13 +551,19 @@ impl ServerDatabase {
                 let suffix = &id[id.len().saturating_sub(6)..];
                 slug = format!("{slug}-{suffix}");
             }
+            let author_kind = if input.author_kind.trim().is_empty() {
+                DEFAULT_SCENE_AUTHOR_KIND
+            } else {
+                input.author_kind.trim()
+            };
             let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_string());
             let tech_json =
                 serde_json::to_string(&input.tech_stack).unwrap_or_else(|_| "[]".to_string());
             conn.execute(
                 "INSERT INTO fabushi_code_scenes (
                     id, slug, owner_user_id, author_name, author_handle, author_actor_id,
-                    author_avatar_color, title, subtitle, description, runtime_kind,
+                    author_kind, author_bot_id, author_avatar_shape, author_avatar_color,
+                    author_avatar_url, title, subtitle, description, runtime_kind,
                     aspect_ratio, duration_secs, tags_json, controls_hint, tech_stack_json,
                     source_repo_url, video_url, cover_image_url, html_bundle,
                     is_builtin, featured, pinned_order, likes_count, bookmarks_count,
@@ -508,12 +571,13 @@ impl ServerDatabase {
                     visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19, ?20,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24,
                     0, 0, 0, 0, 0,
-                    1, 0, ?21, ?21, NULL,
-                    ?22, ?23, ?24, ?25, ?26
+                    0, 0, ?25, ?25, NULL,
+                    ?26, ?27, ?28, ?29, ?30
                  )",
                 params![
                     id,
@@ -522,7 +586,11 @@ impl ServerDatabase {
                     input.author_name,
                     input.author_handle,
                     input.author_actor_id,
+                    author_kind,
+                    input.author_bot_id,
+                    input.author_avatar_shape,
                     input.author_avatar_color,
+                    input.author_avatar_url,
                     input.title,
                     input.subtitle,
                     input.description,
@@ -562,7 +630,6 @@ impl ServerDatabase {
     ) -> Result<Option<SceneEngagementResponse>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
                     "SELECT id FROM fabushi_code_scenes \
@@ -629,7 +696,6 @@ impl ServerDatabase {
     ) -> Result<Option<SceneEngagementResponse>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
                     "SELECT id FROM fabushi_code_scenes \
@@ -697,7 +763,6 @@ impl ServerDatabase {
         let key = id_or_slug.trim().to_string();
         let vuid = viewer_user_id.filter(|&u| u > 0).unwrap_or(-1);
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
                     "SELECT id FROM fabushi_code_scenes \
@@ -754,7 +819,6 @@ impl ServerDatabase {
         let key = id_or_slug.trim().to_string();
         let vuid = viewer_user_id.filter(|&u| u > 0).unwrap_or(-1);
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
                     "SELECT id FROM fabushi_code_scenes \
@@ -817,7 +881,6 @@ impl ServerDatabase {
     ) -> Result<Option<(CodeSceneCommentDto, i64)>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some(scene_id): Option<String> = conn
                 .query_row(
                     "SELECT id FROM fabushi_code_scenes \
@@ -877,7 +940,7 @@ impl ServerDatabase {
         })
     }
 
-    /// Soft-deletes a user-published code scene (owner or admin only; built-ins require admin).
+    /// Soft-deletes a published code scene (owner or admin only).
     pub fn delete_code_scene(
         &self,
         id_or_slug: &str,
@@ -886,7 +949,6 @@ impl ServerDatabase {
     ) -> Result<Option<String>> {
         let key = id_or_slug.trim().to_string();
         self.pool.with_conn(|conn| {
-            ensure_builtin_scenes_seeded_conn(conn)?;
             let Some((scene_id, owner_uid, is_builtin)): Option<(String, i64, i64)> = conn
                 .query_row(
                     "SELECT id, owner_user_id, is_builtin FROM fabushi_code_scenes \
@@ -899,7 +961,9 @@ impl ServerDatabase {
             else {
                 return Ok(None);
             };
-            if (is_builtin != 0 && !is_admin) || (is_builtin == 0 && owner_uid != caller_user_id && !is_admin) {
+            if (is_builtin != 0 && !is_admin)
+                || (is_builtin == 0 && owner_uid != caller_user_id && !is_admin)
+            {
                 return Err(TelegramError::PermissionDenied(
                     "Only the scene creator or an admin may delete this code scene".to_string(),
                 ));
@@ -918,40 +982,178 @@ impl ServerDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabushi_harness::scenes::SCENE_SLUG_THE_PILOT;
+
+    fn sample_scene_input(
+        owner_user_id: i64,
+        slug: &str,
+        title: &str,
+        author_kind: &str,
+        author_bot_id: Option<i64>,
+    ) -> NewCodeSceneInput {
+        let (author_name, author_handle, author_actor_id, avatar_shape, avatar_url) =
+            if let Some(bot_id) = author_bot_id {
+                (
+                    "Shader Studio Bot".to_string(),
+                    "@shader_studio_bot".to_string(),
+                    format!("bot:{bot_id}"),
+                    Some("star".to_string()),
+                    Some("/api/v1/media/bot_avatar_1".to_string()),
+                )
+            } else {
+                (
+                    "Alice".to_string(),
+                    "@alice".to_string(),
+                    format!("user:{owner_user_id}"),
+                    None,
+                    None,
+                )
+            };
+        NewCodeSceneInput {
+            owner_user_id,
+            author_name,
+            author_handle,
+            author_actor_id,
+            author_kind: author_kind.to_string(),
+            author_bot_id,
+            author_avatar_shape: avatar_shape,
+            author_avatar_color: Some("#38BDF8".to_string()),
+            author_avatar_url: avatar_url,
+            slug: slug.to_string(),
+            title: title.to_string(),
+            subtitle: "Interactive procedural WebGL2 shader".to_string(),
+            description: "Published real code scene".to_string(),
+            runtime_kind: CodeSceneRuntimeKind::ThreeJsWebgl2,
+            aspect_ratio: "4:5".to_string(),
+            duration_secs: 30,
+            tags: vec!["ThreeJS".to_string(), "WebGL2".to_string()],
+            controls_hint: "Drag to orbit".to_string(),
+            tech_stack: vec!["Three.js r180".to_string()],
+            source_repo_url: None,
+            video_url: None,
+            cover_image_url: None,
+            html_bundle: "<!doctype html><html><body><canvas id='c'></canvas></body></html>"
+                .to_string(),
+            visibility: gpui_telegram_proto::ContentVisibility::Public,
+            moderation_status: "approved".to_string(),
+            moderation_summary: None,
+            moderation_model: None,
+            moderation_sha256: None,
+        }
+    }
 
     #[test]
-    fn seeds_the_pilot_and_handles_publish_like_bookmark_and_comments() {
+    fn fresh_db_has_zero_fake_scenes_and_supports_bot_bound_crud_and_filtering() {
         let db = ServerDatabase::open_in_memory().expect("in-memory db");
-        let (scenes, total) = db
+
+        // Fresh DB must contain zero fake builtin scenes.
+        let (initial_scenes, initial_total) = db
             .list_code_scenes(&ScenesListQuery::default(), None)
-            .expect("list scenes");
-        assert!(total >= 4);
-        assert_eq!(scenes[0].slug, SCENE_SLUG_THE_PILOT);
-        assert!(scenes[0].is_builtin);
-        assert!(scenes[0].video_url.is_some());
+            .expect("list empty scenes");
+        assert_eq!(initial_total, 0);
+        assert!(initial_scenes.is_empty());
+        assert!(
+            db.get_code_scene_html_bundle("the-pilot")
+                .expect("bundle query")
+                .is_none()
+        );
 
-        // Bundle retrieval for The Pilot
+        // Human-authored scene starts with is_builtin = false and views_count = 0.
+        let human_scene = db
+            .create_code_scene(&sample_scene_input(
+                42,
+                "neon-cube",
+                "Neon Cube",
+                "human",
+                None,
+            ))
+            .expect("create human scene");
+        assert_eq!(human_scene.slug, "neon-cube");
+        assert!(!human_scene.is_builtin);
+        assert_eq!(human_scene.views_count, 0);
+        assert_eq!(human_scene.author_kind, "human");
+        assert_eq!(human_scene.author_bot_id, None);
+        assert_eq!(human_scene.author_actor_id, "user:42");
+
+        // Bot-bound scene persists full Bot attribution & avatar metadata.
+        let bot_scene = db
+            .create_code_scene(&sample_scene_input(
+                42,
+                "wave-garden",
+                "Wave Garden",
+                "bot",
+                Some(600_042),
+            ))
+            .expect("create bot scene");
+        assert_eq!(bot_scene.slug, "wave-garden");
+        assert!(!bot_scene.is_builtin);
+        assert_eq!(bot_scene.views_count, 0);
+        assert_eq!(bot_scene.author_kind, "bot");
+        assert_eq!(bot_scene.author_bot_id, Some(600_042));
+        assert_eq!(bot_scene.author_actor_id, "bot:600042");
+        assert_eq!(bot_scene.author_avatar_shape.as_deref(), Some("star"));
+        assert_eq!(
+            bot_scene.author_avatar_url.as_deref(),
+            Some("/api/v1/media/bot_avatar_1")
+        );
+        assert_eq!(
+            db.get_scene_actor_owner("bot:600042").expect("owner lookup"),
+            Some(42)
+        );
+
+        // Bundle retrieval by slug returns exact stored HTML.
         let (slug, html) = db
-            .get_code_scene_html_bundle(SCENE_SLUG_THE_PILOT)
+            .get_code_scene_html_bundle("wave-garden")
             .expect("get bundle")
-            .expect("pilot bundle present");
-        assert_eq!(slug, SCENE_SLUG_THE_PILOT);
-        assert!(html.len() > 300_000);
+            .expect("bot scene bundle present");
+        assert_eq!(slug, "wave-garden");
+        assert!(html.contains("<canvas id='c'>"));
 
-        // Like & bookmark toggles
+        // Filter by author_bot_id and author_actor_id.
+        let (by_bot, by_bot_total) = db
+            .list_code_scenes(
+                &ScenesListQuery {
+                    author_bot_id: Some(600_042),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("filter by bot id");
+        assert_eq!(by_bot_total, 1);
+        assert_eq!(by_bot[0].id, bot_scene.id);
+
+        let (by_actor, by_actor_total) = db
+            .list_code_scenes(
+                &ScenesListQuery {
+                    author_actor_id: Some("user:42".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("filter by actor id");
+        assert_eq!(by_actor_total, 1);
+        assert_eq!(by_actor[0].id, human_scene.id);
+
+        // Like, bookmark, saved tab, view, and comments on the Bot scene.
         let eng = db
-            .toggle_code_scene_like(SCENE_SLUG_THE_PILOT, 42)
+            .toggle_code_scene_like(&bot_scene.id, 42)
             .expect("like")
             .expect("scene exists");
         assert!(eng.liked_by_me);
+        assert_eq!(eng.likes_count, 1);
+
         let eng2 = db
-            .toggle_code_scene_bookmark(SCENE_SLUG_THE_PILOT, 42)
+            .toggle_code_scene_bookmark(&bot_scene.id, 42)
             .expect("bookmark")
             .expect("scene exists");
         assert!(eng2.bookmarked_by_me);
+        assert_eq!(eng2.bookmarks_count, 1);
 
-        // Saved tab returns bookmarked scene
+        let eng3 = db
+            .record_code_scene_view(&bot_scene.id, Some(42))
+            .expect("view")
+            .expect("scene exists");
+        assert_eq!(eng3.views_count, 1);
+
         let (saved, saved_total) = db
             .list_code_scenes(
                 &ScenesListQuery {
@@ -962,54 +1164,28 @@ mod tests {
             )
             .expect("saved list");
         assert_eq!(saved_total, 1);
-        assert_eq!(saved[0].slug, SCENE_SLUG_THE_PILOT);
+        assert_eq!(saved[0].id, bot_scene.id);
 
-        // Comments
         let (cmt, count) = db
             .create_code_scene_comment(
-                SCENE_SLUG_THE_PILOT,
+                &bot_scene.id,
                 42,
                 "Alice",
                 "@alice",
                 "user:42",
-                "Mind-blowing 5-tier mech scale ladder!",
+                "Crisp real-time shader waves!",
             )
             .expect("comment")
             .expect("scene exists");
         assert_eq!(count, 1);
-        assert_eq!(cmt.body, "Mind-blowing 5-tier mech scale ladder!");
+        assert_eq!(cmt.body, "Crisp real-time shader waves!");
 
-        // Community publish + owner delete
-        let created = db
-            .create_code_scene(&NewCodeSceneInput {
-                owner_user_id: 42,
-                author_name: "Alice".to_string(),
-                author_handle: "@alice".to_string(),
-                author_actor_id: "user:42".to_string(),
-                author_avatar_color: Some("#38BDF8".to_string()),
-                slug: "neon-cube".to_string(),
-                title: "Neon Cube".to_string(),
-                subtitle: "Rotating shader cube".to_string(),
-                description: "Demo scene".to_string(),
-                runtime_kind: CodeSceneRuntimeKind::ThreeJsWebgl2,
-                aspect_ratio: "4:5".to_string(),
-                duration_secs: 30,
-                tags: vec!["ThreeJS".to_string()],
-                controls_hint: "Drag to rotate".to_string(),
-                tech_stack: vec!["Three.js".to_string()],
-                source_repo_url: None,
-                video_url: None,
-                cover_image_url: None,
-                html_bundle: "<!doctype html><html><body><canvas></canvas></body></html>".to_string(),
-                visibility: gpui_telegram_proto::ContentVisibility::Public,
-                moderation_status: "approved".to_string(),
-                moderation_summary: None,
-                moderation_model: None,
-                moderation_sha256: None,
-            })
-            .expect("create community scene");
-        assert_eq!(created.slug, "neon-cube");
-        assert!(db.delete_code_scene(&created.id, 99, false).is_err());
-        assert!(db.delete_code_scene(&created.id, 42, false).expect("owner delete").is_some());
+        // Owner delete isolation.
+        assert!(db.delete_code_scene(&human_scene.id, 99, false).is_err());
+        assert!(
+            db.delete_code_scene(&human_scene.id, 42, false)
+                .expect("owner delete")
+                .is_some()
+        );
     }
 }

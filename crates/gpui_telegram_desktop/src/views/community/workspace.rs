@@ -6471,7 +6471,7 @@ impl CommunityWorkspace {
         }
     }
 
-    pub(super) fn toggle_editorial_post_bookmark(
+    pub(crate) fn toggle_editorial_post_bookmark(
         &mut self,
         post_id: String,
         cx: &mut Context<Self>,

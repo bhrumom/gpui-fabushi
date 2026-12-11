@@ -6769,8 +6769,16 @@ impl HermesEngine {
             parent_cancel_flags: parent_cancel_flags.clone(),
         });
 
-        let bot_id_i64 =
-            bot_id.and_then(|s| s.trim().trim_start_matches("bot_").parse::<i64>().ok());
+        let bot_id_i64 = bot_id.and_then(|s| {
+            let trimmed = s.trim();
+            let digits = trimmed
+                .strip_prefix("bot:")
+                .or_else(|| trimmed.strip_prefix("bot_"))
+                .or_else(|| trimmed.strip_prefix("bot-"))
+                .or_else(|| trimmed.strip_prefix("b:"))
+                .unwrap_or(trimmed);
+            digits.trim().parse::<i64>().ok().filter(|&id| id > 0)
+        });
 
         let toolsets_reg = self.session_toolset_registry(session_id);
         if let Some(p) = preset {

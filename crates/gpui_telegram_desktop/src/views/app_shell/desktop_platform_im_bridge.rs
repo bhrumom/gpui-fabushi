@@ -1412,7 +1412,8 @@ impl DesktopPlatformImBridge {
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             "create_book" => {
-                let req = build_desktop_create_book_request(args, caller)?;
+                let mut req = build_desktop_create_book_request(args, caller)?;
+                self.enrich_desktop_creation_bot_attribution(&mut req, caller, args);
                 let dto = self
                     .client
                     .create_creation(&req)
@@ -1434,7 +1435,8 @@ impl DesktopPlatformImBridge {
                 }))
             }
             "create_music" => {
-                let req = build_desktop_create_music_request(args, caller)?;
+                let mut req = build_desktop_create_music_request(args, caller)?;
+                self.enrich_desktop_creation_bot_attribution(&mut req, caller, args);
                 let dto = self
                     .client
                     .create_creation(&req)
@@ -1456,7 +1458,8 @@ impl DesktopPlatformImBridge {
                 }))
             }
             "create_game" => {
-                let req = build_desktop_create_game_request(args, caller)?;
+                let mut req = build_desktop_create_game_request(args, caller)?;
+                self.enrich_desktop_creation_bot_attribution(&mut req, caller, args);
                 let dto = self
                     .client
                     .create_creation(&req)
@@ -1484,6 +1487,58 @@ impl DesktopPlatformImBridge {
             other => Err(format!(
                 "Unsupported PlatformIm tool '{other}' on desktop bridge"
             )),
+        }
+    }
+
+    fn enrich_desktop_creation_bot_attribution(
+        &self,
+        req: &mut CreateCreationRequest,
+        caller: &PlatformImCaller,
+        args: &Value,
+    ) {
+        let snapshot = self.identities.read().clone();
+        let resolved_bot_id = req
+            .creator_bot_user_id
+            .filter(|&b| b > 0)
+            .or_else(|| caller.bot_id.filter(|&b| b > 0))
+            .or_else(|| {
+                caller
+                    .bound_agent_id
+                    .as_deref()
+                    .and_then(|aid| snapshot.resolve_agent_bot_id(aid))
+                    .filter(|&b| b > 0)
+            });
+        req.creator_bot_user_id = resolved_bot_id;
+        req.creator_chat_id = req
+            .creator_chat_id
+            .filter(|&c| c > 0)
+            .or_else(|| caller.chat_id.filter(|&c| c > 0));
+
+        let explicit_author = s_arg(args, &["author", "artist", "developer", "author_display_name"])
+            .is_some();
+        if !explicit_author {
+            if let Some(bid) = resolved_bot_id {
+                if let Some(bot) = snapshot
+                    .owned_bots
+                    .iter()
+                    .find(|b| b.bot_user_id == bid)
+                {
+                    let name = if !bot.display_name.trim().is_empty() {
+                        bot.display_name.trim().to_string()
+                    } else {
+                        format!("@{}", bot.username.trim_start_matches('@'))
+                    };
+                    if !name.is_empty() {
+                        req.author_display_name = name.clone();
+                        match &mut req.payload {
+                            CreationPayload::Book(bp) => bp.author = name,
+                            CreationPayload::Music(mp) => mp.artist = name,
+                            CreationPayload::Game(gp) => gp.developer = name,
+                            CreationPayload::App(ap) => ap.developer_name = name,
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -43,9 +43,12 @@ pub(super) fn render_moments_shop_tab(
     let side_pad = if docked { 12.0 } else { 16.0 };
     let moments = &ws.state.moments;
 
-    let visible_goods: Vec<&FabushiShopGoodsDto> = moments
-        .shop_goods
+    let scoped_actor = moments.scoped_works_actor(is_zh);
+    let can_author = moments.can_author_works_in_current_view(is_zh);
+    let actor_goods: Vec<&FabushiShopGoodsDto> = moments.actor_scoped_shop_goods(is_zh);
+    let visible_goods: Vec<&FabushiShopGoodsDto> = actor_goods
         .iter()
+        .copied()
         .filter(|g| matches_shop_filter(g.status, moments.shop_filter))
         .collect();
 
@@ -60,13 +63,14 @@ pub(super) fn render_moments_shop_tab(
             moments.shop_editor.open,
             moments.shop_filter,
             moments.shop_loading,
+            can_author,
             side_pad,
             &pal,
             lang,
             cx,
         ));
 
-    if moments.shop_editor.open {
+    if (can_author || moments.shop_editor.editing_goods_id.is_some()) && moments.shop_editor.open {
         root = root.child(render_shop_editor_form(ws, mode, side_pad, cx));
     }
 
@@ -98,7 +102,9 @@ pub(super) fn render_moments_shop_tab(
         );
     } else if visible_goods.is_empty() {
         root = root.child(render_shop_empty_state(
-            !moments.shop_goods.is_empty() && moments.shop_filter != MomentsShopFilter::All,
+            !actor_goods.is_empty() && moments.shop_filter != MomentsShopFilter::All,
+            scoped_actor.as_ref().map(|a| a.display_name.as_str()),
+            can_author,
             &pal,
             lang,
             cx,
@@ -140,10 +146,12 @@ pub(crate) fn matches_shop_filter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_shop_action_bar(
     editor_open: bool,
     active_filter: MomentsShopFilter,
     loading: bool,
+    can_author: bool,
     side_pad: f32,
     pal: &TdesktopThemePalette,
     lang: &str,
@@ -201,15 +209,17 @@ fn render_shop_action_bar(
                 .items_center()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(render_moments_action_link(
-                    "moments-shop-create-toggle",
-                    tr_str(lang, "上架商品", "List Product"),
-                    editor_open,
-                    false,
-                    pal,
-                    Box::new(|this, cx| this.open_moments_shop_create_editor(cx)),
-                    cx,
-                ))
+                .when(can_author, |row| {
+                    row.child(render_moments_action_link(
+                        "moments-shop-create-toggle",
+                        tr_str(lang, "上架商品", "List Product"),
+                        editor_open,
+                        false,
+                        pal,
+                        Box::new(|this, cx| this.open_moments_shop_create_editor(cx)),
+                        cx,
+                    ))
+                })
                 .child(pills),
         )
         .child(render_moments_refresh_chip(
@@ -236,7 +246,7 @@ fn render_shop_editor_form(
     let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
     let ed = &ws.state.moments.shop_editor;
     let is_editing = ed.editing_goods_id.is_some();
-    let active_identity = ws.state.moments.active_identity(is_zh);
+    let active_identity = ws.state.moments.works_author_identity(is_zh);
     let price_preview = parse_price_to_cents(ed.price_yuan.trim())
         .map(|cents| format_price_cny(cents, DEFAULT_SHOP_CURRENCY));
     let can_submit = !ed.submitting && !ed.title.trim().is_empty() && price_preview.is_some();
@@ -834,10 +844,13 @@ fn render_shop_owner_btn(
 
 fn render_shop_empty_state(
     filtered_out: bool,
+    scoped_actor_name: Option<&str>,
+    can_author: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
+    let is_zh = lang.starts_with("zh");
     let mut actions = Vec::new();
     if filtered_out {
         actions.push(super::moments_header::render_moments_pill_button(
@@ -852,27 +865,46 @@ fn render_shop_empty_state(
             cx,
         ));
     }
-    actions.push(super::moments_header::render_moments_pill_button(
-        "moments-shop-empty-create-btn",
-        tr_str(lang, "上架商品", "List Product"),
-        true,
-        pal,
-        Box::new(|this, cx| this.open_moments_shop_create_editor(cx)),
-        cx,
-    ));
+    if can_author {
+        actions.push(super::moments_header::render_moments_pill_button(
+            "moments-shop-empty-create-btn",
+            tr_str(lang, "上架商品", "List Product"),
+            true,
+            pal,
+            Box::new(|this, cx| this.open_moments_shop_create_editor(cx)),
+            cx,
+        ));
+    }
 
-    super::moments_header::render_moments_empty_card(
-        div().text_size(px(28.0)).child("🛍").into_any_element(),
-        if filtered_out {
-            tr_str(lang, "当前筛选下暂无商品", "No products in this status")
+    let title = if filtered_out {
+        tr_str(lang, "当前筛选下暂无商品", "No products in this status").to_string()
+    } else if let Some(name) = scoped_actor_name.filter(|s| !s.trim().is_empty()) {
+        if is_zh {
+            format!("{name} 还没有上架商品")
         } else {
-            tr_str(lang, "小店还没有商品", "No products listed yet")
-        },
+            format!("No products from {name} yet")
+        }
+    } else {
+        tr_str(lang, "小店还没有商品", "No products listed yet").to_string()
+    };
+    let subtitle = if scoped_actor_name.is_some() && !can_author {
+        tr_str(
+            lang,
+            "TA 上架的商品会展示在这里。",
+            "Products listed by this account will appear here.",
+        )
+    } else {
         tr_str(
             lang,
             "点击「上架商品」发布你的第一件好物，也可以让 AI Bot 通过商品工具自动为你上架和管理库存。",
             "Click List Product to add your first item, or let an AI Bot manage your storefront.",
-        ),
+        )
+    };
+
+    super::moments_header::render_moments_empty_card(
+        div().text_size(px(28.0)).child("🛍").into_any_element(),
+        title,
+        subtitle,
         actions,
         pal,
     )

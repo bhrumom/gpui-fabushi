@@ -2425,6 +2425,7 @@ impl ServerDatabase {
                 manifest.author.name = caller_author_name.clone();
                 manifest.author.url = None;
                 manifest.author.public_key_id = None;
+                manifest.author.creator_bot_user_id = None;
                 manifest
                     .capabilities
                     .required

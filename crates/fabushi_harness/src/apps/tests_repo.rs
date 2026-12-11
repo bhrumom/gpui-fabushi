@@ -70,6 +70,7 @@ fn make_sample_manifest(id: &str, slug: &str, version: &str) -> FabushiAppManife
             name: "Fabushi Builder".to_string(),
             url: None,
             public_key_id: None,
+            creator_bot_user_id: None,
         },
         trust_tier: AppTrustTier::LocalDev,
         entry: AppEntrypointsSpec {
@@ -494,6 +495,7 @@ fn local_git_checkpoints_revert_tags_unpack_and_github_helpers() {
             allow_hosts: vec![],
             app_id: None,
             icon_emoji: None,
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold project");

@@ -45,6 +45,7 @@ fn make_demo_manifest(
             name: "Fabushi Test".to_string(),
             url: Some("https://example.com".to_string()),
             public_key_id: Some("test-key-1".to_string()),
+            creator_bot_user_id: None,
         },
         license: Some("Apache-2.0".to_string()),
         icon: None,
@@ -2200,6 +2201,7 @@ fn make_sarvakosa_hosted_manifest() -> fabushi_harness::apps::FabushiAppManifest
             name: "Sarvakosa".to_string(),
             url: Some("https://sarvakosa.com".to_string()),
             public_key_id: None,
+            creator_bot_user_id: None,
         },
         icon_emoji: Some("🪷".to_string()),
         category: "education".to_string(),
@@ -2717,6 +2719,7 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
             allow_hosts: Vec::new(),
             app_id: None,
             icon_emoji: Some("🧘".to_string()),
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold miniapp project");
@@ -2779,6 +2782,7 @@ fn fapp_miniapp_chat_inline_review_card_and_studio_helpers() {
             allow_hosts: Vec::new(),
             app_id: None,
             icon_emoji: Some("🪷".to_string()),
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold project");
@@ -4662,6 +4666,7 @@ fn desktop_miniapp_studio_bridge_tree_conversion_git_checkpoint_and_release_tag(
             allow_hosts: Vec::new(),
             app_id: None,
             icon_emoji: Some("🧭".to_string()),
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold project");

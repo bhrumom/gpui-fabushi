@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.46.3",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Fabushi Bot 与用户动态主页中音乐、图书、游戏、商品四类作品跨主体串页混显的问题：在 Bot 聊天右侧动态主页与个人相册主页中，严格按当前查看的创作者身份（`bot:<bot_user_id>` / `user:<user_id>`）隔离作品列表，杜绝一个 Bot 创作的私密或公开歌曲、图书、游戏或商品错误出现在其他 Bot 主页，同时完整保留全局动态广场的统一发现体验。",
+            "全链路补齐并加固创作者 Bot 归属元数据（`creator_bot_user_id` / `creator_chat_id`）：公开目录查询响应 `PublicCatalogItemDto` 自动透传原创作 Bot 归属，服务端创作接口新增严格的 Bot 所有权校验与防伪造拦截（禁止冒用他人 Bot 或人类账号 ID，并在小应用 Remix/Fork 时自动清空原 Bot 归属）；Bot 脚手架创建的 `.fapp` 游戏与本地桌面创作桥接均自动写入对应 Bot 身份。",
+            "修复动态主页内联发表音乐、图书与商品时的创作者归属与表单串台问题：在 Bot 主页直接发表作品时自动归属到该 Bot 及其会话，切换不同 Bot 或个人主页时自动关闭并重置未提交的草稿表单，避免上一位 Bot 的艺名或标题残留带入。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed cross-Bot and cross-actor work mix-ups across Fabushi Moments Music, Books, Games, and Shop tabs: docked Bot homepages and Profile Albums now strictly filter works by the viewed actor identity (`bot:<bot_user_id>` or `user:<user_id>`), preventing one Bot's private or public tracks, books, games, or products from ever appearing on another Bot's homepage while preserving the unscoped Global discovery feed.",
+            "Completed end-to-end Bot creator attribution (`creator_bot_user_id` and `creator_chat_id`) across contracts, server, agent, and desktop: `PublicCatalogItemDto` now preserves creator Bot attribution from catalog snapshots, the server enforces fail-closed Bot ownership verification to block spoofing another user's Bot or human ID (and clears Bot attribution on app remix/fork), and `.fapp` game scaffolds plus desktop local creation bridges record the originating Bot automatically.",
+            "Fixed inline Music, Book, and Shop publishing attribution and draft bleed on Moments homepages: publishing from a Bot homepage now tags the work with that Bot's identity and chat ID, and switching between Bots or Profile Albums automatically closes and resets inline publish drafts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.46.2",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.2",

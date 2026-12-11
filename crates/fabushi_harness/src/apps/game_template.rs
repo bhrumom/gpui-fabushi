@@ -638,12 +638,14 @@ mod tests {
                 allow_hosts: vec![],
                 app_id: None,
                 icon_emoji: None,
+                creator_bot_user_id: Some(600_011),
             },
         )
         .expect("scaffold game project");
 
         assert_eq!(scaffolded.manifest.category, "game");
         assert_eq!(scaffolded.manifest.icon_emoji.as_deref(), Some("🎮"));
+        assert_eq!(scaffolded.manifest.author.creator_bot_user_id, Some(600_011));
 
         let html = std::fs::read_to_string(scaffolded.project_dir.join("ui/web/index.html"))
             .expect("read html");
@@ -660,6 +662,7 @@ mod tests {
         let (bytes, manifest) =
             pack_miniapp_project_for_preview(&scaffolded.project_dir).expect("pack preview");
         assert_eq!(manifest.category, "game");
+        assert_eq!(manifest.author.creator_bot_user_id, Some(600_011));
         let policy = FappVerificationPolicy::default().allow_local_dev(true);
         let preflight = run_preflight_fapp(&bytes, &policy).expect("preflight game fapp");
         assert!(
@@ -686,6 +689,7 @@ mod tests {
                 allow_hosts: vec![],
                 app_id: None,
                 icon_emoji: None,
+                creator_bot_user_id: None,
             },
         )
         .expect("scaffold productivity project");

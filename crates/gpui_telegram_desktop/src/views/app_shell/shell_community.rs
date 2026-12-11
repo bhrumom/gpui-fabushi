@@ -1032,6 +1032,67 @@ impl AppShell {
 
         let (music_tracks, music_albums, books, games) = {
             let h = self.content_hub.read(cx);
+            let resolve_creation_bot_id = |c: &UserCreationDto| -> Option<i64> {
+                if let Some(bid) = c.creator_bot_user_id.filter(|&id| id > 0) {
+                    return Some(bid);
+                }
+                if let Some(cid) = c.creator_chat_id.filter(|&id| id > 0) {
+                    if let Some(fb) = self
+                        .miniapps
+                        .fabushi_bots
+                        .iter()
+                        .find(|fb| fb.companion_chat_id == Some(cid) && fb.bot_user_id > 0)
+                    {
+                        return Some(fb.bot_user_id);
+                    }
+                }
+                None
+            };
+            let fapp_catalog_items = h.available_fapp_catalog();
+            let lookup_paired_miniapp_bot =
+                |app_id: &str| -> (Option<i64>, Option<String>) {
+                    let needle = app_id.trim();
+                    if needle.is_empty() {
+                        return (None, None);
+                    }
+                    let found = self
+                        .miniapps
+                        .installed_miniapps
+                        .iter()
+                        .chain(self.miniapps.catalog_miniapps.iter())
+                        .find(|m| m.app_id.trim().eq_ignore_ascii_case(needle));
+                    match found {
+                        Some(m) => {
+                            let bid = (m.bot_user_id > 0).then_some(m.bot_user_id);
+                            let un = crate::views::community::moments_state::clean_moment_handle(
+                                &m.bot_username,
+                            );
+                            (bid, un)
+                        }
+                        None => (None, None),
+                    }
+                };
+            let lookup_catalog_owner_and_bot =
+                |app_id: &str| -> (Option<i64>, Option<i64>) {
+                    let needle = app_id.trim();
+                    if needle.is_empty() {
+                        return (None, None);
+                    }
+                    let found = fapp_catalog_items
+                        .iter()
+                        .find(|it| it.id.trim().eq_ignore_ascii_case(needle));
+                    match found {
+                        Some(it) => (
+                            it.publisher_user_id.filter(|&id| id > 0),
+                            it.manifest
+                                .as_ref()
+                                .and_then(|m| m.author.creator_bot_user_id)
+                                .filter(|&id| id > 0),
+                        ),
+                        None => (None, None),
+                    }
+                };
+
             let mut music_tracks: Vec<MomentsMusicTrackItem> = Vec::new();
             let mut music_albums: Vec<MomentsMusicAlbumItem> = Vec::new();
             let mut seen_music_cids: HashSet<String> = HashSet::new();
@@ -1047,6 +1108,12 @@ impl AppShell {
                 if !seen_music_cids.insert(c.creation_id.clone()) {
                     return;
                 }
+                let creator_bot_user_id = resolve_creation_bot_id(c);
+                let creator_actor_id =
+                    crate::views::community::moments_state::canonical_creation_actor_id(
+                        c.owner_user_id,
+                        creator_bot_user_id,
+                    );
                 let st_opt = h.my_creation_states.get(&c.creation_id);
                 let loved = st_opt.is_some_and(|s| s.favorite);
                 let local_plays = st_opt
@@ -1137,6 +1204,9 @@ impl AppShell {
                             status_label,
                             loved,
                             creator_name: c.author_display_name.clone(),
+                            owner_user_id: c.owner_user_id,
+                            creator_bot_user_id,
+                            creator_actor_id: creator_actor_id.clone(),
                         });
                         music_albums.push(MomentsMusicAlbumItem {
                             creation_id: c.creation_id.clone(),
@@ -1150,6 +1220,9 @@ impl AppShell {
                             cover_emoji,
                             cover_accent_hex,
                             is_mine,
+                            owner_user_id: c.owner_user_id,
+                            creator_bot_user_id,
+                            creator_actor_id,
                         });
                     } else {
                         let first_tid = mp.tracks.first().map(|t| t.track_id.clone());
@@ -1175,6 +1248,9 @@ impl AppShell {
                                 status_label: status_label.clone(),
                                 loved,
                                 creator_name: c.author_display_name.clone(),
+                                owner_user_id: c.owner_user_id,
+                                creator_bot_user_id,
+                                creator_actor_id: creator_actor_id.clone(),
                             });
                         }
                         music_albums.push(MomentsMusicAlbumItem {
@@ -1189,6 +1265,9 @@ impl AppShell {
                             cover_emoji,
                             cover_accent_hex,
                             is_mine,
+                            owner_user_id: c.owner_user_id,
+                            creator_bot_user_id,
+                            creator_actor_id,
                         });
                     }
                 } else {
@@ -1210,6 +1289,9 @@ impl AppShell {
                         status_label,
                         loved,
                         creator_name: c.author_display_name.clone(),
+                        owner_user_id: c.owner_user_id,
+                        creator_bot_user_id,
+                        creator_actor_id: creator_actor_id.clone(),
                     });
                     music_albums.push(MomentsMusicAlbumItem {
                         creation_id: c.creation_id.clone(),
@@ -1223,6 +1305,9 @@ impl AppShell {
                         cover_emoji,
                         cover_accent_hex,
                         is_mine,
+                        owner_user_id: c.owner_user_id,
+                        creator_bot_user_id,
+                        creator_actor_id,
                     });
                 }
             };
@@ -1259,6 +1344,12 @@ impl AppShell {
                 if !seen_book_cids.insert(c.creation_id.clone()) {
                     return;
                 }
+                let creator_bot_user_id = resolve_creation_bot_id(c);
+                let creator_actor_id =
+                    crate::views::community::moments_state::canonical_creation_actor_id(
+                        c.owner_user_id,
+                        creator_bot_user_id,
+                    );
                 let active_reader = h
                     .book_reader
                     .as_ref()
@@ -1345,6 +1436,9 @@ impl AppShell {
                     status_label,
                     creator_name: c.author_display_name.clone(),
                     read_count,
+                    owner_user_id: c.owner_user_id,
+                    creator_bot_user_id,
+                    creator_actor_id,
                 });
             };
 
@@ -1378,6 +1472,21 @@ impl AppShell {
                 if !seen_game_ids.insert(key) {
                     continue;
                 }
+                let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(&rec.app_id);
+                let (cat_pub_uid, cat_bot_id) = lookup_catalog_owner_and_bot(&rec.app_id);
+                let creator_bot_user_id = rec
+                    .manifest
+                    .author
+                    .creator_bot_user_id
+                    .filter(|&id| id > 0)
+                    .or(cat_bot_id)
+                    .or(paired_bot_id);
+                let owner_user_id = cat_pub_uid;
+                let creator_actor_id =
+                    crate::views::community::moments_state::canonical_creation_actor_id(
+                        owner_user_id.unwrap_or(0),
+                        creator_bot_user_id,
+                    );
                 games.push(MomentsGameItem {
                     id: rec.app_id.clone(),
                     title: rec.name.clone(),
@@ -1403,6 +1512,10 @@ impl AppShell {
                     accent_hex: 0x6366F1,
                     is_installed: true,
                     play_count: 0,
+                    owner_user_id,
+                    creator_bot_user_id,
+                    creator_actor_id,
+                    creator_bot_username: paired_bot_un,
                 });
             }
 
@@ -1414,6 +1527,21 @@ impl AppShell {
                 if !seen_game_ids.insert(key) {
                     continue;
                 }
+                let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(&rec.app_id);
+                let (cat_pub_uid, cat_bot_id) = lookup_catalog_owner_and_bot(&rec.app_id);
+                let creator_bot_user_id = rec
+                    .manifest
+                    .author
+                    .creator_bot_user_id
+                    .filter(|&id| id > 0)
+                    .or(cat_bot_id)
+                    .or(paired_bot_id);
+                let owner_user_id = cat_pub_uid;
+                let creator_actor_id =
+                    crate::views::community::moments_state::canonical_creation_actor_id(
+                        owner_user_id.unwrap_or(0),
+                        creator_bot_user_id,
+                    );
                 games.push(MomentsGameItem {
                     id: rec.app_id.clone(),
                     title: rec.name.clone(),
@@ -1439,10 +1567,14 @@ impl AppShell {
                     accent_hex: 0x6366F1,
                     is_installed: true,
                     play_count: 0,
+                    owner_user_id,
+                    creator_bot_user_id,
+                    creator_actor_id,
+                    creator_bot_username: paired_bot_un,
                 });
             }
 
-            for item in h.available_fapp_catalog() {
+            for item in &fapp_catalog_items {
                 if !is_game_miniapp_category(&item.category) {
                     continue;
                 }
@@ -1469,6 +1601,19 @@ impl AppShell {
                     AppDistributionKind::HostedUrl => MomentsGameSource::HostedMiniApp,
                     AppDistributionKind::FappBundle => MomentsGameSource::StoreMiniApp,
                 };
+                let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(&item.id);
+                let creator_bot_user_id = item
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.author.creator_bot_user_id)
+                    .filter(|&id| id > 0)
+                    .or(paired_bot_id);
+                let owner_user_id = item.publisher_user_id.filter(|&id| id > 0);
+                let creator_actor_id =
+                    crate::views::community::moments_state::canonical_creation_actor_id(
+                        owner_user_id.unwrap_or(0),
+                        creator_bot_user_id,
+                    );
                 games.push(MomentsGameItem {
                     id: item.id.clone(),
                     title: item.name.clone(),
@@ -1489,6 +1634,10 @@ impl AppShell {
                     accent_hex: 0x6366F1,
                     is_installed: false,
                     play_count: item.install_count,
+                    owner_user_id,
+                    creator_bot_user_id,
+                    creator_actor_id,
+                    creator_bot_username: paired_bot_un,
                 });
             }
 
@@ -1501,6 +1650,11 @@ impl AppShell {
                 if !is_game_miniapp_category(&m.category) {
                     continue;
                 }
+                if !m.app_id.trim().is_empty()
+                    && seen_game_ids.contains(&m.app_id.trim().to_ascii_lowercase())
+                {
+                    continue;
+                }
                 let id_str = format!(
                     "{}/{}",
                     m.bot_username.trim().trim_start_matches('@'),
@@ -1510,6 +1664,10 @@ impl AppShell {
                 if key == "/" || !seen_game_ids.insert(key) {
                     continue;
                 }
+                let creator_bot_user_id = (m.bot_user_id > 0).then_some(m.bot_user_id);
+                let creator_actor_id = creator_bot_user_id.map(|bid| format!("bot:{bid}"));
+                let creator_bot_username =
+                    crate::views::community::moments_state::clean_moment_handle(&m.bot_username);
                 games.push(MomentsGameItem {
                     id: id_str,
                     title: m.title.clone(),
@@ -1534,6 +1692,10 @@ impl AppShell {
                     accent_hex: 0x6366F1,
                     is_installed: m.is_installed,
                     play_count: m.install_count.max(0) as u64,
+                    owner_user_id: None,
+                    creator_bot_user_id,
+                    creator_actor_id,
+                    creator_bot_username,
                 });
             }
 
@@ -1541,6 +1703,12 @@ impl AppShell {
                 if c.deleted_at_ms.is_none() && c.kind == CreationKind::Game {
                     let key = c.creation_id.trim().to_ascii_lowercase();
                     if seen_game_ids.insert(key) {
+                        let creator_bot_user_id = resolve_creation_bot_id(c);
+                        let creator_actor_id =
+                            crate::views::community::moments_state::canonical_creation_actor_id(
+                                c.owner_user_id,
+                                creator_bot_user_id,
+                            );
                         games.push(MomentsGameItem {
                             id: c.creation_id.clone(),
                             title: c.title.clone(),
@@ -1561,6 +1729,10 @@ impl AppShell {
                             accent_hex: parse_hex_color(&c.cover.accent_hex, 0x6366F1),
                             is_installed: true,
                             play_count: 0,
+                            owner_user_id: (c.owner_user_id > 0).then_some(c.owner_user_id),
+                            creator_bot_user_id,
+                            creator_actor_id,
+                            creator_bot_username: None,
                         });
                     }
                 }
@@ -1568,6 +1740,13 @@ impl AppShell {
             for item in &h.games_catalog {
                 let key = item.creation_id.trim().to_ascii_lowercase();
                 if seen_game_ids.insert(key) {
+                    let tmp = catalog_item_to_temp_creation(item);
+                    let creator_bot_user_id = resolve_creation_bot_id(&tmp);
+                    let creator_actor_id =
+                        crate::views::community::moments_state::canonical_creation_actor_id(
+                            item.owner_user_id,
+                            creator_bot_user_id,
+                        );
                     games.push(MomentsGameItem {
                         id: item.creation_id.clone(),
                         title: item.title.clone(),
@@ -1588,6 +1767,10 @@ impl AppShell {
                         accent_hex: parse_hex_color(&item.cover.accent_hex, 0x6366F1),
                         is_installed: true,
                         play_count: item.engagement_count.max(0) as u64,
+                        owner_user_id: (item.owner_user_id > 0).then_some(item.owner_user_id),
+                        creator_bot_user_id,
+                        creator_actor_id,
+                        creator_bot_username: None,
                     });
                 }
             }
@@ -2784,6 +2967,8 @@ impl AppShell {
                 genre,
                 lyrics_or_style,
                 visibility,
+                creator_bot_user_id,
+                creator_chat_id,
             } => {
                 if !self.require_auth_or_prompt_login(
                     "登录后即可发布音乐作品",
@@ -2811,6 +2996,8 @@ impl AppShell {
                     &genre,
                     &lyrics_or_style,
                     visibility,
+                    creator_bot_user_id,
+                    creator_chat_id,
                     &lang_owned,
                 );
                 let Some(fence) = self.capture_client_fence() else {
@@ -2998,6 +3185,8 @@ impl AppShell {
                 chapter_title,
                 chapter_content,
                 visibility,
+                creator_bot_user_id,
+                creator_chat_id,
             } => {
                 if !self.require_auth_or_prompt_login(
                     "登录后即可发布图书作品",
@@ -3025,6 +3214,8 @@ impl AppShell {
                     &chapter_title,
                     &chapter_content,
                     visibility,
+                    creator_bot_user_id,
+                    creator_chat_id,
                     &lang_owned,
                 );
                 let Some(fence) = self.capture_client_fence() else {
@@ -3950,6 +4141,7 @@ impl AppShell {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_moments_music_creation_request(
     raw_title: &str,
     author_name: &str,
@@ -3957,6 +4149,8 @@ fn build_moments_music_creation_request(
     raw_genre: &str,
     raw_lyrics_or_style: &str,
     visibility: CreationVisibility,
+    creator_bot_user_id: Option<i64>,
+    creator_chat_id: Option<i64>,
     lang: &str,
 ) -> CreateCreationRequest {
     let title = {
@@ -4105,8 +4299,8 @@ fn build_moments_music_creation_request(
         },
         age_rating: "4+".to_string(),
         visibility,
-        creator_bot_user_id: None,
-        creator_chat_id: None,
+        creator_bot_user_id: creator_bot_user_id.filter(|&id| id > 0),
+        creator_chat_id: creator_chat_id.filter(|&id| id > 0),
         payload: CreationPayload::Music(MusicPayload {
             artist: author_name.to_string(),
             album_title,
@@ -4122,6 +4316,7 @@ fn build_moments_music_creation_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_moments_book_creation_request(
     raw_title: &str,
     author_name: &str,
@@ -4129,6 +4324,8 @@ fn build_moments_book_creation_request(
     raw_chapter_title: &str,
     raw_chapter_content: &str,
     visibility: CreationVisibility,
+    creator_bot_user_id: Option<i64>,
+    creator_chat_id: Option<i64>,
     lang: &str,
 ) -> CreateCreationRequest {
     let title = {
@@ -4213,8 +4410,8 @@ fn build_moments_book_creation_request(
         },
         age_rating: "4+".to_string(),
         visibility,
-        creator_bot_user_id: None,
-        creator_chat_id: None,
+        creator_bot_user_id: creator_bot_user_id.filter(|&id| id > 0),
+        creator_chat_id: creator_chat_id.filter(|&id| id > 0),
         payload: CreationPayload::Book(BookPayload {
             author: author_name.to_string(),
             series_name: None,

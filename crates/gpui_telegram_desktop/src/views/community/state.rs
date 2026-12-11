@@ -113,6 +113,8 @@ pub enum CommunityWorkspaceAction {
         genre: String,
         lyrics_or_style: String,
         visibility: gpui_telegram_proto::creations::CreationVisibility,
+        creator_bot_user_id: Option<i64>,
+        creator_chat_id: Option<i64>,
     },
     RefreshMomentsMusic,
     OpenMomentsBook {
@@ -126,6 +128,8 @@ pub enum CommunityWorkspaceAction {
         chapter_title: String,
         chapter_content: String,
         visibility: gpui_telegram_proto::creations::CreationVisibility,
+        creator_bot_user_id: Option<i64>,
+        creator_chat_id: Option<i64>,
     },
     RefreshMomentsBooks,
     LaunchMomentsGame {

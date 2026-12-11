@@ -10787,7 +10787,7 @@ impl AppShell {
             let hub = self.content_hub.read(cx);
             hub.my_creations
                 .iter()
-                .filter(|c| c.creator_bot_user_id == Some(buid))
+                .filter(|c| c.deleted_at_ms.is_none() && c.creator_bot_user_id == Some(buid))
                 .map(|c| {
                     let (kind_label, kind_code) = match c.kind {
                         CreationKind::Book => (tr_str(&lang, "图书", "Book").to_string(), "book"),

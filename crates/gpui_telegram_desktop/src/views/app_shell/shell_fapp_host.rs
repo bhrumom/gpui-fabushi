@@ -3387,6 +3387,7 @@ pub fn catalog_item_to_hosted_manifest(
             name: "Third-Party Website".to_string(),
             url: Some(hosted_web.canonical_origin.clone()),
             public_key_id: None,
+            creator_bot_user_id: None,
         },
         icon_emoji: item.icon_emoji.clone().or_else(|| Some("🌐".to_string())),
         category: if item.category.trim().is_empty() {

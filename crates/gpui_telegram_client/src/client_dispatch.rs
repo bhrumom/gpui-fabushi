@@ -869,6 +869,8 @@ mod tests {
         store.upsert_public_catalog_items(&[PublicCatalogItemDto {
             creation_id: "cr_game_7".to_string(),
             owner_user_id: 10,
+            creator_bot_user_id: None,
+            creator_chat_id: None,
             kind: CreationKind::Game,
             title: "Star Maze".to_string(),
             subtitle: String::new(),

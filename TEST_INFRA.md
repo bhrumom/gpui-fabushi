@@ -5028,3 +5028,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.46.3 Bot & User Homepage Works Isolation & End-to-End `creator_bot_user_id` Attribution Hardening (Append-Only Verification Record)
+
+- **Release Tag / Version**: `v2.46.3` rebased atop `v2.46.2` (`1025785d`) (lockstep across `Cargo.toml`, `Cargo.lock` [28 workspace crates], `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` [157 entries, `2.46.3` at index `0`, zero legacy brand names]).
+- **Root Cause & Fix Scope**:
+  - **Contracts & Harness**: Added backward-compatible `creator_bot_user_id` / `creator_chat_id` on `PublicCatalogItemDto`, `AppAuthorSpec`, and `MiniAppScaffoldRequest`; cleared `creator_bot_user_id` on server app remix/fork (`fapp_repo_store.rs`); hardened agent `bot_id_i64` prefix parsing and forwarded `ctx.bot_id` in `tool_scaffold_project`.
+  - **Server Security & Catalog Fidelity**: `PublicCatalogRow::to_dto()` extracts `creator_bot_user_id` / `creator_chat_id` from persisted `snapshot_json` without schema breakage; `creations_create` enforces fail-closed `verify_creation_creator_bot_attribution` (403 on spoofing another user's registered Bot, human user IDs, or restricted system bots).
+  - **Desktop Moments Vertical Scoping & Publish Isolation**: Added actor attribution fields and strict actor scoping (`scoped_works_actor`, `works_author_identity`, `can_author_works_in_current_view`, `visible_music_tracks`, `visible_music_albums`, `visible_books`, `actor_scoped_games`, `actor_scoped_shop_goods`) across `moments_{state,sync,music_tab,books_tab,games_tab,shop_tab}.rs`, `shell_community.rs`, `shell_bot_fusion.rs`, `desktop_platform_im_bridge.rs`, `shell_floating_dock.rs`, and `content_hub/mod.rs`. Bot homepages (`MomentsEntryContext::Bot`) and Profile Albums (`MomentsSubView::ProfileAlbum`) strictly isolate works per viewed actor while preserving unscoped Global discovery; inline Music/Book/Shop publishing attributes to the viewed actor and resets drafts on Bot/actor switch.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2 -- --test-threads=2`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - **Track A — Proto, Harness, Client, Agent & CLI (`170 / 170 PASS`)**:
+    - `gpui_telegram_proto --lib`: **51 / 51 PASS**.
+    - `fabushi_harness --lib apps::`: **69 / 69 PASS** (including `game_template.rs` `creator_bot_user_id` manifest propagation assertions).
+    - `gpui_telegram_client --lib client_dispatch`: **5 / 5 PASS**.
+    - `gpui_telegram_agent --lib hermes::miniapp_studio_tools`: **15 / 15 PASS**.
+    - `gpui_telegram_cli --lib`: **30 / 30 PASS**.
+  - **Track B — Server Attribution & Anti-Spoofing (`2 / 2 PASS`)**:
+    - `gpui_telegram_server --lib creations`: **2 / 2 PASS** (including `creations_preserve_owned_bot_attribution_in_catalog_and_block_spoofing`: 403 cross-user Bot spoof, 403 human-ID spoof, 201 owned-Bot create + `/api/v1/catalog/search` `creator_bot_user_id` & `creator_chat_id` roundtrip).
+  - **Track C — Desktop Isolation, Headless Publish Attribution & Post-Rebase Release Parity (`42 / 42 PASS`)**:
+    - `gpui_telegram_desktop --lib moments_`: **15 / 15 PASS** (including `bot_homepage_isolates_works_across_bots_and_human_for_all_verticals` across Music/Books/Games/Shop and headless GPUI `bot_homepage_publish_attributes_to_bot_and_resets_drafts_on_switch`).
+    - `gpui_telegram_desktop --lib shell_floating_dock`: **7 / 7 PASS**.
+    - `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (plus post-rebase `v2.46.3` lockstep `whats_new_releases.json[0]["version"] == "2.46.3"` & zero-legacy-brand verification).
+    - `gpui_telegram_desktop --test workspace_tab_persistence_tests`: **8 / 8 PASS**.
+    - Post-rebase `cargo check --workspace --lib --bins --offline` (verified across `v2.46.2` and `gpui_telegram_desktop` at `v2.46.3`): **EXIT 0**.
+  - **Total Verified**: **214 / 214 targeted tests PASS (`0` failures)**.
+  - **Mandatory Delivery Guardrails (Post-Rebase `v2.46.3`)**:
+    - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+    - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` `<= 800` lines).
+    - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -261,6 +261,10 @@ struct ShorthandCreateCreationRequest {
     album_title: Option<String>,
     #[serde(default)]
     visibility: CreationVisibility,
+    #[serde(default)]
+    creator_bot_user_id: Option<i64>,
+    #[serde(default)]
+    creator_chat_id: Option<i64>,
 }
 
 fn append_riff_junk_chunk(wav_bytes: &mut Vec<u8>, tag_payload: &[u8]) {
@@ -631,8 +635,8 @@ fn parse_create_creation_request(
         cover: CoverArtwork::default(),
         age_rating: "4+".to_owned(),
         visibility: sh.visibility,
-        creator_bot_user_id: None,
-        creator_chat_id: None,
+        creator_bot_user_id: sh.creator_bot_user_id.filter(|&id| id > 0),
+        creator_chat_id: sh.creator_chat_id.filter(|&id| id > 0),
         payload,
     })
 }
@@ -736,6 +740,88 @@ fn authenticate_creation_reviewer(
     }
 }
 
+/// Normalizes and verifies optional `creator_bot_user_id` ownership before persisting a creation.
+/// Blocks impersonating another user's registered bot, human accounts, or restricted system bots,
+/// while preserving caller-owned registered bots, desktop-local bots, and the official default bot.
+fn verify_creation_creator_bot_attribution(
+    state: &AppState,
+    caller_uid: UserId,
+    raw_bot_id: Option<i64>,
+) -> Result<Option<i64>, Response> {
+    let Some(bot_id) = raw_bot_id.filter(|&id| id > 0) else {
+        return Ok(None);
+    };
+    let caller_i64 = caller_uid.0 as i64;
+    let is_admin = caller_is_admin(state, caller_uid);
+    let is_official_default_bot =
+        bot_id == crate::db::moments_store::OFFICIAL_DEFAULT_BOT_USER_ID;
+    let actor_id = format!("bot:{bot_id}");
+
+    if let Some(rec) = state
+        .db
+        .get_bot_by_user_id(bot_id)
+        .map_err(map_telegram_err)?
+    {
+        if rec.owner_user_id != caller_i64 && !is_admin && !is_official_default_bot {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Caller does not own this creator_bot_user_id",
+            ));
+        }
+        return Ok(Some(bot_id));
+    }
+
+    if let Some(inst) = state.fabushi_bots.get_by_user_id(bot_id) {
+        if inst.settings().owner_user_id != caller_i64 && !is_admin && !is_official_default_bot {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Caller does not own this creator_bot_user_id",
+            ));
+        }
+        return Ok(Some(bot_id));
+    }
+
+    let is_restricted_system_bot = bot_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64
+        || ((777_000..778_000).contains(&bot_id) && !is_official_default_bot);
+    if is_restricted_system_bot && !is_admin {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot attribute creation to an official system bot",
+        ));
+    }
+    if state
+        .db
+        .get_user(UserId(bot_id as u64))
+        .map_err(map_telegram_err)?
+        .is_some_and(|u| !u.is_bot)
+    {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "creator_bot_user_id belongs to a human account, not a bot",
+        ));
+    }
+    if !is_official_default_bot {
+        if let Some(existing_owner) = state
+            .db
+            .get_moment_actor_owner(&actor_id)
+            .map_err(map_telegram_err)?
+        {
+            if existing_owner != caller_i64 && !is_admin {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "This bot actor is owned by another user",
+                ));
+            }
+        }
+    }
+    Ok(Some(bot_id))
+}
+
 pub async fn creations_create(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -745,6 +831,13 @@ pub async fn creations_create(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    req.creator_bot_user_id =
+        match verify_creation_creator_bot_attribution(&state, auth.user_id, req.creator_bot_user_id)
+        {
+            Ok(verified) => verified,
+            Err(resp) => return resp,
+        };
+    req.creator_chat_id = req.creator_chat_id.filter(|&id| id > 0);
     let now_ms = Utc::now().timestamp_millis();
     if req.kind == CreationKind::Music
         && let CreationPayload::Music(ref mut music) = req.payload
@@ -1761,5 +1854,155 @@ mod music_synth_tests {
             CreationReviewStatus::Published
         );
         assert!(sub_dto.moderation_verdict.is_some());
+    }
+
+    #[tokio::test]
+    async fn creations_preserve_owned_bot_attribution_in_catalog_and_block_spoofing() {
+        let state = test_state();
+        let alice_token = seed_user(&state, 8501, "alice_owner", "Alice");
+        let bob_token = seed_user(&state, 8502, "bob_other", "Bob");
+
+        // Register a Bot owned strictly by Alice via the canonical registry helper.
+        let alice_bot = state
+            .db
+            .create_registered_bot(
+                8501,
+                "shiyi_bot",
+                "十一",
+                "Music & game bot",
+                "Bot 11",
+                "",
+                "",
+                "",
+                "[]",
+                false,
+                false,
+            )
+            .expect("seed registered bot");
+        let bot_id = alice_bot.bot_user_id;
+
+        let app = Router::new()
+            .route("/api/v1/creations", post(creations_create))
+            .route(
+                "/api/v1/creations/{id}/submit-review",
+                post(creations_submit_review),
+            )
+            .route("/api/v1/catalog/search", axum::routing::get(catalog_search))
+            .with_state(Arc::clone(&state));
+
+        // 1. Bob attempting to attribute a creation to Alice's bot MUST fail closed with 403.
+        let spoof_body = serde_json::to_vec(&json!({
+            "kind": "music",
+            "title": "Spoofed Track",
+            "summary": "Unauthorized bot attribution attempt",
+            "creator_bot_user_id": bot_id,
+            "bpm": 96
+        }))
+        .unwrap();
+        let spoof_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/creations")
+                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(spoof_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Attributing a creation to a human user ID as creator_bot_user_id MUST also fail closed.
+        let human_spoof_body = serde_json::to_vec(&json!({
+            "kind": "music",
+            "title": "Human Spoof Track",
+            "summary": "Human ID masquerading as bot",
+            "creator_bot_user_id": 8502,
+            "bpm": 96
+        }))
+        .unwrap();
+        let human_spoof_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/creations")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(human_spoof_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(human_spoof_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Alice creating Music attributed to her owned bot succeeds and publishes to
+        //    public catalog with `creator_bot_user_id` preserved on PublicCatalogItemDto.
+        let create_body = serde_json::to_vec(&json!({
+            "kind": "music",
+            "title": "晚风替我留盏灯",
+            "summary": "Gentle night acoustic ballad by bot 11",
+            "creator_bot_user_id": bot_id,
+            "creator_chat_id": 99_851,
+            "bpm": 92
+        }))
+        .unwrap();
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/creations")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: UserCreationDto = read_json(create_resp).await;
+        assert_eq!(created.creator_bot_user_id, Some(bot_id));
+        assert_eq!(created.creator_chat_id, Some(99_851));
+
+        let pub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/creations/{}/submit-review",
+                        created.creation_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::OK);
+
+        let search_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/catalog/search?kind=music")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let catalog: gpui_telegram_proto::CatalogQueryResponse = read_json(search_resp).await;
+        let found = catalog
+            .items
+            .iter()
+            .find(|it| it.creation_id == created.creation_id)
+            .expect("published music must appear in public catalog");
+        assert_eq!(found.creator_bot_user_id, Some(bot_id));
+        assert_eq!(found.creator_chat_id, Some(99_851));
     }
 }

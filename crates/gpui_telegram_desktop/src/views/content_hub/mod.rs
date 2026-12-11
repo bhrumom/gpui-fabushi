@@ -1708,8 +1708,8 @@ impl ContentHubWorkspace {
         Some(UserCreationDto {
             creation_id: cat.creation_id.clone(),
             owner_user_id: cat.owner_user_id,
-            creator_bot_user_id: None,
-            creator_chat_id: None,
+            creator_bot_user_id: cat.creator_bot_user_id,
+            creator_chat_id: cat.creator_chat_id,
             kind: cat.kind,
             title: cat.title.clone(),
             subtitle: cat.subtitle.clone(),

@@ -35,9 +35,12 @@ pub(super) fn render_moments_games_tab(
     let side_pad = if docked { 12.0 } else { 16.0 };
     let moments = &ws.state.moments;
 
-    let visible_games: Vec<&MomentsGameItem> = moments
-        .games
+    let scoped_actor = moments.scoped_works_actor(is_zh);
+    let can_author = moments.can_author_works_in_current_view(is_zh);
+    let actor_games: Vec<&MomentsGameItem> = moments.actor_scoped_games(is_zh);
+    let visible_games: Vec<&MomentsGameItem> = actor_games
         .iter()
+        .copied()
         .filter(|g| match moments.games_filter {
             MomentsGamesFilter::All => true,
             MomentsGamesFilter::Installed => {
@@ -77,28 +80,30 @@ pub(super) fn render_moments_games_tab(
                     .items_center()
                     .flex_wrap()
                     .gap(px(14.0))
-                    .child(
-                        div()
-                            .id("moments-games-create-miniapp-btn")
-                            .cursor_pointer()
-                            .px(px(2.0))
-                            .py(px(2.0))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.accent_text())
-                            .hover(|s| s.opacity(0.78))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.emit_action(
-                                        CommunityWorkspaceAction::CreateGameMiniApp,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(tr_str(lang, "创作游戏小程序", "Create Game MiniApp")),
-                    )
+                    .when(can_author, |row| {
+                        row.child(
+                            div()
+                                .id("moments-games-create-miniapp-btn")
+                                .cursor_pointer()
+                                .px(px(2.0))
+                                .py(px(2.0))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.accent_text())
+                                .hover(|s| s.opacity(0.78))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.emit_action(
+                                            CommunityWorkspaceAction::CreateGameMiniApp,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "创作游戏小程序", "Create Game MiniApp")),
+                        )
+                    })
                     .child(
                         div()
                             .id("moments-games-open-store-btn")
@@ -163,7 +168,9 @@ pub(super) fn render_moments_games_tab(
     // 3. Game items list or clean empty state
     if visible_games.is_empty() {
         root = root.child(render_games_empty_state(
-            moments.games_filter != MomentsGamesFilter::All && !moments.games.is_empty(),
+            moments.games_filter != MomentsGamesFilter::All && !actor_games.is_empty(),
+            scoped_actor.as_ref().map(|a| a.display_name.as_str()),
+            can_author,
             &pal,
             lang,
             cx,
@@ -508,21 +515,38 @@ fn render_game_row(
 
 fn render_games_empty_state(
     filtered_out: bool,
+    scoped_actor_name: Option<&str>,
+    can_author: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let is_zh = lang.starts_with("zh");
     let title = if filtered_out {
-        tr_str(lang, "该筛选下暂无游戏", "No games match this filter")
+        tr_str(lang, "该筛选下暂无游戏", "No games match this filter").to_string()
+    } else if let Some(name) = scoped_actor_name.filter(|s| !s.trim().is_empty()) {
+        if is_zh {
+            format!("{name} 还没有游戏作品")
+        } else {
+            format!("No games from {name} yet")
+        }
     } else {
-        tr_str(lang, "暂无游戏小程序", "No Game MiniApps yet")
+        tr_str(lang, "暂无游戏小程序", "No Game MiniApps yet").to_string()
     };
-    let subtitle = tr_str(
-        lang,
-        "游戏在 Fabushi 中统一为「小程序 · 游戏分类」。你可以直接用 HTML5 Canvas 模板创作一款游戏，或前往应用商店发现更多。",
-        "Games in Fabushi are MiniApps under the Game category. Build one with the starter canvas template or browse the MiniApp Store.",
-    );
+    let subtitle = if scoped_actor_name.is_some() && !can_author {
+        tr_str(
+            lang,
+            "TA 发布的游戏小程序会展示在这里。",
+            "Game MiniApps published by this account will appear here.",
+        )
+    } else {
+        tr_str(
+            lang,
+            "游戏在 Fabushi 中统一为「小程序 · 游戏分类」。你可以直接用 HTML5 Canvas 模板创作一款游戏，或前往应用商店发现更多。",
+            "Games in Fabushi are MiniApps under the Game category. Build one with the starter canvas template or browse the MiniApp Store.",
+        )
+    };
 
     div()
         .w_full()
@@ -582,27 +606,32 @@ fn render_games_empty_state(
                             .child(tr_str(lang, "查看全部", "Show All")),
                     )
                 })
-                .child(
-                    div()
-                        .id("moments-games-empty-create-btn")
-                        .cursor_pointer()
-                        .px(px(15.0))
-                        .py(px(6.0))
-                        .rounded_full()
-                        .bg(ob.accent())
-                        .hover(|s| s.bg(ob.accent_hover()))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.emit_action(CommunityWorkspaceAction::CreateGameMiniApp, cx);
-                            }),
-                        )
-                        .child(tr_str(lang, "创作游戏小程序", "Create Game MiniApp")),
-                )
+                .when(can_author, |row| {
+                    row.child(
+                        div()
+                            .id("moments-games-empty-create-btn")
+                            .cursor_pointer()
+                            .px(px(15.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(ob.accent())
+                            .hover(|s| s.bg(ob.accent_hover()))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::CreateGameMiniApp,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(lang, "创作游戏小程序", "Create Game MiniApp")),
+                    )
+                })
                 .child(
                     div()
                         .id("moments-games-empty-store-btn")

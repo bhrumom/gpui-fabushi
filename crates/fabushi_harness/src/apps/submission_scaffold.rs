@@ -57,6 +57,8 @@ pub struct MiniAppScaffoldRequest {
     pub app_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_user_id: Option<i64>,
 }
 
 fn default_category() -> String {
@@ -185,6 +187,7 @@ pub fn scaffold_miniapp_project(
             name: author_name,
             url: None,
             public_key_id: None,
+            creator_bot_user_id: req.creator_bot_user_id.filter(|&id| id > 0),
         },
         license: Some("MIT".to_string()),
         icon: Some("assets/icon.svg".to_string()),

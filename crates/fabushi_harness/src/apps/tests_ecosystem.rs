@@ -569,6 +569,7 @@ async fn end_to_end_dual_track_submission_consent_gate_and_hosted_installer() {
             allow_hosts: vec![],
             app_id: None,
             icon_emoji: Some("🪷".to_string()),
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold project");
@@ -761,6 +762,7 @@ async fn edge_cases_stage1_zero_token_abort_single_use_consent_wire_parity_and_c
         allow_hosts: vec![],
         app_id: Some("com.fabushi.spoof".to_string()),
         icon_emoji: None,
+        creator_bot_user_id: None,
     };
     assert!(matches!(
         scaffold_miniapp_project(&dir.path().join("studio"), &bad_req),

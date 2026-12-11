@@ -4624,6 +4624,7 @@ mod tests {
                     name: "Dev".to_string(),
                     url: None,
                     public_key_id: Some("pure-html-key".to_string()),
+                    creator_bot_user_id: None,
                 },
                 license: Some("Apache-2.0".to_string()),
                 icon: None,

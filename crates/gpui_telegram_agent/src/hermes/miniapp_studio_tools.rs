@@ -1783,6 +1783,7 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         allow_hosts,
         app_id: None,
         icon_emoji,
+        creator_bot_user_id: ctx.bot_id.filter(|&id| id > 0),
     };
 
     match scaffold_miniapp_project(&studio_root, &req) {

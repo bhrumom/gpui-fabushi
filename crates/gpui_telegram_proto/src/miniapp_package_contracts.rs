@@ -428,6 +428,8 @@ pub struct AppAuthorSpec {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_user_id: Option<i64>,
 }
 
 /// Per-locale display name and description overrides (`manifest.i18n[locale]`).
@@ -853,6 +855,7 @@ impl FabushiAppManifestV1 {
                 name: dto.bot_username.clone(),
                 url: None,
                 public_key_id: None,
+                creator_bot_user_id: None,
             },
             license: None,
             icon: None,

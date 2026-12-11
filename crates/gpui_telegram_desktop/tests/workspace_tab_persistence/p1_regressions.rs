@@ -39,6 +39,7 @@ fn make_sarvakosa_hosted_manifest() -> FabushiAppManifestV1 {
             name: "Sarvakosa".to_string(),
             url: Some("https://sarvakosa.com".to_string()),
             public_key_id: None,
+            creator_bot_user_id: None,
         },
         icon_emoji: Some("🪷".to_string()),
         category: "education".to_string(),

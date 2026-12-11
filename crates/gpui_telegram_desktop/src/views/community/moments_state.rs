@@ -151,6 +151,9 @@ pub struct MomentsMusicTrackItem {
     pub status_label: Option<String>,
     pub loved: bool,
     pub creator_name: String,
+    pub owner_user_id: i64,
+    pub creator_bot_user_id: Option<i64>,
+    pub creator_actor_id: Option<String>,
 }
 
 /// Lightweight album card ViewModel pushed from `AppShell` into the Moments `音乐` tab (`专辑`).
@@ -167,6 +170,9 @@ pub struct MomentsMusicAlbumItem {
     pub cover_emoji: String,
     pub cover_accent_hex: u32,
     pub is_mine: bool,
+    pub owner_user_id: i64,
+    pub creator_bot_user_id: Option<i64>,
+    pub creator_actor_id: Option<String>,
 }
 
 /// Inline `发表音乐` form draft inside the Moments `音乐` tab.
@@ -201,6 +207,9 @@ pub struct MomentsBookItem {
     pub status_label: Option<String>,
     pub creator_name: String,
     pub read_count: u64,
+    pub owner_user_id: i64,
+    pub creator_bot_user_id: Option<i64>,
+    pub creator_actor_id: Option<String>,
 }
 
 /// Inline `发表图书` form draft inside the Moments `图书` tab.
@@ -247,6 +256,10 @@ pub struct MomentsGameItem {
     pub accent_hex: u32,
     pub is_installed: bool,
     pub play_count: u64,
+    pub owner_user_id: Option<i64>,
+    pub creator_bot_user_id: Option<i64>,
+    pub creator_actor_id: Option<String>,
+    pub creator_bot_username: Option<String>,
 }
 
 /// Inline WeChat-Shop-style publish/edit goods form state inside the Moments `商品` tab.
@@ -962,6 +975,312 @@ impl MomentsUiState {
         }
         goods.owner_user_id == 0 && goods.seller_actor_id.trim().is_empty()
     }
+
+    /// Returns the specific actor whose homepage is currently being displayed for vertical works
+    /// (`音乐` / `图书` / `游戏` / `商品`):
+    /// - `Some(actor)` on `MomentsSubView::ProfileAlbum { actor_id }` (any Human or Bot homepage)
+    /// - `Some(bot)` on `MomentsSubView::Feed` when docked inside a Bot chat (`MomentsEntryContext::Bot`)
+    /// - `None` on the unscoped Global Moments feed (`MomentsEntryContext::Global`)
+    pub fn scoped_works_actor(&self, is_zh: bool) -> Option<MomentsIdentityOption> {
+        match &self.sub_view {
+            MomentsSubView::ProfileAlbum { actor_id } => Some(self.resolve_actor(actor_id, is_zh)),
+            MomentsSubView::Feed => match self.entry_context {
+                MomentsEntryContext::Bot { .. } => Some(self.active_identity(is_zh)),
+                MomentsEntryContext::Global => None,
+            },
+        }
+    }
+
+    /// Returns the actor identity that should author newly published vertical works (`音乐` /
+    /// `图书` / `商品`) from the current Moments view. When viewing a controlled actor's homepage
+    /// (`ProfileAlbum` or Per-Bot docked homepage), binds authorship strictly to that viewed actor.
+    pub fn works_author_identity(&self, is_zh: bool) -> MomentsIdentityOption {
+        if let Some(scoped) = self.scoped_works_actor(is_zh) {
+            if self.is_controlled_actor(&scoped.actor_id) {
+                return scoped;
+            }
+        }
+        self.active_identity(is_zh)
+    }
+
+    /// Returns `true` when the local user is allowed to publish new works from the current view
+    /// (`true` on Global Moments or on any self / owned-Bot homepage; `false` on another actor's homepage).
+    pub fn can_author_works_in_current_view(&self, is_zh: bool) -> bool {
+        match self.scoped_works_actor(is_zh) {
+            Some(scoped) => self.is_controlled_actor(&scoped.actor_id),
+            None => true,
+        }
+    }
+
+    /// Filters music tracks for the current view (actor-scoped on Bot/Profile homepages;
+    /// global + optional `Mine` filter on Global Moments).
+    pub fn visible_music_tracks(&self, is_zh: bool) -> Vec<&MomentsMusicTrackItem> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.music_tracks
+            .iter()
+            .filter(|t| {
+                if let Some(ref actor) = scoped {
+                    music_track_belongs_to_actor(t, actor)
+                } else {
+                    self.music_filter == MomentsWorksFilter::All || t.is_mine
+                }
+            })
+            .collect()
+    }
+
+    /// Filters music albums for the current view (actor-scoped on Bot/Profile homepages;
+    /// global + optional `Mine` filter on Global Moments).
+    pub fn visible_music_albums(&self, is_zh: bool) -> Vec<&MomentsMusicAlbumItem> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.music_albums
+            .iter()
+            .filter(|a| {
+                if let Some(ref actor) = scoped {
+                    music_album_belongs_to_actor(a, actor)
+                } else {
+                    self.music_filter == MomentsWorksFilter::All || a.is_mine
+                }
+            })
+            .collect()
+    }
+
+    /// Filters books for the current view (actor-scoped on Bot/Profile homepages;
+    /// global + optional `Mine` filter on Global Moments).
+    pub fn visible_books(&self, is_zh: bool) -> Vec<&MomentsBookItem> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.books
+            .iter()
+            .filter(|b| {
+                if let Some(ref actor) = scoped {
+                    book_belongs_to_actor(b, actor)
+                } else {
+                    self.books_filter == MomentsWorksFilter::All || b.is_mine
+                }
+            })
+            .collect()
+    }
+
+    /// Returns games belonging to the scoped actor (or all games on Global Moments), before
+    /// applying the source pill filter (`全部` / `已安装` / `商店`).
+    pub fn actor_scoped_games(&self, is_zh: bool) -> Vec<&MomentsGameItem> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.games
+            .iter()
+            .filter(|g| match scoped {
+                Some(ref actor) => game_belongs_to_actor(g, actor),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Returns shop goods belonging to the scoped actor (or all goods on Global Moments), before
+    /// applying the listing status pill filter (`在售` / `已下架` / `全部`).
+    pub fn actor_scoped_shop_goods(&self, is_zh: bool) -> Vec<&FabushiShopGoodsDto> {
+        let scoped = self.scoped_works_actor(is_zh);
+        self.shop_goods
+            .iter()
+            .filter(|g| match scoped {
+                Some(ref actor) => shop_goods_belongs_to_actor(g, actor),
+                None => true,
+            })
+            .collect()
+    }
+}
+
+/// Normalizes actor IDs across Moments (`bot:<id>` / `user:<id>`) and Community/ATProto
+/// (`b:<id>` / `u:<id>`) into canonical Moments format (`bot:<id>` / `user:<id>`).
+pub fn normalize_moments_actor_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("bot:")
+        .or_else(|| trimmed.strip_prefix("b:"))
+        .or_else(|| trimmed.strip_prefix("bot_"))
+        .or_else(|| trimmed.strip_prefix("bot-"))
+    {
+        if let Ok(bid) = rest.trim().parse::<i64>() {
+            if bid > 0 {
+                return Some(format!("bot:{bid}"));
+            }
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("user:")
+        .or_else(|| trimmed.strip_prefix("u:"))
+    {
+        if let Ok(uid) = rest.trim().parse::<i64>() {
+            if uid > 0 {
+                return Some(format!("user:{uid}"));
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Computes canonical creator actor ID (`bot:<bid>` when `creator_bot_user_id > 0`,
+/// else `user:<owner_user_id>` when `owner_user_id > 0`).
+pub fn canonical_creation_actor_id(
+    owner_user_id: i64,
+    creator_bot_user_id: Option<i64>,
+) -> Option<String> {
+    if let Some(bid) = creator_bot_user_id.filter(|&id| id > 0) {
+        Some(format!("bot:{bid}"))
+    } else if owner_user_id > 0 {
+        Some(format!("user:{owner_user_id}"))
+    } else {
+        None
+    }
+}
+
+pub fn parse_user_id_from_actor_id(actor_id: &str) -> Option<i64> {
+    let trimmed = actor_id.trim();
+    trimmed
+        .strip_prefix("user:")
+        .or_else(|| trimmed.strip_prefix("u:"))
+        .and_then(|rest| rest.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+}
+
+fn work_belongs_to_actor(
+    actor: &MomentsIdentityOption,
+    creator_actor_id: Option<&str>,
+    creator_bot_user_id: Option<i64>,
+    owner_user_id: Option<i64>,
+    creator_bot_username: Option<&str>,
+) -> bool {
+    let target_bot_id = actor
+        .bot_id
+        .filter(|&id| id > 0)
+        .or_else(|| parse_bot_id_from_actor_id(&actor.actor_id));
+    let work_bot_id = creator_bot_user_id.filter(|&id| id > 0);
+    let norm_work_actor = creator_actor_id.and_then(normalize_moments_actor_id);
+    let norm_target_actor = normalize_moments_actor_id(&actor.actor_id);
+
+    if actor.is_bot() || target_bot_id.is_some() {
+        let Some(target_bid) = target_bot_id else {
+            return false;
+        };
+        if let Some(wbid) = work_bot_id {
+            return wbid == target_bid;
+        }
+        if let Some(ref norm) = norm_work_actor {
+            if let Some(wbid) = parse_bot_id_from_actor_id(norm) {
+                return wbid == target_bid;
+            }
+            if norm.starts_with("user:") {
+                return false;
+            }
+            return norm_target_actor.as_deref() == Some(norm.as_str());
+        }
+        if let Some(work_un) = creator_bot_username.and_then(clean_moment_handle) {
+            if let Some(actor_un) = actor.handle.as_deref().and_then(clean_moment_handle) {
+                return actor_un.eq_ignore_ascii_case(&work_un);
+            }
+        }
+        return false;
+    }
+
+    // Human actor homepage: exclude works attributed to any Bot; match strictly by human user ID.
+    if work_bot_id.is_some() {
+        return false;
+    }
+    let target_uid = parse_user_id_from_actor_id(&actor.actor_id);
+    if let Some(ref norm) = norm_work_actor {
+        if parse_bot_id_from_actor_id(norm).is_some() || norm.starts_with("bot:") {
+            return false;
+        }
+        if let Some(wuid) = parse_user_id_from_actor_id(norm) {
+            return target_uid == Some(wuid);
+        }
+        return norm_target_actor.as_deref() == Some(norm.as_str());
+    }
+    if let Some(wuid) = owner_user_id.filter(|&id| id > 0) {
+        return target_uid == Some(wuid);
+    }
+    false
+}
+
+pub fn music_track_belongs_to_actor(
+    track: &MomentsMusicTrackItem,
+    actor: &MomentsIdentityOption,
+) -> bool {
+    work_belongs_to_actor(
+        actor,
+        track.creator_actor_id.as_deref(),
+        track.creator_bot_user_id,
+        (track.owner_user_id > 0).then_some(track.owner_user_id),
+        None,
+    )
+}
+
+pub fn music_album_belongs_to_actor(
+    album: &MomentsMusicAlbumItem,
+    actor: &MomentsIdentityOption,
+) -> bool {
+    work_belongs_to_actor(
+        actor,
+        album.creator_actor_id.as_deref(),
+        album.creator_bot_user_id,
+        (album.owner_user_id > 0).then_some(album.owner_user_id),
+        None,
+    )
+}
+
+pub fn book_belongs_to_actor(book: &MomentsBookItem, actor: &MomentsIdentityOption) -> bool {
+    work_belongs_to_actor(
+        actor,
+        book.creator_actor_id.as_deref(),
+        book.creator_bot_user_id,
+        (book.owner_user_id > 0).then_some(book.owner_user_id),
+        None,
+    )
+}
+
+pub fn game_belongs_to_actor(game: &MomentsGameItem, actor: &MomentsIdentityOption) -> bool {
+    work_belongs_to_actor(
+        actor,
+        game.creator_actor_id.as_deref(),
+        game.creator_bot_user_id,
+        game.owner_user_id.filter(|&id| id > 0),
+        game.creator_bot_username.as_deref(),
+    )
+}
+
+pub fn shop_goods_belongs_to_actor(
+    goods: &FabushiShopGoodsDto,
+    actor: &MomentsIdentityOption,
+) -> bool {
+    let seller_bot_id = goods
+        .seller_bot_id
+        .as_deref()
+        .and_then(|raw| {
+            let t = raw.trim();
+            let digits = t
+                .strip_prefix("bot:")
+                .or_else(|| t.strip_prefix("b:"))
+                .or_else(|| t.strip_prefix("bot_"))
+                .or_else(|| t.strip_prefix("bot-"))
+                .unwrap_or(t);
+            digits.trim().parse::<i64>().ok()
+        })
+        .filter(|&id| id > 0);
+    let seller_actor_id = (!goods.seller_actor_id.trim().is_empty())
+        .then_some(goods.seller_actor_id.as_str());
+    if goods.seller_kind.eq_ignore_ascii_case("bot")
+        && seller_bot_id.is_none()
+        && seller_actor_id.is_none()
+    {
+        return false;
+    }
+    work_belongs_to_actor(
+        actor,
+        seller_actor_id,
+        seller_bot_id,
+        (goods.owner_user_id > 0).then_some(goods.owner_user_id),
+        None,
+    )
 }
 
 /// Formats seconds into `MM:SS` (e.g. `225 -> "03:45"`).
@@ -991,10 +1310,11 @@ pub fn format_moments_play_count(count: u64, is_zh: bool) -> String {
 }
 
 pub fn parse_bot_id_from_actor_id(actor_id: &str) -> Option<i64> {
-    actor_id
-        .trim()
+    let trimmed = actor_id.trim();
+    trimmed
         .strip_prefix("bot:")
-        .and_then(|rest| rest.parse::<i64>().ok())
+        .or_else(|| trimmed.strip_prefix("b:"))
+        .and_then(|rest| rest.trim().parse::<i64>().ok())
         .filter(|&id| id > 0)
 }
 
@@ -1317,6 +1637,9 @@ mod tests {
             status_label: None,
             loved: false,
             creator_name: "Lin".into(),
+            owner_user_id: 42,
+            creator_bot_user_id: None,
+            creator_actor_id: Some("user:42".into()),
         };
         let game = MomentsGameItem {
             id: "fapp_snake".into(),
@@ -1334,6 +1657,10 @@ mod tests {
             accent_hex: 0x4F46E5,
             is_installed: true,
             play_count: 12,
+            owner_user_id: Some(42),
+            creator_bot_user_id: None,
+            creator_actor_id: Some("user:42".into()),
+            creator_bot_username: None,
         };
         let goods = FabushiShopGoodsDto {
             id: "fgoods_9".into(),
@@ -1377,5 +1704,371 @@ mod tests {
         assert!(st.shop_editor.editing_goods_id.is_none());
         assert_eq!(st.shop_editor.stock, "1");
         assert_eq!(st.shop_editor.status, FabushiShopGoodsStatus::OnSale);
+    }
+
+    #[test]
+    fn bot_homepage_isolates_works_across_bots_and_human_for_all_verticals() {
+        let human = MomentsIdentityOption {
+            actor_id: "user:42".into(),
+            actor_kind: FeedAuthorKind::Human,
+            display_name: "Owner".into(),
+            handle: Some("owner".into()),
+            bio: String::new(),
+            bot_id: None,
+            chat_id: None,
+            avatar_seed: "user:42".into(),
+            avatar_shape: None,
+            avatar_color: None,
+            avatar_url: None,
+        };
+        let bot_eleven = MomentsIdentityOption {
+            actor_id: "bot:600011".into(),
+            actor_kind: FeedAuthorKind::Bot,
+            display_name: "11".into(),
+            handle: Some("bot_eleven".into()),
+            bio: String::new(),
+            bot_id: Some(600_011),
+            chat_id: Some(1101),
+            avatar_seed: "bot-600011".into(),
+            avatar_shape: None,
+            avatar_color: None,
+            avatar_url: None,
+        };
+        let bot_wechat = MomentsIdentityOption {
+            actor_id: "bot:600022".into(),
+            actor_kind: FeedAuthorKind::Bot,
+            display_name: "微信".into(),
+            handle: Some("bot_wechat".into()),
+            bio: String::new(),
+            bot_id: Some(600_022),
+            chat_id: Some(2202),
+            avatar_seed: "bot-600022".into(),
+            avatar_shape: None,
+            avatar_color: None,
+            avatar_url: None,
+        };
+
+        let track_eleven = MomentsMusicTrackItem {
+            creation_id: "cr_eleven_lamp".into(),
+            track_id: "tr_1".into(),
+            title: "晚风替我留盏灯".into(),
+            artist: "11".into(),
+            album_title: "晚风替我留盏灯".into(),
+            duration_secs: 185,
+            play_count: 12,
+            release_year: 2026,
+            genre: "Folk".into(),
+            cover_image_url: None,
+            cover_emoji: "♪".into(),
+            cover_accent_hex: 0xFB7185,
+            is_mine: true,
+            status_label: Some("私密".into()),
+            loved: false,
+            creator_name: "11".into(),
+            owner_user_id: 42,
+            creator_bot_user_id: Some(600_011),
+            creator_actor_id: Some("bot:600011".into()),
+        };
+        let album_eleven = MomentsMusicAlbumItem {
+            creation_id: "cr_eleven_lamp".into(),
+            album_title: "晚风替我留盏灯".into(),
+            artist: "11".into(),
+            release_year: 2026,
+            play_count: 12,
+            track_count: 1,
+            first_track_id: Some("tr_1".into()),
+            cover_image_url: None,
+            cover_emoji: "♪".into(),
+            cover_accent_hex: 0xFB7185,
+            is_mine: true,
+            owner_user_id: 42,
+            creator_bot_user_id: Some(600_011),
+            creator_actor_id: Some("bot:600011".into()),
+        };
+        let track_human = MomentsMusicTrackItem {
+            creation_id: "cr_human_1".into(),
+            track_id: "tr_h1".into(),
+            title: "Owner Solo".into(),
+            artist: "Owner".into(),
+            album_title: "Owner Solo".into(),
+            duration_secs: 150,
+            play_count: 3,
+            release_year: 2026,
+            genre: "Acoustic".into(),
+            cover_image_url: None,
+            cover_emoji: "♪".into(),
+            cover_accent_hex: 0x07C160,
+            is_mine: true,
+            status_label: None,
+            loved: false,
+            creator_name: "Owner".into(),
+            owner_user_id: 42,
+            creator_bot_user_id: None,
+            creator_actor_id: Some("user:42".into()),
+        };
+        let track_other_public = MomentsMusicTrackItem {
+            creation_id: "cr_other_99".into(),
+            track_id: "tr_99".into(),
+            title: "Public Indie".into(),
+            artist: "Stranger".into(),
+            album_title: "Public Indie".into(),
+            duration_secs: 190,
+            play_count: 100,
+            release_year: 2026,
+            genre: "Indie".into(),
+            cover_image_url: None,
+            cover_emoji: "♪".into(),
+            cover_accent_hex: 0x3B82F6,
+            is_mine: false,
+            status_label: None,
+            loved: false,
+            creator_name: "Stranger".into(),
+            owner_user_id: 99,
+            creator_bot_user_id: None,
+            creator_actor_id: Some("user:99".into()),
+        };
+
+        let book_eleven = MomentsBookItem {
+            creation_id: "cr_book_11".into(),
+            title: "十一的笔记".into(),
+            author: "11".into(),
+            summary: "Summary".into(),
+            chapter_count: 1,
+            word_count: 500,
+            estimated_read_mins: 2,
+            progress_percent: 0,
+            finished: false,
+            cover_image_url: None,
+            cover_emoji: "📖".into(),
+            cover_accent_hex: 0xD97706,
+            is_mine: true,
+            status_label: Some("私密".into()),
+            creator_name: "11".into(),
+            read_count: 0,
+            owner_user_id: 42,
+            creator_bot_user_id: Some(600_011),
+            creator_actor_id: Some("bot:600011".into()),
+        };
+        let book_human = MomentsBookItem {
+            creation_id: "cr_book_human".into(),
+            title: "Owner Guide".into(),
+            author: "Owner".into(),
+            summary: "Summary".into(),
+            chapter_count: 1,
+            word_count: 800,
+            estimated_read_mins: 3,
+            progress_percent: 0,
+            finished: false,
+            cover_image_url: None,
+            cover_emoji: "📖".into(),
+            cover_accent_hex: 0xD97706,
+            is_mine: true,
+            status_label: None,
+            creator_name: "Owner".into(),
+            read_count: 5,
+            owner_user_id: 42,
+            creator_bot_user_id: None,
+            creator_actor_id: Some("user:42".into()),
+        };
+
+        let game_eleven = MomentsGameItem {
+            id: "community.fabushi-studio.neon-snake".into(),
+            title: "霓虹贪吃蛇".into(),
+            developer: "11".into(),
+            description: "Arcade snake".into(),
+            category: "game".into(),
+            source: MomentsGameSource::InstalledMiniApp,
+            app_id: Some("community.fabushi-studio.neon-snake".into()),
+            creation_id: None,
+            launch_url: None,
+            local_path: None,
+            icon_url: None,
+            icon_emoji: "🎮".into(),
+            accent_hex: 0x6366F1,
+            is_installed: true,
+            play_count: 10,
+            owner_user_id: Some(42),
+            creator_bot_user_id: Some(600_011),
+            creator_actor_id: Some("bot:600011".into()),
+            creator_bot_username: Some("bot_eleven".into()),
+        };
+        let game_store_unattributed = MomentsGameItem {
+            id: "com.store.chess".into(),
+            title: "Store Chess".into(),
+            developer: "App Store".into(),
+            description: "Classic chess".into(),
+            category: "game".into(),
+            source: MomentsGameSource::StoreMiniApp,
+            app_id: Some("com.store.chess".into()),
+            creation_id: None,
+            launch_url: None,
+            local_path: None,
+            icon_url: None,
+            icon_emoji: "🎮".into(),
+            accent_hex: 0x6366F1,
+            is_installed: false,
+            play_count: 99,
+            owner_user_id: None,
+            creator_bot_user_id: None,
+            creator_actor_id: None,
+            creator_bot_username: None,
+        };
+
+        let goods_eleven = FabushiShopGoodsDto {
+            id: "goods_11".into(),
+            owner_user_id: 42,
+            seller_actor_id: "bot:600011".into(),
+            seller_kind: "bot".into(),
+            seller_bot_id: Some("600011".into()),
+            seller_name: "11".into(),
+            title: "十一周边".into(),
+            price_cents: 1990,
+            status: FabushiShopGoodsStatus::OnSale,
+            ..Default::default()
+        };
+        let goods_human = FabushiShopGoodsDto {
+            id: "goods_human".into(),
+            owner_user_id: 42,
+            seller_actor_id: "user:42".into(),
+            seller_kind: "human".into(),
+            seller_bot_id: None,
+            seller_name: "Owner".into(),
+            title: "个人电子书".into(),
+            price_cents: 990,
+            status: FabushiShopGoodsStatus::OnSale,
+            ..Default::default()
+        };
+
+        let mut st = MomentsUiState {
+            entry_context: MomentsEntryContext::Bot {
+                chat_id: 2202,
+                bot_user_id: 600_022,
+            },
+            sub_view: MomentsSubView::Feed,
+            human_identity: Some(human.clone()),
+            identities: vec![human.clone(), bot_eleven.clone(), bot_wechat.clone()],
+            active_identity_id: "user:42".into(),
+            bound_bot_identity: Some(bot_wechat.clone()),
+            music_tracks: vec![
+                track_eleven.clone(),
+                track_human.clone(),
+                track_other_public.clone(),
+            ],
+            music_albums: vec![album_eleven.clone()],
+            books: vec![book_eleven.clone(), book_human.clone()],
+            games: vec![game_eleven.clone(), game_store_unattributed.clone()],
+            shop_goods: vec![goods_eleven.clone(), goods_human.clone()],
+            viewer_user_id: Some(42),
+            ..Default::default()
+        };
+
+        // 1. WeChat Bot homepage MUST NOT show 11's private music/books/games/goods or human works.
+        assert_eq!(
+            st.scoped_works_actor(true).map(|a| a.actor_id),
+            Some("bot:600022".to_string())
+        );
+        assert!(st.can_author_works_in_current_view(true));
+        assert_eq!(st.works_author_identity(true).actor_id, "bot:600022");
+        assert!(st.visible_music_tracks(true).is_empty());
+        assert!(st.visible_music_albums(true).is_empty());
+        assert!(st.visible_books(true).is_empty());
+        assert!(st.actor_scoped_games(true).is_empty());
+        assert!(st.actor_scoped_shop_goods(true).is_empty());
+
+        // 2. Switching to Bot 11's homepage shows strictly Bot 11's music, book, game, and goods.
+        st.entry_context = MomentsEntryContext::Bot {
+            chat_id: 1101,
+            bot_user_id: 600_011,
+        };
+        st.bound_bot_identity = Some(bot_eleven.clone());
+        assert_eq!(
+            st.visible_music_tracks(true)
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["晚风替我留盏灯"]
+        );
+        assert_eq!(st.visible_music_albums(true).len(), 1);
+        assert_eq!(
+            st.visible_books(true)
+                .iter()
+                .map(|b| b.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["十一的笔记"]
+        );
+        assert_eq!(
+            st.actor_scoped_games(true)
+                .iter()
+                .map(|g| g.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["霓虹贪吃蛇"]
+        );
+        assert_eq!(
+            st.actor_scoped_shop_goods(true)
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["goods_11"]
+        );
+
+        // 3. Human ProfileAlbum shows ONLY Human's own works (never Bot 11's works or Stranger's works).
+        st.entry_context = MomentsEntryContext::Global;
+        st.bound_bot_identity = None;
+        st.sub_view = MomentsSubView::ProfileAlbum {
+            actor_id: "user:42".into(),
+        };
+        assert!(st.can_author_works_in_current_view(true));
+        assert_eq!(st.works_author_identity(true).actor_id, "user:42");
+        assert_eq!(
+            st.visible_music_tracks(true)
+                .iter()
+                .map(|t| t.creation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cr_human_1"]
+        );
+        assert_eq!(
+            st.visible_books(true)
+                .iter()
+                .map(|b| b.creation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cr_book_human"]
+        );
+        assert_eq!(
+            st.actor_scoped_shop_goods(true)
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["goods_human"]
+        );
+
+        // 4. Remote user's ProfileAlbum is read-only and shows only their own public works.
+        st.sub_view = MomentsSubView::ProfileAlbum {
+            actor_id: "user:99".into(),
+        };
+        assert!(!st.can_author_works_in_current_view(true));
+        assert_eq!(
+            st.visible_music_tracks(true)
+                .iter()
+                .map(|t| t.creation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cr_other_99"]
+        );
+        assert!(st.visible_books(true).is_empty());
+
+        // 5. Controlled Bot ProfileAlbum opened from Global mode still attributes new publishes to that Bot.
+        st.sub_view = MomentsSubView::ProfileAlbum {
+            actor_id: "bot:600011".into(),
+        };
+        assert!(st.can_author_works_in_current_view(true));
+        assert_eq!(st.works_author_identity(true).actor_id, "bot:600011");
+
+        // 6. Unscoped Global Moments Feed preserves global showcase + Mine filter.
+        st.sub_view = MomentsSubView::Feed;
+        st.music_filter = MomentsWorksFilter::All;
+        assert!(st.scoped_works_actor(true).is_none());
+        assert_eq!(st.visible_music_tracks(true).len(), 3);
+        assert_eq!(st.actor_scoped_games(true).len(), 2);
+        st.music_filter = MomentsWorksFilter::Mine;
+        assert_eq!(st.visible_music_tracks(true).len(), 2);
     }
 }

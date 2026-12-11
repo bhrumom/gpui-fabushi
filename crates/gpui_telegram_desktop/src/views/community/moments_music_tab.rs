@@ -45,16 +45,10 @@ pub(super) fn render_moments_music_tab(
     let side_pad = if docked { 12.0 } else { 16.0 };
     let moments = &ws.state.moments;
 
-    let filtered_tracks: Vec<&MomentsMusicTrackItem> = moments
-        .music_tracks
-        .iter()
-        .filter(|t| moments.music_filter == MomentsWorksFilter::All || t.is_mine)
-        .collect();
-    let filtered_albums: Vec<&MomentsMusicAlbumItem> = moments
-        .music_albums
-        .iter()
-        .filter(|a| moments.music_filter == MomentsWorksFilter::All || a.is_mine)
-        .collect();
+    let scoped_actor = moments.scoped_works_actor(is_zh);
+    let can_author = moments.can_author_works_in_current_view(is_zh);
+    let filtered_tracks: Vec<&MomentsMusicTrackItem> = moments.visible_music_tracks(is_zh);
+    let filtered_albums: Vec<&MomentsMusicAlbumItem> = moments.visible_music_albums(is_zh);
 
     let mut root = div()
         .id("moments-music-tab-root")
@@ -66,13 +60,15 @@ pub(super) fn render_moments_music_tab(
         .child(render_music_action_row(
             moments.music_publish_open,
             moments.music_filter,
+            scoped_actor.is_some(),
+            can_author,
             side_pad,
             &pal,
             lang,
             cx,
         ));
 
-    if moments.music_publish_open {
+    if can_author && moments.music_publish_open {
         root = root.child(render_music_publish_form(ws, mode, side_pad, cx));
     }
 
@@ -80,6 +76,8 @@ pub(super) fn render_moments_music_tab(
         return root
             .child(render_music_empty_state(
                 moments.music_filter == MomentsWorksFilter::Mine,
+                scoped_actor.as_ref().map(|a| a.display_name.as_str()),
+                can_author,
                 &pal,
                 lang,
                 cx,
@@ -204,46 +202,53 @@ pub(super) fn render_moments_music_tab(
     root.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_music_action_row(
     publish_open: bool,
     filter: MomentsWorksFilter,
+    is_actor_scoped: bool,
+    can_author: bool,
     side_pad: f32,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let is_mine = filter == MomentsWorksFilter::Mine;
+    let mut actions = Vec::new();
+    if can_author {
+        actions.push(render_moments_action_link(
+            "moments-music-publish-toggle",
+            tr_str(lang, "发表音乐", "Publish Music"),
+            publish_open,
+            false,
+            pal,
+            Box::new(|this, cx| this.toggle_moments_music_publish_form(cx)),
+            cx,
+        ));
+    }
+    if !is_actor_scoped {
+        actions.push(render_moments_action_link(
+            "moments-music-manage-filter",
+            if is_mine {
+                tr_str(lang, "全部作品", "All Tracks")
+            } else {
+                tr_str(lang, "作品管理", "My Tracks")
+            },
+            is_mine,
+            is_mine,
+            pal,
+            Box::new(|this, cx| {
+                this.state.moments.music_filter = match this.state.moments.music_filter {
+                    MomentsWorksFilter::All => MomentsWorksFilter::Mine,
+                    MomentsWorksFilter::Mine => MomentsWorksFilter::All,
+                };
+                cx.notify();
+            }),
+            cx,
+        ));
+    }
     render_moments_action_bar(
-        vec![
-            render_moments_action_link(
-                "moments-music-publish-toggle",
-                tr_str(lang, "发表音乐", "Publish Music"),
-                publish_open,
-                false,
-                pal,
-                Box::new(|this, cx| this.toggle_moments_music_publish_form(cx)),
-                cx,
-            ),
-            render_moments_action_link(
-                "moments-music-manage-filter",
-                if is_mine {
-                    tr_str(lang, "全部作品", "All Tracks")
-                } else {
-                    tr_str(lang, "作品管理", "My Tracks")
-                },
-                is_mine,
-                is_mine,
-                pal,
-                Box::new(|this, cx| {
-                    this.state.moments.music_filter = match this.state.moments.music_filter {
-                        MomentsWorksFilter::All => MomentsWorksFilter::Mine,
-                        MomentsWorksFilter::Mine => MomentsWorksFilter::All,
-                    };
-                    cx.notify();
-                }),
-                cx,
-            ),
-        ],
+        actions,
         render_moments_refresh_chip(
             "moments-music-refresh-btn",
             CommunityWorkspaceAction::RefreshMomentsMusic,
@@ -855,22 +860,34 @@ fn render_music_album_card(
 
 fn render_music_empty_state(
     mine_only: bool,
+    scoped_actor_name: Option<&str>,
+    can_author: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
-    let btn = super::moments_header::render_moments_pill_button(
-        "moments-music-empty-publish-btn",
-        tr_str(lang, "发表音乐", "Publish Music"),
-        true,
-        pal,
-        Box::new(|this, cx| this.toggle_moments_music_publish_form(cx)),
-        cx,
-    );
-    super::moments_header::render_moments_empty_card(
-        openbot_stage_icon(OpenBotStageIcon::AudioLines, 28.0, ob.text_dim()),
-        if mine_only {
+    let is_zh = lang.starts_with("zh");
+    let mut actions = Vec::new();
+    if can_author {
+        actions.push(super::moments_header::render_moments_pill_button(
+            "moments-music-empty-publish-btn",
+            tr_str(lang, "发表音乐", "Publish Music"),
+            true,
+            pal,
+            Box::new(|this, cx| this.toggle_moments_music_publish_form(cx)),
+            cx,
+        ));
+    }
+    let title = match scoped_actor_name {
+        Some(name) if !name.trim().is_empty() => {
+            if is_zh {
+                format!("{name} 还没有音乐作品")
+            } else {
+                format!("No music works from {name} yet")
+            }
+        }
+        _ => if mine_only {
             tr_str(
                 lang,
                 "还没有发表过音乐作品",
@@ -878,13 +895,27 @@ fn render_music_empty_state(
             )
         } else {
             tr_str(lang, "暂无音乐作品", "No music yet")
-        },
+        }
+        .to_string(),
+    };
+    let subtitle = if scoped_actor_name.is_some() && !can_author {
+        tr_str(
+            lang,
+            "TA 发布的音乐作品会展示在这里。",
+            "Music published by this account will appear here.",
+        )
+    } else {
         tr_str(
             lang,
             "点击上方「发表音乐」创作你的第一首作品，也可以在聊天中让 AI Bot 为你谱曲发布。",
             "Click Publish Music above to create your first track, or ask an AI Bot to compose one.",
-        ),
-        vec![btn],
+        )
+    };
+    super::moments_header::render_moments_empty_card(
+        openbot_stage_icon(OpenBotStageIcon::AudioLines, 28.0, ob.text_dim()),
+        title,
+        subtitle,
+        actions,
         pal,
     )
 }

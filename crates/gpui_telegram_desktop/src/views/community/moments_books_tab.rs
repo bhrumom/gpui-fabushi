@@ -37,11 +37,9 @@ pub(super) fn render_moments_books_tab(
     let side_pad = if docked { 12.0 } else { 16.0 };
     let moments = &ws.state.moments;
 
-    let visible_books: Vec<&MomentsBookItem> = moments
-        .books
-        .iter()
-        .filter(|b| moments.books_filter == MomentsWorksFilter::All || b.is_mine)
-        .collect();
+    let scoped_actor = moments.scoped_works_actor(is_zh);
+    let can_author = moments.can_author_works_in_current_view(is_zh);
+    let visible_books: Vec<&MomentsBookItem> = moments.visible_books(is_zh);
 
     let mut root = div()
         .id("moments-books-tab-root")
@@ -53,19 +51,23 @@ pub(super) fn render_moments_books_tab(
         .child(render_books_action_row(
             moments.book_publish_open,
             moments.books_filter,
+            scoped_actor.is_some(),
+            can_author,
             side_pad,
             &pal,
             lang,
             cx,
         ));
 
-    if moments.book_publish_open {
+    if can_author && moments.book_publish_open {
         root = root.child(render_book_publish_form(ws, mode, side_pad, cx));
     }
 
     if visible_books.is_empty() {
         root = root.child(render_books_empty_state(
             moments.books_filter == MomentsWorksFilter::Mine,
+            scoped_actor.as_ref().map(|a| a.display_name.as_str()),
+            can_author,
             &pal,
             lang,
             cx,
@@ -91,9 +93,12 @@ pub(super) fn render_moments_books_tab(
     root.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_books_action_row(
     publish_open: bool,
     filter: MomentsWorksFilter,
+    is_actor_scoped: bool,
+    can_author: bool,
     side_pad: f32,
     pal: &TdesktopThemePalette,
     lang: &str,
@@ -119,34 +124,39 @@ fn render_books_action_row(
                 .items_center()
                 .flex_wrap()
                 .gap(px(14.0))
-                .child(render_moments_action_link(
-                    "moments-books-publish-toggle",
-                    tr_str(lang, "发表图书", "Publish Book"),
-                    publish_open,
-                    false,
-                    pal,
-                    Box::new(|this, cx| this.toggle_moments_book_publish_form(cx)),
-                    cx,
-                ))
-                .child(render_moments_action_link(
-                    "moments-books-filter-toggle",
-                    if is_mine {
-                        tr_str(lang, "全部作品", "All Books")
-                    } else {
-                        tr_str(lang, "我的图书", "My Books")
-                    },
-                    is_mine,
-                    is_mine,
-                    pal,
-                    Box::new(|this, cx| {
-                        this.state.moments.books_filter = match this.state.moments.books_filter {
-                            MomentsWorksFilter::All => MomentsWorksFilter::Mine,
-                            MomentsWorksFilter::Mine => MomentsWorksFilter::All,
-                        };
-                        cx.notify();
-                    }),
-                    cx,
-                )),
+                .when(can_author, |row| {
+                    row.child(render_moments_action_link(
+                        "moments-books-publish-toggle",
+                        tr_str(lang, "发表图书", "Publish Book"),
+                        publish_open,
+                        false,
+                        pal,
+                        Box::new(|this, cx| this.toggle_moments_book_publish_form(cx)),
+                        cx,
+                    ))
+                })
+                .when(!is_actor_scoped, |row| {
+                    row.child(render_moments_action_link(
+                        "moments-books-filter-toggle",
+                        if is_mine {
+                            tr_str(lang, "全部作品", "All Books")
+                        } else {
+                            tr_str(lang, "我的图书", "My Books")
+                        },
+                        is_mine,
+                        is_mine,
+                        pal,
+                        Box::new(|this, cx| {
+                            this.state.moments.books_filter = match this.state.moments.books_filter
+                            {
+                                MomentsWorksFilter::All => MomentsWorksFilter::Mine,
+                                MomentsWorksFilter::Mine => MomentsWorksFilter::All,
+                            };
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                }),
         )
         .child(render_moments_refresh_chip(
             "moments-books-refresh-btn",
@@ -686,11 +696,42 @@ fn format_word_count(word_count: u32, is_zh: bool) -> String {
 
 fn render_books_empty_state(
     mine_only: bool,
+    scoped_actor_name: Option<&str>,
+    can_author: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let is_zh = lang.starts_with("zh");
+    let title = match scoped_actor_name {
+        Some(name) if !name.trim().is_empty() => {
+            if is_zh {
+                format!("{name} 还没有图书作品")
+            } else {
+                format!("No books from {name} yet")
+            }
+        }
+        _ => if mine_only {
+            tr_str(lang, "还没有发表过图书", "No books published yet")
+        } else {
+            tr_str(lang, "暂无图书作品", "No books yet")
+        }
+        .to_string(),
+    };
+    let subtitle = if scoped_actor_name.is_some() && !can_author {
+        tr_str(
+            lang,
+            "TA 发布的图书作品会展示在这里。",
+            "Books published by this account will appear here.",
+        )
+    } else {
+        tr_str(
+            lang,
+            "点击上方「发表图书」创作并发布电子书，也可以在对话中让 AI Bot 帮你撰写连载章节。",
+            "Click Publish Book above to write your first book, or ask an AI Bot to author chapters.",
+        )
+    };
     div()
         .w_full()
         .py(px(48.0))
@@ -706,11 +747,7 @@ fn render_books_empty_state(
                 .text_size(px(14.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(ob.text_primary())
-                .child(if mine_only {
-                    tr_str(lang, "还没有发表过图书", "No books published yet")
-                } else {
-                    tr_str(lang, "暂无图书作品", "No books yet")
-                }),
+                .child(title),
         )
         .child(
             div()
@@ -719,33 +756,31 @@ fn render_books_empty_state(
                 .text_size(px(12.5))
                 .line_height(px(18.5))
                 .text_color(ob.text_muted())
-                .child(tr_str(
-                    lang,
-                    "点击上方「发表图书」创作并发布电子书，也可以在对话中让 AI Bot 帮你撰写连载章节。",
-                    "Click Publish Book above to write your first book, or ask an AI Bot to author chapters.",
-                )),
+                .child(subtitle),
         )
-        .child(
-            div()
-                .id("moments-books-empty-publish-btn")
-                .cursor_pointer()
-                .mt(px(4.0))
-                .px(px(16.0))
-                .py(px(6.5))
-                .rounded_full()
-                .bg(ob.accent())
-                .hover(|s| s.bg(ob.accent_hover()))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xFFFFFF))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_moments_book_publish_form(cx);
-                    }),
-                )
-                .child(tr_str(lang, "发表图书", "Publish Book")),
-        )
+        .when(can_author, |col| {
+            col.child(
+                div()
+                    .id("moments-books-empty-publish-btn")
+                    .cursor_pointer()
+                    .mt(px(4.0))
+                    .px(px(16.0))
+                    .py(px(6.5))
+                    .rounded_full()
+                    .bg(ob.accent())
+                    .hover(|s| s.bg(ob.accent_hover()))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_moments_book_publish_form(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "发表图书", "Publish Book")),
+            )
+        })
         .into_any_element()
 }

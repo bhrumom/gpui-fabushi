@@ -2222,12 +2222,14 @@ pub(super) fn render_moments_filter_pill(
 /// Shared minimalist empty-state block for Moments Music/Books/Games/Shop tabs.
 pub(super) fn render_moments_empty_card(
     emblem: AnyElement,
-    title: &'static str,
-    subtitle: &'static str,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
     actions: Vec<AnyElement>,
     pal: &TdesktopThemePalette,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let title = title.into();
+    let subtitle = subtitle.into();
     let mut btn_row = div()
         .pt(px(4.0))
         .flex()

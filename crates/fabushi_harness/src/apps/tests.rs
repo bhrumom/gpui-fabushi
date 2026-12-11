@@ -52,6 +52,7 @@ pub(super) fn sample_manifest(id: &str, slug: &str, version: &str) -> FabushiApp
             name: "Fabushi Labs".to_string(),
             url: Some("https://fabushi.example.com".to_string()),
             public_key_id: Some("fabushi-test-key-1".to_string()),
+            creator_bot_user_id: None,
         },
         license: Some("Apache-2.0".to_string()),
         icon: Some("assets/icon.svg".to_string()),
@@ -570,6 +571,7 @@ fn fapp_directory_packaging_skips_preexisting_fapp_archives() {
             allow_hosts: vec![],
             app_id: None,
             icon_emoji: Some("🪷".to_string()),
+            creator_bot_user_id: None,
         },
     )
     .expect("scaffold miniapp");

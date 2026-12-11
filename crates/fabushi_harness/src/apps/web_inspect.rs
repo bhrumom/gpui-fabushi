@@ -582,6 +582,7 @@ pub fn build_hosted_web_manifest_from_metadata(
             name: host.to_string(),
             url: Some(final_origin.to_string()),
             public_key_id: None,
+            creator_bot_user_id: None,
         },
         license: None,
         icon: None,

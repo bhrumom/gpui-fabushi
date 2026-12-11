@@ -305,6 +305,7 @@ pub async fn execute_fapp_op(
                     name: "Fabushi Developer".to_string(),
                     url: None,
                     public_key_id: None,
+                    creator_bot_user_id: None,
                 },
                 license: Some("Apache-2.0".to_string()),
                 icon: None,

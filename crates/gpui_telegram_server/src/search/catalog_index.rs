@@ -99,12 +99,21 @@ impl PublicCatalogRow {
     }
 
     fn to_dto(&self) -> PublicCatalogItemDto {
-        let payload = serde_json::from_str::<UserCreationDto>(&self.snapshot_json)
-            .ok()
-            .map(|snap| snap.payload);
+        let snap = serde_json::from_str::<UserCreationDto>(&self.snapshot_json).ok();
+        let creator_bot_user_id = snap
+            .as_ref()
+            .and_then(|s| s.creator_bot_user_id)
+            .filter(|&id| id > 0);
+        let creator_chat_id = snap
+            .as_ref()
+            .and_then(|s| s.creator_chat_id)
+            .filter(|&id| id > 0);
+        let payload = snap.map(|s| s.payload);
         PublicCatalogItemDto {
             creation_id: self.creation_id.clone(),
             owner_user_id: self.owner_user_id,
+            creator_bot_user_id,
+            creator_chat_id,
             kind: self.kind,
             title: self.title.clone(),
             subtitle: self.subtitle.clone(),

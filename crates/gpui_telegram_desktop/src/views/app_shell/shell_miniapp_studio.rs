@@ -2966,6 +2966,7 @@ impl AppShell {
                 name: normalized.host.clone(),
                 url: Some(normalized.canonical_origin.clone()),
                 public_key_id: None,
+                creator_bot_user_id: None,
             },
             icon_emoji: Some("🌐".to_string()),
             category: "tool".to_string(),

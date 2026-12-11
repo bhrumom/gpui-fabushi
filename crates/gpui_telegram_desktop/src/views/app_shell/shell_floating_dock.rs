@@ -4031,8 +4031,8 @@ pub(crate) fn catalog_item_to_temp_creation(
     UserCreationDto {
         creation_id: item.creation_id.clone(),
         owner_user_id: item.owner_user_id,
-        creator_bot_user_id: None,
-        creator_chat_id: None,
+        creator_bot_user_id: item.creator_bot_user_id,
+        creator_chat_id: item.creator_chat_id,
         kind: item.kind,
         title: item.title.clone(),
         subtitle: item.subtitle.clone(),

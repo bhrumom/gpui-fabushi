@@ -649,10 +649,28 @@ impl super::workspace::CommunityWorkspace {
             changed = true;
         }
 
-        // Prevent stale X profile / bio-edit state from leaking across any entry context
-        // transition (Bot A -> Global, Bot A -> Human/Group chat, Global -> Bot B, Bot A -> Bot B).
+        // Prevent stale X profile / bio-edit / vertical publish form state from leaking across any
+        // entry context transition (Bot A -> Global, Bot A -> Human/Group chat, Global -> Bot B, Bot A -> Bot B).
         if prev_entry != entry_context {
             self.state.moments.feed_tab = super::moments_state::MomentsFeedTab::All;
+            if self.state.moments.music_publish_open
+                || !self.state.moments.music_publish_draft.artist.is_empty()
+            {
+                self.state.moments.music_publish_open = false;
+                self.state.moments.music_publish_draft = Default::default();
+                changed = true;
+            }
+            if self.state.moments.book_publish_open
+                || !self.state.moments.book_publish_draft.author.is_empty()
+            {
+                self.state.moments.book_publish_open = false;
+                self.state.moments.book_publish_draft = Default::default();
+                changed = true;
+            }
+            if self.state.moments.shop_editor.open {
+                self.state.moments.shop_editor = Default::default();
+                changed = true;
+            }
             if self.state.moments.editing_bio {
                 self.state.moments.editing_bio = false;
                 changed = true;
@@ -1043,6 +1061,11 @@ impl super::workspace::CommunityWorkspace {
         }
         self.state.moments.close_transient_popovers();
         self.state.moments.editing_bio = false;
+        self.state.moments.music_publish_open = false;
+        self.state.moments.music_publish_draft = Default::default();
+        self.state.moments.book_publish_open = false;
+        self.state.moments.book_publish_draft = Default::default();
+        self.state.moments.shop_editor = Default::default();
         self.state.moments.profile_tab = super::moments_state::MomentsProfileTab::Posts;
         self.state.moments.sub_view = super::moments_state::MomentsSubView::ProfileAlbum {
             actor_id: trimmed.clone(),
@@ -2375,9 +2398,9 @@ impl super::workspace::CommunityWorkspace {
             return;
         }
         let is_zh = self.language_id.starts_with("zh");
-        let active = self.state.moments.active_identity(is_zh);
+        let author_identity = self.state.moments.works_author_identity(is_zh);
         if self.state.moments.music_publish_draft.artist.trim().is_empty() {
-            self.state.moments.music_publish_draft.artist = active.display_name;
+            self.state.moments.music_publish_draft.artist = author_identity.display_name;
         }
         self.state.moments.music_publish_draft.error = None;
         self.state.moments.music_publish_open = true;
@@ -2415,9 +2438,26 @@ impl super::workspace::CommunityWorkspace {
             cx.notify();
             return;
         }
+        let author_identity = self.state.moments.works_author_identity(is_zh);
+        let creator_bot_user_id = if author_identity.is_bot() {
+            author_identity
+                .bot_id
+                .filter(|&id| id > 0)
+                .or_else(|| {
+                    super::moments_state::parse_bot_id_from_actor_id(&author_identity.actor_id)
+                })
+        } else {
+            None
+        };
+        let creator_chat_id = creator_bot_user_id.and_then(|_| {
+            author_identity
+                .chat_id
+                .and_then(|c| i64::try_from(c).ok())
+                .filter(|&c| c > 0)
+        });
         let artist_raw = self.state.moments.music_publish_draft.artist.trim();
         let artist = if artist_raw.is_empty() {
-            self.state.moments.active_identity(is_zh).display_name
+            author_identity.display_name
         } else {
             artist_raw.to_string()
         };
@@ -2460,6 +2500,8 @@ impl super::workspace::CommunityWorkspace {
                 genre,
                 lyrics_or_style,
                 visibility,
+                creator_bot_user_id,
+                creator_chat_id,
             },
             cx,
         );
@@ -2471,9 +2513,9 @@ impl super::workspace::CommunityWorkspace {
             return;
         }
         let is_zh = self.language_id.starts_with("zh");
-        let active = self.state.moments.active_identity(is_zh);
+        let author_identity = self.state.moments.works_author_identity(is_zh);
         if self.state.moments.book_publish_draft.author.trim().is_empty() {
-            self.state.moments.book_publish_draft.author = active.display_name;
+            self.state.moments.book_publish_draft.author = author_identity.display_name;
         }
         if self
             .state
@@ -2544,9 +2586,26 @@ impl super::workspace::CommunityWorkspace {
             cx.notify();
             return;
         }
+        let author_identity = self.state.moments.works_author_identity(is_zh);
+        let creator_bot_user_id = if author_identity.is_bot() {
+            author_identity
+                .bot_id
+                .filter(|&id| id > 0)
+                .or_else(|| {
+                    super::moments_state::parse_bot_id_from_actor_id(&author_identity.actor_id)
+                })
+        } else {
+            None
+        };
+        let creator_chat_id = creator_bot_user_id.and_then(|_| {
+            author_identity
+                .chat_id
+                .and_then(|c| i64::try_from(c).ok())
+                .filter(|&c| c > 0)
+        });
         let author_raw = self.state.moments.book_publish_draft.author.trim();
         let author = if author_raw.is_empty() {
-            self.state.moments.active_identity(is_zh).display_name
+            author_identity.display_name
         } else {
             author_raw.to_string()
         };
@@ -2582,6 +2641,8 @@ impl super::workspace::CommunityWorkspace {
                 chapter_title,
                 chapter_content,
                 visibility,
+                creator_bot_user_id,
+                creator_chat_id,
             },
             cx,
         );
@@ -2756,12 +2817,17 @@ impl super::workspace::CommunityWorkspace {
                 cx,
             );
         } else {
-            let active = self.state.moments.active_identity(is_zh);
-            let (seller_kind, seller_bot_id) = if active.is_bot() && active.bot_id.is_some() {
-                (
-                    Some("bot".to_string()),
-                    active.bot_id.map(|id| id.to_string()),
-                )
+            let active = self.state.moments.works_author_identity(is_zh);
+            let resolved_bot_id = if active.is_bot() {
+                active
+                    .bot_id
+                    .filter(|&id| id > 0)
+                    .or_else(|| super::moments_state::parse_bot_id_from_actor_id(&active.actor_id))
+            } else {
+                None
+            };
+            let (seller_kind, seller_bot_id) = if let Some(bid) = resolved_bot_id {
+                (Some("bot".to_string()), Some(bid.to_string()))
             } else {
                 (Some("human".to_string()), None)
             };
@@ -3390,5 +3456,221 @@ mod tests {
         assert!(post.is_bookmarked);
         assert!(post.is_reposted);
         assert!(!post.dismissed);
+    }
+
+    #[test]
+    fn bot_homepage_publish_attributes_to_bot_and_resets_drafts_on_switch() {
+        const HEADLESS_ENV: &str = "GPUI_MOMENTS_BOT_PUBLISH_ATTR_HEADLESS";
+        if std::env::var(HEADLESS_ENV).as_deref() == Ok("1") {
+            use gpui::{App, AppContext as _, Application};
+            use gpui_telegram_client::ClientConfig;
+
+            use super::super::moments_state::{
+                MomentsEntryContext, MomentsIdentityOption, MomentsSubView,
+            };
+            use super::super::state::CommunityWorkspaceAction;
+            use super::super::workspace::CommunityWorkspace;
+            use crate::theme::TdesktopThemePalette;
+
+            Application::headless().run(|cx: &mut App| {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut cfg = ClientConfig::default();
+                    cfg.server_url = "http://127.0.0.1:9".to_string();
+                    cfg.max_reconnect_attempts = 0;
+                    let client = Arc::new(TelegramClient::new(cfg));
+                    let _rt_guard = client.runtime().enter();
+
+                    let ws = cx.new(|wcx| {
+                        CommunityWorkspace::new(
+                            client.clone(),
+                            TdesktopThemePalette::default(),
+                            "zh-CN",
+                            wcx,
+                        )
+                    });
+
+                    let human = MomentsIdentityOption {
+                        actor_id: "user:42".to_string(),
+                        actor_kind: FeedAuthorKind::Human,
+                        display_name: "我".to_string(),
+                        handle: Some("@me".to_string()),
+                        bio: String::new(),
+                        bot_id: None,
+                        chat_id: None,
+                        avatar_seed: "me".to_string(),
+                        avatar_shape: None,
+                        avatar_color: None,
+                        avatar_url: None,
+                    };
+                    let bot_11 = MomentsIdentityOption {
+                        actor_id: "bot:600011".to_string(),
+                        actor_kind: FeedAuthorKind::Bot,
+                        display_name: "十一".to_string(),
+                        handle: Some("@bot_11".to_string()),
+                        bio: String::new(),
+                        bot_id: Some(600_011),
+                        chat_id: Some(91_011),
+                        avatar_seed: "bot_11".to_string(),
+                        avatar_shape: None,
+                        avatar_color: None,
+                        avatar_url: None,
+                    };
+                    let bot_wx = MomentsIdentityOption {
+                        actor_id: "bot:600022".to_string(),
+                        actor_kind: FeedAuthorKind::Bot,
+                        display_name: "微信".to_string(),
+                        handle: Some("@bot_wx".to_string()),
+                        bio: String::new(),
+                        bot_id: Some(600_022),
+                        chat_id: Some(91_022),
+                        avatar_seed: "bot_wx".to_string(),
+                        avatar_shape: None,
+                        avatar_color: None,
+                        avatar_url: None,
+                    };
+                    let identities = vec![human.clone(), bot_11.clone(), bot_wx.clone()];
+
+                    ws.update(cx, |w, wcx| {
+                        let _ = w.take_pending_actions();
+                        // 1. Enter Bot `十一` docked Moments homepage.
+                        w.sync_moments_identities_and_context(
+                            human.clone(),
+                            identities.clone(),
+                            MomentsEntryContext::Bot {
+                                chat_id: 91_011,
+                                bot_user_id: 600_011,
+                            },
+                            Some(bot_11.clone()),
+                            wcx,
+                        );
+                        w.state.moments.sub_view = MomentsSubView::Feed;
+
+                        // Publish Music from Bot `十一` homepage -> attributed strictly to 600_011.
+                        w.toggle_moments_music_publish_form(wcx);
+                        assert!(w.state.moments.music_publish_open);
+                        assert_eq!(w.state.moments.music_publish_draft.artist, "十一");
+                        w.state.moments.music_publish_draft.title = "晚风替我留盏灯".to_string();
+                        w.submit_moments_music_publish(wcx);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::PublishMomentsMusic {
+                                    title,
+                                    artist,
+                                    creator_bot_user_id: Some(600_011),
+                                    creator_chat_id: Some(91_011),
+                                    ..
+                                }] if title == "晚风替我留盏灯" && artist == "十一"
+                            ),
+                            "expected Bot 11 PublishMomentsMusic attribution, got {actions:?}"
+                        );
+
+                        // Publish Book from Bot `十一` homepage -> attributed strictly to 600_011.
+                        w.toggle_moments_book_publish_form(wcx);
+                        assert!(w.state.moments.book_publish_open);
+                        assert_eq!(w.state.moments.book_publish_draft.author, "十一");
+                        w.state.moments.book_publish_draft.title = "霓虹笔记".to_string();
+                        w.state.moments.book_publish_draft.chapter_content =
+                            "霓虹微光落在旧巷青石板上，这是属于十一的第一章完整原创正文内容。".to_string();
+                        w.submit_moments_book_publish(wcx);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::PublishMomentsBook {
+                                    title,
+                                    author,
+                                    creator_bot_user_id: Some(600_011),
+                                    creator_chat_id: Some(91_011),
+                                    ..
+                                }] if title == "霓虹笔记" && author == "十一"
+                            ),
+                            "expected Bot 11 PublishMomentsBook attribution, got {actions:?}"
+                        );
+
+                        // 2. Keep drafts open and switch to Bot `微信` -> drafts MUST close & reset.
+                        w.state.moments.shop_editor.open = true;
+                        w.state.moments.shop_editor.title = "十一限定周边".to_string();
+                        w.sync_moments_identities_and_context(
+                            human.clone(),
+                            identities.clone(),
+                            MomentsEntryContext::Bot {
+                                chat_id: 91_022,
+                                bot_user_id: 600_022,
+                            },
+                            Some(bot_wx.clone()),
+                            wcx,
+                        );
+                        assert!(!w.state.moments.music_publish_open);
+                        assert!(w.state.moments.music_publish_draft.title.is_empty());
+                        assert!(w.state.moments.music_publish_draft.artist.is_empty());
+                        assert!(!w.state.moments.book_publish_open);
+                        assert!(w.state.moments.book_publish_draft.title.is_empty());
+                        assert!(w.state.moments.book_publish_draft.author.is_empty());
+                        assert!(!w.state.moments.shop_editor.open);
+                        assert!(w.state.moments.shop_editor.title.is_empty());
+
+                        // Opening Music form on Bot `微信` pre-fills `微信`, never `十一`.
+                        w.toggle_moments_music_publish_form(wcx);
+                        assert_eq!(w.state.moments.music_publish_draft.artist, "微信");
+
+                        // 3. Switch to Global feed with Human identity -> no bot attribution.
+                        w.sync_moments_identities_and_context(
+                            human.clone(),
+                            identities.clone(),
+                            MomentsEntryContext::Global,
+                            None,
+                            wcx,
+                        );
+                        w.state.moments.active_identity_id = human.actor_id.clone();
+                        w.toggle_moments_music_publish_form(wcx);
+                        w.state.moments.music_publish_draft.title = "人类自创单曲".to_string();
+                        w.submit_moments_music_publish(wcx);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::PublishMomentsMusic {
+                                    title,
+                                    creator_bot_user_id: None,
+                                    creator_chat_id: None,
+                                    ..
+                                }] if title == "人类自创单曲"
+                            ),
+                            "expected Human Global PublishMomentsMusic with None bot id, got {actions:?}"
+                        );
+                    });
+                }));
+                match res {
+                    Ok(()) => std::process::exit(0),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                            .unwrap_or("panic");
+                        eprintln!("[bot_homepage_publish_attr_test panic] {msg}");
+                        std::process::exit(101);
+                    }
+                }
+            });
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("views::community::moments_sync::tests::bot_homepage_publish_attributes_to_bot_and_resets_drafts_on_switch")
+            .arg("--nocapture")
+            .env(HEADLESS_ENV, "1")
+            .env("GPUI_OFFLINE_TEST", "1")
+            .output()
+            .expect("spawn headless bot homepage publish attribution test subprocess");
+        assert!(
+            out.status.success(),
+            "headless bot_homepage_publish_attributes_to_bot_and_resets_drafts_on_switch failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

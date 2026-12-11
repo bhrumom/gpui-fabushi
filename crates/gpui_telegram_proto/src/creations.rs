@@ -952,6 +952,10 @@ pub struct AppStoreListingPayload {
 pub struct PublicCatalogItemDto {
     pub creation_id: String,
     pub owner_user_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_chat_id: Option<i64>,
     pub kind: CreationKind,
     pub title: String,
     #[serde(default)]

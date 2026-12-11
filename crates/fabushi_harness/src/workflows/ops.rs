@@ -1,12 +1,9 @@
 //! Deterministic zero-token `RunOp` micro-operation execution helpers for [`DurableWorkflowEngine`].
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::atomic_io::truncate_utf8_bytes;
-use crate::security::sandbox::{SandboxProfile, SupervisedChild, SupervisedCommandSpec};
 use crate::workflows::browser_bridge::{
     BrowserRunOutcome, BrowserRunRequest, ExecutionSurface, select_browser_route,
 };
@@ -17,10 +14,10 @@ use crate::workflows::expr::{
 };
 use crate::workflows::model::{DurableWorkflow, RunOp, TakeoverRequest, WorkflowRunState};
 use crate::workflows::runtime::DurableWorkflowEngine;
-use crate::workflows::script_store::{ensure_workflow_screenshot_dir, prepare_script_execution};
+use crate::workflows::script_store::ensure_workflow_screenshot_dir;
 
 const MAX_FOREACH_DEPTH: usize = 16;
-const MAX_TRACE_PREVIEW_BYTES: usize = 2_048;
+pub(crate) const MAX_TRACE_PREVIEW_BYTES: usize = 2_048;
 
 /// Side-channel telemetry captured across `RunOp`s within a single `Run` node for [`NodeExecutionTrace`].
 #[derive(Debug, Default, Clone)]
@@ -29,10 +26,12 @@ pub(crate) struct RunNodeTelemetry {
     pub stdout_preview: Option<String>,
     pub stderr_preview: Option<String>,
     pub screenshot_path: Option<String>,
+    pub tokens_used: u64,
 }
 
 pub(crate) enum OpOutcome {
     Value(Value),
+    SkipRun { reason: String, output: Value },
     PauseTakeover(TakeoverRequest),
     PauseSleep { duration_ms: u64 },
     PauseEvent { event_key: String },
@@ -537,130 +536,75 @@ impl DurableWorkflowEngine {
                 allow_workspace_write,
                 output_key,
             } => {
-                let (resolved_program, resolved_args, resolved_cwd, extra_env) = {
-                    let ctx = EvalContext {
-                        trigger: &state.trigger_payload,
-                        steps: &state.step_outputs,
-                        locals,
-                        kv: kv_live,
-                        item,
-                        secret_resolver: secret_fn,
-                    };
-                    let (rp, sp) = resolve_template(program, &ctx);
-                    touched_secrets.extend(sp);
-                    let mut r_args = Vec::with_capacity(args.len());
-                    for a in args {
-                        let (ra, sa) = resolve_template(a, &ctx);
-                        touched_secrets.extend(sa);
-                        r_args.push(ra);
-                    }
-                    let r_cwd = match cwd {
-                        Some(dir) => {
-                            let (rd, sd) = resolve_template(dir, &ctx);
-                            touched_secrets.extend(sd);
-                            Some(rd)
-                        }
-                        None => None,
-                    };
-                    let mut env_pairs = Vec::with_capacity(env.len() + 5);
-                    for (k, v) in env {
-                        let (rv, se) = resolve_template(v, &ctx);
-                        touched_secrets.extend(se);
-                        env_pairs.push((k.clone(), rv));
-                    }
-                    (rp, r_args, r_cwd, env_pairs)
-                };
-
-                let prepared = prepare_script_execution(
-                    self.managed_scripts_root.as_deref(),
-                    &workflow.workflow_id,
+                self.execute_shell_script_op(
+                    workflow,
+                    state,
                     node_id,
-                    &resolved_program,
-                    &resolved_args,
+                    program,
+                    args,
                     interpreter.as_deref(),
                     inline_script.as_deref(),
-                    resolved_cwd.as_deref(),
-                )?;
-
-                let profile = if *allow_workspace_write {
-                    SandboxProfile::WorkspaceWrite
-                } else {
-                    SandboxProfile::ReadOnly
-                };
-                let mut spec = SupervisedCommandSpec::new(
-                    prepared.program.clone(),
-                    prepared.args.clone(),
-                    prepared.workdir.clone(),
-                    profile,
-                );
-                spec.total_timeout = Duration::from_secs(timeout_secs.unwrap_or(60).clamp(1, 600));
-
-                // Hydrate safe login-shell PATH and Fabushi workflow context env vars.
-                let mut final_env = vec![
-                    ("PATH".to_string(), prepared.hydrated_path),
-                    ("FABUSHI_WORKFLOW_ID".to_string(), workflow.workflow_id.clone()),
-                    ("FABUSHI_RUN_ID".to_string(), state.run_id.clone()),
-                    (
-                        "FABUSHI_WORKFLOW_DRY_RUN".to_string(),
-                        if state.dry_run { "1" } else { "0" }.to_string(),
-                    ),
-                    (
-                        "FABUSHI_WORKFLOW_WORKDIR".to_string(),
-                        prepared.workdir.to_string_lossy().to_string(),
-                    ),
-                ];
-                final_env.extend(extra_env);
-                spec.extra_env = final_env;
-
-                let child = SupervisedChild::spawn(&spec)
-                    .map_err(|e| format!("ShellScript spawn failed: {e}"))?;
-                let out = child
-                    .wait_with_bounded_output()
-                    .await
-                    .map_err(|e| format!("ShellScript execution failed: {e}"))?;
-
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                telemetry.exit_code = out.exit_code;
-                if !stdout.is_empty() {
-                    let safe = redact_secrets_in_str(&stdout, touched_secrets);
-                    telemetry.stdout_preview =
-                        Some(truncate_utf8_bytes(&safe, MAX_TRACE_PREVIEW_BYTES).to_string());
-                }
-                if !stderr.is_empty() {
-                    let safe = redact_secrets_in_str(&stderr, touched_secrets);
-                    telemetry.stderr_preview =
-                        Some(truncate_utf8_bytes(&safe, MAX_TRACE_PREVIEW_BYTES).to_string());
-                }
-
-                if let Some(reason) = out.timed_out {
-                    return Err(format!(
-                        "ShellScript timed out ({reason:?}): {}",
-                        redact_secrets_in_str(stderr.trim(), touched_secrets)
-                    ));
-                }
-                if out.exit_code != Some(0) {
-                    return Err(format!(
-                        "ShellScript exited with code {:?}: {}",
-                        out.exit_code,
-                        redact_secrets_in_str(stderr.trim(), touched_secrets)
-                    ));
-                }
-                let val = json!({
-                    "exit_code": out.exit_code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "stdout_truncated": out.stdout_truncated,
-                    "stderr_truncated": out.stderr_truncated,
-                    "elapsed_ms": out.elapsed.as_millis() as u64,
-                    "script_path": prepared.script_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    "workdir": prepared.workdir.to_string_lossy().to_string(),
-                    "dry_run": state.dry_run,
-                });
-                if let Some(key) = output_key {
-                    locals.insert(key.clone(), val.clone());
-                }
-                Ok(OpOutcome::Value(val))
+                    cwd.as_deref(),
+                    env,
+                    *timeout_secs,
+                    *allow_workspace_write,
+                    output_key.as_deref(),
+                    locals,
+                    kv_live,
+                    item,
+                    secret_fn,
+                    touched_secrets,
+                    telemetry,
+                )
+                .await
+            }
+            RunOp::WasmAutomation {
+                app_id,
+                automation_id,
+                params,
+                output_key,
+            } => {
+                self.execute_wasm_automation_op(
+                    workflow,
+                    state,
+                    node_id,
+                    app_id,
+                    automation_id,
+                    params,
+                    output_key.as_deref(),
+                    locals,
+                    kv_live,
+                    item,
+                    surface,
+                    secret_fn,
+                    touched_secrets,
+                    telemetry,
+                )
+                .await
+            }
+            RunOp::PluginInvoke {
+                app_id,
+                automation_id,
+                params,
+                output_key,
+            } => {
+                self.execute_plugin_invoke_op(
+                    workflow,
+                    state,
+                    node_id,
+                    app_id,
+                    automation_id.as_deref(),
+                    params,
+                    output_key.as_deref(),
+                    locals,
+                    kv_live,
+                    item,
+                    surface,
+                    secret_fn,
+                    touched_secrets,
+                    telemetry,
+                )
+                .await
             }
             RunOp::WaitEvent { event_key } => {
                 let (resolved_key, s) = {

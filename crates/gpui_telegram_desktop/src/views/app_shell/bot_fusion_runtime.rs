@@ -376,8 +376,13 @@ struct StoredFusionThreadBranch {
     created_at: String,
 }
 
+/// Prefix returned in `Ok(...)` by [`WorkflowStepExecutor`] when a step exits with standard
+/// exit code `10` (`NO_OP` / clean skip) so downstream `Output` nodes skip cleanly without
+/// error or notification spam.
+pub const STEP_SKIPPED_MARKER_PREFIX: &str = "step_skipped:";
+
 /// Pluggable execution backend for non-deterministic workflow nodes (`Agent`, `Llm`, `Image`,
-/// `Run`, `Asset`, or custom `Condition` evaluation).
+/// `Run`, `Asset`, `Output` delivery, or custom `Condition` evaluation).
 ///
 /// When absent, [`FabushiBotFusionRuntime`] MUST fail honestly with `"unavailable"` rather than
 /// echoing prompt text as `"done"`.
@@ -388,6 +393,18 @@ pub trait WorkflowStepExecutor: Send + Sync {
         upstream_output: Option<&str>,
         payload: Option<&str>,
     ) -> Result<String, String>;
+
+    /// Optional real delivery hook for [`WorkflowNodeKind::Output`] nodes (e.g. desktop
+    /// notification or chat message delivery). Returns `None` to fall back to pass-through
+    /// output formatting when not implemented by a test stub.
+    fn deliver_output(
+        &self,
+        _node: &WorkflowNode,
+        _upstream_output: Option<&str>,
+        _payload: Option<&str>,
+    ) -> Option<Result<String, String>> {
+        None
+    }
 }
 
 /// Pluggable execution backend for manual/scheduled routine runs.
@@ -2058,7 +2075,8 @@ fn advance_workflow_run(
                     } else if reject_node == Some(node.id.as_str()) {
                         ("rejected".to_string(), Some("rejected".to_string()))
                     } else {
-                        let prompt = workflow_field_text(node, "prompt")
+                        let prompt = workflow_field_text(node, "question")
+                            .or_else(|| workflow_field_text(node, "prompt"))
                             .or_else(|| workflow_field_text(node, "title"))
                             .map(str::to_string)
                             .or_else(|| Some("awaiting approval".to_string()));
@@ -2066,10 +2084,39 @@ fn advance_workflow_run(
                     }
                 }
                 WorkflowNodeKind::Output => {
-                    let out = upstream_out
-                        .or_else(|| workflow_field_text(node, "label").map(str::to_string))
-                        .or_else(|| Some("output".to_string()));
-                    ("done".to_string(), out)
+                    if let Some(exec) = executor {
+                        if let Some(delivery_res) = exec.deliver_output(
+                            node,
+                            upstream_out.as_deref(),
+                            run.payload.as_deref(),
+                        ) {
+                            match delivery_res {
+                                Ok(out) => {
+                                    if let Some(reason) = out.strip_prefix(STEP_SKIPPED_MARKER_PREFIX)
+                                    {
+                                        let clean = reason.trim();
+                                        (
+                                            "skipped".to_string(),
+                                            (!clean.is_empty()).then(|| clean.to_string()),
+                                        )
+                                    } else {
+                                        ("done".to_string(), Some(out))
+                                    }
+                                }
+                                Err(err) => ("failed".to_string(), Some(err)),
+                            }
+                        } else {
+                            let out = upstream_out
+                                .or_else(|| workflow_field_text(node, "label").map(str::to_string))
+                                .or_else(|| Some("output".to_string()));
+                            ("done".to_string(), out)
+                        }
+                    } else {
+                        let out = upstream_out
+                            .or_else(|| workflow_field_text(node, "label").map(str::to_string))
+                            .or_else(|| Some("output".to_string()));
+                        ("done".to_string(), out)
+                    }
                 }
                 WorkflowNodeKind::Agent
                 | WorkflowNodeKind::Llm
@@ -2082,7 +2129,17 @@ fn advance_workflow_run(
                             upstream_out.as_deref(),
                             run.payload.as_deref(),
                         ) {
-                            Ok(out) => ("done".to_string(), Some(out)),
+                            Ok(out) => {
+                                if let Some(reason) = out.strip_prefix(STEP_SKIPPED_MARKER_PREFIX) {
+                                    let clean = reason.trim();
+                                    (
+                                        "skipped".to_string(),
+                                        (!clean.is_empty()).then(|| clean.to_string()),
+                                    )
+                                } else {
+                                    ("done".to_string(), Some(out))
+                                }
+                            }
                             Err(err) => {
                                 eprintln!(
                                     "[FabushiDesktop][WARN][bot_fusion_runtime] workflow step execution failed run_id={} workflow_id={} node_id={} kind={} error={err}",
@@ -2145,6 +2202,21 @@ fn advance_workflow_run(
         .find(|s| s.status.eq_ignore_ascii_case("approval"))
         .map(|s| s.node_id.clone());
 
+    let non_trigger_steps: Vec<&WorkflowRunStepOutcome> = run
+        .steps
+        .iter()
+        .filter(|s| {
+            !s.kind.eq_ignore_ascii_case("trigger")
+                && !s.kind.eq_ignore_ascii_case("text")
+                && !s.kind.eq_ignore_ascii_case("note")
+                && !s.kind.eq_ignore_ascii_case("shape")
+        })
+        .collect();
+    let all_non_trigger_skipped = !non_trigger_steps.is_empty()
+        && non_trigger_steps
+            .iter()
+            .all(|s| s.status.eq_ignore_ascii_case("skipped"));
+
     run.status = if run.pending_approval_node.is_some() {
         "approval".to_string()
     } else if run
@@ -2165,6 +2237,8 @@ fn advance_workflow_run(
         .any(|s| s.status.eq_ignore_ascii_case("rejected"))
     {
         "rejected".to_string()
+    } else if all_non_trigger_skipped {
+        "skipped".to_string()
     } else {
         "completed".to_string()
     };

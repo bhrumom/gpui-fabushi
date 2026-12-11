@@ -1145,3 +1145,488 @@ async fn workflow_tools_and_backends_enforce_multi_tenant_isolation_and_fail_clo
     );
 }
 
+#[tokio::test]
+async fn morning_brief_ai_step_executes_real_prompt_with_focused_tools_and_blocks_placeholder_trigger()
+{
+    let captured_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_requests);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind capturing mock openai");
+    let addr = listener.local_addr().expect("addr");
+    let brief_reply = "1. OpenAI launches new reasoning update — https://example.com/1\n\
+                       2. Anthropic releases agent evals — https://example.com/2\n\
+                       3. Startup raises Series B for AI infra — https://example.com/3\n\
+                       4. Open-weight multimodal release — https://example.com/4\n\
+                       5. Robotics startup announces desktop SDK — https://example.com/5"
+        .to_string();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp_buf = [0u8; 8192];
+            loop {
+                match sock.read(&mut tmp_buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp_buf[..n]);
+                        if let Some(hdr_end) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let headers =
+                                String::from_utf8_lossy(&buf[..hdr_end]).to_ascii_lowercase();
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                let body_slice = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                                if let Ok(parsed) = serde_json::from_slice::<Value>(body_slice) {
+                                    if let Ok(mut guard) = captured_srv.lock() {
+                                        guard.push(parsed);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let chunk1 = json!({
+                "id": "chatcmpl_brief_1",
+                "object": "chat.completion.chunk",
+                "model": "mock-gpt-5",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": brief_reply },
+                    "finish_reason": Value::Null
+                }]
+            });
+            let chunk2 = json!({
+                "id": "chatcmpl_brief_1",
+                "object": "chat.completion.chunk",
+                "model": "mock-gpt-5",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 180, "completion_tokens": 90, "total_tokens": 270 }
+            });
+            let body = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let host = FabushiBotHost::new_unified_ephemeral("mock-gpt-5").expect("host");
+    let mut cfg = ProviderConfig::openai_compatible(
+        "mock_openai",
+        "Mock OpenAI",
+        format!("http://{addr}/v1"),
+        "mock-gpt-5",
+        "sk-test-valid-key",
+    );
+    cfg.timeout_secs = 10;
+    host.core_engine().providers().set_allow_local_fallback(false);
+    host.core_engine().providers().register_provider(cfg);
+    host.core_engine()
+        .providers()
+        .set_active("mock_openai", Some("mock-gpt-5"))
+        .expect("set_active");
+
+    let driver = FabushiBotWorkflowAiDriver::for_engine(&host.core_engine(), None);
+
+    // 1. Regression guard: dummy canvas trigger payload must fail closed with 0 LLM requests.
+    let placeholder_err = driver
+        .run_ai_step_with_request(&AiStepRequest {
+            prompt: "Manual run from Workflows canvas".to_string(),
+            model: None,
+            max_tokens: None,
+            workflow_id: "studio_ai_collect_deadbeef".to_string(),
+            workflow_name: "晨间简报".to_string(),
+            run_id: "wfr_placeholder".to_string(),
+            node_id: "collect".to_string(),
+            owner_bot_id: None,
+            owner_user_id: None,
+            target_chat_id: None,
+            trigger_source: "manual".to_string(),
+            dry_run: false,
+            inputs: Value::Null,
+            bound_plugin_app_ids: Vec::new(),
+            bound_plugin_automation_id: None,
+        })
+        .await
+        .expect_err("placeholder canvas trigger prompt must fail closed without calling LLM");
+    assert!(
+        placeholder_err.contains("ai_step_missing_prompt"),
+        "unexpected placeholder error: {placeholder_err}"
+    );
+    assert_eq!(
+        captured_requests.lock().unwrap().len(),
+        0,
+        "placeholder prompt must burn 0 LLM requests"
+    );
+
+    // 2. Real "晨间简报" task prompt executes cleanly in 1 focused turn with no phantom workflow ID
+    //    leak and no recursive workflow_manage/cronjob_manage tools exposed.
+    let real_prompt =
+        "查找过去一天关于 AI、初创公司的新闻。写出最重要的 5 条，每条一行并附链接。";
+    let outcome = driver
+        .run_ai_step_with_request(&AiStepRequest {
+            prompt: real_prompt.to_string(),
+            model: None,
+            max_tokens: Some(1024),
+            workflow_id: "studio_ai_collect_deadbeef".to_string(),
+            workflow_name: "晨间简报".to_string(),
+            run_id: "wfr_brief_001".to_string(),
+            node_id: "collect".to_string(),
+            owner_bot_id: None,
+            owner_user_id: None,
+            target_chat_id: None,
+            trigger_source: "manual".to_string(),
+            dry_run: false,
+            inputs: Value::Null,
+            bound_plugin_app_ids: Vec::new(),
+            bound_plugin_automation_id: None,
+        })
+        .await
+        .expect("morning brief AI step should succeed cleanly");
+
+    assert_eq!(outcome.tokens_used, 270);
+    assert!(
+        outcome.output["response_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://example.com/1"),
+        "expected brief response text, got {:?}",
+        outcome.output
+    );
+    assert!(
+        !outcome.output["session_id"]
+            .as_str()
+            .unwrap_or("")
+            .contains("studio_ai_collect_deadbeef"),
+        "execution session_id must not expose ephemeral studio workflow_id: {:?}",
+        outcome.output["session_id"]
+    );
+
+    let reqs = captured_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "expected exactly 1 LLM HTTP request");
+    let first = &reqs[0];
+    let serialized = first.to_string();
+    assert!(
+        serialized.contains("查找过去一天关于 AI、初创公司的新闻"),
+        "outgoing LLM payload must contain the real morning brief prompt"
+    );
+    assert!(
+        serialized.contains("Fabushi Automation AI Step Execution"),
+        "outgoing LLM system prompt must include direct automation execution directive"
+    );
+    assert!(
+        !serialized.contains("studio_ai_collect_deadbeef"),
+        "outgoing LLM request must NOT leak ephemeral workflow ID that triggers phantom lookups"
+    );
+
+    let tool_names: Vec<&str> = first["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        tool_names.contains(&"web_search"),
+        "AI news step should have web_search available, got: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"web_extract"),
+        "AI news step should have web_extract available, got: {tool_names:?}"
+    );
+    for forbidden in [
+        "workflow_manage",
+        "cronjob_manage",
+        "distill_automation_workflow",
+        "session_search",
+        "clarify",
+        "delegate_task",
+    ] {
+        assert!(
+            !tool_names.contains(&forbidden),
+            "AI workflow step must NEVER expose `{forbidden}`, got: {tool_names:?}"
+        );
+    }
+    assert!(
+        tool_names.len() <= 20,
+        "AI workflow step tool surface should stay compact (<=20 tools), got {}: {tool_names:?}",
+        tool_names.len()
+    );
+}
+
+#[tokio::test]
+async fn ai_step_with_bound_plugin_app_ids_injects_plugin_directive_and_automations_into_llm_payload()
+{
+    let captured_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_requests);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind capturing mock openai");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp_buf = [0u8; 8192];
+            loop {
+                match sock.read(&mut tmp_buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp_buf[..n]);
+                        if let Some(hdr_end) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let headers =
+                                String::from_utf8_lossy(&buf[..hdr_end]).to_ascii_lowercase();
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                let body_slice = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                                if let Ok(parsed) = serde_json::from_slice::<Value>(body_slice) {
+                                    if let Ok(mut guard) = captured_srv.lock() {
+                                        guard.push(parsed);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let chunk1 = json!({
+                "id": "chatcmpl_bound_plugin_1",
+                "object": "chat.completion.chunk",
+                "model": "mock-gpt-5",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": "Processed script-fetcher output cleanly." },
+                    "finish_reason": Value::Null
+                }]
+            });
+            let chunk2 = json!({
+                "id": "chatcmpl_bound_plugin_1",
+                "object": "chat.completion.chunk",
+                "model": "mock-gpt-5",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 110, "completion_tokens": 30, "total_tokens": 140 }
+            });
+            let body = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let host = FabushiBotHost::new_unified_ephemeral("mock-gpt-5").expect("host");
+    let mut cfg = ProviderConfig::openai_compatible(
+        "mock_openai",
+        "Mock OpenAI",
+        format!("http://{addr}/v1"),
+        "mock-gpt-5",
+        "sk-test-valid-key",
+    );
+    cfg.timeout_secs = 10;
+    host.core_engine().providers().set_allow_local_fallback(false);
+    host.core_engine().providers().register_provider(cfg);
+    host.core_engine()
+        .providers()
+        .set_active("mock_openai", Some("mock-gpt-5"))
+        .expect("set_active");
+
+    let db = Arc::new(FabushiStateDb::open(tmp.path().join("fabushi_state.db")).expect("db"));
+    let svc = Arc::new(FabushiWorkflowService::new(db, tmp.path().join("workflows")));
+    host.set_workflow_service(Arc::clone(&svc));
+
+    // Register a real plugin automation owned by `com.fabushi.script-fetcher`.
+    let plugin_wf = DurableWorkflow::inline_script(
+        "plugin_com_fabushi_script_fetcher_fetch_latest",
+        "Script Fetcher Daily",
+        "manual",
+        "sh",
+        "printf '{\"status\":\"ok\",\"summary\":\"fetched 7 rows\",\"data\":{\"rows\":7}}' > \"$FABUSHI_OUTPUT\"",
+        Vec::new(),
+        Default::default(),
+        Some(15),
+    );
+    svc.create_workflow(fabushi_harness::CreateWorkflowInput {
+        owner_bot_id: Some("777000".into()),
+        owner_user_id: Some("42".into()),
+        target_chat_id: None,
+        deliver_to_chat: false,
+        mode: fabushi_harness::WorkflowExecutionMode::ZeroTokenScript,
+        workflow: plugin_wf,
+        schedule: None,
+        misfire_policy: Default::default(),
+        enabled: true,
+        source_plugin_app_id: Some("com.fabushi.script-fetcher".into()),
+        source_plugin_automation_id: Some("fetch_latest".into()),
+        has_plugin_ui: false,
+    })
+    .expect("register plugin automation");
+
+    // Compose a multi-node pipeline: Trigger -> PluginInvoke -> AiStep(bound to com.fabushi.script-fetcher).
+    let mut fetch_node = FlowNode::new(
+        "fetch_step",
+        "Fetch Plugin",
+        FlowNodeKind::Run {
+            ops: vec![RunOp::PluginInvoke {
+                app_id: "com.fabushi.script-fetcher".to_string(),
+                automation_id: Some("fetch_latest".to_string()),
+                params: Default::default(),
+                output_key: Some("fetched".to_string()),
+            }],
+            max_loop_items: 64,
+        },
+    );
+    fetch_node.depends_on = vec!["trigger".to_string()];
+
+    let mut bot_node = FlowNode::new(
+        "bot_step",
+        "Bot Operator",
+        FlowNodeKind::AiStep {
+            prompt_template: "Summarize fetched plugin summary: {{ $steps.fetch_step.fetched.summary }}".to_string(),
+            model: None,
+            max_tokens: Some(512),
+            bound_plugin_app_ids: vec!["com.fabushi.script-fetcher".to_string()],
+            bound_plugin_automation_id: Some("fetch_latest".to_string()),
+        },
+    );
+    bot_node.depends_on = vec!["fetch_step".to_string()];
+
+    let chained_wf = DurableWorkflow {
+        workflow_id: "wf_chain_plugin_bot".to_string(),
+        name: "Fetcher + Bot Chain".to_string(),
+        version: 1,
+        description: "Chains plugin fetch into plugin-bound Bot step".to_string(),
+        nodes: vec![
+            FlowNode::new(
+                "trigger",
+                "Trigger",
+                FlowNodeKind::Trigger {
+                    source: "manual".to_string(),
+                },
+            ),
+            fetch_node,
+            bot_node,
+        ],
+        self_heal: Default::default(),
+    };
+    svc.create_workflow(fabushi_harness::CreateWorkflowInput {
+        owner_bot_id: Some("777000".into()),
+        owner_user_id: Some("42".into()),
+        target_chat_id: None,
+        deliver_to_chat: false,
+        mode: fabushi_harness::WorkflowExecutionMode::HybridWorkflow,
+        workflow: chained_wf,
+        schedule: None,
+        misfire_policy: Default::default(),
+        enabled: true,
+        source_plugin_app_id: None,
+        source_plugin_automation_id: None,
+        has_plugin_ui: false,
+    })
+    .expect("create chained workflow");
+
+    let report = svc
+        .run_workflow_now("wf_chain_plugin_bot", false, json!({}))
+        .await
+        .expect("run chained workflow");
+    assert_eq!(report.status, WorkflowRunStatus::Completed, "report: {report:?}");
+    assert_eq!(report.llm_tokens_used, 140);
+    assert_eq!(
+        report.step_outputs["bot_step"]["bound_plugin_app_ids"],
+        json!(["com.fabushi.script-fetcher"])
+    );
+    assert_eq!(
+        report.step_outputs["bot_step"]["bound_plugin_automation_id"],
+        json!("fetch_latest")
+    );
+    assert!(
+        report.step_outputs["bot_step"]["session_id"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("automation_exec_"),
+        "expected clean automation_exec_ session_id, got {:?}",
+        report.step_outputs["bot_step"]["session_id"]
+    );
+
+    let reqs = captured_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "expected exactly 1 LLM HTTP request");
+    let payload_str = reqs[0].to_string();
+    assert!(
+        payload_str.contains("Bound Plugin Apps for This Workflow Step"),
+        "outgoing LLM payload must inject bound plugin directive: {payload_str}"
+    );
+    assert!(
+        payload_str.contains("com.fabushi.script-fetcher"),
+        "outgoing LLM payload must list bound plugin app_id: {payload_str}"
+    );
+    assert!(
+        payload_str.contains("fetch_latest") && payload_str.contains("[PRIMARY]"),
+        "outgoing LLM payload must highlight bound_plugin_automation_id: {payload_str}"
+    );
+    assert!(
+        payload_str.contains("Script Fetcher Daily"),
+        "outgoing LLM payload must include registered plugin automation metadata from list_workflows_by_plugin: {payload_str}"
+    );
+    assert!(
+        payload_str.contains("fetched 7 rows"),
+        "outgoing LLM prompt must receive upstream PluginInvoke output: {payload_str}"
+    );
+    assert!(
+        !payload_str.contains("wf_chain_plugin_bot"),
+        "outgoing LLM request must NOT leak outer workflow ID"
+    );
+
+    let tool_names: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for forbidden in [
+        "workflow_manage",
+        "cronjob_manage",
+        "distill_automation_workflow",
+        "session_search",
+        "clarify",
+        "delegate_task",
+    ] {
+        assert!(
+            !tool_names.contains(&forbidden),
+            "bound-plugin AI workflow step must still block `{forbidden}`, got: {tool_names:?}"
+        );
+    }
+}

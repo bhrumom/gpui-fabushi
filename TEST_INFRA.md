@@ -5216,3 +5216,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.52.0 Unified Automations, Standard `.zip` Executable Plugins, Plugin-Node Chaining & Dual-View Workflow Studio Verification (2026-12-11, Append-Only)
+
+- **PRD & Scope**: [`PRD/2026-12-11-fabushi-unified-automations-and-plugin-scripts.md`](PRD/2026-12-11-fabushi-unified-automations-and-plugin-scripts.md) — Rebased cleanly atop `v2.51.0` (`38182b61`), unifying zero-token automation scripts (`fabushi.automation/v1`) into standard `.zip` / `.tar.gz` plugin archives (both headless pure-script plugins and UI-backed mini-app plugins), enabling first-class plugin invocation nodes (`RunOp::PluginInvoke`) and Bot+Plugin binding (`AiStep.bound_plugin_app_ids`) inside multi-node Workflows, delivering a seamless Dual-View Desktop Workflows Studio (`画布编排` ↔ `列表与历史`), and eliminating the Morning Brief 63k-token placeholder-prompt / output-echo bug across Layers 0–3.
+- **Core Architectural Deliverables**:
+  1. **Layer 0 & Layer 1 Zero-Token Script Protocol & Multi-Tenant Plugin Chaining (`fabushi_ui_specs`, `fabushi_harness::workflows`, `security/{sandbox,sandbox_io}.rs`)**:
+     - Added `fabushi.automation/v1` I/O, state, and exit-code contracts (`FABUSHI_INPUT`, `FABUSHI_OUTPUT`, cross-run SQLite-synced `FABUSHI_STATE_FILE`, exit `0` Completed / `10` clean `WorkflowRunStatus::Skipped` / `20` `PausedForTakeover`), PEP 723 inline metadata parsing with `uv run --script` isolation, reusable static script safety scanner, `dry_run_and_verify` + `inspect_workflow_permissions`, `RunOp::WasmAutomation` + `WorkflowWasmBackend`, and `RunOp::PluginInvoke` + `WorkflowPluginBackend` + `ServicePluginBackend` with `MAX_PLUGIN_INVOKE_DEPTH = 4`, cycle guards, and multi-tenant `owner_user_id` isolation (blocking direct and depth-2 shared-plugin cross-tenant escape).
+     - Preserved `v2.49.0` `denied_read_paths` OS sandbox protection alongside `stdin_file` / `extra_writable_dirs` (`sandbox.rs` 704L + `sandbox_io.rs` 119L, strictly `<= 800` lines).
+  2. **Standard `.zip` / `.tar.gz` Automation Plugin Ecosystem & Headless WASM Scheduled Execution (`fabushi_harness::apps`)**:
+     - Added `archive_automations.rs`, `archive_script_scan.rs`, `automation_packager.rs`, and `automation_lifecycle.rs` supporting `PluginPackageKind::AutomationPack`, `automations.json` / `workflows/*.json` / `scripts/*` discovery, desktop-vs-mobile platform enforcement, deterministic `.zip` packaging (`package_workflow_record_as_plugin`), plugin-to-`FabushiScheduler` lifecycle sync, and `HeadlessWasmOp::ScheduledRun` via `HostBridgeWorkflowWasmBackend`.
+  3. **Layer 2 Agent Hardening, CLI & Server Parity (`gpui_telegram_agent`, `gpui_telegram_cli`, `gpui_telegram_server`)**:
+     - Hardened `FabushiBotWorkflowAiDriver` (placeholder trigger guard, clean `automation_exec_*` session ID, `max_iterations = 8`, least-privilege `LockedToolPolicy::for_workflow_ai_step`, bound plugin directive injection), added `workflow_manage(action="package_plugin"|"distill_to_plugin")` with fail-closed containment checks & user-confirmed permission-diff upgrades, added `fabushi workflow package` / `kv` / `show` plugin views (zero Desktop dependency, H5), and added `/api/v1/fabushi/workflows/{id}/package` and `/kv/{key}` (R3 untouched).
+  4. **Layer 3 Dual-View Desktop Workflows Studio & Live Execution Wiring (`gpui_telegram_desktop`)**:
+     - Restored the interactive Workflow Canvas alongside the new Master-Detail Automations Studio with topbar `[画布编排 | 列表与历史]` switching, `+ 添加节点` **`🔌 插件应用`** (`runMode="plugin_app"`), installed plugin pickers on `Run` & `Agent` (Bot) nodes, fixed Agent `"task"` / `"agentId"` prompt extraction & real `Output` delivery, wired `shell_fapp_host.rs` `workflow.trigger` to plugin-isolated real `FabushiWorkflowService` execution, and wired `DesktopCompositeWorkflowPluginBackend` + `HostBridgeWorkflowWasmBackend`.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=4`, `RUSTFLAGS="-C link-arg=-fuse-ld=bfd"`, `--offline`, post-rebase atop `v2.51.0`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (at `v2.52.0`, `0` errors).
+  - `fabushi_ui_specs`: **26 / 26 PASS**.
+  - `fabushi_harness --lib -- workflows::`: **27 / 27 PASS** (incl. live `uv run --script`, `0`/`10`/`20` exit codes, plugin chaining, cycle/depth guards, and `multi_tenant_plugin_invoke_blocks_cross_tenant_and_depth2_shared_escape`).
+  - `fabushi_harness --lib -- apps::`: **PASS** (incl. 7 `tests_automation_plugins` end-to-end tests + `v2.49.0` source protection & entitlement tests).
+  - `fabushi_harness --lib -- security::sandbox`: **PASS** (preserving both `denied_read_paths` and `stdin_file` / `extra_writable_dirs`).
+  - `gpui_telegram_agent --lib -- hermes::workflow_`: **15 / 15 PASS** (incl. Morning Brief regression, bound-plugin injection, out-of-sandbox no-mkdir, and permission-diff fail-closed tests).
+  - `gpui_telegram_cli --lib -- workflow_cmd`: **7 / 7 PASS**.
+  - `gpui_telegram_server --lib -- fabushi_workflows`: **5 / 5 PASS**.
+  - `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (at `v2.52.0`, verifying `whats_new_releases.json[0]["version"] == "2.52.0"` and zero legacy brand names).
+  - `gpui_telegram_desktop --lib` targeted suites (`automations_studio`, `workflow_executors`, `bot_fusion_runtime`, `fabushi_local_harness`, `plugin_automation_bridge`, `workflow_interactive`, `openbot::`, `fapp_host::`, `global_tasks_workspace`): **PASS**.
+- **Mandatory Delivery Guardrails (Post-Rebase `v2.52.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `.rs` files under `fabushi_harness/src`, `fabushi_ui_specs/src`, and `opencode_core/src` strictly `<= 800` lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

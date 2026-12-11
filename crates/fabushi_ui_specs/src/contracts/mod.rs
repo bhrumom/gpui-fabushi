@@ -2,6 +2,7 @@
 //! (zero GPUI dependency, zero legacy `openbot_contracts` dependency).
 
 pub mod agents;
+pub mod automation_protocol;
 pub mod avatar;
 pub mod avatar_core;
 pub mod avatar_mood;

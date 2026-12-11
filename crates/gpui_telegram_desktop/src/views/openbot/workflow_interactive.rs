@@ -34,11 +34,13 @@ use crate::views::app_shell::bot_fusion_runtime::{
 
 use super::shell_state::write_json_atomic;
 use super::workflow_canvas::{
-    DeletedWorkflowUndo, WORKFLOW_ZOOM_MAX, WORKFLOW_ZOOM_MIN, WORKFLOW_ZOOM_PRESETS,
-    WorkflowCanvasState, WorkflowFolderItem, WorkflowHudRun, WorkflowHudStep, WorkflowInkTool,
-    WorkflowPastRunSummary, WorkflowPointerDrag, WorkflowPortConnectStart, WorkflowSubToolPanel,
-    WorkflowTextInputTarget, WorkflowVersionEntry, minimap_local_to_world, node_dimensions,
-    node_kind_accent, node_kind_icon, node_summary_text, paint_empty_ambient_dag,
+    DeletedWorkflowUndo, InstalledPluginPickerItem, WORKFLOW_ZOOM_MAX, WORKFLOW_ZOOM_MIN,
+    WORKFLOW_ZOOM_PRESETS, WorkflowCanvasState, WorkflowFolderItem, WorkflowHudRun,
+    WorkflowHudStep, WorkflowInkTool, WorkflowPastRunSummary, WorkflowPointerDrag,
+    WorkflowPortConnectStart, WorkflowStudioViewMode, WorkflowSubToolPanel,
+    WorkflowTextInputTarget, WorkflowVersionEntry, is_plugin_app_run_node, minimap_local_to_world,
+    node_dimensions, node_kind_accent, node_kind_icon, node_plugin_app_id,
+    node_plugin_automation_id, node_summary_text, paint_empty_ambient_dag,
     paint_template_mini_graph, paint_workflow_edges_and_strokes, paint_workflow_minimap, pal_rgba,
     parse_hex_rgb, port_color, step_status_color,
 };
@@ -96,6 +98,8 @@ struct WorkflowFoldersDisk {
 /// Interactive UI action emitted by the OpenBot `WorkflowCanvas` surface.
 #[derive(Debug, Clone)]
 pub enum WorkflowUiAction {
+    // Dual-view switcher (`画布编排` ↔ `列表与历史`)
+    SetViewMode(WorkflowStudioViewMode),
     // Library & Tabs
     ToggleSwitcher,
     SelectWorkflow(String),
@@ -209,6 +213,13 @@ pub enum WorkflowUiAction {
         node_id: String,
         run_mode: String,
     },
+    /// Binds or clears an installed `.zip` plugin app (and optional automation entry) on a
+    /// `WorkflowNodeKind::Run` or `WorkflowNodeKind::Agent` node.
+    SetNodePlugin {
+        node_id: String,
+        app_id: Option<String>,
+        automation_id: Option<String>,
+    },
     ToggleNodePicker {
         node_id: String,
         key: String,
@@ -319,6 +330,9 @@ fn display_step_name(node: &WorkflowNode, lang: &str) -> String {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+    }
+    if is_plugin_app_run_node(node) {
+        return tr_str(lang, "🔌 插件应用", "🔌 Plugin App").to_string();
     }
     localized_kind_label(node.kind, lang).to_string()
 }
@@ -1168,6 +1182,7 @@ fn default_node_for_kind(
     at: WorkflowPoint,
     lang: &str,
     default_agent_id: Option<&str>,
+    default_plugin: Option<&InstalledPluginPickerItem>,
     note_tone: &str,
     shape_kind: &str,
     shape_fill: &str,
@@ -1175,6 +1190,7 @@ fn default_node_for_kind(
     let is_zh = lang.starts_with("zh");
     let prefix = match (kind, preset) {
         (WorkflowNodeKind::Image, Some("video")) => "video",
+        (WorkflowNodeKind::Run, Some("plugin_app")) => "plugin",
         (WorkflowNodeKind::Trigger, _) => "trigger",
         (WorkflowNodeKind::Run, _) => "run",
         (WorkflowNodeKind::Prompt, _) => "prompt",
@@ -1191,6 +1207,37 @@ fn default_node_for_kind(
     };
     let fields = match (kind, preset) {
         (WorkflowNodeKind::Trigger, _) => make_fields(&[("trigger", "manual")]),
+        (WorkflowNodeKind::Run, Some("plugin_app")) => {
+            let mut map = make_fields(&[
+                ("run_mode", "plugin_app"),
+                ("runMode", "plugin_app"),
+                ("target", "auto"),
+            ]);
+            if let Some(plugin) = default_plugin {
+                map.insert(
+                    "pluginAppId".to_string(),
+                    WorkflowFieldValue::Text(plugin.app_id.clone()),
+                );
+                if let Some(first_auto) = plugin.automation_ids.first() {
+                    map.insert(
+                        "pluginAutomationId".to_string(),
+                        WorkflowFieldValue::Text(first_auto.clone()),
+                    );
+                }
+                map.insert(
+                    "stepName".to_string(),
+                    WorkflowFieldValue::Text(format!("🔌 {}", plugin.name)),
+                );
+            } else {
+                map.insert(
+                    "stepName".to_string(),
+                    WorkflowFieldValue::Text(
+                        tr_str(lang, "🔌 插件应用", "🔌 Plugin App").to_string(),
+                    ),
+                );
+            }
+            map
+        }
         (WorkflowNodeKind::Run, _) => make_fields(&[
             (
                 "op",
@@ -1338,8 +1385,14 @@ pub fn apply_workflow_ui_action(
 ) {
     let is_zh = lang.starts_with("zh");
     let default_agent_id = state.available_agents.first().map(|(id, _)| id.clone());
+    let default_plugin = state.available_plugins.first().cloned();
 
     match action {
+        WorkflowUiAction::SetViewMode(mode) => {
+            state.close_transient_menus();
+            state.active_text_input = WorkflowTextInputTarget::None;
+            state.view_mode = mode;
+        }
         WorkflowUiAction::ToggleSwitcher => {
             let next = !state.switcher_open;
             state.close_transient_menus();
@@ -2130,6 +2183,7 @@ pub fn apply_workflow_ui_action(
                 WorkflowPoint { x: nx, y: ny },
                 lang,
                 default_agent_id.as_deref(),
+                default_plugin.as_ref(),
                 &state.note_tone_hex,
                 &state.shape_kind,
                 &state.shape_fill_hex,
@@ -2559,7 +2613,26 @@ pub fn apply_workflow_ui_action(
                     "run_mode".to_string(),
                     WorkflowFieldValue::Text(run_mode.clone()),
                 );
-                if run_mode == "shell_script" && !node.fields.contains_key("interpreter") {
+                node.fields.insert(
+                    "runMode".to_string(),
+                    WorkflowFieldValue::Text(run_mode.clone()),
+                );
+                if run_mode == "plugin_app" {
+                    if node_plugin_app_id(node).is_none() {
+                        if let Some(ref plugin) = default_plugin {
+                            node.fields.insert(
+                                "pluginAppId".to_string(),
+                                WorkflowFieldValue::Text(plugin.app_id.clone()),
+                            );
+                            if let Some(first_auto) = plugin.automation_ids.first() {
+                                node.fields.insert(
+                                    "pluginAutomationId".to_string(),
+                                    WorkflowFieldValue::Text(first_auto.clone()),
+                                );
+                            }
+                        }
+                    }
+                } else if run_mode == "shell_script" && !node.fields.contains_key("interpreter") {
                     node.fields.insert(
                         "interpreter".to_string(),
                         WorkflowFieldValue::Text("python3".to_string()),
@@ -2583,6 +2656,62 @@ pub fn apply_workflow_ui_action(
                         "http_method".to_string(),
                         WorkflowFieldValue::Text("GET".to_string()),
                     );
+                }
+                state.revision = state.revision.saturating_add(1);
+            }
+            if let Some(rt) = runtime {
+                persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::SetNodePlugin {
+            node_id,
+            app_id,
+            automation_id,
+        } => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            state.open_node_picker = None;
+            state.push_undo_snapshot();
+            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                node.fields.remove("plugin_app_id");
+                node.fields.remove("plugin_automation_id");
+                match app_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(pid) => {
+                        node.fields.insert(
+                            "pluginAppId".to_string(),
+                            WorkflowFieldValue::Text(pid.to_string()),
+                        );
+                        if node.kind == WorkflowNodeKind::Run {
+                            node.fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                            node.fields.insert(
+                                "runMode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                        }
+                        match automation_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(aid) => {
+                                node.fields.insert(
+                                    "pluginAutomationId".to_string(),
+                                    WorkflowFieldValue::Text(aid.to_string()),
+                                );
+                            }
+                            None => {
+                                node.fields.remove("pluginAutomationId");
+                            }
+                        }
+                    }
+                    None => {
+                        node.fields.remove("pluginAppId");
+                        node.fields.remove("pluginAutomationId");
+                    }
                 }
                 state.revision = state.revision.saturating_add(1);
             }
@@ -3062,8 +3191,102 @@ pub fn handle_canvas_scroll_wheel(
     }
 }
 
-/// Renders OpenBot's 38px window-chrome topbar for Workflows (`[← →]`, connected concave `WorkflowTabs`, `+`,
-/// drag region, and right-side transparent `WorkflowCanvasHeader` HUD).
+/// Renders the clean segmented dual-view switcher (`画布编排` | `列表与历史`) shared by both
+/// the window-hosted topbar and standalone fallback header in `OpenBotPage::Workflows`.
+pub fn render_workflow_view_mode_switcher<V: 'static>(
+    mode: WorkflowStudioViewMode,
+    palette: &OpenBotPalette,
+    lang: &str,
+    cx: &mut Context<V>,
+    on_switch: impl Fn(&mut V, WorkflowStudioViewMode, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let on_switch: Rc<dyn Fn(&mut V, WorkflowStudioViewMode, &mut Context<V>)> = Rc::new(on_switch);
+    let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+    let track_bg = if is_dark { rgb(0x1f232c) } else { rgb(0xdbe0e8) };
+    let active_bg = if is_dark { rgb(0x313847) } else { rgb(0xffffff) };
+    let border_col = if is_dark {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+    } else {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+    };
+    let text_pri = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_dark { 0xf8fafc } else { 0x111827 },
+    );
+    let text_mut = pal_rgba(
+        palette,
+        "--openbot-text-muted",
+        if is_dark { 0x8e95a3 } else { 0x6b7280 },
+    );
+    let accent = pal_rgba(palette, "--openbot-accent", 0x2563eb);
+
+    let seg = |id: &'static str,
+               target: WorkflowStudioViewMode,
+               icon: IconName,
+               label: &'static str,
+               cx: &mut Context<V>| {
+        let active = mode == target;
+        let cb = Rc::clone(&on_switch);
+        div()
+            .id(id)
+            .h(px(22.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .bg(if active { active_bg } else { Rgba::default() })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active { text_pri } else { text_mut })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cb(this, target, cx);
+                }),
+            )
+            .child(tg_icon_rgba(icon, 12.0, if active { accent } else { text_mut }))
+            .child(label)
+    };
+
+    div()
+        .id("wfn-dual-view-switcher")
+        .h(px(26.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(track_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(seg(
+            "wfn-view-seg-canvas",
+            WorkflowStudioViewMode::Canvas,
+            IconName::WorkflowGraph,
+            tr_str(lang, "画布编排", "Canvas"),
+            cx,
+        ))
+        .child(seg(
+            "wfn-view-seg-automations",
+            WorkflowStudioViewMode::Automations,
+            IconName::WorkflowLayoutGrid,
+            tr_str(lang, "列表与历史", "List & History"),
+            cx,
+        ))
+}
+
+/// Renders Fabushi's clean 38px window-chrome topbar for the unified Dual-View Workflows &
+/// Automations Studio (`[← →]`, segmented `[画布编排 | 列表与历史]`, Canvas tabs & Run HUD in
+/// Canvas mode, or `Fabushi 自动化` + `+ 新建自动化` in List & History mode).
 #[allow(clippy::too_many_arguments)]
 pub fn render_workflow_window_topbar<V: 'static>(
     state: &WorkflowCanvasState,
@@ -3079,26 +3302,46 @@ pub fn render_workflow_window_topbar<V: 'static>(
     let on_action: Rc<dyn Fn(&mut V, WorkflowUiAction, &mut Context<V>)> = Rc::new(on_action);
     let is_dark = palette.scheme == OpenBotColorScheme::Dark;
     let bg_frame = pal_rgba(palette, "--openbot-bg-frame", if is_dark { 0x0d0d0d } else { 0xe8e8eb });
-    let bg_chrome = if is_dark { rgb(0x161616) } else { rgb(0xdadadf) };
+    let bg_chrome = if is_dark { rgb(0x15181e) } else { rgb(0xe8eaef) };
     let bg_surface = pal_rgba(palette, "--openbot-bg-surface", if is_dark { 0x212121 } else { 0xffffff });
     let bg_raised = pal_rgba(palette, "--openbot-bg-surface-raised", if is_dark { 0x242424 } else { 0xfcfcfc });
-    let bg_hover = pal_rgba(palette, "--openbot-bg-control-hover", if is_dark { 0x2c2c2e } else { 0xe5e5ea });
+    let bg_hover = pal_rgba(
+        palette,
+        "--openbot-bg-control-hover",
+        if is_dark { 0x242934 } else { 0xdce0e8 },
+    );
     let border_hair = if is_dark {
         Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
     } else {
         Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
     };
     let border_strong = pal_rgba(palette, "--openbot-border-strong", if is_dark { 0x3b3b40 } else { 0xd4d4d8 });
-    let text_pri = pal_rgba(palette, "--openbot-text-primary", if is_dark { 0xffffff } else { 0x141414 });
-    let text_mut = pal_rgba(palette, "--openbot-text-muted", if is_dark { 0x8e8e93 } else { 0x6e6e73 });
+    let text_pri = pal_rgba(
+        palette,
+        "--openbot-text-primary",
+        if is_dark { 0xf8fafc } else { 0x111827 },
+    );
+    let text_mut = pal_rgba(
+        palette,
+        "--openbot-text-muted",
+        if is_dark { 0x8e95a3 } else { 0x6b7280 },
+    );
     let cta_bg = pal_rgba(palette, "--openbot-surface-light", if is_dark { 0xf0f0f0 } else { 0x1c1c1e });
     let cta_fg = pal_rgba(palette, "--openbot-text-on-light", if is_dark { 0x141414 } else { 0xffffff });
-    let accent = pal_rgba(palette, "--openbot-accent", 0x007cf7);
+    let accent = pal_rgba(palette, "--openbot-accent", 0x2563eb);
     let success = pal_rgba(palette, "--openbot-success", 0x31cf76);
     let warning = pal_rgba(palette, "--openbot-warning", 0xff9412);
     let danger = pal_rgba(palette, "--openbot-danger", 0xfd2f3b);
+    let accent_soft = Rgba {
+        a: if is_dark { 0.2 } else { 0.12 },
+        ..accent
+    };
 
-    let nav_btn = |id: &'static str, enabled: bool, glyph: &'static str, handler: Box<dyn Fn(&mut V, &mut Context<V>)>, cx: &mut Context<V>| {
+    let nav_btn = |id: &'static str,
+                   enabled: bool,
+                   glyph: &'static str,
+                   handler: Box<dyn Fn(&mut V, &mut Context<V>)>,
+                   cx: &mut Context<V>| {
         div()
             .id(id)
             .w(px(24.0))
@@ -3108,7 +3351,11 @@ pub fn render_workflow_window_topbar<V: 'static>(
             .items_center()
             .justify_center()
             .text_size(px(13.0))
-            .text_color(if enabled { text_pri } else { Rgba { a: 0.35, ..text_mut } })
+            .text_color(if enabled {
+                text_pri
+            } else {
+                Rgba { a: 0.35, ..text_mut }
+            })
             .when(enabled, |el| {
                 el.cursor_pointer()
                     .hover(move |s| s.bg(bg_hover))
@@ -3123,304 +3370,265 @@ pub fn render_workflow_window_topbar<V: 'static>(
             .child(glyph)
     };
 
-    // Connected OpenBot WorkflowTabs strip
-    let mut tabs_row = div()
-        .id("wfn-window-tabs-strip")
-        .h_full()
-        .flex()
-        .items_end()
-        .gap(px(2.0));
+    let a_mode = Rc::clone(&on_action);
+    let mode_switcher = render_workflow_view_mode_switcher(
+        state.view_mode,
+        palette,
+        lang,
+        cx,
+        move |this, next_mode, cx| {
+            a_mode(this, WorkflowUiAction::SetViewMode(next_mode), cx);
+        },
+    );
 
-    if state.has_active_workflow {
-        let tab_ids: Vec<String> = if state.open_tab_ids.is_empty() && !state.workflow_id.is_empty() {
-            vec![state.workflow_id.clone()]
-        } else {
-            state.open_tab_ids.clone()
-        };
-        let show_close = tab_ids.len() > 1;
-        for (tab_idx, tid) in tab_ids.iter().enumerate() {
-            let is_cur = tid == &state.workflow_id;
-            let has_right = tab_idx + 1 < tab_ids.len();
-            let tab_title = if is_cur {
-                if state.title.trim().is_empty() {
-                    tr_str(lang, "未命名工作流", "Untitled workflow").to_string()
+    if state.view_mode == WorkflowStudioViewMode::Canvas {
+        // Connected WorkflowTabs strip + `+` button in Canvas mode
+        let mut tabs_row = div()
+            .id("wfn-window-tabs-strip")
+            .h_full()
+            .flex()
+            .items_end()
+            .gap(px(2.0));
+
+        if state.has_active_workflow {
+            let tab_ids: Vec<String> =
+                if state.open_tab_ids.is_empty() && !state.workflow_id.is_empty() {
+                    vec![state.workflow_id.clone()]
                 } else {
-                    state.title.clone()
-                }
-            } else {
-                state
-                    .library
-                    .iter()
-                    .find(|w| w.id == *tid)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_else(|| tid.clone())
-            };
-            let a_sel = on_action.clone();
-            let a_mid = on_action.clone();
-            let a_ctx = on_action.clone();
-            let a_close = on_action.clone();
-            let tid_sel = tid.clone();
-            let tid_mid = tid.clone();
-            let tid_ctx = tid.clone();
-            let tid_close = tid.clone();
-            let menu_open = state.tab_context_menu_id.as_deref() == Some(tid.as_str());
+                    state.open_tab_ids.clone()
+                };
+            let show_close = tab_ids.len() > 1;
+            for tid in tab_ids.iter().take(6) {
+                let is_cur = tid == &state.workflow_id;
+                let tab_title = if is_cur {
+                    if state.title.trim().is_empty() {
+                        tr_str(lang, "未命名工作流", "Untitled workflow").to_string()
+                    } else {
+                        state.title.clone()
+                    }
+                } else {
+                    state
+                        .library
+                        .iter()
+                        .find(|w| w.id == *tid)
+                        .map(|w| w.title.clone())
+                        .unwrap_or_else(|| tid.clone())
+                };
+                let a_sel = Rc::clone(&on_action);
+                let a_close = Rc::clone(&on_action);
+                let tid_sel = tid.clone();
+                let tid_close = tid.clone();
 
-            let tab_body = div()
-                .id(SharedString::from(format!("wfn-win-tab-{tid}")))
-                .relative()
-                .h(px(if is_cur { 31.0 } else { 28.0 }))
-                .mb(px(if is_cur { 0.0 } else { 3.0 }))
-                .min_w(px(110.0))
-                .max_w(px(208.0))
-                .pl(px(10.0))
-                .pr(px(if show_close { 6.0 } else { 12.0 }))
-                .when(is_cur, |el| {
-                    el.rounded_tl(px(9.0))
-                        .rounded_tr(px(9.0))
-                        .bg(bg_frame)
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(border_hair)
-                })
-                .when(!is_cur, |el| {
-                    el.rounded(px(8.0)).hover(move |s| s.bg(bg_hover))
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_sel(this, WorkflowUiAction::SelectWorkflow(tid_sel.clone()), cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_mid(this, WorkflowUiAction::CloseTab(tid_mid.clone()), cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_ctx(
-                            this,
-                            WorkflowUiAction::ToggleTabMenu(Some(tid_ctx.clone())),
-                            cx,
-                        );
-                    }),
-                )
-                .child(tg_icon_rgba(
-                    IconName::WorkflowGraph,
-                    13.0,
-                    if is_cur { text_pri } else { text_mut },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(if is_cur {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_cur { text_pri } else { text_mut })
-                        .child(tab_title),
-                )
-                .when(show_close, |el| {
-                    el.child(
-                        div()
-                            .id(SharedString::from(format!("wfn-win-tab-x-{tid}")))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .text_color(text_mut)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_close(this, WorkflowUiAction::CloseTab(tid_close.clone()), cx);
-                                }),
-                            )
-                            .child("×"),
+                let tab_body = div()
+                    .id(SharedString::from(format!("wfn-win-tab-{tid}")))
+                    .h(px(30.0))
+                    .max_w(px(164.0))
+                    .pl(px(9.0))
+                    .pr(px(if show_close { 4.0 } else { 10.0 }))
+                    .rounded_t(px(8.0))
+                    .bg(if is_cur { bg_frame } else { Rgba::default() })
+                    .cursor_pointer()
+                    .when(!is_cur, |el| el.hover(move |s| s.bg(bg_hover)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_sel(this, WorkflowUiAction::SelectWorkflow(tid_sel.clone()), cx);
+                        }),
                     )
-                })
-                .when(menu_open, |el| {
-                    let a_c1 = on_action.clone();
-                    let a_c2 = on_action.clone();
-                    let a_c3 = on_action.clone();
-                    let t1 = tid.clone();
-                    let t2 = tid.clone();
-                    let t3 = tid.clone();
-                    el.child(
+                    .child(tg_icon_rgba(
+                        IconName::WorkflowGraph,
+                        12.0,
+                        if is_cur { accent } else { text_mut },
+                    ))
+                    .child(
                         div()
-                            .id(SharedString::from(format!("wfn-tab-ctx-{tid}")))
-                            .absolute()
-                            .top(px(34.0))
-                            .left(px(0.0))
-                            .w(px(156.0))
-                            .p(px(4.0))
-                            .rounded(px(10.0))
-                            .bg(bg_surface)
-                            .border_1()
-                            .border_color(border_strong)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id("wfn-tab-ctx-close")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .hover(move |s| s.bg(bg_hover))
-                                    .text_size(px(12.0))
-                                    .text_color(text_pri)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            a_c1(this, WorkflowUiAction::CloseTab(t1.clone()), cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "关闭标签页", "Close tab")),
-                            )
-                            .when(show_close, |m| {
-                                m.child(
-                                    div()
-                                        .id("wfn-tab-ctx-others")
-                                        .cursor_pointer()
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .hover(move |s| s.bg(bg_hover))
-                                        .text_size(px(12.0))
-                                        .text_color(text_pri)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                a_c2(
-                                                    this,
-                                                    WorkflowUiAction::CloseOtherTabs(t2.clone()),
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "关闭其他标签页", "Close others")),
-                                )
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(if is_cur {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
                             })
-                            .when(has_right, |m| {
-                                m.child(
-                                    div()
-                                        .id("wfn-tab-ctx-right")
-                                        .cursor_pointer()
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .hover(move |s| s.bg(bg_hover))
-                                        .text_size(px(12.0))
-                                        .text_color(text_pri)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                a_c3(
-                                                    this,
-                                                    WorkflowUiAction::CloseTabsToRight(t3.clone()),
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(tr_str(lang, "关闭右侧标签页", "Close to right")),
-                                )
-                            }),
+                            .text_color(if is_cur { text_pri } else { text_mut })
+                            .child(tab_title),
                     )
-                });
+                    .when(show_close, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("wfn-win-tab-x-{tid}")))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(text_mut)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_close(
+                                            this,
+                                            WorkflowUiAction::CloseTab(tid_close.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("×"),
+                        )
+                    });
 
-            if is_cur {
-                tabs_row = tabs_row.child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .child(render_tab_concave_fillet(true, 8.0, bg_frame, border_hair))
-                        .child(tab_body)
-                        .child(render_tab_concave_fillet(false, 8.0, bg_frame, border_hair)),
-                );
-            } else {
-                tabs_row = tabs_row.child(tab_body);
+                if is_cur {
+                    tabs_row = tabs_row.child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .child(render_tab_concave_fillet(true, 8.0, bg_frame, border_hair))
+                            .child(tab_body)
+                            .child(render_tab_concave_fillet(false, 8.0, bg_frame, border_hair)),
+                    );
+                } else {
+                    tabs_row = tabs_row.child(tab_body);
+                }
             }
+
+            let a_new_tab = Rc::clone(&on_action);
+            tabs_row = tabs_row.child(
+                div()
+                    .id("wfn-win-tab-new")
+                    .mb(px(5.0))
+                    .ml(px(4.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_new_tab(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                        }),
+                    )
+                    .child(tg_icon_rgba(IconName::WorkflowPlus, 14.0, text_mut)),
+            );
         }
 
-        let a_new = on_action.clone();
-        tabs_row = tabs_row.child(
-            div()
-                .id("wfn-win-tab-new")
-                .mb(px(5.0))
-                .ml(px(4.0))
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(bg_hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
-                    }),
-                )
-                .child(tg_icon_rgba(IconName::WorkflowPlus, 14.0, text_mut)),
-        );
+        let previewing = state.preview_version_id.is_some();
+        let loop_set =
+            workflow_loop_edges(&state.display_graph().nodes, &state.display_graph().edges);
+        let right_hud = if state.has_active_workflow {
+            Some(render_workflow_right_hud_group(
+                state,
+                lang,
+                previewing,
+                &loop_set,
+                true,
+                bg_surface,
+                bg_raised,
+                bg_hover,
+                border_hair,
+                border_strong,
+                text_pri,
+                text_mut,
+                cta_bg,
+                cta_fg,
+                accent,
+                success,
+                warning,
+                danger,
+                cx,
+                &on_action,
+            ))
+        } else {
+            let a_new = Rc::clone(&on_action);
+            Some(
+                div().child(
+                    div()
+                        .id("wfn-win-new-canvas-wf")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(accent_soft)
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "+ 新建工作流", "+ New Workflow")),
+                ),
+            )
+        };
+
+        return div()
+            .id("wfn-window-topbar")
+            .w_full()
+            .h_full()
+            .bg(bg_chrome)
+            .pl(px(if cfg!(target_os = "macos") { 24.0 } else { 8.0 }))
+            .pr(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(nav_btn(
+                                "wfn-nav-back",
+                                can_back,
+                                "←",
+                                Box::new(on_back),
+                                cx,
+                            ))
+                            .child(nav_btn(
+                                "wfn-nav-fwd",
+                                can_forward,
+                                "→",
+                                Box::new(on_forward),
+                                cx,
+                            )),
+                    )
+                    .child(mode_switcher)
+                    .child(tabs_row),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .when_some(right_hud, |el, hud| el.child(hud));
     }
 
-    let previewing = state.preview_version_id.is_some();
-    let loop_set = workflow_loop_edges(&state.display_graph().nodes, &state.display_graph().edges);
-    let right_hud = if state.has_active_workflow {
-        Some(render_workflow_right_hud_group(
-            state,
-            lang,
-            previewing,
-            &loop_set,
-            true,
-            bg_surface,
-            bg_raised,
-            bg_hover,
-            border_hair,
-            border_strong,
-            text_pri,
-            text_mut,
-            cta_bg,
-            cta_fg,
-            accent,
-            success,
-            warning,
-            danger,
-            cx,
-            &on_action,
-        ))
-    } else {
-        None
-    };
+    let a_new = Rc::clone(&on_action);
 
     div()
         .id("wfn-window-topbar")
@@ -3428,17 +3636,17 @@ pub fn render_workflow_window_topbar<V: 'static>(
         .h_full()
         .bg(bg_chrome)
         .pl(px(if cfg!(target_os = "macos") { 24.0 } else { 8.0 }))
-        .pr(px(10.0))
+        .pr(px(12.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             div()
                 .h_full()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
@@ -3459,7 +3667,21 @@ pub fn render_workflow_window_topbar<V: 'static>(
                             cx,
                         )),
                 )
-                .child(tabs_row),
+                .child(mode_switcher)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(tg_icon_rgba(IconName::WorkflowGraph, 14.0, accent))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(tr_str(lang, "Fabushi 自动化", "Fabushi Automations")),
+                        ),
+                ),
         )
         .child(
             div()
@@ -3467,7 +3689,26 @@ pub fn render_workflow_window_topbar<V: 'static>(
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
-        .when_some(right_hud, |el, hud| el.child(hud))
+        .child(
+            div()
+                .id("wfn-win-new-automation")
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .bg(accent_soft)
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_new(this, WorkflowUiAction::CreateNewWorkflow, cx);
+                    }),
+                )
+                .child(tr_str(lang, "+ 新建自动化", "+ New Automation")),
+        )
 }
 
 /// Renders the complete 1:1 OpenBot interactive `WorkflowsPage` + `WorkflowCanvas` surface.
@@ -7220,8 +7461,14 @@ fn render_interactive_node_card<V: 'static>(
                         cur_aid.to_string()
                     }
                 });
+            let cur_plugin_id = node_plugin_app_id(node).unwrap_or("");
+            let cur_plugin_auto_id = node_plugin_automation_id(node).unwrap_or("");
+            let cur_plugin_name = state.plugin_display_name(cur_plugin_id);
+            let plugin_indigo = rgb(if is_dark { 0xa78bfa } else { 0x6d28d9 });
             let a_atog = on_action.clone();
+            let a_ptog = on_action.clone();
             let nid_a = node.id.clone();
+            let nid_p = node.id.clone();
             let mut av = AgentAvatarProps::new(if cur_aid.is_empty() { "default" } else { cur_aid })
                 .with_size(14.0);
             av.dark_scheme = is_dark;
@@ -7230,8 +7477,8 @@ fn render_interactive_node_card<V: 'static>(
             let pills_row = div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0))
+                .flex_wrap()
+                .gap(px(5.0))
                 .child(
                     div()
                         .id(SharedString::from(format!("wfn-agent-pill-{}", node.id)))
@@ -7265,13 +7512,82 @@ fn render_interactive_node_card<V: 'static>(
                         .child(render_agent_avatar(&av, None, now_sec))
                         .child(
                             div()
-                                .max_w(px(140.0))
+                                .max_w(px(120.0))
                                 .truncate()
                                 .text_size(px(11.0))
                                 .text_color(text_pri)
                                 .child(agent_name),
                         )
                         .child(tg_icon_rgba(IconName::ChevronDown, 10.0, text_mut)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "wfn-agent-plugin-pill-{}",
+                            node.id
+                        )))
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(if cur_plugin_id.is_empty() {
+                            field_bg
+                        } else {
+                            Rgba { a: 0.16, ..plugin_indigo }
+                        })
+                        .border_1()
+                        .border_color(if cur_plugin_id.is_empty() {
+                            border_hair
+                        } else {
+                            plugin_indigo
+                        })
+                        .when(!read_only, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_ptog(
+                                            this,
+                                            WorkflowUiAction::ToggleNodePicker {
+                                                node_id: nid_p.clone(),
+                                                key: "agent_plugin".to_string(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(if cur_plugin_id.is_empty() {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
+                        .text_color(if cur_plugin_id.is_empty() {
+                            text_mut
+                        } else {
+                            plugin_indigo
+                        })
+                        .child(if cur_plugin_id.is_empty() {
+                            tr_str(lang, "🔌 挂载插件", "🔌 Bind Plugin").to_string()
+                        } else if cur_plugin_auto_id.is_empty() {
+                            format!("🔌 {cur_plugin_name}")
+                        } else {
+                            format!("🔌 {cur_plugin_name}::{cur_plugin_auto_id}")
+                        })
+                        .child(tg_icon_rgba(
+                            IconName::ChevronDown,
+                            10.0,
+                            if cur_plugin_id.is_empty() {
+                                text_mut
+                            } else {
+                                plugin_indigo
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -7301,6 +7617,19 @@ fn render_interactive_node_card<V: 'static>(
                     cx,
                 ))
                 .child(pills_row);
+
+            if !cur_plugin_id.is_empty() {
+                card_inner = card_inner.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(plugin_indigo)
+                        .child(tr_str(
+                            lang,
+                            "此节点由该 Bot 负责，协同调用挂载插件执行",
+                            "This Bot operates the bound plugin app",
+                        )),
+                );
+            }
 
             if picker_is("agent") && !state.available_agents.is_empty() {
                 let mut opts = div().flex().flex_wrap().gap(px(4.0));
@@ -7338,6 +7667,149 @@ fn render_interactive_node_card<V: 'static>(
                     );
                 }
                 card_inner = card_inner.child(opts);
+            }
+
+            if picker_is("agent_plugin") {
+                let mut opts = div().flex().flex_wrap().gap(px(4.0));
+                let a_clr = on_action.clone();
+                let nid_clr = node.id.clone();
+                opts = opts.child(
+                    div()
+                        .id(SharedString::from(format!("wfn-aplg-none-{}", node.id)))
+                        .cursor_pointer()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(if cur_plugin_id.is_empty() {
+                            cta_bg
+                        } else {
+                            field_bg
+                        })
+                        .text_size(px(10.5))
+                        .text_color(if cur_plugin_id.is_empty() {
+                            cta_fg
+                        } else {
+                            text_sec
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_clr(
+                                    this,
+                                    WorkflowUiAction::SetNodePlugin {
+                                        node_id: nid_clr.clone(),
+                                        app_id: None,
+                                        automation_id: None,
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(lang, "不挂载插件", "No plugin")),
+                );
+                if state.available_plugins.is_empty() {
+                    opts = opts.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .text_size(px(10.5))
+                            .text_color(text_mut)
+                            .child(tr_str(
+                                lang,
+                                "暂无已安装 .zip 插件",
+                                "No installed .zip plugins yet",
+                            )),
+                    );
+                } else {
+                    for plug in state.available_plugins.iter().take(8) {
+                        let active = cur_plugin_id == plug.app_id;
+                        let a_set = on_action.clone();
+                        let nid_s = node.id.clone();
+                        let pid = plug.app_id.clone();
+                        let first_auto = plug.automation_ids.first().cloned();
+                        opts = opts.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "wfn-aplg-{}-{}",
+                                    node.id, plug.app_id
+                                )))
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(if active { cta_bg } else { field_bg })
+                                .text_size(px(10.5))
+                                .text_color(if active { cta_fg } else { text_sec })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_set(
+                                            this,
+                                            WorkflowUiAction::SetNodePlugin {
+                                                node_id: nid_s.clone(),
+                                                app_id: Some(pid.clone()),
+                                                automation_id: first_auto.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(format!("🔌 {}", plug.name)),
+                        );
+                    }
+                }
+                card_inner = card_inner.child(opts);
+
+                // Optional automation_id selector for the currently bound plugin
+                if let Some(bound_plug) = state
+                    .available_plugins
+                    .iter()
+                    .find(|p| p.app_id == cur_plugin_id)
+                {
+                    if bound_plug.automation_ids.len() > 1 {
+                        let mut auto_row = div().flex().flex_wrap().gap(px(4.0));
+                        for aid in &bound_plug.automation_ids {
+                            let active = cur_plugin_auto_id == aid;
+                            let a_set = on_action.clone();
+                            let nid_s = node.id.clone();
+                            let pid = bound_plug.app_id.clone();
+                            let aid_c = aid.clone();
+                            auto_row = auto_row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "wfn-aplg-auto-{}-{aid}",
+                                        node.id
+                                    )))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(if active { plugin_indigo } else { field_bg })
+                                    .text_size(px(10.0))
+                                    .text_color(if active { cta_fg } else { text_sec })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_set(
+                                                this,
+                                                WorkflowUiAction::SetNodePlugin {
+                                                    node_id: nid_s.clone(),
+                                                    app_id: Some(pid.clone()),
+                                                    automation_id: Some(aid_c.clone()),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(aid.clone()),
+                            );
+                        }
+                        card_inner = card_inner.child(auto_row);
+                    }
+                }
             }
 
             card_inner = card_inner.child(render_card_run_btn(
@@ -7458,9 +7930,16 @@ fn render_interactive_node_card<V: 'static>(
         }
         WorkflowNodeKind::Run => {
             let cur_mode = {
-                let raw = node_field_str(node, "run_mode");
+                let raw = node_field_str(node, "runMode");
+                let raw = if raw.is_empty() {
+                    node_field_str(node, "run_mode")
+                } else {
+                    raw
+                };
                 if !raw.is_empty() {
                     raw
+                } else if node_plugin_app_id(node).is_some() {
+                    "plugin_app"
                 } else if !node_field_str(node, "computer_app_json").is_empty()
                     || !node_field_str(node, "computer_app").is_empty()
                     || !node_field_str(node, "computer_steps_json").is_empty()
@@ -7490,6 +7969,7 @@ fn render_interactive_node_card<V: 'static>(
             };
             let mut mode_row = div().flex().flex_wrap().gap(px(4.0));
             for (mid, zh_lbl, en_lbl) in [
+                ("plugin_app", "🔌 插件应用", "🔌 Plugin"),
                 ("computer_script", "电脑/软件", "Computer"),
                 ("browser_script", "浏览器脚本", "Browser"),
                 ("shell_script", "纯脚本", "Script"),
@@ -7533,6 +8013,261 @@ fn render_interactive_node_card<V: 'static>(
             card_inner = card_inner.child(mode_row);
 
             match cur_mode {
+                "plugin_app" => {
+                    let cur_pid = node_plugin_app_id(node).unwrap_or("");
+                    let cur_auto_id = node_plugin_automation_id(node).unwrap_or("");
+                    let plugin_name = state.plugin_display_name(cur_pid);
+                    let plugin_indigo = rgb(if is_dark { 0xa78bfa } else { 0x6d28d9 });
+                    let a_ptog = on_action.clone();
+                    let nid_p = node.id.clone();
+
+                    let badge_text = if cur_pid.is_empty() {
+                        tr_str(lang, "🔌 插件: 请选择已安装插件", "🔌 Plugin: Select installed plugin")
+                            .to_string()
+                    } else {
+                        if is_zh {
+                            format!("🔌 插件: {plugin_name}")
+                        } else {
+                            format!("🔌 Plugin: {plugin_name}")
+                        }
+                    };
+
+                    card_inner = card_inner.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("wfn-run-plugin-pick-{}", node.id)))
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(Rgba { a: 0.16, ..plugin_indigo })
+                                    .border_1()
+                                    .border_color(plugin_indigo)
+                                    .when(!read_only, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    a_ptog(
+                                                        this,
+                                                        WorkflowUiAction::ToggleNodePicker {
+                                                            node_id: nid_p.clone(),
+                                                            key: "plugin_app".to_string(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(plugin_indigo)
+                                    .child(badge_text)
+                                    .child(tg_icon_rgba(IconName::ChevronDown, 10.0, plugin_indigo)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(22.0))
+                                    .px(px(6.5))
+                                    .rounded(px(999.0))
+                                    .bg(Rgba { a: 0.16, ..kind_accent })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(kind_accent)
+                                    .child("0 Token"),
+                            ),
+                    );
+
+                    if picker_is("plugin_app") {
+                        let mut opts = div().flex().flex_wrap().gap(px(4.0));
+                        if state.available_plugins.is_empty() {
+                            opts = opts.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(field_bg)
+                                    .text_size(px(10.5))
+                                    .text_color(text_mut)
+                                    .child(tr_str(
+                                        lang,
+                                        "暂无已安装 .zip 插件（可在「列表与历史」导入 .zip 插件）",
+                                        "No installed .zip plugins yet (import .zip in List & History)",
+                                    )),
+                            );
+                        } else {
+                            for plug in state.available_plugins.iter().take(10) {
+                                let active = cur_pid == plug.app_id;
+                                let a_set = on_action.clone();
+                                let nid_s = node.id.clone();
+                                let pid = plug.app_id.clone();
+                                let first_auto = plug.automation_ids.first().cloned();
+                                let tag = if plug.has_zero_token_automations {
+                                    " · 0 Token"
+                                } else if plug.has_ui {
+                                    " · UI"
+                                } else {
+                                    ""
+                                };
+                                opts = opts.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "wfn-rplg-{}-{}",
+                                            node.id, plug.app_id
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(3.5))
+                                        .rounded(px(6.0))
+                                        .bg(if active { cta_bg } else { field_bg })
+                                        .border_1()
+                                        .border_color(if active { cta_bg } else { border_hair })
+                                        .text_size(px(10.5))
+                                        .text_color(if active { cta_fg } else { text_sec })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_set(
+                                                    this,
+                                                    WorkflowUiAction::SetNodePlugin {
+                                                        node_id: nid_s.clone(),
+                                                        app_id: Some(pid.clone()),
+                                                        automation_id: first_auto.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(format!("🔌 {}{tag}", plug.name)),
+                                );
+                            }
+                        }
+                        card_inner = card_inner.child(opts);
+                    }
+
+                    // Show automation_id selector chips if the chosen plugin exposes automations
+                    if let Some(selected_plug) = state
+                        .available_plugins
+                        .iter()
+                        .find(|p| p.app_id == cur_pid)
+                    {
+                        if !selected_plug.automation_ids.is_empty() {
+                            let mut auto_row = div().flex().items_center().flex_wrap().gap(px(4.0));
+                            let a_def = on_action.clone();
+                            let nid_def = node.id.clone();
+                            let pid_def = selected_plug.app_id.clone();
+                            auto_row = auto_row.child(
+                                div()
+                                    .id(SharedString::from(format!("wfn-rplg-auto-def-{}", node.id)))
+                                    .when(!read_only, |el| {
+                                        el.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_def(
+                                                    this,
+                                                    WorkflowUiAction::SetNodePlugin {
+                                                        node_id: nid_def.clone(),
+                                                        app_id: Some(pid_def.clone()),
+                                                        automation_id: None,
+                                                    },
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(if cur_auto_id.is_empty() {
+                                        cta_bg
+                                    } else {
+                                        field_bg
+                                    })
+                                    .text_size(px(10.0))
+                                    .text_color(if cur_auto_id.is_empty() {
+                                        cta_fg
+                                    } else {
+                                        text_sec
+                                    })
+                                    .child(tr_str(lang, "默认入口", "Default")),
+                            );
+                            for aid in &selected_plug.automation_ids {
+                                let active = cur_auto_id == aid;
+                                let a_set = on_action.clone();
+                                let nid_s = node.id.clone();
+                                let pid = selected_plug.app_id.clone();
+                                let aid_c = aid.clone();
+                                auto_row = auto_row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "wfn-rplg-auto-{}-{aid}",
+                                            node.id
+                                        )))
+                                        .when(!read_only, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    a_set(
+                                                        this,
+                                                        WorkflowUiAction::SetNodePlugin {
+                                                            node_id: nid_s.clone(),
+                                                            app_id: Some(pid.clone()),
+                                                            automation_id: Some(aid_c.clone()),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        })
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(if active { plugin_indigo } else { field_bg })
+                                        .text_size(px(10.0))
+                                        .text_color(if active { cta_fg } else { text_sec })
+                                        .child(aid.clone()),
+                                );
+                            }
+                            card_inner = card_inner.child(auto_row);
+                        }
+                    }
+
+                    card_inner = card_inner
+                        .child(render_inline_field(
+                            "pluginParams",
+                            tr_str(
+                                lang,
+                                "插件输入参数 JSON (如 {\"symbol\":\"AAPL\"}，自动接收上游输出)…",
+                                "Plugin params JSON (e.g. {\"symbol\":\"AAPL\"}, receives upstream output)…",
+                            ),
+                            40.0,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(text_mut)
+                                .child(tr_str(
+                                    lang,
+                                    "调用已安装 .zip 插件 · 0 Token · 支持 exit 0/10/20 协议",
+                                    "Invokes installed .zip plugin · 0 Token · exit 0/10/20 protocol",
+                                )),
+                        );
+                }
                 "computer_script" => {
                     card_inner = card_inner
                         .child(render_inline_field(
@@ -8535,6 +9270,12 @@ fn render_bottom_tool_dock<V: 'static>(
             (
                 tr_str(lang, "步骤", "Steps"),
                 &[
+                    (
+                        "🔌 插件应用",
+                        "🔌 Plugin App",
+                        WorkflowNodeKind::Run,
+                        Some("plugin_app"),
+                    ),
                     ("运行块", "Run (0-Token)", WorkflowNodeKind::Run, None),
                     ("大模型", "LLM", WorkflowNodeKind::Llm, None),
                     ("智能体", "Agent", WorkflowNodeKind::Agent, None),
@@ -9978,5 +10719,95 @@ mod schedule_and_run_mode_tests {
                 .unwrap_or("")
                 .contains("studio_dry:1")
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn plugin_app_add_node_and_bot_plugin_binding_actions_work() {
+        let mut state = WorkflowCanvasState::new("Plugin Orchestration");
+        state.available_plugins = vec![
+            InstalledPluginPickerItem {
+                app_id: "com.fabushi.price-feed".to_string(),
+                slug: "price-feed".to_string(),
+                name: "Price Feed".to_string(),
+                has_ui: false,
+                has_zero_token_automations: true,
+                automation_ids: vec!["fetch".to_string()],
+            },
+            InstalledPluginPickerItem {
+                app_id: "com.fabushi.tax-bot".to_string(),
+                slug: "tax-bot".to_string(),
+                name: "Tax Helper".to_string(),
+                has_ui: true,
+                has_zero_token_automations: true,
+                automation_ids: vec!["audit".to_string(), "report".to_string()],
+            },
+        ];
+
+        // 1. Add a first-class 🔌 插件应用 node from the + Add Node menu.
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::AddNode {
+                kind: WorkflowNodeKind::Run,
+                preset: Some("plugin_app"),
+            },
+            None,
+            None,
+            "zh-CN",
+        );
+        let plugin_node = state
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == WorkflowNodeKind::Run)
+            .expect("plugin Run node added");
+        assert_eq!(node_field_str(plugin_node, "runMode"), "plugin_app");
+        assert_eq!(node_field_str(plugin_node, "run_mode"), "plugin_app");
+        assert_eq!(
+            node_field_str(plugin_node, "pluginAppId"),
+            "com.fabushi.price-feed"
+        );
+        assert_eq!(node_field_str(plugin_node, "pluginAutomationId"), "fetch");
+
+        // 2. Add a Bot (Agent) node and bind a plugin to it via SetNodePlugin.
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::AddNode {
+                kind: WorkflowNodeKind::Agent,
+                preset: None,
+            },
+            None,
+            None,
+            "zh-CN",
+        );
+        let agent_id = state
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == WorkflowNodeKind::Agent)
+            .expect("agent node added")
+            .id
+            .clone();
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::SetNodePlugin {
+                node_id: agent_id.clone(),
+                app_id: Some("com.fabushi.tax-bot".to_string()),
+                automation_id: Some("report".to_string()),
+            },
+            None,
+            None,
+            "zh-CN",
+        );
+        let agent_node = state
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == agent_id)
+            .expect("agent node");
+        assert_eq!(
+            node_field_str(agent_node, "pluginAppId"),
+            "com.fabushi.tax-bot"
+        );
+        assert_eq!(node_field_str(agent_node, "pluginAutomationId"), "report");
     }
 }

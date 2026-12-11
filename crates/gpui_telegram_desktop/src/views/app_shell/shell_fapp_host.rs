@@ -56,15 +56,20 @@ impl AppShell {
         let server_url = (!self.client.config.server_url.trim().is_empty())
             .then(|| self.client.config.server_url.clone());
         if let Some(ref existing) = self.miniapps.fapp_host {
+            let existing = Arc::clone(existing);
             existing.set_host_server_url(server_url);
             if self.is_authenticated && self.client.token().is_some() {
                 existing.attach_auth_payment_client(Some(Arc::clone(&self.client)));
             } else {
                 existing.attach_auth_payment_client(None);
             }
-            set_active_desktop_fapp_host(Some(Arc::clone(existing)));
-            self.miniapps.local_bridge_state.write().fapp_host = Some(Arc::clone(existing));
-            return Arc::clone(existing);
+            let harness = self.ensure_fabushi_harness();
+            if !harness.has_wasm_backend() {
+                harness.attach_plugin_dispatcher(Arc::clone(existing.dispatcher()));
+            }
+            set_active_desktop_fapp_host(Some(Arc::clone(&existing)));
+            self.miniapps.local_bridge_state.write().fapp_host = Some(Arc::clone(&existing));
+            return existing;
         }
 
         let harness = self.ensure_fabushi_harness();
@@ -92,6 +97,7 @@ impl AppShell {
         if self.is_authenticated && self.client.token().is_some() {
             host_arc.attach_auth_payment_client(Some(Arc::clone(&self.client)));
         }
+        harness.attach_plugin_dispatcher(Arc::clone(host_arc.dispatcher()));
         set_active_desktop_fapp_host(Some(Arc::clone(&host_arc)));
         self.miniapps.fapp_host = Some(Arc::clone(&host_arc));
         self.miniapps.local_bridge_state.write().fapp_host = Some(Arc::clone(&host_arc));
@@ -353,6 +359,7 @@ impl AppShell {
             insp_cx.notify();
         });
 
+        self.sync_installed_plugin_automations_with_scheduler(&host, cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
     }
 
@@ -1783,17 +1790,7 @@ impl AppShell {
                 self.dispatch_fapp_chat_action(&action, cx);
             }
             "workflow.trigger" => {
-                let wf = action
-                    .payload
-                    .get("workflowId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("workflow");
-                let msg = format!(
-                    "工作流 {}::{} 需要后台工作流引擎执行（桌面端当前未本地运行该工作流）",
-                    action.app_id, wf
-                );
-                self.miniapps.fapp_status_notice = Some(msg.clone());
-                self.show_toast(msg, 3_500, cx);
+                self.dispatch_fapp_workflow_trigger(&action, cx);
             }
             "host.appQuarantined" => {
                 let msg = action
@@ -3301,6 +3298,531 @@ impl AppShell {
         })
         .detach();
     }
+
+    /// Synchronizes all installed standard `.zip`/`.tar.gz`/`.fapp` plugins' declared automations
+    /// into Layer-1 [`fabushi_harness::FabushiWorkflowService`] + `FabushiScheduler`, disabling
+    /// automations for quarantined/disabled plugins and removing those for uninstalled plugins.
+    pub fn sync_installed_plugin_automations_with_scheduler(
+        &mut self,
+        host: &Arc<DesktopFappHost>,
+        cx: &mut Context<Self>,
+    ) {
+        use fabushi_harness::apps::automation_lifecycle::{
+            PluginAutomationSyncOptions, remove_plugin_automations, set_plugin_automations_enabled,
+            sync_installed_plugin_automations,
+        };
+
+        let harness = self.ensure_fabushi_harness();
+        if !harness.has_wasm_backend() {
+            harness.attach_plugin_dispatcher(Arc::clone(host.dispatcher()));
+        }
+        let wf_service = harness.workflow_service();
+        let owner_user_id = self.session_sync.user_id.map(|id| id.to_string());
+        let owner_bot_id = self.active_chat_bot_id(cx).map(|id| id.to_string());
+        let target_chat_id = resolve_active_target_chat_id(
+            self.stage.read(cx).active_chat_id,
+            self.sidebar.read(cx).active_chat_id,
+        )
+        .map(|cid| cid as i64);
+        let sync_opts = PluginAutomationSyncOptions {
+            owner_bot_id,
+            owner_user_id,
+            target_chat_id,
+            default_deliver_to_chat: None,
+        };
+
+        let installed = host.list_installed();
+        let mut installed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut any_changed = false;
+        let mut any_registered = false;
+
+        for rec in &installed {
+            installed_ids.insert(rec.app_id.clone());
+            if rec.status == InstalledAppStatus::Active {
+                match sync_installed_plugin_automations(
+                    host.installer(),
+                    &wf_service,
+                    &rec.app_id,
+                    &sync_opts,
+                ) {
+                    Ok(report) => {
+                        if !report.registered_workflow_ids.is_empty()
+                            || !report.updated_workflow_ids.is_empty()
+                        {
+                            any_registered = true;
+                            any_changed = true;
+                        }
+                        if !report.disabled_workflow_ids.is_empty()
+                            || !report.removed_workflow_ids.is_empty()
+                        {
+                            any_changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][shell_fapp_host] plugin automation sync skipped app_id={} err={err}",
+                            rec.app_id
+                        );
+                    }
+                }
+            } else if let Ok(disabled) =
+                set_plugin_automations_enabled(&wf_service, &rec.app_id, false)
+            {
+                if !disabled.is_empty() {
+                    any_changed = true;
+                }
+            }
+        }
+
+        // Remove workflows belonging to plugins that were uninstalled since the last sync.
+        if let Ok(all_wfs) = wf_service.list_workflows(None, None, false) {
+            let mut stale_plugin_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for wf in all_wfs {
+                if let Some(plugin_id) = wf.source_plugin_app_id {
+                    if !installed_ids.contains(&plugin_id) {
+                        stale_plugin_ids.insert(plugin_id);
+                    }
+                }
+            }
+            for stale_id in stale_plugin_ids {
+                if let Ok(removed) = remove_plugin_automations(&wf_service, &stale_id) {
+                    if !removed.is_empty() {
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+
+        let picker_items = Self::build_installed_plugin_picker_items(&installed, &wf_service);
+        if let Some(ws) = self.openbot_workspace.clone() {
+            ws.update(cx, |w, wcx| {
+                w.sync_installed_plugins(picker_items);
+                if any_changed {
+                    w.hydrate_workflows_live();
+                }
+                wcx.notify();
+            });
+        }
+
+        if any_registered {
+            self.ensure_workflow_event_sink_and_scheduler(cx);
+        }
+        if any_changed {
+            self.sync_local_workflows_to_tasks_workspace(cx);
+        }
+    }
+
+    /// Collects live [`crate::views::openbot::workflow_canvas::InstalledPluginPickerItem`] metadata
+    /// for all active installed `.zip` / `.tar.gz` plugins so Workflow Canvas (`Run (plugin_app)` &
+    /// `Agent` plugin binding) and Automations Studio stay synced with disk state.
+    pub fn build_installed_plugin_picker_items(
+        installed: &[InstalledAppRecord],
+        wf_service: &fabushi_harness::FabushiWorkflowService,
+    ) -> Vec<crate::views::openbot::workflow_canvas::InstalledPluginPickerItem> {
+        let mut items: Vec<_> = installed
+            .iter()
+            .filter(|rec| rec.status == InstalledAppStatus::Active)
+            .map(|rec| {
+                let has_ui = rec.manifest.entry.web_index.is_some()
+                    || rec.manifest.entry.ui_schema.is_some();
+                let mut automation_ids: Vec<String> = wf_service
+                    .list_workflows_by_plugin(&rec.app_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|wf| wf.source_plugin_automation_id)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                automation_ids.sort();
+                automation_ids.dedup();
+                let has_zero_token_automations = !automation_ids.is_empty()
+                    || rec.manifest.entry.logic_wasm.is_some();
+                crate::views::openbot::workflow_canvas::InstalledPluginPickerItem {
+                    app_id: rec.app_id.clone(),
+                    slug: rec.slug.clone(),
+                    name: if rec.name.trim().is_empty() {
+                        rec.app_id.clone()
+                    } else {
+                        rec.name.clone()
+                    },
+                    has_ui,
+                    has_zero_token_automations,
+                    automation_ids,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        items
+    }
+
+    /// Returns current [`crate::views::openbot::workflow_canvas::InstalledPluginPickerItem`] entries
+    /// from the live desktop plugin host & workflow service.
+    pub fn installed_plugin_picker_items(
+        &mut self,
+    ) -> Vec<crate::views::openbot::workflow_canvas::InstalledPluginPickerItem> {
+        let host = self.ensure_fapp_host();
+        let wf_service = self.ensure_fabushi_harness().workflow_service();
+        let installed = host.list_installed();
+        Self::build_installed_plugin_picker_items(&installed, &wf_service)
+    }
+
+    /// Executes an installed plugin's `workflow.trigger` host-bridge call directly against
+    /// Layer-1 [`fabushi_harness::FabushiWorkflowService`] (enforcing plugin ownership isolation).
+    pub fn dispatch_fapp_workflow_trigger(
+        &mut self,
+        action: &HostShellAction,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let requested_wf = action
+            .payload
+            .get("workflowId")
+            .or_else(|| action.payload.get("automationId"))
+            .or_else(|| action.payload.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if requested_wf.is_empty() {
+            let msg = if is_zh {
+                format!("插件 {} 的 workflow.trigger 缺少 workflowId", action.app_id)
+            } else {
+                format!("Plugin {} workflow.trigger missing workflowId", action.app_id)
+            };
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 3_000, cx);
+            return;
+        }
+
+        let host = self.ensure_fapp_host();
+        self.sync_installed_plugin_automations_with_scheduler(&host, cx);
+        let svc = self.ensure_fabushi_harness().workflow_service();
+        let Some(resolved_id) =
+            resolve_plugin_triggered_workflow_id(&svc, &action.app_id, requested_wf)
+        else {
+            let msg = if is_zh {
+                format!(
+                    "未找到插件 {} 注册的自动化工作流「{}」",
+                    action.app_id, requested_wf
+                )
+            } else {
+                format!(
+                    "No registered automation '{}' found for plugin {}",
+                    requested_wf, action.app_id
+                )
+            };
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 3_500, cx);
+            return;
+        };
+
+        let dry_run = action
+            .payload
+            .get("dryRun")
+            .or_else(|| action.payload.get("dry_run"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let inputs = action
+            .payload
+            .get("inputs")
+            .or_else(|| action.payload.get("params"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let rt_handle = self.client.runtime().handle().clone();
+        let app_id = action.app_id.clone();
+        let req_wf_owned = requested_wf.to_string();
+
+        self.ensure_workflow_event_sink_and_scheduler(cx);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let wf_id_bg = resolved_id.clone();
+            let join_res = rt_handle
+                .spawn(async move {
+                    svc.run_workflow_now(&wf_id_bg, dry_run, inputs)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match join_res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Task join error: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let is_zh = shell.active_lang_id().starts_with("zh");
+                shell.sync_local_workflows_to_tasks_workspace(cx);
+                match outcome {
+                    Ok(report) => {
+                        let status_msg = match report.status {
+                            fabushi_harness::WorkflowRunStatus::Skipped => {
+                                if is_zh {
+                                    format!("自动化 {app_id}::{req_wf_owned} 无变化跳过 (0 Token)")
+                                } else {
+                                    format!("Automation {app_id}::{req_wf_owned} skipped (no changes)")
+                                }
+                            }
+                            fabushi_harness::WorkflowRunStatus::PausedForTakeover
+                            | fabushi_harness::WorkflowRunStatus::PausedForApproval => {
+                                if is_zh {
+                                    format!(
+                                        "自动化 {app_id}::{req_wf_owned} 需要人工接管，请在「自动化」中恢复"
+                                    )
+                                } else {
+                                    format!(
+                                        "Automation {app_id}::{req_wf_owned} requires human takeover — resume in Automations"
+                                    )
+                                }
+                            }
+                            fabushi_harness::WorkflowRunStatus::Completed => {
+                                let summary = fabushi_harness::workflows::summarize_workflow_report(&report);
+                                if is_zh {
+                                    format!(
+                                        "已完成 {app_id}::{req_wf_owned} ({} Token · {}ms): {summary}",
+                                        report.llm_tokens_used, report.duration_ms
+                                    )
+                                } else {
+                                    format!(
+                                        "Completed {app_id}::{req_wf_owned} ({} tokens · {}ms): {summary}",
+                                        report.llm_tokens_used, report.duration_ms
+                                    )
+                                }
+                            }
+                            _ => {
+                                let err = report
+                                    .error
+                                    .unwrap_or_else(|| report.status.as_str().to_string());
+                                if is_zh {
+                                    format!("自动化 {app_id}::{req_wf_owned} 执行失败: {err}")
+                                } else {
+                                    format!("Automation {app_id}::{req_wf_owned} failed: {err}")
+                                }
+                            }
+                        };
+                        shell.miniapps.fapp_status_notice = Some(status_msg.clone());
+                        shell.show_non_chat_toast(status_msg, 3_200, cx);
+                    }
+                    Err(err) => {
+                        let msg = if is_zh {
+                            format!("触发插件工作流失败 ({app_id}::{req_wf_owned}): {err}")
+                        } else {
+                            format!("Plugin workflow trigger failed ({app_id}::{req_wf_owned}): {err}")
+                        };
+                        shell.miniapps.fapp_status_notice = Some(msg.clone());
+                        shell.show_non_chat_toast(msg, 3_600, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Packages an existing Fabushi automation into a verified standard `.zip` plugin package
+    /// (`manifest.json` + `SKILL.md` + `automations.json` + `scripts/*`) and installs it locally.
+    pub fn package_and_install_automation_plugin(
+        &mut self,
+        workflow_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let svc = self.ensure_fabushi_harness().workflow_service();
+        let record = match svc.get_workflow(&workflow_id) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                let msg = if is_zh {
+                    format!("未找到自动化「{workflow_id}」")
+                } else {
+                    format!("Automation `{workflow_id}` not found")
+                };
+                self.show_non_chat_toast(msg, 3_000, cx);
+                return;
+            }
+            Err(err) => {
+                self.show_non_chat_toast(format!("读取自动化失败: {err}"), 3_200, cx);
+                return;
+            }
+        };
+
+        let skill_md = format!(
+            "# {}\n\n{}\n\n- Workflow ID: `{}`\n- Execution Mode: `{}`\n",
+            record.name,
+            if record.description.trim().is_empty() {
+                "Fabushi standardized zero-token automation plugin."
+            } else {
+                record.description.as_str()
+            },
+            record.workflow_id,
+            record.mode.as_str()
+        );
+        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin(
+            &record,
+            Some(skill_md),
+            None,
+            None,
+            None,
+        ) {
+            Ok(pkg) => pkg,
+            Err(err) => {
+                let msg = if is_zh {
+                    format!("打包 0-Token 插件失败: {err}")
+                } else {
+                    format!("Failed to package 0-Token plugin: {err}")
+                };
+                self.show_non_chat_toast(msg, 3_600, cx);
+                return;
+            }
+        };
+
+        let file_name = format!("{}.zip", packaged.manifest.slug);
+        let host = self.ensure_fapp_host();
+        match host.install_standard_plugin_archive_with_gate(
+            &packaged.zip_bytes,
+            Some(&file_name),
+            false,
+        ) {
+            Ok(
+                crate::components::bots::fapp_host::DesktopStandardPluginInstallResult::Installed {
+                    outcome,
+                    ..
+                },
+            ) => {
+                self.sync_fapp_contributions(cx);
+                let msg = if is_zh {
+                    format!(
+                        "已沉淀并安装标准插件「{}」({file_name} · SHA256 {}…)",
+                        outcome.record.name,
+                        &packaged.package_sha256[..12.min(packaged.package_sha256.len())]
+                    )
+                } else {
+                    format!(
+                        "Packaged & installed standard plugin \"{}\" ({file_name})",
+                        outcome.record.name
+                    )
+                };
+                self.show_non_chat_toast(msg, 3_600, cx);
+            }
+            Ok(
+                crate::components::bots::fapp_host::DesktopStandardPluginInstallResult::PendingPermissionDiff(
+                    gate,
+                ),
+            ) => {
+                self.miniapps.pending_fapp_permission_diff = Some(gate);
+                self.show_non_chat_toast(
+                    if is_zh {
+                        "插件升级请求新增权限，请确认后完成安装"
+                    } else {
+                        "Plugin upgrade requests new permissions — please confirm"
+                    },
+                    3_400,
+                    cx,
+                );
+            }
+            Err(err) => {
+                let msg = if is_zh {
+                    format!("本地安装打包插件失败: {err}")
+                } else {
+                    format!("Local install of packaged plugin failed: {err}")
+                };
+                self.show_non_chat_toast(msg, 3_600, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Exports an existing Fabushi automation as a deterministic standard `.zip` plugin archive
+    /// to a user-chosen folder via the native OS directory picker.
+    pub fn export_automation_plugin_zip(
+        &mut self,
+        workflow_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let svc = self.ensure_fabushi_harness().workflow_service();
+        let record = match svc.get_workflow(&workflow_id) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                self.show_non_chat_toast(
+                    if is_zh {
+                        format!("未找到自动化「{workflow_id}」")
+                    } else {
+                        format!("Automation `{workflow_id}` not found")
+                    },
+                    3_000,
+                    cx,
+                );
+                return;
+            }
+            Err(err) => {
+                self.show_non_chat_toast(format!("读取自动化失败: {err}"), 3_200, cx);
+                return;
+            }
+        };
+
+        let skill_md = format!(
+            "# {}\n\n{}\n",
+            record.name,
+            if record.description.trim().is_empty() {
+                "Fabushi standardized automation plugin."
+            } else {
+                record.description.as_str()
+            }
+        );
+        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin(
+            &record,
+            Some(skill_md),
+            None,
+            None,
+            None,
+        ) {
+            Ok(pkg) => pkg,
+            Err(err) => {
+                self.show_non_chat_toast(format!("导出 .zip 插件失败: {err}"), 3_600, cx);
+                return;
+            }
+        };
+
+        let file_name = format!("{}.zip", packaged.manifest.slug);
+        let zip_bytes = packaged.zip_bytes;
+        let prompt_title = if is_zh {
+            format!("选择导出目录（将保存为 {file_name}）")
+        } else {
+            format!("Choose export folder (will save as {file_name})")
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(gpui::SharedString::from(prompt_title)),
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let target = dir.join(&file_name);
+                    let write_res = std::fs::write(&target, &zip_bytes);
+                    let _ = weak.update(app, |shell, cx| {
+                        let is_zh = shell.active_lang_id().starts_with("zh");
+                        match write_res {
+                            Ok(()) => {
+                                let msg = if is_zh {
+                                    format!("已导出标准自动化插件: {}", target.display())
+                                } else {
+                                    format!("Exported standard automation plugin: {}", target.display())
+                                };
+                                shell.show_non_chat_toast(msg, 3_600, cx);
+                            }
+                            Err(err) => {
+                                shell.show_non_chat_toast(
+                                    format!("写入 .zip 失败: {err}"),
+                                    3_600,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 /// Converts a store [`AppCatalogItemDto`] with `distribution_kind == HostedUrl` into a validated
@@ -3525,4 +4047,135 @@ pub(crate) fn format_fapp_chat_card_message(
     let bounded: String = combined.chars().take(4000).collect();
     (!bounded.trim().is_empty()).then_some(bounded)
 }
+
+/// Resolves a plugin's `workflow.trigger` target ID strictly scoped to automations owned by
+/// `app_id` (enforcing plugin isolation so plugin A can never trigger plugin B or private user
+/// workflows).
+pub(crate) fn resolve_plugin_triggered_workflow_id(
+    svc: &fabushi_harness::FabushiWorkflowService,
+    app_id: &str,
+    requested_wf: &str,
+) -> Option<String> {
+    let trimmed = requested_wf.trim();
+    if trimmed.is_empty() || app_id.trim().is_empty() {
+        return None;
+    }
+    let owned = svc.list_workflows_by_plugin(app_id).ok()?;
+    if let Some(found) = owned.iter().find(|rec| {
+        rec.source_plugin_automation_id.as_deref() == Some(trimmed)
+            || rec.workflow_id == trimmed
+            || rec.workflow_id.ends_with(&format!(".{trimmed}"))
+    }) {
+        return Some(found.workflow_id.clone());
+    }
+    if let Ok(Some(direct)) = svc.get_workflow(trimmed) {
+        if direct.source_plugin_app_id.as_deref() == Some(app_id) {
+            return Some(direct.workflow_id);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod plugin_automation_bridge_tests {
+    use super::*;
+    use crate::views::app_shell::fabushi_local_harness::FabushiLocalHarness;
+    use fabushi_harness::apps::automation_lifecycle::{
+        HostBridgeWorkflowWasmBackend, PluginAutomationSyncOptions, remove_plugin_automations,
+        set_plugin_automations_enabled, sync_installed_plugin_automations,
+    };
+    use fabushi_harness::apps::automation_packager::{
+        AutomationPluginPackageRequest, package_automation_plugin,
+    };
+    use fabushi_harness::scheduler::ScheduleSpec;
+
+    #[tokio::test]
+    async fn standard_zip_plugin_automations_sync_isolate_trigger_and_cleanup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open ephemeral harness");
+        let host = DesktopFappHost::open_at(tmp.path().join("apps"), "desktop-test")
+            .expect("open DesktopFappHost");
+
+        // 1. Attach HostBridgeWorkflowWasmBackend onto FabushiLocalHarness.
+        assert!(!harness.has_wasm_backend());
+        harness.set_wasm_backend(Arc::new(HostBridgeWorkflowWasmBackend::new(Arc::clone(
+            host.dispatcher(),
+        ))));
+        assert!(harness.has_wasm_backend());
+
+        // 2. Package a standard 0-Token automation plugin (.zip) with a PEP 723 script.
+        let script = r#"# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json, os
+out = os.environ.get("FABUSHI_OUTPUT")
+if out:
+    open(out, "w").write(json.dumps({"status": "ok", "summary": "plugin ping ok"}))
+"#;
+        let req = AutomationPluginPackageRequest::from_script(
+            "daily-ping",
+            "Daily Ping Plugin",
+            "Zero-token plugin automation",
+            "scripts/ping.py",
+            script,
+            Some(ScheduleSpec::Cron {
+                expression: "0 9 * * *".to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            }),
+        );
+        let packaged = package_automation_plugin(req, None).expect("package plugin zip");
+
+        // 3. Install standard archive & sync its automations into FabushiWorkflowService.
+        let install_res = host
+            .install_standard_plugin_archive_with_gate(
+                &packaged.zip_bytes,
+                Some("daily-ping.zip"),
+                false,
+            )
+            .expect("install standard plugin zip");
+        let app_id = match install_res {
+            crate::components::bots::fapp_host::DesktopStandardPluginInstallResult::Installed {
+                outcome,
+                ..
+            } => outcome.record.app_id,
+            _ => panic!("expected clean install"),
+        };
+
+        let svc = harness.workflow_service();
+        let report = sync_installed_plugin_automations(
+            host.installer(),
+            &svc,
+            &app_id,
+            &PluginAutomationSyncOptions::default(),
+        )
+        .expect("sync installed plugin automations");
+        assert_eq!(report.registered_workflow_ids.len(), 1);
+        let registered_id = report.registered_workflow_ids[0].clone();
+
+        // 4. Verify plugin-isolated `workflow.trigger` resolution succeeds for owning plugin
+        //    and denies cross-plugin triggering.
+        let resolved_by_auto = resolve_plugin_triggered_workflow_id(&svc, &app_id, "daily-ping");
+        assert_eq!(resolved_by_auto.as_deref(), Some(registered_id.as_str()));
+        let resolved_by_wf = resolve_plugin_triggered_workflow_id(&svc, &app_id, &registered_id);
+        assert_eq!(resolved_by_wf.as_deref(), Some(registered_id.as_str()));
+        assert_eq!(
+            resolve_plugin_triggered_workflow_id(&svc, "com.other.evil", &registered_id),
+            None,
+            "cross-plugin workflow.trigger MUST be denied"
+        );
+
+        // 5. Disabling/quarantining disables plugin automations; uninstalling removes them cleanly.
+        let disabled = set_plugin_automations_enabled(&svc, &app_id, false)
+            .expect("disable plugin automations");
+        assert_eq!(disabled, vec![registered_id.clone()]);
+        assert!(!svc.get_workflow(&registered_id).unwrap().unwrap().enabled);
+
+        let removed = remove_plugin_automations(&svc, &app_id).expect("remove plugin automations");
+        assert_eq!(removed, vec![registered_id.clone()]);
+        assert!(svc.get_workflow(&registered_id).unwrap().is_none());
+    }
+}
+
 

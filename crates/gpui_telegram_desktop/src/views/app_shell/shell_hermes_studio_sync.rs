@@ -499,6 +499,8 @@ impl AppShell {
                 if is_zh { "已暂停" } else { "Paused" }
             } else if rec.last_run_status == Some(fabushi_harness::WorkflowRunStatus::Failed) {
                 if is_zh { "上次失败" } else { "Last Failed" }
+            } else if rec.last_run_status == Some(fabushi_harness::WorkflowRunStatus::Skipped) {
+                if is_zh { "无变化跳过" } else { "Skipped (No-Op)" }
             } else {
                 if is_zh { "运行中" } else { "Active" }
             }
@@ -532,6 +534,8 @@ impl AppShell {
                 last_run_summary,
                 pending_checkpoint_run_id: pending_cp_run_id,
                 pending_checkpoint_reason: pending_cp_reason,
+                source_plugin_app_id: rec.source_plugin_app_id.clone(),
+                has_plugin_ui: rec.has_plugin_ui,
             });
         }
 
@@ -556,6 +560,13 @@ impl AppShell {
             }
             w_cx.notify();
         });
+        if let Some(ws) = self.openbot_workspace.clone() {
+            let lang = self.active_lang_id().to_string();
+            ws.update(cx, |w, wcx| {
+                w.automations_studio.hydrate_from_service(&svc, &lang);
+                wcx.notify();
+            });
+        }
     }
 
     /// Fetches ACP tasks, MCP servers/tools, local workflows, and full Hermes Studio state.
@@ -917,6 +928,24 @@ impl AppShell {
                 self.spawn_local_workflow_checkpoint_resume(run_id, workflow_id, cx);
                 return;
             }
+            TasksWorkspaceAction::OpenAutomationsStudio { workflow_id } => {
+                self.select_apple_sidebar_section(
+                    crate::views::apple_sidebar::AppleSidebarSection::Workflows,
+                    cx,
+                );
+                if let Some(ws) = self.openbot_workspace.clone() {
+                    ws.update(cx, |w, wcx| {
+                        w.open_automations_studio(workflow_id.as_deref());
+                        wcx.notify();
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            TasksWorkspaceAction::OpenPluginApp(app_id) => {
+                let _ = self.launch_installed_fapp_offline(&app_id, cx);
+                return;
+            }
             TasksWorkspaceAction::RefreshAll if self.capture_client_fence().is_none() => {
                 self.sync_local_workflows_to_tasks_workspace(cx);
                 return;
@@ -1089,6 +1118,9 @@ impl AppShell {
                     schedule,
                     misfire_policy,
                     enabled: true,
+                    source_plugin_app_id: None,
+                    source_plugin_automation_id: None,
+                    has_plugin_ui: false,
                 })
                 .map_err(|e| e.to_string())
             }
@@ -1905,7 +1937,9 @@ impl AppShell {
                 ..
             }
             | TasksWorkspaceAction::ResumeWorkflowCheckpoint { .. }
-            | TasksWorkspaceAction::CreateLocalScheduledWorkflow { .. } => {}
+            | TasksWorkspaceAction::CreateLocalScheduledWorkflow { .. }
+            | TasksWorkspaceAction::OpenAutomationsStudio { .. }
+            | TasksWorkspaceAction::OpenPluginApp(_) => {}
             TasksWorkspaceAction::SaveHeartbeat(mut cfg) => {
                 if cfg.bot_id.is_none() {
                     cfg.bot_id = active_bot_id;

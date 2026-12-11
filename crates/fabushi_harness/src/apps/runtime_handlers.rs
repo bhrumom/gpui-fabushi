@@ -543,18 +543,36 @@ impl HostBridgeDispatcher {
                 None,
             );
         };
-        if !rec
+        let declared_in_manifest = rec
             .manifest
             .contributions
             .workflows
             .iter()
-            .any(|w| w.id == workflow_id)
-        {
+            .any(|w| w.id == workflow_id);
+        let declared_in_automations = if declared_in_manifest {
+            false
+        } else {
+            super::automation_lifecycle::load_verified_installed_plugin_automations(
+                &self.installer,
+                &rec.app_id,
+            )
+            .map(|(_, _, autos)| {
+                autos.iter().any(|a| {
+                    a.spec.id == workflow_id
+                        || super::automation_lifecycle::plugin_scoped_workflow_id(
+                            &rec.slug,
+                            &a.spec.id,
+                        ) == workflow_id
+                })
+            })
+            .unwrap_or(false)
+        };
+        if !declared_in_manifest && !declared_in_automations {
             return HostBridgeResponse::err(
                 &req.id,
                 RPC_ERR_PERMISSION_DENIED,
                 "PERMISSION_DENIED",
-                format!("workflow `{workflow_id}` is not declared in manifest"),
+                format!("workflow `{workflow_id}` is not declared in manifest or automations"),
                 None,
             );
         }

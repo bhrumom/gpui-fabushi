@@ -2664,8 +2664,10 @@ impl AppShell {
         let harness_wf_service = self.ensure_fabushi_harness().workflow_service();
         let tokio_handle = self.client.runtime().handle().clone();
         let shared_runtime = self.ensure_native_openbot_runtime();
+        let installed_plugins = self.installed_plugin_picker_items();
         if let Some(existing) = self.openbot_workspace.clone() {
             existing.update(cx, |ws, _| {
+                ws.sync_installed_plugins(installed_plugins);
                 if let Some(rt) = shared_runtime {
                     ws.set_workflow_runtime(rt);
                 } else {
@@ -2733,6 +2735,7 @@ impl AppShell {
             if !cached_usage_rings.is_empty() {
                 ws.usage_rings = cached_usage_rings;
             }
+            ws.sync_installed_plugins(installed_plugins);
             ws.set_workflow_service(harness_wf_service, tokio_handle);
             if let Some(rt) = shared_runtime {
                 ws.set_workflow_runtime(rt);
@@ -2776,6 +2779,28 @@ impl AppShell {
                 }
                 OpenBotWorkspaceEvent::OpenSettingsRouter => {
                     this.navigate_settings_to(SettingsSectionType::Main, cx);
+                }
+                OpenBotWorkspaceEvent::OpenPluginApp { app_id } => {
+                    let _ = this.launch_installed_fapp_offline(app_id, cx);
+                }
+                OpenBotWorkspaceEvent::ImportPluginArchive => {
+                    this.pick_and_inspect_plugin_archive(cx);
+                }
+                OpenBotWorkspaceEvent::DistillAutomationToPluginZip { workflow_id } => {
+                    this.package_and_install_automation_plugin(workflow_id.clone(), cx);
+                }
+                OpenBotWorkspaceEvent::ExportAutomationPluginZip { workflow_id } => {
+                    this.export_automation_plugin_zip(workflow_id.clone(), cx);
+                }
+                OpenBotWorkspaceEvent::AutomationsChanged => {
+                    this.ensure_workflow_event_sink_and_scheduler(cx);
+                    this.sync_local_workflows_to_tasks_workspace(cx);
+                }
+                OpenBotWorkspaceEvent::ShowToast {
+                    message,
+                    duration_ms,
+                } => {
+                    this.show_non_chat_toast(message.clone(), *duration_ms, cx);
                 }
                 _ => {}
             },

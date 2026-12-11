@@ -655,6 +655,57 @@ impl FabushiLocalHarness {
         self.workflow_service.has_tool_executor()
     }
 
+    /// Late-binds or replaces the live zero-token [`fabushi_harness::workflows::WorkflowWasmBackend`]
+    /// directly on Layer-1 [`FabushiWorkflowService`] for cross-platform `.zip` plugin `logic/plugin.wasm` automations.
+    pub fn set_wasm_backend(
+        &self,
+        backend: Arc<dyn fabushi_harness::workflows::WorkflowWasmBackend>,
+    ) {
+        self.workflow_service.set_wasm_backend(backend);
+    }
+
+    /// Returns `true` if a live [`fabushi_harness::workflows::WorkflowWasmBackend`] is currently bound.
+    pub fn has_wasm_backend(&self) -> bool {
+        self.workflow_service.has_wasm_backend()
+    }
+
+    /// Late-binds or replaces the live [`fabushi_harness::workflows::WorkflowPluginBackend`]
+    /// directly on Layer-1 [`FabushiWorkflowService`] for `RunOp::PluginInvoke` workflow nodes.
+    pub fn set_plugin_backend(
+        &self,
+        backend: Arc<dyn fabushi_harness::workflows::WorkflowPluginBackend>,
+    ) {
+        self.workflow_service.set_plugin_backend(backend);
+    }
+
+    /// Returns `true` if a live [`fabushi_harness::workflows::WorkflowPluginBackend`] is currently bound.
+    pub fn has_plugin_backend(&self) -> bool {
+        self.workflow_service.has_plugin_backend()
+    }
+
+    /// Wires Desktop's [`fabushi_harness::apps::HostBridgeDispatcher`] into both
+    /// `WorkflowWasmBackend` (for direct `RunOp::WasmAutomation`) and `WorkflowPluginBackend`
+    /// (for `RunOp::PluginInvoke`, chaining registered plugin automations first and falling back
+    /// cleanly to headless `wasmi` scheduled execution when a plugin exposes WASM directly).
+    pub fn attach_plugin_dispatcher(
+        &self,
+        dispatcher: Arc<fabushi_harness::apps::HostBridgeDispatcher>,
+    ) {
+        let wasm_backend = Arc::new(
+            fabushi_harness::apps::automation_lifecycle::HostBridgeWorkflowWasmBackend::new(
+                dispatcher,
+            ),
+        );
+        self.workflow_service
+            .set_wasm_backend(Arc::clone(&wasm_backend) as Arc<dyn fabushi_harness::workflows::WorkflowWasmBackend>);
+        self.workflow_service.set_plugin_backend(Arc::new(
+            DesktopCompositeWorkflowPluginBackend {
+                workflow_service: Arc::downgrade(&self.workflow_service),
+                wasm_backend,
+            },
+        ));
+    }
+
     /// Late-binds Desktop's live [`WorkflowAiDriver`] into the unified [`FabushiWorkflowService`]
     /// so `AiStep` workflow nodes and natural-language routines execute through the real host LLM.
     pub fn set_workflow_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
@@ -861,6 +912,82 @@ impl FabushiLocalHarness {
     /// Revokes all single-use and session-scoped approvals associated with `session_id`.
     pub fn revoke_session_approvals(&self, session_id: &str) {
         self.approvals.revoke_session(session_id);
+    }
+}
+
+/// Composite Desktop [`fabushi_harness::workflows::WorkflowPluginBackend`] that invokes
+/// registered `.zip` plugin automations via [`FabushiWorkflowService::invoke_registered_plugin_automation`]
+/// first (covering pure scripts, browser/computer scripts, and registered WASM automations with
+/// full cycle/depth guards), and cleanly falls back to headless `wasmi` scheduled execution via
+/// [`fabushi_harness::apps::automation_lifecycle::HostBridgeWorkflowWasmBackend`] when a plugin
+/// exposes WASM logic directly.
+struct DesktopCompositeWorkflowPluginBackend {
+    workflow_service: std::sync::Weak<FabushiWorkflowService>,
+    wasm_backend: Arc<fabushi_harness::apps::automation_lifecycle::HostBridgeWorkflowWasmBackend>,
+}
+
+#[async_trait::async_trait]
+impl fabushi_harness::workflows::WorkflowPluginBackend for DesktopCompositeWorkflowPluginBackend {
+    async fn invoke_plugin(
+        &self,
+        req: &fabushi_harness::workflows::PluginInvokeRequest,
+    ) -> Result<fabushi_harness::workflows::PluginInvokeOutcome, String> {
+        use fabushi_harness::workflows::{
+            PluginInvokeOutcome, WasmAutomationOutcome, WasmAutomationRequest, WorkflowWasmBackend,
+        };
+
+        let primary_err = if let Some(svc) = self.workflow_service.upgrade() {
+            match svc.invoke_registered_plugin_automation(req).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) => err,
+            }
+        } else {
+            "FabushiWorkflowService is no longer alive".to_string()
+        };
+
+        // Only fall back to direct headless WASM invocation when no registered automation matched
+        // (never bypass depth/cycle/validation/runtime errors!).
+        if !primary_err.contains("no registered plugin automations found") {
+            return Err(primary_err);
+        }
+
+        let wasm_req = WasmAutomationRequest {
+            run_id: req.run_id.clone(),
+            workflow_id: req.workflow_id.clone(),
+            node_id: req.node_id.clone(),
+            app_id: req.app_id.clone(),
+            automation_id: req
+                .automation_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string()),
+            params: req.params.clone(),
+            trigger_payload: req.upstream_payload.clone(),
+            dry_run: req.dry_run,
+            surface: req.surface,
+        };
+        match self.wasm_backend.run_wasm_automation(&wasm_req).await {
+            Ok(WasmAutomationOutcome::Completed {
+                output,
+                summary,
+                markdown,
+                notify,
+                ..
+            }) => Ok(PluginInvokeOutcome::Completed {
+                output,
+                summary,
+                markdown,
+                notify,
+                tokens_used: 0,
+            }),
+            Ok(WasmAutomationOutcome::Skipped { reason, output, .. }) => {
+                Ok(PluginInvokeOutcome::Skipped { reason, output })
+            }
+            Ok(WasmAutomationOutcome::NeedsHuman(takeover)) => {
+                Ok(PluginInvokeOutcome::NeedsHuman(takeover))
+            }
+            Err(_) => Err(primary_err),
+        }
     }
 }
 
@@ -1242,6 +1369,8 @@ mod tests {
                         prompt_template: "hello".to_string(),
                         model: None,
                         max_tokens: None,
+                        bound_plugin_app_ids: Vec::new(),
+                        bound_plugin_automation_id: None,
                     },
                 ),
             ],

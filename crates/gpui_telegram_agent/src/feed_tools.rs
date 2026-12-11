@@ -4503,6 +4503,9 @@ mod tests {
             last_run_id: None,
             last_run_status: None,
             last_run_at_ms: None,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         };
 
         // User A ("101") owns two workflows: one via owner_user_id, one via owner_bot_id prefix.

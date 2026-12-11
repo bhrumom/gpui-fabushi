@@ -24,6 +24,9 @@ use crate::workflows::model::{
     DurableWorkflow, FlowNode, SelfHealPatchProposal, WorkflowRunStatus,
 };
 use crate::workflows::service_types::WorkflowEventSink;
+use crate::workflows::plugin_bridge::WorkflowPluginBackend;
+use crate::workflows::runtime::DurableWorkflowEngine;
+use crate::workflows::wasm_bridge::WorkflowWasmBackend;
 
 /// Errors produced by [`super::runtime::DurableWorkflowEngine`].
 #[derive(Debug, Error)]
@@ -90,6 +93,10 @@ pub struct AiStepRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub inputs: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_plugin_app_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_plugin_automation_id: Option<String>,
 }
 
 /// Output returned by an optional [`WorkflowAiDriver`] for `FlowNodeKind::AiStep`.
@@ -123,7 +130,7 @@ pub trait WorkflowAiDriver: Send + Sync {
     }
 
     /// Context-rich execution hook carrying workflow identity, owner bot/user, target chat,
-    /// trigger source, `inputs`, and `dry_run` flag.
+    /// trigger source, `inputs`, bound plugin apps, and `dry_run` flag.
     ///
     /// Default implementation delegates to [`Self::run_ai_step_with_context`]. Production drivers
     /// should override this to route to the owning bot engine and verify provider readiness without
@@ -157,6 +164,8 @@ pub(crate) struct WorkflowBackendSlots {
     http_client: Arc<RwLock<Option<Arc<dyn WorkflowHttpClient>>>>,
     browser_backend: Arc<RwLock<Option<Arc<dyn WorkflowBrowserBackend>>>>,
     computer_backend: Arc<RwLock<Option<Arc<dyn WorkflowComputerBackend>>>>,
+    wasm_backend: Arc<RwLock<Option<Arc<dyn WorkflowWasmBackend>>>>,
+    plugin_backend: Arc<RwLock<Option<Arc<dyn WorkflowPluginBackend>>>>,
     secret_resolver: Arc<RwLock<Option<Arc<dyn WorkflowSecretResolver>>>>,
     ai_driver: Arc<RwLock<Option<Arc<dyn WorkflowAiDriver>>>>,
     event_sink: Arc<RwLock<Option<Arc<dyn WorkflowEventSink>>>>,
@@ -212,6 +221,30 @@ impl WorkflowBackendSlots {
         self.computer_backend.read().is_some()
     }
 
+    pub(crate) fn set_wasm_backend(&self, backend: Arc<dyn WorkflowWasmBackend>) {
+        *self.wasm_backend.write() = Some(backend);
+    }
+
+    pub(crate) fn wasm_backend(&self) -> Option<Arc<dyn WorkflowWasmBackend>> {
+        self.wasm_backend.read().clone()
+    }
+
+    pub(crate) fn has_wasm_backend(&self) -> bool {
+        self.wasm_backend.read().is_some()
+    }
+
+    pub(crate) fn set_plugin_backend(&self, backend: Arc<dyn WorkflowPluginBackend>) {
+        *self.plugin_backend.write() = Some(backend);
+    }
+
+    pub(crate) fn plugin_backend(&self) -> Option<Arc<dyn WorkflowPluginBackend>> {
+        self.plugin_backend.read().clone()
+    }
+
+    pub(crate) fn has_plugin_backend(&self) -> bool {
+        self.plugin_backend.read().is_some()
+    }
+
     pub(crate) fn set_secret_resolver(&self, resolver: Arc<dyn WorkflowSecretResolver>) {
         *self.secret_resolver.write() = Some(resolver);
     }
@@ -250,5 +283,129 @@ impl WorkflowBackendSlots {
 
     pub(crate) fn has_remote_daemon(&self) -> bool {
         self.has_remote_daemon.load(Ordering::SeqCst)
+    }
+}
+
+impl DurableWorkflowEngine {
+    pub fn with_tool_executor(self, exec: Arc<dyn ToolExecutor>) -> Self {
+        self.backends.set_tool_executor(exec);
+        self
+    }
+
+    pub fn with_http_client(self, client: Arc<dyn WorkflowHttpClient>) -> Self {
+        self.backends.set_http_client(client);
+        self
+    }
+
+    pub fn with_browser_backend(self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
+        self.backends.set_browser_backend(backend);
+        self
+    }
+
+    pub fn with_computer_backend(self, backend: Arc<dyn WorkflowComputerBackend>) -> Self {
+        self.backends.set_computer_backend(backend);
+        self
+    }
+
+    pub fn with_wasm_backend(self, backend: Arc<dyn WorkflowWasmBackend>) -> Self {
+        self.backends.set_wasm_backend(backend);
+        self
+    }
+
+    pub fn with_plugin_backend(self, backend: Arc<dyn WorkflowPluginBackend>) -> Self {
+        self.backends.set_plugin_backend(backend);
+        self
+    }
+
+    pub fn with_secret_resolver(self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
+        self.backends.set_secret_resolver(resolver);
+        self
+    }
+
+    pub fn with_ai_driver(self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
+        self.backends.set_ai_driver(driver);
+        self
+    }
+
+    pub fn with_managed_scripts_root(mut self, root: std::path::PathBuf) -> Self {
+        self.managed_scripts_root = Some(root);
+        self
+    }
+
+    pub fn with_remote_daemon_available(self, available: bool) -> Self {
+        self.backends.set_remote_daemon_available(available);
+        self
+    }
+
+    pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
+        self.backends.set_tool_executor(exec);
+    }
+
+    pub fn set_http_client(&self, client: Arc<dyn WorkflowHttpClient>) {
+        self.backends.set_http_client(client);
+    }
+
+    pub fn set_browser_backend(&self, backend: Arc<dyn WorkflowBrowserBackend>) {
+        self.backends.set_browser_backend(backend);
+    }
+
+    pub fn set_computer_backend(&self, backend: Arc<dyn WorkflowComputerBackend>) {
+        self.backends.set_computer_backend(backend);
+    }
+
+    pub fn set_wasm_backend(&self, backend: Arc<dyn WorkflowWasmBackend>) {
+        self.backends.set_wasm_backend(backend);
+    }
+
+    pub fn set_plugin_backend(&self, backend: Arc<dyn WorkflowPluginBackend>) {
+        self.backends.set_plugin_backend(backend);
+    }
+
+    pub fn set_secret_resolver(&self, resolver: Arc<dyn WorkflowSecretResolver>) {
+        self.backends.set_secret_resolver(resolver);
+    }
+
+    pub fn set_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
+        self.backends.set_ai_driver(driver);
+    }
+
+    pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
+        self.backends.set_event_sink(sink);
+    }
+
+    pub fn set_remote_daemon_available(&self, available: bool) {
+        self.backends.set_remote_daemon_available(available);
+    }
+
+    pub fn has_tool_executor(&self) -> bool {
+        self.backends.has_tool_executor()
+    }
+
+    pub fn has_browser_backend(&self) -> bool {
+        self.backends.has_browser_backend()
+    }
+
+    pub fn has_computer_backend(&self) -> bool {
+        self.backends.has_computer_backend()
+    }
+
+    pub fn has_wasm_backend(&self) -> bool {
+        self.backends.has_wasm_backend()
+    }
+
+    pub fn has_plugin_backend(&self) -> bool {
+        self.backends.has_plugin_backend()
+    }
+
+    pub fn has_ai_driver(&self) -> bool {
+        self.backends.has_ai_driver()
+    }
+
+    pub fn has_event_sink(&self) -> bool {
+        self.backends.has_event_sink()
+    }
+
+    pub(crate) fn event_sink(&self) -> Option<Arc<dyn WorkflowEventSink>> {
+        self.backends.event_sink()
     }
 }

@@ -310,6 +310,8 @@ fn validator_rejects_external_os_schedulers_dag_cycles_and_ai_in_zero_token_mode
                 prompt_template: "summarize".to_string(),
                 model: None,
                 max_tokens: None,
+                bound_plugin_app_ids: Vec::new(),
+                bound_plugin_automation_id: None,
             },
         )],
         self_heal: SelfHealPolicy::default(),
@@ -490,6 +492,9 @@ async fn retry_error_policy_boot_recovery_and_ssrf_http_backend_are_enforced() {
         schedule: None,
         misfire_policy: MisfirePolicy::default(),
         enabled: true,
+        source_plugin_app_id: None,
+        source_plugin_automation_id: None,
+        has_plugin_ui: false,
     })
     .expect("create");
 
@@ -636,6 +641,8 @@ async fn owner_bot_id_flows_into_ai_step_context_and_runtime_events() {
                         .to_string(),
                     model: Some("gpt-test".to_string()),
                     max_tokens: Some(256),
+                    bound_plugin_app_ids: Vec::new(),
+                    bound_plugin_automation_id: None,
                 },
             ),
         ],
@@ -654,6 +661,9 @@ async fn owner_bot_id_flows_into_ai_step_context_and_runtime_events() {
         }),
         misfire_policy: MisfirePolicy::default(),
         enabled: true,
+        source_plugin_app_id: None,
+        source_plugin_automation_id: None,
+        has_plugin_ui: false,
     })
     .expect("create hybrid workflow");
 

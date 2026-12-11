@@ -14,6 +14,10 @@
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
+use super::archive_automations::{
+    PluginAutomationAsset, PluginScriptAsset, check_platform_compatibility_for_automations,
+    discover_plugin_automations, discover_plugin_scripts, package_requires_desktop_execution,
+};
 use super::archive_ingest::{
     ExtractedPluginArchive, PluginArchiveFormat, PluginHookSpec, PluginMcpServerSpec,
     PluginPackageKind, PluginSkillAsset, extract_standard_archive, sanitize_slug,
@@ -23,11 +27,11 @@ use super::archive_metadata::{
     parse_plugin_mcp_servers,
 };
 use super::archive_synth::{
-    find_static_web_index, parse_lenient_fabushi_manifest, stem_from_filename_hint,
-    synthesize_agent_plugin_manifest, synthesize_mcp_only_manifest, synthesize_skill_pack_manifest,
-    synthesize_static_web_manifest,
+    find_logic_wasm_path, find_static_web_index, parse_lenient_fabushi_manifest,
+    stem_from_filename_hint, synthesize_agent_plugin_manifest, synthesize_automation_pack_manifest,
+    synthesize_mcp_only_manifest, synthesize_skill_pack_manifest, synthesize_static_web_manifest,
 };
-use super::manifest::{AppTrustTier, PermissionDiffReport, SkillContribution};
+use super::manifest::{AppPlatform, AppTrustTier, PermissionDiffReport, SkillContribution};
 use super::package::{
     FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH, PackageError,
     PackageSecurityReport, SIGNATURE_PATH, VerifiedFappPackage, inspect_and_verify_fapp,
@@ -44,7 +48,7 @@ pub struct PluginSkillSummary {
 }
 
 /// Complete normalized plugin bundle ready for local A/B slot installation, skill & MCP
-/// activation, Stage-1 preflight, or Official Store submission.
+/// activation, automation scheduler sync, Stage-1 preflight, or Official Store submission.
 #[derive(Debug, Clone)]
 pub struct NormalizedPluginPackage {
     pub verified: VerifiedFappPackage,
@@ -57,6 +61,9 @@ pub struct NormalizedPluginPackage {
     pub discovered_skills: Vec<PluginSkillAsset>,
     pub discovered_mcp_servers: Vec<PluginMcpServerSpec>,
     pub discovered_hooks: Vec<PluginHookSpec>,
+    pub discovered_automations: Vec<PluginAutomationAsset>,
+    pub discovered_scripts: Vec<PluginScriptAsset>,
+    pub has_zero_token_automations: bool,
     pub default_prompts: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -83,11 +90,19 @@ pub struct PluginArchivePreviewReport {
     pub has_web_ui: bool,
     pub has_wasm: bool,
     #[serde(default)]
+    pub has_ui_schema: bool,
+    #[serde(default)]
     pub skills: Vec<PluginSkillSummary>,
     #[serde(default)]
     pub mcp_servers: Vec<PluginMcpServerSpec>,
     #[serde(default)]
     pub hooks: Vec<PluginHookSpec>,
+    #[serde(default)]
+    pub discovered_automations: Vec<PluginAutomationAsset>,
+    #[serde(default)]
+    pub discovered_scripts: Vec<PluginScriptAsset>,
+    #[serde(default)]
+    pub has_zero_token_automations: bool,
     #[serde(default)]
     pub default_prompts: Vec<String>,
     #[serde(default)]
@@ -106,6 +121,12 @@ pub struct PluginArchivePreviewReport {
 }
 
 impl NormalizedPluginPackage {
+    /// Returns `true` when this plugin exposes an interactive WebView or UI Schema surface.
+    pub fn has_plugin_ui(&self) -> bool {
+        let entry = &self.verified.manifest.entry;
+        entry.web_index.is_some() || entry.ui_schema.is_some()
+    }
+
     /// Converts this normalized bundle into a compact UI/CLI preview report.
     pub fn to_preview_report(
         &self,
@@ -130,6 +151,7 @@ impl NormalizedPluginPackage {
             verified_key_id: self.verified.verified_key_id.clone(),
             has_web_ui: m.entry.web_index.is_some(),
             has_wasm: m.entry.logic_wasm.is_some(),
+            has_ui_schema: m.entry.ui_schema.is_some(),
             skills: self
                 .discovered_skills
                 .iter()
@@ -142,6 +164,9 @@ impl NormalizedPluginPackage {
                 .collect(),
             mcp_servers: self.discovered_mcp_servers.clone(),
             hooks: self.discovered_hooks.clone(),
+            discovered_automations: self.discovered_automations.clone(),
+            discovered_scripts: self.discovered_scripts.clone(),
+            has_zero_token_automations: self.has_zero_token_automations,
             default_prompts: self.default_prompts.clone(),
             required_capabilities: m.capabilities.required.clone(),
             optional_capabilities: m.capabilities.optional.clone(),
@@ -178,6 +203,11 @@ fn build_normalized_from_plain_archive(
     )?;
     let discovered_skills = discover_plugin_skills(&files, &fallback_slug)?;
     let discovered_hooks = parse_plugin_hooks(&files);
+    let discovered_scripts = discover_plugin_scripts(&files)?;
+    let discovered_automations = discover_plugin_automations(&files, &fallback_slug)?;
+    let has_zero_token_automations = discovered_automations.iter().any(|a| a.is_zero_token);
+    let requires_desktop =
+        package_requires_desktop_execution(&discovered_automations, &discovered_scripts);
     let web_index_detected = find_static_web_index(&files);
 
     let mut warnings = Vec::new();
@@ -213,15 +243,21 @@ fn build_normalized_from_plain_archive(
         .map(|m| m.default_prompts.clone())
         .unwrap_or_default();
 
-    let (package_kind, mut manifest, auto_generated_manifest) =
+    let (package_kind, mut manifest, auto_generated_manifest, explicit_platforms_declared) =
         if let Some(manifest_raw) = files.get(MANIFEST_PATH) {
-            let m = parse_lenient_fabushi_manifest(
+            let (mut m, explicit_platforms) = parse_lenient_fabushi_manifest(
                 manifest_raw,
                 &fallback_slug,
                 &fallback_label,
                 target_trust_tier,
+                requires_desktop,
             )?;
-            (PluginPackageKind::FabushiApp, m, false)
+            if m.entry.logic_wasm.is_none()
+                && discovered_automations.iter().any(|a| a.spec.wasm_scheduled)
+            {
+                m.entry.logic_wasm = find_logic_wasm_path(&files);
+            }
+            (PluginPackageKind::FabushiApp, m, false, explicit_platforms)
         } else if let Some(meta) = agent_meta {
             let m = synthesize_agent_plugin_manifest(
                 &mut files,
@@ -234,8 +270,9 @@ fn build_normalized_from_plain_archive(
                 &discovered_mcp_servers,
                 &discovered_hooks,
                 &default_prompts,
+                requires_desktop,
             );
-            (PluginPackageKind::AgentPlugin, m, true)
+            (PluginPackageKind::AgentPlugin, m, true, false)
         } else if !discovered_mcp_servers.is_empty() {
             let m = synthesize_mcp_only_manifest(
                 &mut files,
@@ -245,8 +282,21 @@ fn build_normalized_from_plain_archive(
                 web_index_detected,
                 &discovered_skills,
                 &discovered_mcp_servers,
+                requires_desktop,
             );
-            (PluginPackageKind::AgentPlugin, m, true)
+            (PluginPackageKind::AgentPlugin, m, true, false)
+        } else if !discovered_automations.is_empty() {
+            let m = synthesize_automation_pack_manifest(
+                &files,
+                &fallback_label,
+                &fallback_slug,
+                target_trust_tier,
+                web_index_detected,
+                &discovered_skills,
+                &discovered_automations,
+                requires_desktop,
+            );
+            (PluginPackageKind::AutomationPack, m, true, false)
         } else if let Some(web_index) = web_index_detected {
             let m = synthesize_static_web_manifest(
                 &mut files,
@@ -254,8 +304,9 @@ fn build_normalized_from_plain_archive(
                 &fallback_label,
                 target_trust_tier,
                 &discovered_skills,
+                requires_desktop,
             );
-            (PluginPackageKind::StaticWebApp, m, true)
+            (PluginPackageKind::StaticWebApp, m, true, false)
         } else if !discovered_skills.is_empty() {
             let m = synthesize_skill_pack_manifest(
                 &mut files,
@@ -263,13 +314,36 @@ fn build_normalized_from_plain_archive(
                 &fallback_slug,
                 target_trust_tier,
                 &discovered_skills,
+                requires_desktop,
             );
-            (PluginPackageKind::SkillPack, m, true)
+            (PluginPackageKind::SkillPack, m, true, false)
         } else {
             return Err(PackageError::MissingRequiredFile {
-                path: "manifest.json, plugin.json, index.html, or SKILL.md".to_string(),
+                path: "manifest.json, plugin.json, automations.json, index.html, or SKILL.md"
+                    .to_string(),
             });
         };
+
+    // Enforce desktop platform boundary for desktop-native scripts.
+    if requires_desktop {
+        if explicit_platforms_declared {
+            if let Err(reason) = check_platform_compatibility_for_automations(
+                &manifest,
+                &discovered_automations,
+                &discovered_scripts,
+            ) {
+                return Err(PackageError::SecurityScanBlocked {
+                    reasons: vec![reason],
+                });
+            }
+        } else {
+            manifest.platforms = vec![AppPlatform::Desktop];
+            warnings.push(
+                "Desktop-native automation scripts detected; platforms automatically constrained to [\"desktop\"]"
+                    .to_string(),
+            );
+        }
+    }
 
     // Ensure non-official plain archives cannot squat on the reserved `com.fabushi.*` namespace.
     if target_trust_tier != AppTrustTier::Official
@@ -332,6 +406,9 @@ fn build_normalized_from_plain_archive(
         discovered_skills,
         discovered_mcp_servers,
         discovered_hooks,
+        discovered_automations,
+        discovered_scripts,
+        has_zero_token_automations,
         default_prompts,
         warnings,
     })
@@ -367,12 +444,30 @@ pub fn ingest_and_normalize_plugin_archive(
         )?;
         let discovered_skills = discover_plugin_skills(&verified.files, &verified.manifest.slug)?;
         let discovered_hooks = parse_plugin_hooks(&verified.files);
+        let discovered_scripts = discover_plugin_scripts(&verified.files)?;
+        let discovered_automations =
+            discover_plugin_automations(&verified.files, &verified.manifest.slug)?;
+        if let Err(reason) = check_platform_compatibility_for_automations(
+            &verified.manifest,
+            &discovered_automations,
+            &discovered_scripts,
+        ) {
+            return Err(PackageError::SecurityScanBlocked {
+                reasons: vec![reason],
+            });
+        }
+        let has_zero_token_automations = discovered_automations.iter().any(|a| a.is_zero_token);
         let default_prompts = agent_meta
             .as_ref()
             .map(|m| m.default_prompts.clone())
             .unwrap_or_default();
         let package_kind = if agent_meta.is_some() || !discovered_mcp_servers.is_empty() {
             PluginPackageKind::AgentPlugin
+        } else if !discovered_automations.is_empty()
+            && verified.manifest.entry.web_index.is_none()
+            && verified.manifest.entry.ui_schema.is_none()
+        {
+            PluginPackageKind::AutomationPack
         } else if verified.manifest.entry.web_index.is_none()
             && verified.manifest.entry.logic_wasm.is_none()
             && !discovered_skills.is_empty()
@@ -393,6 +488,9 @@ pub fn ingest_and_normalize_plugin_archive(
             discovered_skills,
             discovered_mcp_servers,
             discovered_hooks,
+            discovered_automations,
+            discovered_scripts,
+            has_zero_token_automations,
             default_prompts,
             warnings: Vec::new(),
         });

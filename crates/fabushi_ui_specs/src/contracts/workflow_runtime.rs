@@ -7,6 +7,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use super::automation_protocol::{
+    AUTOMATION_PROTOCOL_VERSION, AutomationArtifactSpec, AutomationExitOutcome,
+    AutomationScriptInputSpec, AutomationScriptOutputSpec, ENV_FABUSHI_INPUT, ENV_FABUSHI_OUTPUT,
+    ENV_FABUSHI_STATE_FILE, EXIT_CODE_NEEDS_HUMAN, EXIT_CODE_NO_OP, EXIT_CODE_SUCCESS,
+    Pep723ScriptMetadataSpec, SCRIPT_STATE_KV_KEY, WorkflowDryRunPermissionSummarySpec,
+    parse_pep723_inline_metadata,
+};
 use super::limits::{INPUT_LIMITS, is_bounded_string};
 use super::workflows::WorkflowExecutionTarget;
 
@@ -534,6 +541,21 @@ pub enum WorkflowRunNodeConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
     },
+    WasmAutomation {
+        app_id: String,
+        automation_id: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_key: Option<String>,
+    },
+    PluginApp {
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        automation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, String>,
+    },
     Sleep {
         duration_ms: u64,
     },
@@ -548,8 +570,14 @@ impl WorkflowRunNodeConfig {
             Self::ToolCall { .. } => "tool_call",
             Self::Transform { .. } => "transform",
             Self::KvOp { .. } => "kv_op",
+            Self::WasmAutomation { .. } => "wasm_automation",
+            Self::PluginApp { .. } => "plugin_app",
             Self::Sleep { .. } => "sleep",
         }
+    }
+
+    pub const fn mode(&self) -> &'static str {
+        self.op_kind_str()
     }
 
     pub const fn is_zero_token(&self) -> bool {
@@ -637,6 +665,51 @@ impl WorkflowRunNodeConfig {
                 }
                 Ok(())
             }
+            Self::WasmAutomation {
+                app_id,
+                automation_id,
+                ..
+            } => {
+                if app_id.trim().is_empty() || automation_id.trim().is_empty() {
+                    return Err(
+                        "wasm_automation requires non-empty app_id and automation_id".to_string(),
+                    );
+                }
+                if app_id.contains("..") || automation_id.contains("..") {
+                    return Err("wasm_automation identifiers must not contain `..`".to_string());
+                }
+                Ok(())
+            }
+            Self::PluginApp {
+                app_id,
+                automation_id,
+                ..
+            } => {
+                let app = app_id.trim();
+                if app.is_empty() {
+                    return Err("plugin_app requires non-empty app_id".to_string());
+                }
+                if app.contains("..") || app.contains('/') || app.contains('\\') {
+                    return Err(
+                        "plugin_app app_id must not contain path traversal or separators"
+                            .to_string(),
+                    );
+                }
+                if let Some(aid) = automation_id.as_deref() {
+                    let trimmed = aid.trim();
+                    if trimmed.is_empty()
+                        || trimmed.contains("..")
+                        || trimmed.contains('/')
+                        || trimmed.contains('\\')
+                    {
+                        return Err(
+                            "plugin_app automation_id must be non-empty without path traversal or separators"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            }
             Self::Sleep { duration_ms } => {
                 if *duration_ms == 0 {
                     return Err("sleep duration_ms must be > 0".to_string());
@@ -706,3 +779,8 @@ pub struct WorkflowRunSummarySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "workflow_runtime_tests.rs"]
+mod tests;
+

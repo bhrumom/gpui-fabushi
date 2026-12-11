@@ -29,12 +29,24 @@ use uuid::Uuid;
 
 use crate::views::app_shell::bot_fusion_runtime::{
     FusionRoutineRecord, RoutineRunOutcome, RoutineRunRequest, RoutineStepExecutor,
-    WorkflowStepExecutor,
+    STEP_SKIPPED_MARKER_PREFIX, WorkflowStepExecutor,
 };
 
 /// Prefix used inside step output/error messages when a browser or approval checkpoint paused
-/// an underlying `FabushiWorkflowService` run so Workflows Studio HUD can render a Resume button.
+/// an underlying `FabushiWorkflowService` run so Automations Studio can render a Resume button.
 pub const CHECKPOINT_MARKER_PREFIX: &str = "checkpoint_paused:";
+
+/// Structured delivery event emitted by [`HarnessWorkflowStepExecutor::deliver_output`] when a
+/// workflow `Output` step delivers a completed result to Desktop notification or chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowOutputDeliveryEvent {
+    pub node_id: String,
+    pub target: String,
+    pub title: String,
+    pub body: String,
+    pub target_chat_id: Option<i64>,
+    pub dry_run: bool,
+}
 
 fn block_on_workflow_future<F, T>(handle: &tokio::runtime::Handle, fut: F) -> T
 where
@@ -87,11 +99,129 @@ fn node_field_bool(node: &WorkflowNode, key: &str, default: bool) -> bool {
     }
 }
 
+/// Extracts the effective prompt/task instruction from an `Agent`, `Llm`, or `Image` node.
+/// Checks `"task"` (used by built-in templates such as "晨间简报") alongside `"prompt"`,
+/// `"instructions"`, and `"text"`.
+pub fn extract_ai_node_prompt<'a>(node: &'a WorkflowNode) -> Option<&'a str> {
+    node_field_str(node, "task")
+        .or_else(|| node_field_str(node, "prompt"))
+        .or_else(|| node_field_str(node, "instructions"))
+        .or_else(|| node_field_str(node, "text"))
+}
+
+/// Returns `true` when `raw` is a synthetic trigger marker (e.g. `"Manual run from Workflows canvas"`)
+/// that must NEVER be substituted as an AI task prompt or appended as fake upstream data.
+pub fn is_synthetic_trigger_payload(raw: &str) -> bool {
+    let mut trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("[dry_run]") {
+        trimmed = rest.trim();
+    }
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "trigger"
+            | "manual"
+            | "dry_run"
+            | "dry-run"
+            | "manual run"
+            | "manual live run"
+            | "manual dry-run"
+            | "manual run from workflows canvas"
+            | "manual run from automations studio"
+            | "schedule"
+    ) || lower.starts_with("run from step ")
+}
+
+/// Extracts clean, user-facing content from a step output by removing the diagnostic
+/// `[fabushi_internal · Live · N Token · Xms]\n<node_id> (completed): ` wrapper line.
+pub fn strip_report_preview_envelope(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let body = if trimmed.starts_with('[') && trimmed.contains(FABUSHI_INTERNAL_RUNTIME) {
+        match trimmed.split_once('\n') {
+            Some((_, rest)) => rest.trim(),
+            None => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    // Strip leading `<node_id> (completed): ` or `<node_id> (done): ` prefix on first line.
+    if let Some((first_line, tail)) = body.split_once('\n') {
+        if let Some(stripped) = strip_trace_line_prefix(first_line) {
+            return format!("{stripped}\n{tail}").trim().to_string();
+        }
+    } else if let Some(stripped) = strip_trace_line_prefix(body) {
+        return stripped.trim().to_string();
+    }
+    body.to_string()
+}
+
+fn strip_trace_line_prefix(line: &str) -> Option<&str> {
+    let open = line.find(" (")?;
+    let after_open = &line[open + 2..];
+    let close = after_open.find("): ")?;
+    let status = &after_open[..close];
+    if matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "skipped"
+    ) {
+        Some(&after_open[close + 3..])
+    } else {
+        None
+    }
+}
+
 fn is_dry_run_payload(payload: Option<&str>) -> bool {
     let Some(raw) = payload else {
         return false;
     };
     raw.contains("[dry_run]") || raw.contains("\"dry_run\":true")
+}
+
+fn extract_readable_trace_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(map) => {
+            for key in [
+                "markdown",
+                "response_text",
+                "response",
+                "text",
+                "summary",
+                "message",
+                "stdout",
+            ] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            for nested in ["plugin", "output", "script", "browser", "computer", "wasm", "result"] {
+                if let Some(inner) = map.get(nested) {
+                    if let Some(found) = extract_readable_trace_value(inner) {
+                        return Some(found);
+                    }
+                }
+            }
+            let rendered = val.to_string();
+            (!rendered.trim().is_empty() && rendered != "{}").then_some(rendered)
+        }
+        other => {
+            let rendered = other.to_string();
+            (!rendered.trim().is_empty()).then_some(rendered)
+        }
+    }
 }
 
 fn format_report_preview(report: &WorkflowRunReport) -> String {
@@ -111,24 +241,12 @@ fn format_report_preview(report: &WorkflowRunReport) -> String {
         if let Some(ref stdout) = trace.stdout_preview {
             let trimmed = stdout.trim();
             if !trimmed.is_empty() {
-                detail.push(trimmed.to_string());
+                let clipped: String = trimmed.chars().take(4_000).collect();
+                detail.push(clipped);
             }
         } else if let Some(ref out) = trace.output {
-            let rendered = match out {
-                Value::String(s) => s.clone(),
-                Value::Object(map) => map
-                    .get("response_text")
-                    .or_else(|| map.get("response"))
-                    .or_else(|| map.get("text"))
-                    .or_else(|| map.get("summary"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| out.to_string()),
-                other => other.to_string(),
-            };
-            let trimmed = rendered.trim();
-            if !trimmed.is_empty() {
-                let clipped: String = trimmed.chars().take(480).collect();
+            if let Some(rendered) = extract_readable_trace_value(out) {
+                let clipped: String = rendered.chars().take(4_000).collect();
                 detail.push(clipped);
             }
         }
@@ -325,15 +443,88 @@ fn build_computer_app_from_node(node: &WorkflowNode) -> Result<ComputerScriptApp
     })
 }
 
+fn parse_plugin_params_from_node(node: &WorkflowNode) -> BTreeMap<String, String> {
+    let raw = node_field_str(node, "pluginParams")
+        .or_else(|| node_field_str(node, "plugin_params"))
+        .or_else(|| node_field_str(node, "params_json"));
+    let Some(raw) = raw else {
+        return BTreeMap::new();
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+        return map
+            .into_iter()
+            .map(|(k, v)| {
+                let s = match v {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                (k, s)
+            })
+            .collect();
+    }
+    let mut out = BTreeMap::new();
+    for part in raw.split([',', '\n', ';']) {
+        if let Some((k, v)) = part.split_once('=') {
+            let kt = k.trim();
+            if !kt.is_empty() {
+                out.insert(kt.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Extracts optional bound `.zip` plugin app IDs and automation entry from a canvas `Agent`/`Llm`
+/// node (`pluginAppId` / `plugin_app_id` / `boundPluginAppIds` / `bound_plugin_app_ids`).
+pub fn extract_bound_plugins_from_node(node: &WorkflowNode) -> (Vec<String>, Option<String>) {
+    let mut ids = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    };
+    for key in ["boundPluginAppIds", "bound_plugin_app_ids"] {
+        if let Some(raw) = node_field_str(node, key) {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw) {
+                for item in arr {
+                    push_unique(&mut ids, &item);
+                }
+            } else {
+                for part in raw.split(',') {
+                    push_unique(&mut ids, part);
+                }
+            }
+        }
+    }
+    for key in ["pluginAppId", "plugin_app_id"] {
+        if let Some(pid) = node_field_str(node, key) {
+            push_unique(&mut ids, pid);
+        }
+    }
+    let automation_id = node_field_str(node, "bound_plugin_automation_id")
+        .or_else(|| node_field_str(node, "boundPluginAutomationId"))
+        .or_else(|| node_field_str(node, "pluginAutomationId"))
+        .or_else(|| node_field_str(node, "plugin_automation_id"))
+        .map(str::to_string);
+    (ids, automation_id)
+}
+
 fn build_run_op_for_canvas_node(
     node: &WorkflowNode,
     upstream_output: Option<&str>,
     payload: Option<&str>,
 ) -> Result<(RunOp, WorkflowExecutionMode), String> {
-    let explicit_mode = node_field_str(node, "run_mode")
+    let explicit_mode = node_field_str(node, "runMode")
+        .or_else(|| node_field_str(node, "run_mode"))
         .or_else(|| node_field_str(node, "op_kind"))
         .map(|s| s.to_ascii_lowercase());
     let op_text = node_field_str(node, "op").unwrap_or("");
+    let plugin_app_id =
+        node_field_str(node, "pluginAppId").or_else(|| node_field_str(node, "plugin_app_id"));
+    let plugin_automation_id = node_field_str(node, "pluginAutomationId")
+        .or_else(|| node_field_str(node, "plugin_automation_id"))
+        .map(str::to_string);
     let inline_script = node_field_str(node, "inline_script");
     let script_program = node_field_str(node, "script_program");
     let browser_url = node_field_str(node, "browser_url");
@@ -348,7 +539,12 @@ fn build_run_op_for_canvas_node(
     let tool_name = node_field_str(node, "tool_name");
 
     let resolved_mode = explicit_mode.unwrap_or_else(|| {
-        if computer_app.is_some() || computer_steps.is_some() || computer_target_app.is_some() {
+        if plugin_app_id.is_some() {
+            "plugin_app".to_string()
+        } else if computer_app.is_some()
+            || computer_steps.is_some()
+            || computer_target_app.is_some()
+        {
             "computer_script".to_string()
         } else if browser_app.is_some() || browser_steps.is_some() || browser_url.is_some() {
             "browser_script".to_string()
@@ -373,6 +569,26 @@ fn build_run_op_for_canvas_node(
     });
 
     match resolved_mode.as_str() {
+        "plugin_app" | "plugin_invoke" | "plugin" => {
+            let app_id = plugin_app_id
+                .or_else(|| (!op_text.trim().is_empty()).then_some(op_text.trim()))
+                .ok_or_else(|| {
+                    format!(
+                        "plugin_app node '{}' requires an installed pluginAppId",
+                        node.id
+                    )
+                })?;
+            let params = parse_plugin_params_from_node(node);
+            Ok((
+                RunOp::PluginInvoke {
+                    app_id: app_id.to_string(),
+                    automation_id: plugin_automation_id,
+                    params,
+                    output_key: Some("plugin".to_string()),
+                },
+                WorkflowExecutionMode::ZeroTokenWorkflow,
+            ))
+        }
         "computer_script" | "desktop_script" | "zero_token_computer" | "computer" => {
             let app = build_computer_app_from_node(node)?;
             let params: BTreeMap<String, String> = node_field_str(node, "computer_params_json")
@@ -531,13 +747,14 @@ fn build_run_op_for_canvas_node(
     }
 }
 
-/// Production [`WorkflowStepExecutor`] delegating Workflows Studio nodes directly to Layer-1
-/// [`FabushiWorkflowService`] / [`fabushi_harness::workflows::DurableWorkflowEngine`].
+/// Production [`WorkflowStepExecutor`] delegating Automations & legacy Workflows Studio nodes
+/// directly to Layer-1 [`FabushiWorkflowService`] / [`fabushi_harness::workflows::DurableWorkflowEngine`].
 pub struct HarnessWorkflowStepExecutor {
     workflow_service: Arc<FabushiWorkflowService>,
     tokio_handle: tokio::runtime::Handle,
     default_owner_bot_id: Option<String>,
     default_owner_user_id: Option<String>,
+    output_delivery_sink: Option<Arc<dyn Fn(WorkflowOutputDeliveryEvent) + Send + Sync>>,
 }
 
 impl HarnessWorkflowStepExecutor {
@@ -550,6 +767,7 @@ impl HarnessWorkflowStepExecutor {
             tokio_handle,
             default_owner_bot_id: None,
             default_owner_user_id: None,
+            output_delivery_sink: None,
         }
     }
 
@@ -564,6 +782,16 @@ impl HarnessWorkflowStepExecutor {
         self
     }
 
+    /// Attaches a host delivery callback invoked whenever an `Output` node delivers a completed
+    /// result (desktop notification or chat message), never firing on skipped or failed runs.
+    pub fn with_output_delivery_sink(
+        mut self,
+        sink: Arc<dyn Fn(WorkflowOutputDeliveryEvent) + Send + Sync>,
+    ) -> Self {
+        self.output_delivery_sink = Some(sink);
+        self
+    }
+
     fn resolve_node_owner_context(
         &self,
         node: &WorkflowNode,
@@ -571,6 +799,8 @@ impl HarnessWorkflowStepExecutor {
         let owner_bot_id = node_field_str(node, "owner_bot_id")
             .or_else(|| node_field_str(node, "bot_id"))
             .or_else(|| node_field_str(node, "agent_id"))
+            .or_else(|| node_field_str(node, "agentId"))
+            .filter(|s| !s.eq_ignore_ascii_case("default-agent"))
             .map(str::to_string)
             .or_else(|| self.default_owner_bot_id.clone());
         let owner_user_id = node_field_str(node, "owner_user_id")
@@ -582,6 +812,25 @@ impl HarnessWorkflowStepExecutor {
     }
 
     fn map_report_to_step_result(report: &WorkflowRunReport) -> Result<String, String> {
+        // Handle clean exit-10 skipped traces even before Layer-1 WorkflowRunStatus::Skipped lands.
+        let status_name = report.status.as_str();
+        if status_name.eq_ignore_ascii_case("skipped") {
+            let reason = report
+                .traces
+                .iter()
+                .rev()
+                .find(|t| t.node_kind != "trigger")
+                .and_then(|t| {
+                    t.output
+                        .as_ref()
+                        .and_then(|v| v.get("summary").or_else(|| v.get("reason")))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| t.stdout_preview.clone())
+                })
+                .unwrap_or_else(|| "无变化跳过 (exit 10)".to_string());
+            return Ok(format!("{STEP_SKIPPED_MARKER_PREFIX}{reason}"));
+        }
         match report.status {
             WorkflowRunStatus::Completed => Ok(format_report_preview(report)),
             WorkflowRunStatus::PausedForTakeover => {
@@ -618,7 +867,13 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
         let (owner_bot_id, owner_user_id, target_chat_id) = self.resolve_node_owner_context(node);
         match node.kind {
             WorkflowNodeKind::Run => {
-                let (op, mode) = build_run_op_for_canvas_node(node, upstream_output, payload)?;
+                let real_upstream = upstream_output
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_synthetic_trigger_payload(s))
+                    .map(strip_report_preview_envelope)
+                    .filter(|s| !s.trim().is_empty());
+                let (op, mode) =
+                    build_run_op_for_canvas_node(node, real_upstream.as_deref(), payload)?;
                 let wf_id = format!("studio_{}_{}", node.id, Uuid::new_v4().simple());
                 let wf = DurableWorkflow {
                     workflow_id: wf_id,
@@ -626,7 +881,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                         .unwrap_or(&node.id)
                         .to_string(),
                     version: 1,
-                    description: format!("Desktop Workflows Studio node {}", node.id),
+                    description: format!("Desktop Automations node {}", node.id),
                     nodes: vec![
                         FlowNode::new(
                             "trigger",
@@ -652,8 +907,18 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                     .into_result()
                     .map_err(|e| format!("workflow validation failed: {e}"))?;
 
+                let upstream_json = real_upstream
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| {
+                        real_upstream
+                            .as_ref()
+                            .map(|s| Value::String(s.clone()))
+                            .unwrap_or(Value::Null)
+                    });
                 let inputs = json!({
-                    "upstream": upstream_output,
+                    "upstream": upstream_json,
+                    "upstream_text": real_upstream,
                     "payload": payload,
                     "dry_run": dry_run,
                 });
@@ -682,6 +947,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
             }
             WorkflowNodeKind::Asset => {
                 let target = node_field_str(node, "path")
+                    .or_else(|| node_field_str(node, "fileId"))
                     .or_else(|| node_field_str(node, "label"))
                     .unwrap_or("asset");
                 Ok(format!(
@@ -690,6 +956,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
             }
             WorkflowNodeKind::Condition => {
                 let expr = node_field_str(node, "condition")
+                    .or_else(|| node_field_str(node, "rule"))
                     .or_else(|| node_field_str(node, "prompt"))
                     .unwrap_or("");
                 let hay = upstream_output.or(payload).unwrap_or("");
@@ -702,11 +969,22 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                 Ok(if matched { "true" } else { "false" }.to_string())
             }
             WorkflowNodeKind::Llm | WorkflowNodeKind::Agent | WorkflowNodeKind::Image => {
-                let raw_prompt = node_field_str(node, "prompt")
-                    .or_else(|| node_field_str(node, "instructions"))
-                    .or_else(|| node_field_str(node, "text"))
-                    .unwrap_or("");
+                let raw_prompt = extract_ai_node_prompt(node).unwrap_or("");
+                let (bound_plugin_app_ids, bound_plugin_automation_id) =
+                    extract_bound_plugins_from_node(node);
+                let real_upstream = upstream_output
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_synthetic_trigger_payload(s))
+                    .map(strip_report_preview_envelope)
+                    .filter(|s| !s.trim().is_empty());
                 if dry_run && !self.workflow_service.has_ai_driver() {
+                    if raw_prompt.is_empty() && real_upstream.is_none() {
+                        return Err(format!(
+                            "ai_step_missing_prompt: '{}' node '{}' requires a non-empty task/prompt",
+                            node.kind.as_str(),
+                            node.id
+                        ));
+                    }
                     return Ok(format!(
                         "[{FABUSHI_INTERNAL_RUNTIME} · Dry-Run] {} node '{}' validated (prompt len={})",
                         node.kind.as_str(),
@@ -714,12 +992,11 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                         raw_prompt.chars().count()
                     ));
                 }
-                let upstream_trimmed = upstream_output.map(str::trim).filter(|s| !s.is_empty());
-                let prompt_template = match (raw_prompt.is_empty(), upstream_trimmed) {
+                let prompt_template = match (raw_prompt.is_empty(), real_upstream.as_deref()) {
                     (true, Some(up)) => up.to_string(),
                     (true, None) => {
                         return Err(format!(
-                            "ai_step_missing_prompt: '{}' node '{}' requires a non-empty prompt",
+                            "ai_step_missing_prompt: '{}' node '{}' requires a non-empty task/prompt",
                             node.kind.as_str(),
                             node.id
                         ));
@@ -737,6 +1014,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                 let wf_id = format!("studio_ai_{}_{}", safe_node_id, Uuid::new_v4().simple());
                 let trigger_source = if dry_run { "dry_run" } else { "manual" }.to_string();
                 let title = node_field_str(node, "title")
+                    .or_else(|| node_field_str(node, "stepName"))
                     .unwrap_or(&node.id)
                     .to_string();
                 let wf = DurableWorkflow {
@@ -748,7 +1026,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                     },
                     version: 1,
                     description: format!(
-                        "Desktop Workflows Studio {} node {}",
+                        "Desktop Automations {} node {}",
                         node.kind.as_str(),
                         node.id
                     ),
@@ -767,6 +1045,8 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                                 prompt_template,
                                 model,
                                 max_tokens,
+                                bound_plugin_app_ids,
+                                bound_plugin_automation_id,
                             },
                         ),
                     ],
@@ -781,7 +1061,7 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
                 let inputs = json!({
                     "node_id": node.id,
                     "node_kind": node.kind.as_str(),
-                    "upstream": upstream_output,
+                    "upstream": real_upstream,
                     "payload": payload,
                     "dry_run": dry_run,
                 });
@@ -807,8 +1087,70 @@ impl WorkflowStepExecutor for HarnessWorkflowStepExecutor {
 
                 Self::map_report_to_step_result(&report)
             }
+            WorkflowNodeKind::Output => self
+                .deliver_output(node, upstream_output, payload)
+                .unwrap_or_else(|| Ok(upstream_output.unwrap_or("ok").to_string())),
             _ => Ok(upstream_output.unwrap_or("ok").to_string()),
         }
+    }
+
+    fn deliver_output(
+        &self,
+        node: &WorkflowNode,
+        upstream_output: Option<&str>,
+        payload: Option<&str>,
+    ) -> Option<Result<String, String>> {
+        let dry_run = is_dry_run_payload(payload);
+        let raw_up = upstream_output.unwrap_or("").trim();
+        if raw_up.starts_with(STEP_SKIPPED_MARKER_PREFIX) {
+            return Some(Ok(format!("{STEP_SKIPPED_MARKER_PREFIX}upstream_skipped")));
+        }
+        if raw_up.starts_with(CHECKPOINT_MARKER_PREFIX) {
+            return Some(Err(raw_up.to_string()));
+        }
+        let clean_body = strip_report_preview_envelope(raw_up);
+        if clean_body.is_empty() {
+            return Some(Err(format!(
+                "output_delivery_empty: Output node '{}' received no deliverable content from upstream",
+                node.id
+            )));
+        }
+        let target = node_field_str(node, "target").unwrap_or("notify");
+        let title = node_field_str(node, "title")
+            .or_else(|| node_field_str(node, "stepName"))
+            .or_else(|| node_field_str(node, "label"))
+            .unwrap_or("Fabushi 自动化")
+            .to_string();
+        let target_chat_id = node_field_str(node, "target_chat_id")
+            .or_else(|| node_field_str(node, "chatId"))
+            .and_then(|raw| raw.parse::<i64>().ok());
+
+        let event = WorkflowOutputDeliveryEvent {
+            node_id: node.id.clone(),
+            target: target.to_string(),
+            title: title.clone(),
+            body: clean_body.clone(),
+            target_chat_id,
+            dry_run,
+        };
+        if let Some(ref sink) = self.output_delivery_sink {
+            sink(event);
+        }
+
+        let receipt = if dry_run {
+            format!("[Dry-Run] 预览投递至 {target}「{title}」\n{clean_body}")
+        } else {
+            match target {
+                "notify" => format!("✓ 已投递桌面通知「{title}」\n{clean_body}"),
+                "chat-channel" | "chat" => match target_chat_id {
+                    Some(cid) => format!("✓ 已投递至会话 #{cid}「{title}」\n{clean_body}"),
+                    None => format!("✓ 已投递至当前会话「{title}」\n{clean_body}"),
+                },
+                "silent" | "record" => format!("✓ 已静默记录「{title}」\n{clean_body}"),
+                other => format!("✓ 已投递至 {other}「{title}」\n{clean_body}"),
+            }
+        };
+        Some(Ok(receipt))
     }
 }
 
@@ -1191,6 +1533,7 @@ pub fn sync_fusion_routine_to_harness(
                     enabled: Some(routine.active),
                     target_chat_id: Some(target_chat_id),
                     deliver_to_chat: Some(effective_deliver),
+                    ..Default::default()
                 },
             )
             .map_err(|e| e.to_string()),
@@ -1205,6 +1548,9 @@ pub fn sync_fusion_routine_to_harness(
                 schedule,
                 misfire_policy,
                 enabled: routine.active,
+                source_plugin_app_id: None,
+                source_plugin_automation_id: None,
+                has_plugin_ui: false,
             })
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
@@ -1256,10 +1602,55 @@ fn split_hhmm(time: &str) -> Option<(u8, u8)> {
     (hh <= 23 && mm <= 59).then_some((hh, mm))
 }
 
-/// Synchronizes a Workflows Studio canvas workflow that contains a `schedule` Trigger + zero-token
-/// `Run` node(s) and/or AI (`Llm`/`Agent`/`Image`) node(s) into Layer-1 [`FabushiWorkflowService`]
-/// so Desktop's background `FabushiScheduler` genuinely executes it on schedule (including monthly
-/// cron + wake catch-up).
+fn topo_ordered_canvas_nodes<'a>(graph: &'a WorkflowGraph) -> Vec<&'a WorkflowNode> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, n) in graph.nodes.iter().enumerate() {
+        id_to_idx.insert(n.id.as_str(), idx);
+    }
+    let mut indeg = vec![0usize; graph.nodes.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
+    for edge in &graph.edges {
+        if edge.from == edge.to {
+            continue;
+        }
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(edge.from.as_str()), id_to_idx.get(edge.to.as_str())) {
+            adj[u].push(v);
+            indeg[v] += 1;
+        }
+    }
+    let mut q: VecDeque<usize> = indeg
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d == 0).then_some(i))
+        .collect();
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::with_capacity(graph.nodes.len());
+    while let Some(u) = q.pop_front() {
+        if !visited.insert(u) {
+            continue;
+        }
+        ordered.push(&graph.nodes[u]);
+        for &v in &adj[u] {
+            indeg[v] = indeg[v].saturating_sub(1);
+            if indeg[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if !visited.contains(&i) {
+            ordered.push(node);
+        }
+    }
+    ordered
+}
+
+/// Synchronizes a Workflows Studio canvas workflow (scheduled or manual) containing zero-token
+/// `Run` node(s) (including `plugin_app` / `RunOp::PluginInvoke`) and/or AI (`Llm`/`Agent`/`Image`)
+/// node(s) into Layer-1 [`FabushiWorkflowService`] so Desktop's background `FabushiScheduler` and
+/// `AutomationsStudio` share the exact same live workflows.
 pub fn sync_studio_workflow_to_harness(
     service: &FabushiWorkflowService,
     workflow_id: &str,
@@ -1267,46 +1658,106 @@ pub fn sync_studio_workflow_to_harness(
     graph: &WorkflowGraph,
     paused: bool,
 ) -> Result<bool, String> {
-    let trigger_node = graph
+    let scheduled_trig = graph
         .nodes
         .iter()
         .find(|n| extract_trigger_schedule_spec(n).is_some());
-    let Some(trig) = trigger_node else {
-        return Ok(false);
+    let any_trig = scheduled_trig
+        .or_else(|| graph.nodes.iter().find(|n| n.kind == WorkflowNodeKind::Trigger));
+    let (schedule, misfire_policy) = match scheduled_trig.and_then(extract_trigger_schedule_spec) {
+        Some((spec, misfire)) => (Some(spec), misfire),
+        None => (
+            None,
+            MisfirePolicy::RunOnceOnWake {
+                misfire_grace_secs: None,
+            },
+        ),
     };
-    let Some((schedule, misfire_policy)) = extract_trigger_schedule_spec(trig) else {
-        return Ok(false);
-    };
-    let target_chat_id =
-        node_field_str(trig, "target_chat_id").and_then(|s| s.parse::<i64>().ok());
-    let deliver_to_chat = node_field_bool(trig, "deliver_to_chat", target_chat_id.is_some());
+    let mut target_chat_id = any_trig
+        .and_then(|t| node_field_str(t, "target_chat_id"))
+        .and_then(|s| s.parse::<i64>().ok());
+    let mut deliver_to_chat = any_trig
+        .map(|t| node_field_bool(t, "deliver_to_chat", target_chat_id.is_some()))
+        .unwrap_or(false);
+    let mut owner_bot_id: Option<String> = None;
 
-    let mut ops = Vec::new();
+    let trigger_src = if schedule.is_some() {
+        "schedule"
+    } else {
+        "manual"
+    };
+    let mut flow_nodes = vec![FlowNode::new(
+        "trigger",
+        if schedule.is_some() {
+            "Schedule Trigger"
+        } else {
+            "Manual Trigger"
+        },
+        FlowNodeKind::Trigger {
+            source: trigger_src.to_string(),
+        },
+    )];
+
+    let mut has_run_ops = false;
     let mut all_ops_pure_script = true;
-    let mut ai_nodes = Vec::new();
-    for node in &graph.nodes {
+    let mut has_ai_nodes = false;
+    let mut used_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::from(["trigger".to_string()]);
+    let mut alloc_node_id = |raw: &str, fallback: &str| -> String {
+        let base = sanitize_workflow_segment(raw, fallback);
+        if used_ids.insert(base.clone()) {
+            return base;
+        }
+        let mut idx = 2usize;
+        loop {
+            let cand = format!("{base}_{idx}");
+            if used_ids.insert(cand.clone()) {
+                return cand;
+            }
+            idx += 1;
+        }
+    };
+
+    for node in topo_ordered_canvas_nodes(graph) {
         match node.kind {
             WorkflowNodeKind::Run => {
                 if let Ok((op, op_mode)) = build_run_op_for_canvas_node(node, None, None) {
                     if op_mode != WorkflowExecutionMode::ZeroTokenScript {
                         all_ops_pure_script = false;
                     }
-                    ops.push(op);
+                    has_run_ops = true;
+                    let nid = alloc_node_id(&node.id, "run_step");
+                    let ntitle = node_field_str(node, "stepName")
+                        .or_else(|| node_field_str(node, "title"))
+                        .unwrap_or(&node.id)
+                        .to_string();
+                    flow_nodes.push(FlowNode::new(
+                        nid,
+                        ntitle,
+                        FlowNodeKind::Run {
+                            ops: vec![op],
+                            max_loop_items: 64,
+                        },
+                    ));
                 }
             }
             WorkflowNodeKind::Llm | WorkflowNodeKind::Agent | WorkflowNodeKind::Image => {
-                if let Some(prompt) = node_field_str(node, "prompt")
-                    .or_else(|| node_field_str(node, "instructions"))
-                    .or_else(|| node_field_str(node, "text"))
-                {
-                    let node_id = if node.id == "trigger" || node.id == "run_steps" {
-                        format!("ai_{}", node.id)
-                    } else {
-                        node.id.clone()
-                    };
-                    ai_nodes.push(FlowNode::new(
-                        node_id,
+                if owner_bot_id.is_none() {
+                    owner_bot_id = node_field_str(node, "owner_bot_id")
+                        .or_else(|| node_field_str(node, "bot_id"))
+                        .or_else(|| node_field_str(node, "agentId"))
+                        .filter(|s| !s.eq_ignore_ascii_case("default-agent"))
+                        .map(str::to_string);
+                }
+                if let Some(prompt) = extract_ai_node_prompt(node) {
+                    has_ai_nodes = true;
+                    let (bound_plugin_app_ids, bound_plugin_automation_id) =
+                        extract_bound_plugins_from_node(node);
+                    let nid = alloc_node_id(&node.id, "ai_step");
+                    flow_nodes.push(FlowNode::new(
+                        nid,
                         node_field_str(node, "title")
+                            .or_else(|| node_field_str(node, "stepName"))
                             .unwrap_or(&node.id)
                             .to_string(),
                         FlowNodeKind::AiStep {
@@ -1315,18 +1766,48 @@ pub fn sync_studio_workflow_to_harness(
                             max_tokens: node_field_str(node, "max_tokens")
                                 .and_then(|s| s.parse::<u32>().ok())
                                 .filter(|&n| n > 0),
+                            bound_plugin_app_ids,
+                            bound_plugin_automation_id,
                         },
                     ));
+                }
+            }
+            WorkflowNodeKind::Approval => {
+                let reason = node_field_str(node, "question")
+                    .or_else(|| node_field_str(node, "prompt"))
+                    .unwrap_or("Approval required")
+                    .to_string();
+                let nid = alloc_node_id(&node.id, "approval");
+                flow_nodes.push(FlowNode::new(
+                    nid,
+                    node_field_str(node, "stepName")
+                        .unwrap_or("Approval")
+                        .to_string(),
+                    FlowNodeKind::Approval {
+                        reason_template: reason,
+                    },
+                ));
+            }
+            WorkflowNodeKind::Output => {
+                if target_chat_id.is_none() {
+                    target_chat_id = node_field_str(node, "target_chat_id")
+                        .or_else(|| node_field_str(node, "chatId"))
+                        .and_then(|s| s.parse::<i64>().ok());
+                }
+                if let Some(target) = node_field_str(node, "target") {
+                    if matches!(target, "chat-channel" | "chat" | "notify") {
+                        deliver_to_chat = true;
+                    }
                 }
             }
             _ => {}
         }
     }
-    if ops.is_empty() && ai_nodes.is_empty() {
+    if !has_run_ops && !has_ai_nodes {
         return Ok(false);
     }
 
-    let mode = match (!ops.is_empty(), !ai_nodes.is_empty()) {
+    let mode = match (has_run_ops, has_ai_nodes) {
         (true, true) => WorkflowExecutionMode::HybridWorkflow,
         (false, true) => WorkflowExecutionMode::AiPrompt,
         (true, false) if all_ops_pure_script => WorkflowExecutionMode::ZeroTokenScript,
@@ -1334,31 +1815,25 @@ pub fn sync_studio_workflow_to_harness(
         (false, false) => return Ok(false),
     };
 
-    let mut flow_nodes = vec![FlowNode::new(
-        "trigger",
-        "Schedule Trigger",
-        FlowNodeKind::Trigger {
-            source: "schedule".to_string(),
-        },
-    )];
-    if !ops.is_empty() {
-        flow_nodes.push(FlowNode::new(
-            "run_steps",
-            title.to_string(),
-            FlowNodeKind::Run {
-                ops,
-                max_loop_items: 64,
-            },
-        ));
-    }
-    flow_nodes.extend(ai_nodes);
-
-    let harness_wf_id = format!("studio_{workflow_id}");
+    // If `workflow_id` already corresponds directly to an existing Layer-1 workflow (e.g. opened
+    // from Automations Studio via "Edit on Canvas"), update it in-place rather than creating a
+    // second `studio_<id>` duplicate.
+    let harness_wf_id = if matches!(service.get_workflow(workflow_id), Ok(Some(_))) {
+        workflow_id.to_string()
+    } else if workflow_id.starts_with("studio_") {
+        workflow_id.to_string()
+    } else {
+        format!("studio_{workflow_id}")
+    };
     let durable = DurableWorkflow {
         workflow_id: harness_wf_id.clone(),
         name: title.to_string(),
         version: 1,
-        description: format!("Scheduled from Workflows Studio: {title}"),
+        description: if schedule.is_some() {
+            format!("Scheduled from Workflows Studio: {title}")
+        } else {
+            format!("Workflows Studio: {title}")
+        },
         nodes: flow_nodes,
         self_heal: SelfHealPolicy::default(),
     };
@@ -1373,11 +1848,12 @@ pub fn sync_studio_workflow_to_harness(
                         description: Some(durable.description.clone()),
                         mode: Some(mode),
                         workflow: Some(durable),
-                        schedule: Some(Some(schedule)),
+                        schedule: Some(schedule),
                         misfire_policy: Some(misfire_policy),
                         enabled: Some(!paused),
                         target_chat_id: Some(target_chat_id),
                         deliver_to_chat: Some(deliver_to_chat),
+                        ..Default::default()
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -1385,21 +1861,494 @@ pub fn sync_studio_workflow_to_harness(
         Ok(None) => {
             service
                 .create_workflow(CreateWorkflowInput {
-                    owner_bot_id: None,
+                    owner_bot_id,
                     owner_user_id: None,
                     target_chat_id,
                     deliver_to_chat,
                     mode,
                     workflow: durable,
-                    schedule: Some(schedule),
+                    schedule,
                     misfire_policy,
                     enabled: !paused,
+                    source_plugin_app_id: None,
+                    source_plugin_automation_id: None,
+                    has_plugin_ui: false,
                 })
                 .map_err(|e| e.to_string())?;
         }
         Err(e) => return Err(e.to_string()),
     }
     Ok(true)
+}
+
+/// Projects any Layer-1 [`WorkflowRecord`] (created in Automations Studio, installed from a
+/// `.zip` plugin, or authored via CLI/Agent) into a clean visual [`WorkflowGraph`] so users can
+/// inspect, edit, and chain additional Bot/Plugin nodes on the interactive Workflow Canvas.
+pub fn durable_workflow_to_canvas_graph(rec: &WorkflowRecord) -> WorkflowGraph {
+    use fabushi_ui_specs::contracts::workflows::{WorkflowEdge, WorkflowPoint, WorkflowPortType};
+
+    let mut nodes: Vec<WorkflowNode> = Vec::new();
+    let mut edges: Vec<WorkflowEdge> = Vec::new();
+    let mut col = 0usize;
+    let next_pt = |c: &mut usize| -> WorkflowPoint {
+        let pt = WorkflowPoint {
+            x: 80.0 + (*c as f64) * 410.0,
+            y: 120.0,
+        };
+        *c += 1;
+        pt
+    };
+
+    // 1. Trigger node
+    let mut trig_fields = BTreeMap::new();
+    let mut trig_schedule = None;
+    if let Some(ref sched) = rec.schedule {
+        trig_fields.insert(
+            "trigger".to_string(),
+            WorkflowFieldValue::Text("schedule".to_string()),
+        );
+        match sched {
+            ScheduleSpec::Cron {
+                expression,
+                timezone,
+            } => {
+                trig_fields.insert(
+                    "schedule_cron".to_string(),
+                    WorkflowFieldValue::Text(expression.clone()),
+                );
+                if let Some(tz) = timezone {
+                    trig_fields.insert(
+                        "timezone".to_string(),
+                        WorkflowFieldValue::Text(tz.clone()),
+                    );
+                }
+                trig_schedule = Some(RoutineSchedule::Custom {
+                    expression: expression.clone(),
+                });
+            }
+            ScheduleSpec::Interval { every_ms, .. } => {
+                let mins = (*every_ms / 60_000).max(1) as u32;
+                trig_schedule = Some(RoutineSchedule::Interval {
+                    amount: mins,
+                    unit: RoutineIntervalUnit::Minutes,
+                    anchor_at: String::new(),
+                });
+            }
+            ScheduleSpec::OnceAt { .. } => {}
+        }
+    } else {
+        trig_fields.insert(
+            "trigger".to_string(),
+            WorkflowFieldValue::Text("manual".to_string()),
+        );
+    }
+    trig_fields.insert(
+        "misfire_policy".to_string(),
+        WorkflowFieldValue::Text(
+            if matches!(rec.misfire_policy, MisfirePolicy::Skip) {
+                "skip"
+            } else {
+                "run_once_on_wake"
+            }
+            .to_string(),
+        ),
+    );
+    if let Some(cid) = rec.target_chat_id {
+        trig_fields.insert(
+            "target_chat_id".to_string(),
+            WorkflowFieldValue::Text(cid.to_string()),
+        );
+    }
+    trig_fields.insert(
+        "deliver_to_chat".to_string(),
+        WorkflowFieldValue::Bool(rec.deliver_to_chat),
+    );
+    nodes.push(WorkflowNode {
+        id: "trigger-1".to_string(),
+        kind: WorkflowNodeKind::Trigger,
+        at: next_pt(&mut col),
+        size: None,
+        locked: None,
+        fields: trig_fields,
+        schedule: trig_schedule,
+    });
+    let mut prev_id = "trigger-1".to_string();
+
+    let mut step_counter = 1usize;
+    let push_chained = |nodes: &mut Vec<WorkflowNode>,
+                        edges: &mut Vec<WorkflowEdge>,
+                        prev: &mut String,
+                        node: WorkflowNode,
+                        port_type: WorkflowPortType| {
+        let to_id = node.id.clone();
+        edges.push(WorkflowEdge {
+            id: format!("{prev}>{to_id}"),
+            from: prev.clone(),
+            to: to_id.clone(),
+            port_type,
+            branch: None,
+        });
+        nodes.push(node);
+        *prev = to_id;
+    };
+
+    // 2. Execution steps
+    for fnode in &rec.workflow.nodes {
+        match &fnode.kind {
+            FlowNodeKind::Trigger { .. } => {}
+            FlowNodeKind::AiStep {
+                prompt_template,
+                model,
+                max_tokens,
+                bound_plugin_app_ids,
+                bound_plugin_automation_id,
+            } => {
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "task".to_string(),
+                    WorkflowFieldValue::Text(prompt_template.clone()),
+                );
+                if let Some(ref bot_id) = rec.owner_bot_id {
+                    fields.insert(
+                        "agentId".to_string(),
+                        WorkflowFieldValue::Text(bot_id.clone()),
+                    );
+                }
+                if !fnode.title.trim().is_empty() {
+                    fields.insert(
+                        "stepName".to_string(),
+                        WorkflowFieldValue::Text(fnode.title.clone()),
+                    );
+                }
+                if let Some(m) = model {
+                    fields.insert("model".to_string(), WorkflowFieldValue::Text(m.clone()));
+                }
+                if let Some(mt) = max_tokens {
+                    fields.insert(
+                        "max_tokens".to_string(),
+                        WorkflowFieldValue::Text(mt.to_string()),
+                    );
+                }
+                if let Some(first_pid) = bound_plugin_app_ids.first() {
+                    fields.insert(
+                        "pluginAppId".to_string(),
+                        WorkflowFieldValue::Text(first_pid.clone()),
+                    );
+                }
+                if bound_plugin_app_ids.len() > 1 {
+                    if let Ok(raw) = serde_json::to_string(bound_plugin_app_ids) {
+                        fields.insert(
+                            "boundPluginAppIds".to_string(),
+                            WorkflowFieldValue::Text(raw),
+                        );
+                    }
+                }
+                if let Some(aid) = bound_plugin_automation_id {
+                    fields.insert(
+                        "pluginAutomationId".to_string(),
+                        WorkflowFieldValue::Text(aid.clone()),
+                    );
+                }
+                let nid = format!("agent-{step_counter}");
+                step_counter += 1;
+                push_chained(
+                    &mut nodes,
+                    &mut edges,
+                    &mut prev_id,
+                    WorkflowNode {
+                        id: nid,
+                        kind: WorkflowNodeKind::Agent,
+                        at: next_pt(&mut col),
+                        size: None,
+                        locked: None,
+                        fields,
+                        schedule: None,
+                    },
+                    WorkflowPortType::Text,
+                );
+            }
+            FlowNodeKind::Approval { reason_template } => {
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "question".to_string(),
+                    WorkflowFieldValue::Text(reason_template.clone()),
+                );
+                let nid = format!("approve-{step_counter}");
+                step_counter += 1;
+                push_chained(
+                    &mut nodes,
+                    &mut edges,
+                    &mut prev_id,
+                    WorkflowNode {
+                        id: nid,
+                        kind: WorkflowNodeKind::Approval,
+                        at: next_pt(&mut col),
+                        size: None,
+                        locked: None,
+                        fields,
+                        schedule: None,
+                    },
+                    WorkflowPortType::Json,
+                );
+            }
+            FlowNodeKind::Run { ops, .. } => {
+                for op in ops {
+                    let mut fields = BTreeMap::new();
+                    if !fnode.title.trim().is_empty() {
+                        fields.insert(
+                            "stepName".to_string(),
+                            WorkflowFieldValue::Text(fnode.title.clone()),
+                        );
+                    }
+                    let mut prefix = "run";
+                    match op {
+                        RunOp::PluginInvoke {
+                            app_id,
+                            automation_id,
+                            params,
+                            ..
+                        } => {
+                            prefix = "plugin";
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                            fields.insert(
+                                "runMode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                            fields.insert(
+                                "pluginAppId".to_string(),
+                                WorkflowFieldValue::Text(app_id.clone()),
+                            );
+                            if let Some(aid) = automation_id {
+                                fields.insert(
+                                    "pluginAutomationId".to_string(),
+                                    WorkflowFieldValue::Text(aid.clone()),
+                                );
+                            }
+                            if !params.is_empty() {
+                                if let Ok(pjson) = serde_json::to_string(params) {
+                                    fields.insert(
+                                        "pluginParams".to_string(),
+                                        WorkflowFieldValue::Text(pjson),
+                                    );
+                                }
+                            }
+                        }
+                        RunOp::WasmAutomation {
+                            app_id,
+                            automation_id,
+                            params,
+                            ..
+                        } => {
+                            prefix = "plugin";
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                            fields.insert(
+                                "runMode".to_string(),
+                                WorkflowFieldValue::Text("plugin_app".to_string()),
+                            );
+                            fields.insert(
+                                "pluginAppId".to_string(),
+                                WorkflowFieldValue::Text(app_id.clone()),
+                            );
+                            fields.insert(
+                                "pluginAutomationId".to_string(),
+                                WorkflowFieldValue::Text(automation_id.clone()),
+                            );
+                            if !params.is_empty() {
+                                if let Ok(pjson) = serde_json::to_string(params) {
+                                    fields.insert(
+                                        "pluginParams".to_string(),
+                                        WorkflowFieldValue::Text(pjson),
+                                    );
+                                }
+                            }
+                        }
+                        RunOp::ShellScript {
+                            program,
+                            interpreter,
+                            inline_script,
+                            ..
+                        } => {
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("shell_script".to_string()),
+                            );
+                            fields.insert(
+                                "interpreter".to_string(),
+                                WorkflowFieldValue::Text(
+                                    interpreter
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            if program.trim().is_empty() {
+                                                "sh".to_string()
+                                            } else {
+                                                program.clone()
+                                            }
+                                        }),
+                                ),
+                            );
+                            if let Some(code) = inline_script {
+                                fields.insert(
+                                    "inline_script".to_string(),
+                                    WorkflowFieldValue::Text(code.clone()),
+                                );
+                            } else if !program.trim().is_empty() {
+                                fields.insert(
+                                    "script_program".to_string(),
+                                    WorkflowFieldValue::Text(program.clone()),
+                                );
+                            }
+                        }
+                        RunOp::BrowserScript {
+                            app,
+                            session_namespace,
+                            ..
+                        } => {
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("browser_script".to_string()),
+                            );
+                            if let Ok(raw) = serde_json::to_string(app) {
+                                fields.insert(
+                                    "browser_app_json".to_string(),
+                                    WorkflowFieldValue::Text(raw),
+                                );
+                            }
+                            if let Some(ns) = session_namespace {
+                                fields.insert(
+                                    "session_namespace".to_string(),
+                                    WorkflowFieldValue::Text(ns.clone()),
+                                );
+                            }
+                        }
+                        RunOp::ComputerScript { app, .. } => {
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("computer_script".to_string()),
+                            );
+                            if let Some(ref target_app) = app.target_app {
+                                fields.insert(
+                                    "computer_target_app".to_string(),
+                                    WorkflowFieldValue::Text(target_app.clone()),
+                                );
+                            }
+                            if let Ok(raw) = serde_json::to_string(app) {
+                                fields.insert(
+                                    "computer_app_json".to_string(),
+                                    WorkflowFieldValue::Text(raw),
+                                );
+                            }
+                        }
+                        RunOp::HttpFetch { method, url, .. } => {
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("http_fetch".to_string()),
+                            );
+                            fields.insert(
+                                "http_method".to_string(),
+                                WorkflowFieldValue::Text(method.clone()),
+                            );
+                            fields.insert(
+                                "http_url".to_string(),
+                                WorkflowFieldValue::Text(url.clone()),
+                            );
+                        }
+                        RunOp::ToolCall {
+                            tool_name, args, ..
+                        } => {
+                            fields.insert(
+                                "run_mode".to_string(),
+                                WorkflowFieldValue::Text("tool_call".to_string()),
+                            );
+                            fields.insert(
+                                "tool_name".to_string(),
+                                WorkflowFieldValue::Text(tool_name.clone()),
+                            );
+                            if let Ok(raw) = serde_json::to_string(args) {
+                                fields.insert(
+                                    "tool_args".to_string(),
+                                    WorkflowFieldValue::Text(raw),
+                                );
+                            }
+                        }
+                        other => {
+                            if let Ok(raw) = serde_json::to_string(other) {
+                                fields.insert("op".to_string(), WorkflowFieldValue::Text(raw));
+                            }
+                        }
+                    }
+                    let nid = format!("{prefix}-{step_counter}");
+                    step_counter += 1;
+                    push_chained(
+                        &mut nodes,
+                        &mut edges,
+                        &mut prev_id,
+                        WorkflowNode {
+                            id: nid,
+                            kind: WorkflowNodeKind::Run,
+                            at: next_pt(&mut col),
+                            size: None,
+                            locked: None,
+                            fields,
+                            schedule: None,
+                        },
+                        WorkflowPortType::Json,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Final Output node reflecting delivery configuration
+    let mut out_fields = BTreeMap::new();
+    let target = if !rec.deliver_to_chat {
+        "silent"
+    } else if rec.target_chat_id.is_some() {
+        "chat-channel"
+    } else {
+        "notify"
+    };
+    out_fields.insert(
+        "target".to_string(),
+        WorkflowFieldValue::Text(target.to_string()),
+    );
+    out_fields.insert(
+        "title".to_string(),
+        WorkflowFieldValue::Text(rec.name.clone()),
+    );
+    if let Some(cid) = rec.target_chat_id {
+        out_fields.insert(
+            "target_chat_id".to_string(),
+            WorkflowFieldValue::Text(cid.to_string()),
+        );
+    }
+    push_chained(
+        &mut nodes,
+        &mut edges,
+        &mut prev_id,
+        WorkflowNode {
+            id: "output-1".to_string(),
+            kind: WorkflowNodeKind::Output,
+            at: next_pt(&mut col),
+            size: None,
+            locked: None,
+            fields: out_fields,
+            schedule: None,
+        },
+        WorkflowPortType::Text,
+    );
+
+    WorkflowGraph {
+        nodes,
+        edges,
+        strokes: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -2231,5 +3180,615 @@ mod tests {
                 && blocked_err.contains("computer_control_kill_switch_active"),
             "expected checkpoint marker on blocked CUA, got: {blocked_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn morning_brief_regression_passes_real_task_prompt_and_delivers_output() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open harness");
+        let wf_service = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+
+        let ai_driver = Arc::new(CapturingTestAiDriver::default());
+        harness.set_workflow_ai_driver(
+            Arc::clone(&ai_driver) as Arc<dyn fabushi_harness::workflows::WorkflowAiDriver>
+        );
+
+        let delivered: Arc<parking_lot::Mutex<Vec<WorkflowOutputDeliveryEvent>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let delivered_sink = Arc::clone(&delivered);
+
+        let step_exec = HarnessWorkflowStepExecutor::new(Arc::clone(&wf_service), handle.clone())
+            .with_owner_context(Some("bot-morning".to_string()), Some("user-1".to_string()))
+            .with_output_delivery_sink(Arc::new(move |ev| {
+                delivered_sink.lock().push(ev);
+            }));
+
+        let rt = FabushiBotFusionRuntime::open(&tmp.path().join("fusion"))
+            .expect("open fusion runtime")
+            .with_workflow_service(Arc::clone(&wf_service))
+            .with_workflow_executor(Arc::new(step_exec))
+            .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle,
+            )));
+
+        let (title, graph) = crate::views::openbot::build_openbot_template_graph(
+            "morningBrief",
+            "zh-CN",
+            Some("default-agent"),
+        )
+        .expect("morningBrief template");
+        assert_eq!(title, "晨间简报");
+
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: title.clone(),
+                graph: graph.clone(),
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save morningBrief");
+
+        // Trigger with exact canvas manual payload that previously caused the 63k-token bug!
+        let outcome = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id.clone(),
+                run_id: None,
+                payload: Some("Manual run from Workflows canvas".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run morningBrief");
+        assert_eq!(outcome.status, "completed");
+
+        // 1. AI driver MUST receive the real Chinese news prompt — NEVER "Manual run from Workflows canvas"!
+        {
+            let calls = ai_driver.calls.lock();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                calls[0].0.contains("查找过去一天关于 AI、初创公司的新闻"),
+                "expected real Agent task prompt, got: {}",
+                calls[0].0
+            );
+            assert!(
+                !calls[0].0.contains("Manual run from Workflows canvas"),
+                "synthetic canvas trigger payload must NEVER leak into AI prompt: {}",
+                calls[0].0
+            );
+            // Placeholder "default-agent" must fall back to real default owner bot.
+            assert_eq!(calls[0].1.as_deref(), Some("bot-morning"));
+        }
+
+        // 2. Output node (`send`) MUST genuinely deliver clean stripped text (no raw [fabushi_internal...] prefix).
+        let send_step = outcome
+            .steps
+            .iter()
+            .find(|s| s.node_id == "send")
+            .expect("send output step");
+        assert_eq!(send_step.status, "done");
+        let send_out = send_step.output.as_deref().unwrap_or("");
+        assert!(
+            send_out.contains("已投递桌面通知「晨间简报」"),
+            "expected desktop notification receipt, got: {send_out}"
+        );
+        assert!(
+            !send_out.contains(FABUSHI_INTERNAL_RUNTIME),
+            "Output node must strip diagnostic runtime wrapper: {send_out}"
+        );
+        {
+            let evs = delivered.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].target, "notify");
+            assert_eq!(evs[0].title, "晨间简报");
+            assert!(evs[0].body.contains("ai_done:"));
+            assert!(!evs[0].body.contains(FABUSHI_INTERNAL_RUNTIME));
+        }
+
+        // 3. Empty Agent node must fail fast with ai_step_missing_prompt even when Trigger outputs synthetic text.
+        let empty_agent_graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "start".into(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "collect".into(),
+                    kind: WorkflowNodeKind::Agent,
+                    at: WorkflowPoint { x: 240.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                id: "e1".into(),
+                from: "start".into(),
+                to: "collect".into(),
+                port_type: WorkflowPortType::Text,
+                branch: None,
+            }],
+            strokes: Vec::new(),
+        };
+        let saved_empty = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Empty Agent".to_string(),
+                graph: empty_agent_graph,
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save empty agent");
+        let failed_empty = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved_empty.workflow_id,
+                run_id: None,
+                payload: Some("Manual run from Workflows canvas".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("empty agent run");
+        assert_eq!(failed_empty.status, "failed");
+        assert!(
+            failed_empty
+                .steps
+                .iter()
+                .find(|s| s.node_id == "collect")
+                .and_then(|s| s.error.as_deref())
+                .unwrap_or("")
+                .contains("ai_step_missing_prompt")
+        );
+        // Zero extra LLM calls burned for empty prompt!
+        assert_eq!(ai_driver.calls.lock().len(), 1);
+
+        // 4. sync_studio_workflow_to_harness MUST sync "晨间简报" daily 08:00 schedule + real prompt!
+        let synced = sync_studio_workflow_to_harness(
+            &wf_service,
+            &saved.workflow_id,
+            &title,
+            &graph,
+            false,
+        )
+        .expect("sync morningBrief");
+        assert!(synced);
+        let stored = wf_service
+            .get_workflow(&format!("studio_{}", saved.workflow_id))
+            .expect("get synced morningBrief")
+            .expect("morningBrief stored");
+        assert_eq!(stored.mode, WorkflowExecutionMode::AiPrompt);
+        assert!(stored.deliver_to_chat);
+        assert_eq!(
+            stored.schedule,
+            Some(ScheduleSpec::Cron {
+                expression: "0 8 * * *".to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn canvas_multi_node_plugin_chain_and_bot_binding_execute_end_to_end() {
+        use async_trait::async_trait;
+        use fabushi_harness::workflows::{
+            AiStepOutcome, AiStepRequest, SelfHealPatchProposal, WorkflowAiDriver,
+        };
+        use parking_lot::Mutex;
+
+        struct PluginAwareAiDriver {
+            seen: Arc<Mutex<Vec<AiStepRequest>>>,
+        }
+        #[async_trait]
+        impl WorkflowAiDriver for PluginAwareAiDriver {
+            async fn run_ai_step(
+                &self,
+                prompt: &str,
+                _model: Option<&str>,
+                _max_tokens: Option<u32>,
+            ) -> Result<AiStepOutcome, String> {
+                Ok(AiStepOutcome {
+                    output: json!({ "response_text": format!("legacy:{prompt}") }),
+                    tokens_used: 5,
+                })
+            }
+
+            async fn run_ai_step_with_request(
+                &self,
+                req: &AiStepRequest,
+            ) -> Result<AiStepOutcome, String> {
+                self.seen.lock().push(req.clone());
+                Ok(AiStepOutcome {
+                    output: json!({
+                        "response_text": format!(
+                            "bot_summary[plugins={}]: {}",
+                            req.bound_plugin_app_ids.join(","),
+                            req.prompt
+                        )
+                    }),
+                    tokens_used: 21,
+                })
+            }
+
+            async fn propose_self_heal_patch(
+                &self,
+                _workflow: &DurableWorkflow,
+                _failed_node: &FlowNode,
+                _error_summary: &str,
+            ) -> Result<SelfHealPatchProposal, String> {
+                Err("not used".to_string())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open harness");
+        let wf_service = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+
+        // Register Plugin A (pure-script fetcher) and Plugin B (pure-script transformer reading upstream)
+        // in Layer-1 FabushiWorkflowService with source_plugin_app_id ownership.
+        let plugin_a_script = r#"
+cat > "$FABUSHI_OUTPUT" <<'EOF'
+{"status":"ok","summary":"ticker=NVDA price=142.50","notify":false}
+EOF
+"#;
+        let plugin_b_script = r#"
+python3 - <<'PY'
+import json, os
+inp = json.load(open(os.environ["FABUSHI_INPUT"]))
+raw = json.dumps(inp, ensure_ascii=False)
+assert "NVDA" in raw and "142.50" in raw, f"missing upstream from Plugin A: {raw}"
+out = {
+    "status": "ok",
+    "summary": "enriched:NVDA@142.50:signal=BUY",
+    "notify": True,
+}
+open(os.environ["FABUSHI_OUTPUT"], "w").write(json.dumps(out))
+PY
+"#;
+        wf_service
+            .create_workflow(CreateWorkflowInput {
+                owner_bot_id: None,
+                owner_user_id: None,
+                target_chat_id: None,
+                deliver_to_chat: false,
+                mode: WorkflowExecutionMode::ZeroTokenScript,
+                workflow: DurableWorkflow::inline_script(
+                    "plugin.fetcher.quote",
+                    "Quote Fetcher",
+                    "manual",
+                    "sh",
+                    plugin_a_script,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some(30),
+                ),
+                schedule: None,
+                misfire_policy: MisfirePolicy::Skip,
+                enabled: true,
+                source_plugin_app_id: Some("com.fabushi.quote-fetcher".to_string()),
+                source_plugin_automation_id: Some("quote".to_string()),
+                has_plugin_ui: false,
+            })
+            .expect("register Plugin A");
+
+        wf_service
+            .create_workflow(CreateWorkflowInput {
+                owner_bot_id: None,
+                owner_user_id: None,
+                target_chat_id: None,
+                deliver_to_chat: false,
+                mode: WorkflowExecutionMode::ZeroTokenScript,
+                workflow: DurableWorkflow::inline_script(
+                    "plugin.analyzer.score",
+                    "Signal Analyzer",
+                    "manual",
+                    "sh",
+                    plugin_b_script,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Some(30),
+                ),
+                schedule: None,
+                misfire_policy: MisfirePolicy::Skip,
+                enabled: true,
+                source_plugin_app_id: Some("com.fabushi.signal-analyzer".to_string()),
+                source_plugin_automation_id: Some("score".to_string()),
+                has_plugin_ui: true,
+            })
+            .expect("register Plugin B");
+
+        let seen_ai = Arc::new(Mutex::new(Vec::new()));
+        harness.set_workflow_ai_driver(Arc::new(PluginAwareAiDriver {
+            seen: Arc::clone(&seen_ai),
+        }));
+
+        let delivered: Arc<Mutex<Vec<WorkflowOutputDeliveryEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let delivered_sink = Arc::clone(&delivered);
+        let step_exec = HarnessWorkflowStepExecutor::new(Arc::clone(&wf_service), handle.clone())
+            .with_owner_context(Some("bot-alpha".to_string()), Some("user-1".to_string()))
+            .with_output_delivery_sink(Arc::new(move |ev| {
+                delivered_sink.lock().push(ev);
+            }));
+
+        let rt = FabushiBotFusionRuntime::open(&tmp.path().join("fusion"))
+            .expect("open fusion runtime")
+            .with_workflow_service(Arc::clone(&wf_service))
+            .with_workflow_executor(Arc::new(step_exec))
+            .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle,
+            )));
+
+        // Build multi-node Canvas graph:
+        // [Trigger] -> [Run(plugin_app: Plugin A)] -> [Run(plugin_app: Plugin B)] -> [Agent(Bot + Plugin B)] -> [Output]
+        let graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "trig-1".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 40.0, y: 80.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([(
+                        "trigger".to_string(),
+                        WorkflowFieldValue::Text("manual".to_string()),
+                    )]),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "plugin-a".to_string(),
+                    kind: WorkflowNodeKind::Run,
+                    at: WorkflowPoint { x: 420.0, y: 80.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([
+                        (
+                            "runMode".to_string(),
+                            WorkflowFieldValue::Text("plugin_app".to_string()),
+                        ),
+                        (
+                            "pluginAppId".to_string(),
+                            WorkflowFieldValue::Text("com.fabushi.quote-fetcher".to_string()),
+                        ),
+                        (
+                            "pluginAutomationId".to_string(),
+                            WorkflowFieldValue::Text("quote".to_string()),
+                        ),
+                    ]),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "plugin-b".to_string(),
+                    kind: WorkflowNodeKind::Run,
+                    at: WorkflowPoint { x: 800.0, y: 80.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([
+                        (
+                            "runMode".to_string(),
+                            WorkflowFieldValue::Text("plugin_app".to_string()),
+                        ),
+                        (
+                            "pluginAppId".to_string(),
+                            WorkflowFieldValue::Text("com.fabushi.signal-analyzer".to_string()),
+                        ),
+                        (
+                            "pluginAutomationId".to_string(),
+                            WorkflowFieldValue::Text("score".to_string()),
+                        ),
+                    ]),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "agent-1".to_string(),
+                    kind: WorkflowNodeKind::Agent,
+                    at: WorkflowPoint { x: 1180.0, y: 80.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([
+                        (
+                            "agentId".to_string(),
+                            WorkflowFieldValue::Text("bot-research".to_string()),
+                        ),
+                        (
+                            "task".to_string(),
+                            WorkflowFieldValue::Text("Draft concise trading alert".to_string()),
+                        ),
+                        (
+                            "pluginAppId".to_string(),
+                            WorkflowFieldValue::Text("com.fabushi.signal-analyzer".to_string()),
+                        ),
+                        (
+                            "pluginAutomationId".to_string(),
+                            WorkflowFieldValue::Text("score".to_string()),
+                        ),
+                    ]),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "out-1".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 1560.0, y: 80.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([
+                        (
+                            "target".to_string(),
+                            WorkflowFieldValue::Text("notify".to_string()),
+                        ),
+                        (
+                            "title".to_string(),
+                            WorkflowFieldValue::Text("Plugin Pipeline Alert".to_string()),
+                        ),
+                    ]),
+                    schedule: None,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    id: "e1".to_string(),
+                    from: "trig-1".to_string(),
+                    to: "plugin-a".to_string(),
+                    port_type: WorkflowPortType::Json,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e2".to_string(),
+                    from: "plugin-a".to_string(),
+                    to: "plugin-b".to_string(),
+                    port_type: WorkflowPortType::Json,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e3".to_string(),
+                    from: "plugin-b".to_string(),
+                    to: "agent-1".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e4".to_string(),
+                    from: "agent-1".to_string(),
+                    to: "out-1".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+            ],
+            strokes: Vec::new(),
+        };
+
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Multi-Plugin Bot Pipeline".to_string(),
+                graph: graph.clone(),
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save multi-plugin canvas workflow");
+
+        let outcome = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id.clone(),
+                run_id: None,
+                payload: Some("Manual run from Workflows canvas".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run multi-plugin canvas workflow");
+        assert_eq!(outcome.status, "completed", "steps: {:?}", outcome.steps);
+
+        // Plugin A & Plugin B both ran at 0 tokens and passed live data downstream.
+        let step_a = outcome
+            .steps
+            .iter()
+            .find(|s| s.node_id == "plugin-a")
+            .expect("plugin-a step");
+        assert_eq!(step_a.status, "done");
+        assert!(step_a.output.as_deref().unwrap_or("").contains("0 Token"));
+        assert!(step_a.output.as_deref().unwrap_or("").contains("NVDA"));
+
+        let step_b = outcome
+            .steps
+            .iter()
+            .find(|s| s.node_id == "plugin-b")
+            .expect("plugin-b step");
+        assert_eq!(step_b.status, "done");
+        assert!(step_b.output.as_deref().unwrap_or("").contains("0 Token"));
+        assert!(
+            step_b
+                .output
+                .as_deref()
+                .unwrap_or("")
+                .contains("enriched:NVDA@142.50:signal=BUY"),
+            "Plugin B must receive Plugin A output, got {:?}",
+            step_b.output
+        );
+
+        // Agent node received upstream from Plugin B AND bound_plugin_app_ids/automation_id!
+        {
+            let calls = seen_ai.lock();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].owner_bot_id.as_deref(), Some("bot-research"));
+            assert_eq!(
+                calls[0].bound_plugin_app_ids,
+                vec!["com.fabushi.signal-analyzer".to_string()]
+            );
+            assert_eq!(
+                calls[0].bound_plugin_automation_id.as_deref(),
+                Some("score")
+            );
+            assert!(
+                calls[0].prompt.contains("enriched:NVDA@142.50:signal=BUY"),
+                "Agent prompt must include Plugin B output: {}",
+                calls[0].prompt
+            );
+        }
+
+        // Output node delivered stripped summary cleanly.
+        {
+            let evs = delivered.lock();
+            assert_eq!(evs.len(), 1);
+            assert!(evs[0].body.contains("bot_summary[plugins=com.fabushi.signal-analyzer]"));
+            assert!(!evs[0].body.contains(FABUSHI_INTERNAL_RUNTIME));
+        }
+
+        // Sync to Layer-1 & project back to Canvas graph: preserves PluginInvoke + bound plugins!
+        let synced = sync_studio_workflow_to_harness(
+            &wf_service,
+            &saved.workflow_id,
+            "Multi-Plugin Bot Pipeline",
+            &graph,
+            false,
+        )
+        .expect("sync multi-plugin canvas workflow to harness");
+        assert!(synced);
+        let stored = wf_service
+            .get_workflow(&format!("studio_{}", saved.workflow_id))
+            .expect("get stored workflow")
+            .expect("workflow persisted in service");
+        assert_eq!(stored.mode, WorkflowExecutionMode::HybridWorkflow);
+        assert!(stored.workflow.has_plugin_invoke());
+
+        let projected = durable_workflow_to_canvas_graph(&stored);
+        let plugin_nodes: Vec<_> = projected
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == WorkflowNodeKind::Run && node_field_str(n, "runMode") == Some("plugin_app")
+            })
+            .collect();
+        assert_eq!(plugin_nodes.len(), 2);
+        let agent_node = projected
+            .nodes
+            .iter()
+            .find(|n| n.kind == WorkflowNodeKind::Agent)
+            .expect("projected Agent node");
+        assert_eq!(
+            node_field_str(agent_node, "pluginAppId"),
+            Some("com.fabushi.signal-analyzer")
+        );
+        assert_eq!(node_field_str(agent_node, "pluginAutomationId"), Some("score"));
     }
 }

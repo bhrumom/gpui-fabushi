@@ -6,10 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
+use crate::views::app_shell::bot_fusion_runtime::{
+    FabushiBotFusionRuntime, WorkflowSaveRequest,
+};
 use crate::views::app_shell::fabushi_local_harness::FABUSHI_STATE_DB_FILE;
 use crate::views::app_shell::workflow_executors::{
-    HarnessRoutineStepExecutor, HarnessWorkflowStepExecutor,
+    HarnessRoutineStepExecutor, HarnessWorkflowStepExecutor, durable_workflow_to_canvas_graph,
+    sync_studio_workflow_to_harness,
 };
 use fabushi_harness::storage::FabushiStateDb;
 use fabushi_harness::workflows::{
@@ -21,6 +24,11 @@ use gpui::*;
 use crate::theme::TdesktopThemePalette;
 use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 
+use super::automations_studio::{
+    AutomationHostEffect, AutomationInputTarget, AutomationStudioAction, AutomationsStudioState,
+    build_run_inputs_json,
+};
+use super::automations_studio_view::render_automations_studio;
 use super::secondary_pages::{
     CreditLedgerEntry, LibraryPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
     UsageOpenPopover, render_credits_wallet_interactive, render_library_panel,
@@ -28,12 +36,14 @@ use super::secondary_pages::{
 };
 use super::shell_state::{OpenBotPage, OpenBotShellState, ServerPlatform, UsageRingMetric};
 use super::workflow_canvas::{
-    WorkflowCanvasState, WorkflowInkTool, WorkflowSubToolPanel, WorkflowTextInputTarget,
+    InstalledPluginPickerItem, WorkflowCanvasState, WorkflowStudioViewMode, WorkflowSubToolPanel,
+    WorkflowTextInputTarget,
 };
 use super::workflow_interactive::{
     WorkflowUiAction, apply_workflow_ui_action, handle_canvas_pointer_down,
     handle_canvas_pointer_move, handle_canvas_pointer_up, handle_canvas_scroll_wheel,
     handle_node_pointer_down, hydrate_workflows_from_runtime, render_workflow_canvas_interactive,
+    render_workflow_view_mode_switcher,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -57,6 +67,18 @@ pub enum OpenBotWorkspaceEvent {
     OpenConnectProviderModal { initial_provider_id: Option<String> },
     OpenBillingSettings,
     OpenSettingsRouter,
+    /// Launches an installed `.zip` plugin's UI tab (`has_plugin_ui == true`).
+    OpenPluginApp { app_id: String },
+    /// Opens Desktop's native `.zip`/`.tar.gz` plugin archive import & preflight dialog.
+    ImportPluginArchive,
+    /// Packages and installs an automation as a local 0-Token `.zip` plugin package.
+    DistillAutomationToPluginZip { workflow_id: String },
+    /// Exports an automation as a deterministic standard `.zip` plugin package file.
+    ExportAutomationPluginZip { workflow_id: String },
+    /// Notifies `AppShell` to refresh Global Tasks Cron sync and ensure background scheduler is active.
+    AutomationsChanged,
+    /// Surfaces a non-chat status toast in `AppShell`.
+    ShowToast { message: String, duration_ms: u64 },
 }
 
 impl EventEmitter<OpenBotWorkspaceEvent> for OpenBotWorkspaceShell {}
@@ -73,6 +95,7 @@ pub struct OpenBotWorkspaceShell {
     pub usage_rings: Vec<UsageRingMetric>,
     pub usage_credits: UsageAndCreditsState,
     pub library_panel: LibraryPanelState,
+    pub automations_studio: AutomationsStudioState,
     pub workflow_canvas: WorkflowCanvasState,
     pub agents: Vec<WorkspaceAgentEntry>,
     pub window_width_px: u32,
@@ -113,6 +136,7 @@ impl OpenBotWorkspaceShell {
             usage_rings: Vec::new(),
             usage_credits: UsageAndCreditsState::default(),
             library_panel: LibraryPanelState::default(),
+            automations_studio: AutomationsStudioState::new(),
             workflow_canvas: WorkflowCanvasState::empty_workspace(),
             agents: Vec::new(),
             window_width_px: 1200,
@@ -316,9 +340,155 @@ impl OpenBotWorkspaceShell {
         self.workflow_canvas.available_agents = merged;
     }
 
+    pub fn sync_installed_plugins(&mut self, plugins: Vec<InstalledPluginPickerItem>) {
+        self.workflow_canvas.available_plugins = plugins.clone();
+        self.automations_studio.available_plugins = plugins;
+    }
+
+    pub fn workflow_view_mode(&self) -> WorkflowStudioViewMode {
+        self.workflow_canvas.view_mode
+    }
+
+    /// Switches seamlessly between `画布编排` (`Canvas`) and `列表与历史` (`Automations`),
+    /// synchronizing live state and preserving the user's selected workflow across both views.
+    pub fn set_workflow_view_mode(&mut self, mode: WorkflowStudioViewMode) {
+        if self.workflow_canvas.view_mode == mode {
+            return;
+        }
+        self.workflow_canvas.close_transient_menus();
+        self.workflow_canvas.active_text_input = WorkflowTextInputTarget::None;
+        self.automations_studio.active_input = AutomationInputTarget::None;
+        let lang = self.lang_id.clone();
+
+        match mode {
+            WorkflowStudioViewMode::Automations => {
+                self.workflow_canvas.view_mode = WorkflowStudioViewMode::Automations;
+                let active_canvas_id = self
+                    .workflow_canvas
+                    .has_active_workflow
+                    .then(|| self.workflow_canvas.workflow_id.clone())
+                    .filter(|id| !id.trim().is_empty());
+                let active_title = self.workflow_canvas.title.clone();
+                let active_graph = self.workflow_canvas.graph.clone();
+                let active_paused = self.workflow_canvas.paused;
+
+                if let Some((svc, _)) = self.resolve_workflow_service_and_handle() {
+                    if let Some(ref cid) = active_canvas_id {
+                        let _ = sync_studio_workflow_to_harness(
+                            &svc,
+                            cid,
+                            &active_title,
+                            &active_graph,
+                            active_paused,
+                        );
+                    }
+                    self.automations_studio.hydrate_from_service(&svc, &lang);
+                    if let Some(ref cid) = active_canvas_id {
+                        let studio_prefixed = format!("studio_{cid}");
+                        if let Some(found) = self.automations_studio.items.iter().find(|it| {
+                            it.workflow_id == *cid || it.workflow_id == studio_prefixed
+                        }) {
+                            self.automations_studio.selected_id = Some(found.workflow_id.clone());
+                            self.automations_studio.sync_detail_draft_from_selected(true);
+                        }
+                    }
+                }
+            }
+            WorkflowStudioViewMode::Canvas => {
+                self.workflow_canvas.view_mode = WorkflowStudioViewMode::Canvas;
+                if let Some(selected_wf_id) = self.automations_studio.selected_id.clone() {
+                    self.open_automation_in_canvas(&selected_wf_id);
+                } else if !self.workflow_canvas.hydrated_from_store {
+                    self.hydrate_workflows_live();
+                }
+            }
+        }
+    }
+
+    /// Focuses or materializes a Layer-1 automation (`workflow_id`) directly onto the interactive
+    /// Workflow Canvas and flips into `WorkflowStudioViewMode::Canvas`.
+    pub fn open_automation_in_canvas(&mut self, workflow_id: &str) {
+        let trimmed = workflow_id.trim();
+        self.workflow_canvas.view_mode = WorkflowStudioViewMode::Canvas;
+        self.workflow_canvas.close_transient_menus();
+        self.automations_studio.active_input = AutomationInputTarget::None;
+        if trimmed.is_empty() {
+            return;
+        }
+        let lang = self.lang_id.clone();
+        let data_dir = self.data_dir.clone();
+        let svc_opt = self.resolve_workflow_service_and_handle().map(|(s, _)| s);
+        let Some(rt) = self.ensure_workflow_runtime() else {
+            return;
+        };
+
+        // 1. Prefer an existing native Canvas workflow (direct match or `studio_<canvas_id>`).
+        let stripped = trimmed.strip_prefix("studio_").unwrap_or(trimmed);
+        let existing_canvas_id = if matches!(rt.workflows().get_workflow(stripped), Ok(Some(_))) {
+            Some(stripped.to_string())
+        } else if matches!(rt.workflows().get_workflow(trimmed), Ok(Some(_))) {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+
+        let target_canvas_id = if let Some(cid) = existing_canvas_id {
+            cid
+        } else if let Some(rec) = svc_opt
+            .as_deref()
+            .and_then(|s| s.get_workflow(trimmed).ok().flatten())
+        {
+            let projected_graph = durable_workflow_to_canvas_graph(&rec);
+            match rt.workflows().save_workflow(WorkflowSaveRequest {
+                workflow_id: Some(rec.workflow_id.clone()),
+                title: rec.name.clone(),
+                graph: projected_graph,
+                raw_json_bytes: None,
+                allow_loops: true,
+                base_revision: None,
+            }) {
+                Ok(saved) => saved.workflow_id,
+                Err(_) => return,
+            }
+        } else {
+            return;
+        };
+
+        hydrate_workflows_from_runtime(&mut self.workflow_canvas, &rt, &data_dir);
+        apply_workflow_ui_action(
+            &mut self.workflow_canvas,
+            WorkflowUiAction::SelectWorkflow(target_canvas_id),
+            Some(rt.as_ref()),
+            Some(data_dir.as_path()),
+            &lang,
+        );
+        self.workflow_canvas.view_mode = WorkflowStudioViewMode::Canvas;
+    }
+
+    pub fn resolve_workflow_service_and_handle(
+        &mut self,
+    ) -> Option<(Arc<FabushiWorkflowService>, tokio::runtime::Handle)> {
+        let handle = self
+            .preferred_tokio_handle
+            .clone()
+            .or_else(Self::standalone_workflow_tokio_handle)?;
+        if let Some(ref svc) = self.preferred_workflow_service {
+            return Some((Arc::clone(svc), handle));
+        }
+        let rt = self.ensure_workflow_runtime()?;
+        let svc = rt.workflow_service()?.clone();
+        Some((svc, handle))
+    }
+
     pub fn hydrate_workflows_live(&mut self) {
+        let lang = self.lang_id.clone();
+        if let Some((svc, _)) = self.resolve_workflow_service_and_handle() {
+            self.automations_studio.hydrate_from_service(&svc, &lang);
+        }
         let prev_id = self.workflow_canvas.workflow_id.clone();
         let was_hydrated = self.workflow_canvas.hydrated_from_store;
+        let preserved_mode = self.workflow_canvas.view_mode;
+        let preserved_plugins = self.workflow_canvas.available_plugins.clone();
         if let Some(rt) = self.ensure_workflow_runtime() {
             hydrate_workflows_from_runtime(&mut self.workflow_canvas, &rt, &self.data_dir);
             if self.workflow_canvas.has_active_workflow
@@ -330,6 +500,8 @@ impl OpenBotWorkspaceShell {
         } else if !self.workflow_canvas.hydrated_from_store {
             self.workflow_canvas = WorkflowCanvasState::empty_workspace();
             self.workflow_canvas.hydrated_from_store = true;
+            self.workflow_canvas.view_mode = preserved_mode;
+            self.workflow_canvas.available_plugins = preserved_plugins;
         }
     }
 
@@ -354,8 +526,50 @@ impl OpenBotWorkspaceShell {
         self.hydrate_workflows_live();
     }
 
-    /// Executes an interactive Workflows Studio action against state + live per-account persistence.
+    /// Opens the unified Automations Studio (`列表与历史`) view and optionally focuses a specific workflow ID.
+    pub fn open_automations_studio(&mut self, select_workflow_id: Option<&str>) {
+        self.workflow_canvas.view_mode = WorkflowStudioViewMode::Automations;
+        self.open_workflows_page();
+        if let Some(wf_id) = select_workflow_id {
+            let trimmed = wf_id.trim();
+            if !trimmed.is_empty() {
+                self.automations_studio.create_draft.open = false;
+                self.automations_studio.selected_id = Some(trimmed.to_string());
+                self.automations_studio.sync_detail_draft_from_selected(true);
+            }
+        }
+    }
+
+    /// Executes an interactive Workflows Studio action, honoring the active Dual-View mode
+    /// (`画布编排` ↔ `列表与历史`) and keeping Canvas + Automations Studio synchronized.
     pub fn dispatch_workflow_action(&mut self, action: WorkflowUiAction) {
+        if let WorkflowUiAction::SetViewMode(mode) = action {
+            self.set_workflow_view_mode(mode);
+            return;
+        }
+        if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+            && matches!(action, WorkflowUiAction::CreateNewWorkflow)
+        {
+            let lang = self.lang_id.clone();
+            let _ = self.automations_studio.apply_action(
+                AutomationStudioAction::OpenCreateModal {
+                    zero_token_script: false,
+                },
+                None,
+                &lang,
+            );
+            return;
+        }
+        let should_refresh_automations = matches!(
+            action,
+            WorkflowUiAction::RunWorkflow { .. }
+                | WorkflowUiAction::DryRunWorkflow { .. }
+                | WorkflowUiAction::DeleteCurrentWorkflow
+                | WorkflowUiAction::TogglePaused
+                | WorkflowUiAction::SetNodePlugin { .. }
+                | WorkflowUiAction::SetRunNodeMode { .. }
+                | WorkflowUiAction::SetTriggerScheduleConfig { .. }
+        );
         let rt = self.ensure_workflow_runtime();
         let lang = self.lang_id.clone();
         let data_dir = self.data_dir.clone();
@@ -366,11 +580,27 @@ impl OpenBotWorkspaceShell {
             Some(data_dir.as_path()),
             &lang,
         );
+        if should_refresh_automations {
+            if let Some((svc, _)) = self.resolve_workflow_service_and_handle() {
+                self.automations_studio.hydrate_from_service(&svc, &lang);
+            }
+        }
     }
 
     pub fn workflow_active_input_text(&self) -> &str {
+        if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+            && self.automations_studio.has_active_text_input()
+        {
+            return self.automations_studio.active_input_text();
+        }
         match self.workflow_canvas.active_text_input {
-            WorkflowTextInputTarget::None => "",
+            WorkflowTextInputTarget::None => {
+                if self.automations_studio.has_active_text_input() {
+                    self.automations_studio.active_input_text()
+                } else {
+                    ""
+                }
+            }
             WorkflowTextInputTarget::SearchNodes => &self.workflow_canvas.search_query,
             WorkflowTextInputTarget::SearchAddMenu => &self.workflow_canvas.add_menu_query,
             _ => &self.workflow_canvas.input_buffer,
@@ -386,8 +616,18 @@ impl OpenBotWorkspaceShell {
 
     pub fn clear_active_input(&mut self) {
         if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+                && self.automations_studio.has_active_text_input()
+            {
+                self.automations_studio.clear_active_input();
+                return;
+            }
             match self.workflow_canvas.active_text_input {
-                WorkflowTextInputTarget::None => {}
+                WorkflowTextInputTarget::None => {
+                    if self.automations_studio.has_active_text_input() {
+                        self.automations_studio.clear_active_input();
+                    }
+                }
                 WorkflowTextInputTarget::SearchNodes => self.workflow_canvas.search_query.clear(),
                 WorkflowTextInputTarget::SearchAddMenu => {
                     self.workflow_canvas.add_menu_query.clear();
@@ -407,6 +647,11 @@ impl OpenBotWorkspaceShell {
             return;
         }
         if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+                && self.automations_studio.push_text(text)
+            {
+                return;
+            }
             if self.workflow_canvas.has_active_text_input() {
                 if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
                     self.workflow_canvas.search_query.push_str(text);
@@ -420,51 +665,7 @@ impl OpenBotWorkspaceShell {
                 }
                 return;
             }
-            if self.workflow_canvas.has_active_workflow
-                && !self.workflow_canvas.import_dialog_open
-                && text.chars().count() == 1
-            {
-                match text {
-                    "v" | "V" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::SetTool(
-                            WorkflowInkTool::Select,
-                        ));
-                    }
-                    "h" | "H" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::SetTool(
-                            WorkflowInkTool::Pan,
-                        ));
-                    }
-                    "p" | "P" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
-                            WorkflowSubToolPanel::Draw,
-                        ));
-                    }
-                    "n" | "N" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
-                            WorkflowSubToolPanel::Note,
-                        ));
-                    }
-                    "r" | "R" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
-                            WorkflowSubToolPanel::Shape,
-                        ));
-                    }
-                    "T" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::TidyLayout);
-                    }
-                    "!" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::FitToView);
-                    }
-                    "+" | "=" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
-                    }
-                    "-" => {
-                        self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
-                    }
-                    _ => {}
-                }
-            }
+            let _ = self.automations_studio.push_text(text);
             return;
         }
         self.active_input_draft.push_str(text);
@@ -472,6 +673,11 @@ impl OpenBotWorkspaceShell {
 
     pub fn handle_backspace(&mut self) {
         if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+                && self.automations_studio.backspace()
+            {
+                return;
+            }
             if self.workflow_canvas.has_active_text_input() {
                 if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
                     self.workflow_canvas.search_query.pop();
@@ -483,11 +689,9 @@ impl OpenBotWorkspaceShell {
                     self.workflow_canvas.input_buffer.pop();
                     self.workflow_canvas.import_error = None;
                 }
-            } else if self.workflow_canvas.has_active_workflow
-                && !self.workflow_canvas.selected_node_ids.is_empty()
-            {
-                self.dispatch_workflow_action(WorkflowUiAction::DeleteSelected);
+                return;
             }
+            let _ = self.automations_studio.backspace();
             return;
         }
         self.active_input_draft.pop();
@@ -495,10 +699,15 @@ impl OpenBotWorkspaceShell {
 
     pub fn handle_delete(&mut self) {
         if self.active_page == OpenBotPage::Workflows {
-            if !self.workflow_canvas.has_active_text_input()
-                && self.workflow_canvas.has_active_workflow
-                && !self.workflow_canvas.selected_node_ids.is_empty()
-            {
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations {
+                if self.automations_studio.has_active_text_input() {
+                    self.automations_studio.backspace();
+                }
+                return;
+            }
+            if self.workflow_canvas.has_active_text_input() {
+                self.handle_backspace();
+            } else if !self.workflow_canvas.selected_node_ids.is_empty() {
                 self.dispatch_workflow_action(WorkflowUiAction::DeleteSelected);
             }
             return;
@@ -508,11 +717,29 @@ impl OpenBotWorkspaceShell {
 
     pub fn handle_enter(&mut self, submit_mod: bool) {
         if self.active_page == OpenBotPage::Workflows {
-            if submit_mod {
-                if self.workflow_canvas.has_active_workflow {
-                    self.dispatch_workflow_action(WorkflowUiAction::RunWorkflow {
-                        from_node_id: None,
-                    });
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Automations
+                && self.automations_studio.has_active_text_input()
+            {
+                if self.automations_studio.is_multiline_input() && !submit_mod {
+                    self.automations_studio.push_text("\n");
+                    return;
+                }
+                let lang = self.lang_id.clone();
+                let svc = self
+                    .resolve_workflow_service_and_handle()
+                    .map(|(s, _)| s);
+                if self.automations_studio.create_draft.open {
+                    let _ = self.automations_studio.apply_action(
+                        AutomationStudioAction::SubmitCreate,
+                        svc.as_deref(),
+                        &lang,
+                    );
+                } else if self.automations_studio.active_input != AutomationInputTarget::Search {
+                    let _ = self.automations_studio.apply_action(
+                        AutomationStudioAction::SaveDetailChanges,
+                        svc.as_deref(),
+                        &lang,
+                    );
                 }
                 return;
             }
@@ -530,6 +757,14 @@ impl OpenBotWorkspaceShell {
 
     pub fn handle_escape(&mut self) {
         if self.active_page == OpenBotPage::Workflows {
+            if self.automations_studio.has_active_text_input() {
+                self.automations_studio.active_input = AutomationInputTarget::None;
+                return;
+            }
+            if self.automations_studio.create_draft.open {
+                self.automations_studio.create_draft.open = false;
+                return;
+            }
             if self.workflow_canvas.has_active_text_input() {
                 self.dispatch_workflow_action(WorkflowUiAction::CancelTextInput);
             } else if self.workflow_canvas.import_dialog_open {
@@ -563,53 +798,85 @@ impl OpenBotWorkspaceShell {
             chord.ctrl && !chord.meta
         };
         if self.active_page == OpenBotPage::Workflows && primary_mod && !chord.alt {
-            if chord.code.eq_ignore_ascii_case("KeyZ") {
-                if chord.shift {
-                    self.dispatch_workflow_action(WorkflowUiAction::Redo);
-                } else {
-                    self.dispatch_workflow_action(WorkflowUiAction::Undo);
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Canvas {
+                if chord.code.eq_ignore_ascii_case("KeyZ") {
+                    if chord.shift {
+                        self.dispatch_workflow_action(WorkflowUiAction::Redo);
+                    } else {
+                        self.dispatch_workflow_action(WorkflowUiAction::Undo);
+                    }
+                    return true;
                 }
-                return true;
-            }
-            if !chord.shift && chord.code.eq_ignore_ascii_case("KeyY") {
-                self.dispatch_workflow_action(WorkflowUiAction::Redo);
-                return true;
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyY") {
+                    self.dispatch_workflow_action(WorkflowUiAction::Redo);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyF") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ToggleSearch);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("Equal") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("Minus") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
+                    return true;
+                }
+                if !self.workflow_canvas.has_active_text_input() {
+                    if !chord.shift && chord.code.eq_ignore_ascii_case("KeyA") {
+                        self.dispatch_workflow_action(WorkflowUiAction::SelectAllNodes);
+                        return true;
+                    }
+                    if !chord.shift && chord.code.eq_ignore_ascii_case("KeyC") {
+                        self.dispatch_workflow_action(WorkflowUiAction::CopySelected);
+                        return true;
+                    }
+                    if !chord.shift && chord.code.eq_ignore_ascii_case("KeyV") {
+                        self.dispatch_workflow_action(WorkflowUiAction::PasteClipboard);
+                        return true;
+                    }
+                    if !chord.shift && chord.code.eq_ignore_ascii_case("KeyD") {
+                        self.dispatch_workflow_action(WorkflowUiAction::DuplicateSelected);
+                        return true;
+                    }
+                    if chord.shift && chord.code.eq_ignore_ascii_case("KeyL") {
+                        self.dispatch_workflow_action(WorkflowUiAction::ToggleLockSelected);
+                        return true;
+                    }
+                    if !chord.shift && chord.code.eq_ignore_ascii_case("Slash") {
+                        self.dispatch_workflow_action(WorkflowUiAction::ToggleHud);
+                        return true;
+                    }
+                }
+                return false;
             }
             if !chord.shift && chord.code.eq_ignore_ascii_case("KeyF") {
-                self.dispatch_workflow_action(WorkflowUiAction::ToggleSearch);
+                self.automations_studio.active_input = AutomationInputTarget::Search;
                 return true;
             }
-            if !chord.shift && chord.code.eq_ignore_ascii_case("Equal") {
-                self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
+            if !chord.shift && chord.code.eq_ignore_ascii_case("KeyN") {
+                let lang = self.lang_id.clone();
+                let _ = self.automations_studio.apply_action(
+                    AutomationStudioAction::OpenCreateModal {
+                        zero_token_script: false,
+                    },
+                    None,
+                    &lang,
+                );
                 return true;
             }
-            if !chord.shift && chord.code.eq_ignore_ascii_case("Minus") {
-                self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
-                return true;
-            }
-            if !self.workflow_canvas.has_active_text_input() {
-                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyA") {
-                    self.dispatch_workflow_action(WorkflowUiAction::SelectAllNodes);
-                    return true;
-                }
-                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyC") {
-                    self.dispatch_workflow_action(WorkflowUiAction::CopySelected);
-                    return true;
-                }
-                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyV") {
-                    self.dispatch_workflow_action(WorkflowUiAction::PasteClipboard);
-                    return true;
-                }
-                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyD") {
-                    self.dispatch_workflow_action(WorkflowUiAction::DuplicateSelected);
-                    return true;
-                }
-                if chord.shift && chord.code.eq_ignore_ascii_case("KeyL") {
-                    self.dispatch_workflow_action(WorkflowUiAction::ToggleLockSelected);
-                    return true;
-                }
-                if !chord.shift && chord.code.eq_ignore_ascii_case("Slash") {
-                    self.dispatch_workflow_action(WorkflowUiAction::ToggleHud);
+            if !chord.shift && chord.code.eq_ignore_ascii_case("KeyS") {
+                if self.automations_studio.detail_draft.dirty {
+                    let lang = self.lang_id.clone();
+                    let svc = self
+                        .resolve_workflow_service_and_handle()
+                        .map(|(s, _)| s);
+                    let _ = self.automations_studio.apply_action(
+                        AutomationStudioAction::SaveDetailChanges,
+                        svc.as_deref(),
+                        &lang,
+                    );
                     return true;
                 }
             }
@@ -661,6 +928,148 @@ impl OpenBotWorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         handle_canvas_scroll_wheel(&mut self.workflow_canvas, dx, dy, is_zoom_gesture);
+        cx.notify();
+    }
+
+    fn on_automation_studio_action(
+        &mut self,
+        action: AutomationStudioAction,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang_id.clone();
+        let svc_and_handle = self.resolve_workflow_service_and_handle();
+        let svc_opt = svc_and_handle.as_ref().map(|(s, _)| Arc::clone(s));
+        let effect = self
+            .automations_studio
+            .apply_action(action, svc_opt.as_deref(), &lang);
+
+        match effect {
+            AutomationHostEffect::None => {}
+            AutomationHostEffect::OpenInCanvas(workflow_id) => {
+                self.open_automation_in_canvas(&workflow_id);
+            }
+            AutomationHostEffect::ChangedAndToast(message) => {
+                cx.emit(OpenBotWorkspaceEvent::AutomationsChanged);
+                cx.emit(OpenBotWorkspaceEvent::ShowToast {
+                    message,
+                    duration_ms: 2_600,
+                });
+            }
+            AutomationHostEffect::ImportPluginArchive => {
+                cx.emit(OpenBotWorkspaceEvent::ImportPluginArchive);
+            }
+            AutomationHostEffect::OpenPluginUi(app_id) => {
+                cx.emit(OpenBotWorkspaceEvent::OpenPluginApp { app_id });
+            }
+            AutomationHostEffect::DistillToPluginZip(workflow_id) => {
+                cx.emit(OpenBotWorkspaceEvent::DistillAutomationToPluginZip { workflow_id });
+            }
+            AutomationHostEffect::ExportPluginZip(workflow_id) => {
+                cx.emit(OpenBotWorkspaceEvent::ExportAutomationPluginZip { workflow_id });
+            }
+            AutomationHostEffect::RunWorkflow {
+                workflow_id,
+                dry_run,
+                params,
+            } => {
+                if let Some((svc, rt_handle)) = svc_and_handle {
+                    let inputs = build_run_inputs_json(&params);
+                    let wf_id_bg = workflow_id.clone();
+                    let svc_bg = Arc::clone(&svc);
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        let join_res = rt_handle
+                            .spawn(async move {
+                                svc_bg
+                                    .run_workflow_now(&wf_id_bg, dry_run, inputs)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await;
+                        let run_res = match join_res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("Task join error: {e}")),
+                        };
+                        let _ = weak.update(app, |this, cx| {
+                            let lang_now = this.lang_id.clone();
+                            let msg = this.automations_studio.finish_async_run(
+                                &svc,
+                                &workflow_id,
+                                run_res,
+                                &lang_now,
+                            );
+                            cx.emit(OpenBotWorkspaceEvent::AutomationsChanged);
+                            cx.emit(OpenBotWorkspaceEvent::ShowToast {
+                                message: msg,
+                                duration_ms: 3_000,
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.automations_studio.running_workflow_id = None;
+                }
+            }
+            AutomationHostEffect::ResumeTakeover {
+                run_id,
+                workflow_id,
+                approve,
+            } => {
+                if let Some((svc, rt_handle)) = svc_and_handle {
+                    let decision = if !approve {
+                        fabushi_harness::ResumeDecision::Reject {
+                            reason: Some("Cancelled from Fabushi Automations Studio".to_string()),
+                        }
+                    } else if matches!(
+                        svc.get_run(&run_id).ok().flatten().map(|r| r.status),
+                        Some(fabushi_harness::WorkflowRunStatus::PausedForApproval)
+                    ) {
+                        fabushi_harness::ResumeDecision::Approve {
+                            payload: serde_json::Value::Null,
+                        }
+                    } else {
+                        fabushi_harness::ResumeDecision::TakeoverCompleted {
+                            payload: serde_json::Value::Null,
+                            resume_step_index: None,
+                        }
+                    };
+                    let rid_bg = run_id.clone();
+                    let svc_bg = Arc::clone(&svc);
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        let join_res = rt_handle
+                            .spawn(async move {
+                                svc_bg
+                                    .resume_checkpoint(&rid_bg, decision)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await;
+                        let res = match join_res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("Task join error: {e}")),
+                        };
+                        let _ = weak.update(app, |this, cx| {
+                            let lang_now = this.lang_id.clone();
+                            let msg = this.automations_studio.finish_async_run(
+                                &svc,
+                                &workflow_id,
+                                res,
+                                &lang_now,
+                            );
+                            cx.emit(OpenBotWorkspaceEvent::AutomationsChanged);
+                            cx.emit(OpenBotWorkspaceEvent::ShowToast {
+                                message: msg,
+                                duration_ms: 3_000,
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.automations_studio.running_workflow_id = None;
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -789,19 +1198,89 @@ impl Render for OpenBotWorkspaceShell {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         let body: Div = match self.active_page {
-            OpenBotPage::Workflows => render_workflow_canvas_interactive(
-                &self.workflow_canvas,
-                &palette,
-                &self.lang_id,
-                now_sec,
-                cx,
-                Self::apply_workflow_ui_action_cx,
-                Self::workflow_canvas_pointer_down,
-                Self::workflow_node_pointer_down,
-                Self::workflow_canvas_pointer_move,
-                Self::workflow_canvas_pointer_up,
-                Self::workflow_canvas_scroll_wheel,
-            ),
+            OpenBotPage::Workflows => {
+                let inner_surface = match self.workflow_canvas.view_mode {
+                    WorkflowStudioViewMode::Canvas => render_workflow_canvas_interactive(
+                        &self.workflow_canvas,
+                        &palette,
+                        &self.lang_id,
+                        now_sec,
+                        cx,
+                        Self::apply_workflow_ui_action_cx,
+                        Self::workflow_canvas_pointer_down,
+                        Self::workflow_node_pointer_down,
+                        Self::workflow_canvas_pointer_move,
+                        Self::workflow_canvas_pointer_up,
+                        Self::workflow_canvas_scroll_wheel,
+                    ),
+                    WorkflowStudioViewMode::Automations => render_automations_studio(
+                        &self.automations_studio,
+                        &palette,
+                        &self.lang_id,
+                        cx,
+                        Self::on_automation_studio_action,
+                    ),
+                };
+                if self.workflow_canvas.window_topbar_hosted {
+                    inner_surface
+                } else {
+                    let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+                    let bar_bg = if is_dark { rgb(0x15181e) } else { rgb(0xe8eaef) };
+                    let border_col = if is_dark {
+                        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
+                    } else {
+                        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+                    };
+                    let switcher = render_workflow_view_mode_switcher(
+                        self.workflow_canvas.view_mode,
+                        &palette,
+                        &self.lang_id,
+                        cx,
+                        |this, next_mode, cx| {
+                            this.set_workflow_view_mode(next_mode);
+                            cx.notify();
+                        },
+                    );
+                    div()
+                        .flex_1()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("fabushi-workflows-standalone-topbar")
+                                .h(px(38.0))
+                                .px(px(12.0))
+                                .bg(bar_bg)
+                                .border_b_1()
+                                .border_color(border_col)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary())
+                                                .child(if is_zh {
+                                                    "Fabushi 工作流与自动化"
+                                                } else {
+                                                    "Fabushi Workflows & Automations"
+                                                }),
+                                        )
+                                        .child(switcher),
+                                ),
+                        )
+                        .child(div().flex_1().min_h(px(0.0)).size_full().child(inner_surface))
+                }
+            }
             OpenBotPage::Usage => render_usage_and_credits_interactive_with_rings(
                 &self.usage_credits,
                 &self.usage_rings,
@@ -1069,6 +1548,99 @@ mod pre_auth_workflow_tests {
         assert!(
             !fresh_dir.join(FABUSHI_STATE_DB_FILE).exists(),
             "must not open a duplicate fabushi_state.db when canonical service is supplied"
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_view_canvas_and_automations_studio_share_workflows_and_plugins() {
+        use fabushi_harness::workflows::{
+            CreateWorkflowInput, DurableWorkflow, WorkflowExecutionMode,
+        };
+        use fabushi_harness::scheduler::MisfirePolicy;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = crate::views::app_shell::fabushi_local_harness::FabushiLocalHarness::open_ephemeral(
+            tmp.path(),
+            tmp.path(),
+            None,
+        )
+        .expect("open ephemeral harness");
+        let svc = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+
+        svc.create_workflow(CreateWorkflowInput {
+            owner_bot_id: Some("bot-ops".to_string()),
+            owner_user_id: None,
+            target_chat_id: None,
+            deliver_to_chat: true,
+            mode: WorkflowExecutionMode::ZeroTokenWorkflow,
+            workflow: DurableWorkflow::plugin_invoke(
+                "wf_plugin_demo",
+                "Plugin Demo Flow",
+                "manual",
+                "com.fabushi.demo-plugin",
+                Some("check".to_string()),
+                BTreeMap::new(),
+            ),
+            schedule: None,
+            misfire_policy: MisfirePolicy::Skip,
+            enabled: true,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
+        })
+        .expect("seed workflow");
+
+        let mut ws = OpenBotWorkspaceShell::with_data_dir(tmp.path().join("ws_dual"));
+        ws.set_workflow_service(Arc::clone(&svc), handle);
+        ws.sync_installed_plugins(vec![InstalledPluginPickerItem {
+            app_id: "com.fabushi.demo-plugin".to_string(),
+            slug: "demo-plugin".to_string(),
+            name: "Demo Plugin".to_string(),
+            has_ui: false,
+            has_zero_token_automations: true,
+            automation_ids: vec!["check".to_string()],
+        }]);
+        ws.open_workflows_page();
+
+        // Default view mode is Canvas, and plugins are synced to both Canvas & Automations Studio.
+        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Canvas);
+        assert_eq!(ws.workflow_canvas.available_plugins.len(), 1);
+        assert_eq!(ws.automations_studio.available_plugins.len(), 1);
+        assert_eq!(
+            ws.workflow_canvas.plugin_display_name("com.fabushi.demo-plugin"),
+            "Demo Plugin"
+        );
+
+        // Switch to Automations (`列表与历史`) via WorkflowUiAction::SetViewMode.
+        ws.dispatch_workflow_action(WorkflowUiAction::SetViewMode(
+            WorkflowStudioViewMode::Automations,
+        ));
+        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Automations);
+        assert!(
+            ws.automations_studio
+                .items
+                .iter()
+                .any(|it| it.workflow_id == "wf_plugin_demo")
+        );
+
+        // Clicking `在画布中编排` opens that exact automation as a live editable Canvas graph!
+        ws.open_automation_in_canvas("wf_plugin_demo");
+        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Canvas);
+        assert!(ws.workflow_canvas.has_active_workflow);
+        assert_eq!(ws.workflow_canvas.workflow_id, "wf_plugin_demo");
+        let plugin_node = ws
+            .workflow_canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == WorkflowNodeKind::Run)
+            .expect("projected Run(plugin_app) node");
+        assert_eq!(
+            plugin_node.fields.get("pluginAppId"),
+            Some(&WorkflowFieldValue::Text(
+                "com.fabushi.demo-plugin".to_string()
+            ))
         );
     }
 }

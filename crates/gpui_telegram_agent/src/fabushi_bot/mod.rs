@@ -1378,6 +1378,9 @@ impl FabushiBotHost {
                     schedule: Some(schedule),
                     misfire_policy: fabushi_harness::MisfirePolicy::default(),
                     enabled: job.enabled,
+                    source_plugin_app_id: None,
+                    source_plugin_automation_id: None,
+                    has_plugin_ui: false,
                 };
                 match svc.create_workflow(input) {
                     Ok(_) => migrated += 1,

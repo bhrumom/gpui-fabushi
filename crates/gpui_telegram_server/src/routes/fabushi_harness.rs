@@ -3150,6 +3150,14 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
             get(fabushi_workflows::workflows_runs_list),
         )
         .route(
+            "/api/v1/fabushi/workflows/{id}/package",
+            post(fabushi_workflows::workflows_package),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}/kv/{key}",
+            get(fabushi_workflows::workflows_kv_get).put(fabushi_workflows::workflows_kv_set),
+        )
+        .route(
             "/api/v1/fabushi/schedules/preview",
             post(fabushi_workflows::schedules_preview),
         )

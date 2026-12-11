@@ -32,6 +32,11 @@ pub enum HeadlessWasmOp {
     ReadResource { uri: String },
     ListTools,
     SlashCommand { command: String },
+    ScheduledRun {
+        automation_id: String,
+        #[serde(default)]
+        trigger_payload: Value,
+    },
 }
 
 /// Request payload for [`HostBridgeDispatcher::invoke_headless_request`].
@@ -172,6 +177,29 @@ impl HostBridgeDispatcher {
             },
             tool_name: String::new(),
             args: Value::String(args.to_string()),
+            staged_files: Vec::new(),
+            limits: None,
+        })
+    }
+
+    /// Convenience wrapper executing a cross-platform 0-Token scheduled automation headlessly
+    /// inside zero-JIT `wasmi` via `fabushi_app_invoke` (`op = "scheduled_run"`) or
+    /// `fabushi_wasm_scheduled_run`.
+    pub fn invoke_headless_scheduled_run(
+        &self,
+        app_id: &str,
+        automation_id: &str,
+        trigger_payload: Value,
+        params: Value,
+    ) -> HeadlessWasmOutcome {
+        self.invoke_headless_request(HeadlessWasmToolRequest {
+            app_id: app_id.to_string(),
+            op: HeadlessWasmOp::ScheduledRun {
+                automation_id: automation_id.to_string(),
+                trigger_payload,
+            },
+            tool_name: automation_id.to_string(),
+            args: params,
             staged_files: Vec::new(),
             limits: None,
         })
@@ -572,6 +600,37 @@ fn dispatch_guest_op(
             }
             GuestDispatchResult::MissingExport(
                 "missing `fabushi_app_invoke` / `fabushi_wasm_handle_slash` export".to_string(),
+            )
+        }
+        HeadlessWasmOp::ScheduledRun {
+            automation_id,
+            trigger_payload,
+        } => {
+            if let Some(func) = app_invoke {
+                let payload = json!({
+                    "op": "scheduled_run",
+                    "automation_id": automation_id,
+                    "trigger_payload": trigger_payload,
+                    "args": clean_args,
+                    "now_ms": now_ms,
+                })
+                .to_string();
+                return wrap_guest_call(abi.call_json_export(store, func, &payload, limits));
+            }
+            if let Ok(func) =
+                instance.get_typed_func::<(i32, i32), i32>(&*store, "fabushi_wasm_scheduled_run")
+            {
+                let payload = json!({
+                    "automation_id": automation_id,
+                    "trigger_payload": trigger_payload,
+                    "args": clean_args,
+                    "now_ms": now_ms,
+                })
+                .to_string();
+                return wrap_guest_call(abi.call_json_export(store, func, &payload, limits));
+            }
+            GuestDispatchResult::MissingExport(
+                "missing `fabushi_app_invoke` / `fabushi_wasm_scheduled_run` export".to_string(),
             )
         }
     }

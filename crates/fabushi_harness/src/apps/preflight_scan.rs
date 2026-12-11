@@ -316,6 +316,100 @@ pub(super) fn scan_fapp_text_artifact(
             }
         }
     }
+
+    let is_script_file = super::archive_automations::is_bundled_script_path(path)
+        || lower_path.ends_with(".py")
+        || lower_path.ends_with(".sh")
+        || lower_path.ends_with(".bash")
+        || lower_path.ends_with(".zsh")
+        || lower_path.ends_with(".rb")
+        || lower_path.ends_with(".ps1");
+    if is_script_file {
+        for issue in super::archive_automations::scan_script_content_safety(path, content) {
+            push_finding(
+                blockers,
+                warnings,
+                PreflightFinding {
+                    code: format!("sast.{}", issue.rule_id),
+                    severity: PreflightFindingSeverity::Blocker,
+                    path: Some(issue.path),
+                    message: issue.message,
+                    fix_hint: Some(issue.fix_hint),
+                },
+            );
+        }
+    }
+}
+
+/// Validates bundled `automations.json` / `automations/*.json` / `workflows/*.json`,
+/// `scripts/*`, and desktop-vs-mobile platform declarations for Stage-1 preflight.
+pub(super) fn scan_fapp_automations_and_platforms(
+    manifest: &FabushiAppManifestV1,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+    blockers: &mut Vec<PreflightFinding>,
+    warnings: &mut Vec<PreflightFinding>,
+) {
+    let scripts = match super::archive_automations::discover_plugin_scripts(files) {
+        Ok(s) => s,
+        Err(err) => {
+            push_finding(
+                blockers,
+                warnings,
+                PreflightFinding {
+                    code: "sast.script_safety".to_string(),
+                    severity: PreflightFindingSeverity::Blocker,
+                    path: Some("scripts/".to_string()),
+                    message: err.to_string(),
+                    fix_hint: Some(
+                        "Fix unsafe shell pipes, external OS schedulers, credential literals, or path traversal in bundled scripts."
+                            .to_string(),
+                    ),
+                },
+            );
+            Vec::new()
+        }
+    };
+    let automations =
+        match super::archive_automations::discover_plugin_automations(files, &manifest.slug) {
+            Ok(a) => a,
+            Err(err) => {
+                push_finding(
+                    blockers,
+                    warnings,
+                    PreflightFinding {
+                        code: "sast.automation_invalid".to_string(),
+                        severity: PreflightFindingSeverity::Blocker,
+                        path: Some(super::archive_automations::AUTOMATIONS_MANIFEST_PATH.to_string()),
+                        message: err.to_string(),
+                        fix_hint: Some(
+                            "Ensure `automations.json` uses valid schedules, safe archive-relative script paths, and zero forbidden OS schedulers or secret literals."
+                                .to_string(),
+                        ),
+                    },
+                );
+                Vec::new()
+            }
+        };
+    if let Err(reason) = super::archive_automations::check_platform_compatibility_for_automations(
+        manifest,
+        &automations,
+        &scripts,
+    ) {
+        push_finding(
+            blockers,
+            warnings,
+            PreflightFinding {
+                code: "automation.platform_mismatch".to_string(),
+                severity: PreflightFindingSeverity::Blocker,
+                path: Some("manifest.json".to_string()),
+                message: reason,
+                fix_hint: Some(
+                    "Set `platforms` to `[\"desktop\"]` for local script automations, or compile cross-platform scheduled logic to `logic/plugin.wasm`."
+                        .to_string(),
+                ),
+            },
+        );
+    }
 }
 
 /// Scans fetched third-party website HTML/scripts/excerpt for hard safety blockers.

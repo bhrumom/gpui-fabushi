@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fabushi_harness::apps::package_workflow_record_as_plugin;
 use fabushi_harness::{
     BrandConfigPaths, BrandEnvResolver, ComputerScriptApp, ComputerStep, CreateWorkflowInput,
     DurableWorkflow, ExecutionSurface, FABUSHI_INTERNAL_RUNTIME, FabushiStateDb,
-    FabushiWorkflowService, MisfirePolicy, QuickComputerWorkflowRequest,
-    QuickScriptWorkflowRequest, SafeWorkflowHttpClient, ScheduleSpec, VaultWorkflowSecretResolver,
-    WorkflowExecutionMode, WorkflowRecord, WorkflowRunStatus, WorkflowServiceError,
-    distill_computer_steps_to_app, format_schedule_timestamp, preview_next_runs_formatted,
-    validate_workflow,
+    FabushiWorkflowService, FlowNode, FlowNodeKind, MisfirePolicy, QuickComputerWorkflowRequest,
+    QuickScriptWorkflowRequest, RunOp, SafeWorkflowHttpClient, ScheduleSpec,
+    VaultWorkflowSecretResolver, WorkflowExecutionMode, WorkflowRecord, WorkflowRunStatus,
+    WorkflowServiceError, distill_computer_steps_to_app, format_schedule_timestamp,
+    preview_next_runs_formatted, validate_workflow,
 };
 use serde_json::{Map, Value, json};
 
@@ -105,6 +106,30 @@ pub enum WorkflowCliOp {
         timezone: Option<String>,
         count: usize,
     },
+    Package {
+        workflow_id: String,
+        out_path: PathBuf,
+        skill_file: Option<PathBuf>,
+        ui_html_file: Option<PathBuf>,
+        ui_schema_file: Option<PathBuf>,
+    },
+    Kv {
+        workflow_id: String,
+        kv_op: WorkflowKvOp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkflowKvOp {
+    Get {
+        key: String,
+    },
+    Set {
+        key: String,
+        raw_value: String,
+        force_string: bool,
+    },
+    List,
 }
 
 /// Parses `fabushi workflow <subcommand> [options]`.
@@ -215,9 +240,26 @@ pub fn parse_workflow_args(
     let mut inputs: Value = Value::Null;
     let mut limit: usize = 20;
     let mut count: usize = 5;
+    let mut value_flag: Option<String> = None;
+    let mut force_string = false;
+    let mut out_path_flag: Option<PathBuf> = None;
+    let mut skill_file_flag: Option<PathBuf> = None;
+    let mut ui_html_file_flag: Option<PathBuf> = None;
+    let mut ui_schema_file_flag: Option<PathBuf> = None;
+    let mut raw_positionals_only = false;
 
     while idx < args.len() {
         let raw = &args[idx];
+        if raw_positionals_only {
+            positionals.push(raw.clone());
+            idx += 1;
+            continue;
+        }
+        if raw == "--" {
+            raw_positionals_only = true;
+            idx += 1;
+            continue;
+        }
         if !raw.starts_with('-') || raw == "-" {
             positionals.push(raw.clone());
             idx += 1;
@@ -410,6 +452,31 @@ pub fn parse_workflow_args(
                 })?;
                 idx += 1;
             }
+            "--value" => {
+                value_flag = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--string" => {
+                force_string = true;
+                idx += 1;
+            }
+            "--out" | "-o" => {
+                out_path_flag = Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
+                idx += 1;
+            }
+            "--skill-file" | "--skill" => {
+                skill_file_flag = Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
+                idx += 1;
+            }
+            "--ui-html" => {
+                ui_html_file_flag = Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
+                idx += 1;
+            }
+            "--ui-schema" => {
+                ui_schema_file_flag =
+                    Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
+                idx += 1;
+            }
             _ => match try_consume_global(args, &mut idx, &mut opts)? {
                 GlobalConsumeResult::Consumed => idx += 1,
                 GlobalConsumeResult::HelpFlag => {
@@ -570,9 +637,98 @@ pub fn parse_workflow_args(
                 count: count.clamp(1, 50),
             }
         }
+        "package" | "export-plugin" | "pack" => {
+            let workflow_id = workflow_id_flag
+                .or_else(|| positionals.first().cloned())
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi workflow package <workflow_id> --out <file.zip> [--skill-file <SKILL.md>] [--ui-html <index.html>] [--ui-schema <schema.json>] [--json]"
+                            .into(),
+                    )
+                })?;
+            let out_path = out_path_flag.ok_or_else(|| {
+                CliError::Usage(
+                    "Missing required --out <file.zip>. Usage: fabushi workflow package <workflow_id> --out <file.zip>"
+                        .into(),
+                )
+            })?;
+            WorkflowCliOp::Package {
+                workflow_id,
+                out_path,
+                skill_file: skill_file_flag,
+                ui_html_file: ui_html_file_flag,
+                ui_schema_file: ui_schema_file_flag,
+            }
+        }
+        "kv" | "state" => {
+            let sub = positionals
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi workflow kv <get|set|list> <workflow_id> [key] [value] [--string] [--json]"
+                            .into(),
+                    )
+                })?;
+            let mut rest_idx = 1usize;
+            let workflow_id = if let Some(id) = workflow_id_flag {
+                id
+            } else {
+                let id = positionals.get(rest_idx).cloned().ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi workflow kv <get|set|list> <workflow_id> [key] [value]"
+                            .into(),
+                    )
+                })?;
+                rest_idx += 1;
+                id
+            };
+            validate_kv_segment("workflow_id", &workflow_id)?;
+            let kv_op = match sub.as_str() {
+                "get" => {
+                    let key = positionals.get(rest_idx).cloned().ok_or_else(|| {
+                        CliError::Usage(
+                            "Usage: fabushi workflow kv get <workflow_id> <key> [--json|--output text]"
+                                .into(),
+                        )
+                    })?;
+                    validate_kv_segment("key", &key)?;
+                    WorkflowKvOp::Get { key }
+                }
+                "set" => {
+                    let key = positionals.get(rest_idx).cloned().ok_or_else(|| {
+                        CliError::Usage(
+                            "Usage: fabushi workflow kv set <workflow_id> <key> <value> [--string] [--json]"
+                                .into(),
+                        )
+                    })?;
+                    validate_kv_segment("key", &key)?;
+                    let raw_value = value_flag
+                        .or_else(|| positionals.get(rest_idx + 1).cloned())
+                        .ok_or_else(|| {
+                            CliError::Usage(
+                                "Usage: fabushi workflow kv set <workflow_id> <key> <value> [--string] [--json]"
+                                    .into(),
+                            )
+                        })?;
+                    WorkflowKvOp::Set {
+                        key,
+                        raw_value,
+                        force_string,
+                    }
+                }
+                "list" | "ls" => WorkflowKvOp::List,
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown workflow kv action '{other}' (expected get|set|list)"
+                    )));
+                }
+            };
+            WorkflowCliOp::Kv { workflow_id, kv_op }
+        }
         other => {
             return Err(CliError::UnknownCommand(format!(
-                "Unknown workflow action '{other}' (expected list|show|create|validate|run|pause|resume|delete|runs|schedule-preview)"
+                "Unknown workflow action '{other}' (expected list|show|create|validate|run|pause|resume|delete|runs|schedule-preview|package|kv)"
             )));
         }
     };
@@ -608,6 +764,20 @@ fn validate_desktop_account_slug(raw: &str) -> Result<String, CliError> {
             "Invalid --desktop-account slug '{raw}': expected a single account directory name."
         ))),
     }
+}
+
+fn validate_kv_segment(label: &str, raw: &str) -> Result<(), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains([':', '\0', '\r', '\n'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CliError::Validation(format!(
+            "Invalid workflow kv {label} '{raw}': must be non-empty (<= 128 chars) with no ':', whitespace, or control characters."
+        )));
+    }
+    Ok(())
 }
 
 fn read_valid_desktop_breadcrumb_dir(primary_dir: &Path) -> Option<PathBuf> {
@@ -870,13 +1040,236 @@ fn build_cli_schedule(
 }
 
 fn workflow_kind_label(rec: &WorkflowRecord) -> &'static str {
-    if rec.workflow.has_computer_script() {
+    if rec.workflow.has_plugin_invoke() {
+        if rec.workflow.has_ai_step() {
+            "hybrid_workflow"
+        } else {
+            "plugin_invoke"
+        }
+    } else if rec.workflow.has_wasm_automation() {
+        "wasm_automation"
+    } else if rec.workflow.has_computer_script() {
         "computer_script"
     } else if rec.workflow.has_browser_script() {
         "browser_script"
     } else {
         rec.mode.as_str()
     }
+}
+
+fn collect_cli_plugin_invokes(ops: &[RunOp], out: &mut Vec<String>) {
+    for op in ops {
+        match op {
+            RunOp::PluginInvoke {
+                app_id,
+                automation_id,
+                ..
+            } => {
+                let app = app_id.trim();
+                if app.is_empty() {
+                    continue;
+                }
+                let formatted = match automation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(aid) => format!("{app}::{aid}"),
+                    None => app.to_string(),
+                };
+                if !out.iter().any(|existing| existing == &formatted) {
+                    out.push(formatted);
+                }
+            }
+            RunOp::ForEach { body, .. } => collect_cli_plugin_invokes(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_cli_workflow_plugin_refs(wf: &DurableWorkflow) -> (Vec<String>, Vec<String>) {
+    let mut invoked = Vec::new();
+    let mut bound = Vec::new();
+    for node in &wf.nodes {
+        match &node.kind {
+            FlowNodeKind::Run { ops, .. } => collect_cli_plugin_invokes(ops, &mut invoked),
+            FlowNodeKind::AiStep {
+                bound_plugin_app_ids,
+                ..
+            } => {
+                for raw in bound_plugin_app_ids {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !bound.iter().any(|existing| existing == trimmed) {
+                        bound.push(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (invoked, bound)
+}
+
+fn format_run_op_summary(op: &RunOp) -> String {
+    match op {
+        RunOp::PluginInvoke {
+            app_id,
+            automation_id,
+            ..
+        } => match automation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(aid) => format!("plugin_invoke {app_id}::{aid}"),
+            None => format!("plugin_invoke {app_id}"),
+        },
+        RunOp::WasmAutomation {
+            app_id,
+            automation_id,
+            ..
+        } => format!("wasm_automation {app_id}::{automation_id}"),
+        RunOp::ShellScript {
+            interpreter,
+            program,
+            ..
+        } => {
+            let runner = interpreter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(program.as_str());
+            format!("shell_script {runner}")
+        }
+        RunOp::BrowserScript { app, .. } => format!("browser_script {}", app.name),
+        RunOp::ComputerScript { app, .. } => format!("computer_script {}", app.name),
+        RunOp::HttpFetch { method, url, .. } => {
+            format!("http_fetch {} {}", method.to_ascii_uppercase(), url)
+        }
+        RunOp::ToolCall { tool_name, .. } => format!("tool_call {tool_name}"),
+        RunOp::Transform { output_key, .. } => match output_key.as_deref() {
+            Some(k) if !k.trim().is_empty() => format!("transform -> {k}"),
+            _ => "transform".to_string(),
+        },
+        RunOp::KvGet { key, .. } => format!("kv_get {key}"),
+        RunOp::KvSet { key, .. } => format!("kv_set {key}"),
+        RunOp::KvDedupe { state_key, .. } => format!("kv_dedupe {state_key}"),
+        RunOp::Sleep { duration_ms } => format!("sleep {duration_ms}ms"),
+        RunOp::WaitEvent { event_key } => format!("wait_event {event_key}"),
+        RunOp::ForEach {
+            items_expr, body, ..
+        } => {
+            let inner = body
+                .iter()
+                .map(format_run_op_summary)
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("for_each({items_expr}) [{inner}]")
+        }
+    }
+}
+
+fn format_flow_node_summary(node: &FlowNode) -> String {
+    match &node.kind {
+        FlowNodeKind::Trigger { source } => format!("trigger ({source})"),
+        FlowNodeKind::Run { ops, .. } => {
+            if ops.is_empty() {
+                "run (empty)".to_string()
+            } else {
+                ops.iter()
+                    .map(format_run_op_summary)
+                    .collect::<Vec<_>>()
+                    .join(" ; ")
+            }
+        }
+        FlowNodeKind::AiStep {
+            model,
+            bound_plugin_app_ids,
+            bound_plugin_automation_id,
+            ..
+        } => {
+            let mut parts = vec!["ai_step".to_string()];
+            if let Some(m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(format!("model={m}"));
+            }
+            let bound: Vec<&str> = bound_plugin_app_ids
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !bound.is_empty() {
+                parts.push(format!("bound_plugins=[{}]", bound.join(", ")));
+            }
+            if let Some(aid) = bound_plugin_automation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("bound_automation={aid}"));
+            }
+            parts.join(" ")
+        }
+        FlowNodeKind::Approval { reason_template } => format!("approval ({reason_template})"),
+    }
+}
+
+fn render_workflow_show_text(rec: &WorkflowRecord, val: &Value) -> String {
+    let mut out = String::new();
+    let state = if rec.enabled { "enabled" } else { "paused" };
+    let next = val["next_run_formatted"].as_str().unwrap_or("manual");
+    let kind = workflow_kind_label(rec);
+    let _ = writeln!(out, "Workflow: {} ({})", rec.name, rec.workflow_id);
+    let _ = writeln!(
+        out,
+        "Mode: {} | Kind: {} | Status: {} | Zero-Token: {} | Next: {}",
+        rec.mode.as_str(),
+        kind,
+        state,
+        rec.mode.is_strictly_zero_token(),
+        next
+    );
+    if !rec.description.trim().is_empty() {
+        let _ = writeln!(out, "Description: {}", rec.description.trim());
+    }
+    if let Some(app_id) = rec
+        .source_plugin_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let auto_suffix = rec
+            .source_plugin_automation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|aid| format!("::{aid}"))
+            .unwrap_or_default();
+        let ui_suffix = if rec.has_plugin_ui { " (has_ui)" } else { "" };
+        let _ = writeln!(out, "Source Plugin: {app_id}{auto_suffix}{ui_suffix}");
+    }
+    let _ = writeln!(out, "Nodes ({}):", rec.workflow.nodes.len());
+    for (idx, node) in rec.workflow.nodes.iter().enumerate() {
+        let deps = if node.depends_on.is_empty() {
+            String::new()
+        } else {
+            format!(" (after: {})", node.depends_on.join(", "))
+        };
+        let summary = format_flow_node_summary(node);
+        let _ = writeln!(
+            out,
+            "  {}. [{}] {}{}: {}",
+            idx + 1,
+            node.id,
+            node.title,
+            deps,
+            summary
+        );
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        if !runs.is_empty() {
+            let _ = writeln!(out, "Recent Runs ({}):", runs.len());
+            for r in runs.iter().take(5) {
+                let rid = r["run_id"].as_str().unwrap_or("");
+                let st = r["status"].as_str().unwrap_or("");
+                let toks = r["llm_tokens_used"].as_u64().unwrap_or(0);
+                let _ = writeln!(out, "  - {rid}\t{st}\ttokens={toks}");
+            }
+        }
+    }
+    out
 }
 
 fn enrich_record_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -> Value {
@@ -900,6 +1293,7 @@ fn enrich_record_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -> Val
         _ => None,
     };
     let next_formatted = next_ms.and_then(|ms| format_schedule_timestamp(ms, tz).ok());
+    let (invoked_plugins, bound_plugin_app_ids) = collect_cli_workflow_plugin_refs(&rec.workflow);
 
     let mut map = match serde_json::to_value(rec) {
         Ok(Value::Object(m)) => m,
@@ -930,9 +1324,35 @@ fn enrich_record_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -> Val
         Value::Bool(rec.workflow.has_shell_script()),
     );
     map.insert(
+        "has_wasm_automation".to_string(),
+        Value::Bool(rec.workflow.has_wasm_automation()),
+    );
+    map.insert(
+        "has_plugin_invoke".to_string(),
+        Value::Bool(rec.workflow.has_plugin_invoke()),
+    );
+    map.insert(
         "has_ai_step".to_string(),
         Value::Bool(rec.workflow.has_ai_step()),
     );
+    map.insert("invoked_plugins".to_string(), json!(invoked_plugins));
+    map.insert(
+        "bound_plugin_app_ids".to_string(),
+        json!(bound_plugin_app_ids),
+    );
+    map.insert(
+        "source_plugin_app_id".to_string(),
+        rec.source_plugin_app_id
+            .clone()
+            .map_or(Value::Null, Value::String),
+    );
+    map.insert(
+        "source_plugin_automation_id".to_string(),
+        rec.source_plugin_automation_id
+            .clone()
+            .map_or(Value::Null, Value::String),
+    );
+    map.insert("has_plugin_ui".to_string(), Value::Bool(rec.has_plugin_ui));
     map.insert(
         "next_run_at_ms".to_string(),
         next_ms.map_or(Value::Null, |ms| json!(ms)),
@@ -1044,6 +1464,7 @@ pub async fn execute_workflow_command(
                 "mode": eff_mode.as_str(),
                 "has_computer_script": wf.has_computer_script(),
                 "has_browser_script": wf.has_browser_script(),
+                "has_plugin_invoke": wf.has_plugin_invoke(),
                 "has_ai_step": wf.has_ai_step(),
                 "issues": report.issues,
             });
@@ -1116,7 +1537,20 @@ pub async fn execute_workflow_command(
                         (true, Some(cid)) => format!("\tchat={cid}"),
                         _ => String::new(),
                     };
-                    let _ = writeln!(out, "{id}\t{state}\t{kind}\t{next}\t{name}{chat_note}");
+                    let plugin_note = match wf["source_plugin_app_id"].as_str() {
+                        Some(app_id) if !app_id.trim().is_empty() => {
+                            if wf["has_plugin_ui"].as_bool().unwrap_or(false) {
+                                format!("\tplugin={app_id}+ui")
+                            } else {
+                                format!("\tplugin={app_id}")
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{id}\t{state}\t{kind}\t{next}\t{name}{chat_note}{plugin_note}"
+                    );
                 }
                 out
             })
@@ -1136,14 +1570,49 @@ pub async fn execute_workflow_command(
                 .filter(|_| rec.enabled)
                 .and_then(|s| svc.preview_schedule(s, 3).ok())
                 .unwrap_or_default();
+            let node_summaries: Vec<Value> = rec
+                .workflow
+                .nodes
+                .iter()
+                .map(|node| {
+                    let mut entry = json!({
+                        "id": node.id,
+                        "title": node.title,
+                        "kind": node.kind.kind_name(),
+                        "depends_on": node.depends_on,
+                        "summary": format_flow_node_summary(node),
+                    });
+                    if let FlowNodeKind::AiStep {
+                        bound_plugin_app_ids,
+                        bound_plugin_automation_id,
+                        ..
+                    } = &node.kind
+                    {
+                        if let Some(obj) = entry.as_object_mut() {
+                            if !bound_plugin_app_ids.is_empty() {
+                                obj.insert(
+                                    "bound_plugin_app_ids".to_string(),
+                                    json!(bound_plugin_app_ids),
+                                );
+                            }
+                            if let Some(aid) = bound_plugin_automation_id {
+                                obj.insert(
+                                    "bound_plugin_automation_id".to_string(),
+                                    json!(aid),
+                                );
+                            }
+                        }
+                    }
+                    entry
+                })
+                .collect();
             let mut dto = enrich_record_json(&svc, &rec);
             if let Some(obj) = dto.as_object_mut() {
+                obj.insert("node_summaries".to_string(), json!(node_summaries));
                 obj.insert("runs".to_string(), json!(runs));
                 obj.insert("next_runs".to_string(), json!(next_runs));
             }
-            render_outcome(opts, dto, 0, |val| {
-                serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
-            })
+            render_outcome(opts, dto, 0, |val| render_workflow_show_text(&rec, val))
         }
         WorkflowCliOp::Create {
             workflow_id,
@@ -1221,6 +1690,9 @@ pub async fn execute_workflow_command(
                     schedule: eff_sched,
                     misfire_policy: eff_misfire,
                     enabled: eff_enabled,
+                    source_plugin_app_id: None,
+                    source_plugin_automation_id: None,
+                    has_plugin_ui: false,
                 })
                 .map_err(map_wf_err)?
             } else if computer_app_file.is_some() || computer_steps_json.is_some() {
@@ -1319,6 +1791,9 @@ pub async fn execute_workflow_command(
                     schedule: cli_schedule,
                     misfire_policy: cli_misfire,
                     enabled,
+                    source_plugin_app_id: None,
+                    source_plugin_automation_id: None,
+                    has_plugin_ui: false,
                 })
                 .map_err(map_wf_err)?
             } else {
@@ -1407,20 +1882,50 @@ pub async fn execute_workflow_command(
             } else {
                 0
             };
-            let data = serde_json::to_value(&report).map_err(|e| {
+            let mut data = serde_json::to_value(&report).map_err(|e| {
                 CliError::Execution(format!("Failed to serialize WorkflowRunReport: {e}"))
             })?;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert(
+                    "skipped".to_string(),
+                    Value::Bool(report.status == WorkflowRunStatus::Skipped),
+                );
+                obj.insert(
+                    "needs_takeover".to_string(),
+                    Value::Bool(report.status == WorkflowRunStatus::PausedForTakeover),
+                );
+            }
             render_outcome(opts, data, exit_code, |val| {
+                let status = val["status"].as_str().unwrap_or("");
                 let mut out = format!(
                     "Run {} workflow={} status={} dry_run={} tokens={} duration_ms={} runtime={}\n",
                     val["run_id"].as_str().unwrap_or(""),
                     val["workflow_id"].as_str().unwrap_or(""),
-                    val["status"].as_str().unwrap_or(""),
+                    status,
                     val["dry_run"].as_bool().unwrap_or(false),
                     val["llm_tokens_used"].as_u64().unwrap_or(0),
                     val["duration_ms"].as_u64().unwrap_or(0),
                     val["runtime"].as_str().unwrap_or(FABUSHI_INTERNAL_RUNTIME),
                 );
+                if status == "skipped" {
+                    let _ = writeln!(
+                        out,
+                        "  SKIPPED (exit 10, no-op — no changes detected, no notification sent)"
+                    );
+                } else if status == "paused_for_takeover" {
+                    let reason = val["pending_takeover"]["reason"]
+                        .as_str()
+                        .unwrap_or("Human interaction required");
+                    let url_note = val["pending_takeover"]["page_url"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|u| format!(" ({u})"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  PAUSED_FOR_TAKEOVER (exit 20): {reason}{url_note}"
+                    );
+                }
                 if let Some(traces) = val.get("traces").and_then(Value::as_array) {
                     for trace in traces {
                         let nid = trace["node_id"].as_str().unwrap_or("");
@@ -1508,10 +2013,208 @@ pub async fn execute_workflow_command(
                     let st = r["status"].as_str().unwrap_or("");
                     let dry = r["dry_run"].as_bool().unwrap_or(false);
                     let toks = r["llm_tokens_used"].as_u64().unwrap_or(0);
-                    let _ = writeln!(out, "{rid}\t{st}\tdry_run={dry}\ttokens={toks}");
+                    let extra = match st {
+                        "skipped" => "\tno_op(exit=10)".to_string(),
+                        "paused_for_takeover" => {
+                            let reason = r["pending_takeover"]["reason"]
+                                .as_str()
+                                .unwrap_or("needs_human");
+                            format!("\ttakeover(exit=20)={reason}")
+                        }
+                        _ => String::new(),
+                    };
+                    let _ = writeln!(out, "{rid}\t{st}\tdry_run={dry}\ttokens={toks}{extra}");
                 }
                 out
             })
+        }
+        WorkflowCliOp::Package {
+            workflow_id,
+            out_path,
+            skill_file,
+            ui_html_file,
+            ui_schema_file,
+        } => {
+            let svc = open_local_workflow_service(&data_dir)?;
+            let rec = svc
+                .get_workflow(&workflow_id)
+                .map_err(map_wf_err)?
+                .ok_or_else(|| {
+                    CliError::Validation(format!("Workflow '{workflow_id}' not found"))
+                })?;
+            let skill_markdown = match skill_file {
+                Some(path) => Some(read_text_file_or_stdin(&path)?),
+                None => Some(format!(
+                    "---\nname: {}\ndescription: {}\n---\n\n# {}\n\n{}\n",
+                    rec.workflow_id,
+                    if rec.description.trim().is_empty() {
+                        format!("Fabushi automation plugin for {}", rec.name)
+                    } else {
+                        rec.description.clone()
+                    },
+                    rec.name,
+                    if rec.description.trim().is_empty() {
+                        "Standard Fabushi zero-token automation plugin (`fabushi.automation/v1`)."
+                    } else {
+                        rec.description.as_str()
+                    },
+                )),
+            };
+            let ui_html = match ui_html_file {
+                Some(path) => Some(read_text_file_or_stdin(&path)?),
+                None => None,
+            };
+            let ui_schema = match ui_schema_file {
+                Some(path) => {
+                    let raw = read_text_file_or_stdin(&path)?;
+                    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                        CliError::Validation(format!(
+                            "Invalid --ui-schema JSON in '{}': {e}",
+                            path.display()
+                        ))
+                    })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+
+            let packaged =
+                package_workflow_record_as_plugin(&rec, skill_markdown, ui_html, ui_schema, None)
+                    .map_err(|e| {
+                        CliError::Validation(format!(
+                            "Failed packaging workflow '{workflow_id}' as .zip plugin: {e}"
+                        ))
+                    })?;
+
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    CliError::Execution(format!(
+                        "Failed creating parent directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            fabushi_harness::atomic_io::write_file_atomic(&out_path, &packaged.zip_bytes, false)
+                .map_err(|e| {
+                    CliError::Execution(format!(
+                        "Failed writing plugin archive '{}': {e}",
+                        out_path.display()
+                    ))
+                })?;
+
+            let data = json!({
+                "workflow_id": rec.workflow_id,
+                "app_id": packaged.manifest.id,
+                "slug": packaged.manifest.slug,
+                "name": packaged.manifest.name,
+                "version": packaged.manifest.version,
+                "out_path": out_path.display().to_string(),
+                "package_sha256": packaged.package_sha256,
+                "file_count": packaged.file_count,
+                "size_bytes": packaged.zip_bytes.len(),
+                "requires_desktop": packaged.requires_desktop,
+                "has_ui": packaged.has_ui,
+            });
+            render_outcome(opts, data, 0, |val| {
+                format!(
+                    "Packaged workflow '{}' -> {} (app_id={}, files={}, sha256={}, ui={}, desktop_only={})\n",
+                    val["workflow_id"].as_str().unwrap_or(""),
+                    val["out_path"].as_str().unwrap_or(""),
+                    val["app_id"].as_str().unwrap_or(""),
+                    val["file_count"].as_u64().unwrap_or(0),
+                    val["package_sha256"].as_str().unwrap_or(""),
+                    val["has_ui"].as_bool().unwrap_or(false),
+                    val["requires_desktop"].as_bool().unwrap_or(false),
+                )
+            })
+        }
+        WorkflowCliOp::Kv { workflow_id, kv_op } => {
+            let svc = open_local_workflow_service(&data_dir)?;
+            let store = svc.engine().state_store();
+            match kv_op {
+                WorkflowKvOp::Get { key } => {
+                    let found_val = store.kv_get(&workflow_id, &key).map_err(|e| {
+                        CliError::Execution(format!(
+                            "Failed to read workflow KV '{workflow_id}:{key}': {e}"
+                        ))
+                    })?;
+                    let found = found_val.is_some();
+                    let data = json!({
+                        "workflow_id": workflow_id,
+                        "key": key,
+                        "found": found,
+                        "value": found_val,
+                    });
+                    render_outcome(opts, data, 0, |val| {
+                        if val["found"].as_bool() != Some(true) {
+                            return String::new();
+                        }
+                        match &val["value"] {
+                            Value::String(s) => format!("{s}\n"),
+                            other => format!("{other}\n"),
+                        }
+                    })
+                }
+                WorkflowKvOp::Set {
+                    key,
+                    raw_value,
+                    force_string,
+                } => {
+                    let value = if force_string {
+                        Value::String(raw_value)
+                    } else {
+                        serde_json::from_str::<Value>(&raw_value)
+                            .unwrap_or(Value::String(raw_value))
+                    };
+                    store.kv_set(&workflow_id, &key, &value).map_err(|e| {
+                        CliError::Execution(format!(
+                            "Failed to write workflow KV '{workflow_id}:{key}': {e}"
+                        ))
+                    })?;
+                    let data = json!({
+                        "workflow_id": workflow_id,
+                        "key": key,
+                        "stored": true,
+                        "value": value,
+                    });
+                    render_outcome(opts, data, 0, |val| {
+                        format!(
+                            "OK {}:{}\n",
+                            val["workflow_id"].as_str().unwrap_or(""),
+                            val["key"].as_str().unwrap_or(""),
+                        )
+                    })
+                }
+                WorkflowKvOp::List => {
+                    let entries = store.kv_snapshot(&workflow_id).map_err(|e| {
+                        CliError::Execution(format!(
+                            "Failed to list workflow KV for '{workflow_id}': {e}"
+                        ))
+                    })?;
+                    let total = entries.len();
+                    let data = json!({
+                        "workflow_id": workflow_id,
+                        "entries": entries,
+                        "total": total,
+                    });
+                    render_outcome(opts, data, 0, |val| {
+                        let mut out = String::new();
+                        if let Some(obj) = val.get("entries").and_then(Value::as_object) {
+                            if obj.is_empty() {
+                                return "No workflow KV entries.\n".to_string();
+                            }
+                            for (k, v) in obj {
+                                let rendered = match v {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                let _ = writeln!(out, "{k}\t{rendered}");
+                            }
+                        }
+                        out
+                    })
+                }
+            }
         }
     }
 }
@@ -2130,4 +2833,458 @@ mod tests {
         assert_eq!(ai_val["data"]["target_chat_id"], 42);
         assert_eq!(ai_val["data"]["deliver_to_chat"], true);
     }
+
+    #[tokio::test]
+    async fn cli_workflow_kv_get_set_list_isolated_state() {
+        let td = tempfile::Builder::new()
+            .prefix("fabushi_cli_wf_kv_")
+            .tempdir()
+            .expect("tempdir");
+        let data_dir = td.path().display().to_string();
+
+        // 1. Get missing key returns found=false and empty text output.
+        let miss = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "get",
+            "wf_alpha",
+            "cursor",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv get missing");
+        assert_eq!(miss.exit_code, 0);
+        let miss_val: Value = serde_json::from_str(&miss.stdout).expect("miss json");
+        assert_eq!(miss_val["data"]["found"], false);
+        assert_eq!(miss_val["data"]["value"], Value::Null);
+
+        // 2. Set string cursor and structured JSON object.
+        let set_cursor = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "set",
+            "wf_alpha",
+            "cursor",
+            "2026-12-11T08:00:00Z",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv set cursor");
+        assert_eq!(set_cursor.exit_code, 0);
+        let set_val: Value = serde_json::from_str(&set_cursor.stdout).expect("set json");
+        assert_eq!(set_val["data"]["stored"], true);
+        assert_eq!(set_val["data"]["value"], "2026-12-11T08:00:00Z");
+
+        let set_json = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "set",
+            "wf_alpha",
+            "seen_ids",
+            r#"["id1","id2"]"#,
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv set json");
+        assert_eq!(set_json.exit_code, 0);
+
+        let set_forced_str = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "set",
+            "wf_alpha",
+            "raw_num",
+            "00123",
+            "--string",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv set --string");
+        assert_eq!(set_forced_str.exit_code, 0);
+        let forced_val: Value = serde_json::from_str(&set_forced_str.stdout).expect("forced json");
+        assert_eq!(forced_val["data"]["value"], "00123");
+
+        // 3. Get in text mode returns clean raw string for scripts.
+        let get_txt = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "get",
+            "wf_alpha",
+            "cursor",
+            "--data-dir",
+            &data_dir,
+            "--output",
+            "text",
+        ]))
+        .await
+        .expect("kv get text");
+        assert_eq!(get_txt.exit_code, 0);
+        assert_eq!(get_txt.stdout, "2026-12-11T08:00:00Z\n");
+
+        // 4. List returns all 3 keys for wf_alpha and 0 for isolated wf_beta.
+        let list_alpha = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "list",
+            "wf_alpha",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv list alpha");
+        assert_eq!(list_alpha.exit_code, 0);
+        let list_val: Value = serde_json::from_str(&list_alpha.stdout).expect("list json");
+        assert_eq!(list_val["data"]["total"], 3);
+        assert_eq!(list_val["data"]["entries"]["seen_ids"], json!(["id1", "id2"]));
+
+        let list_beta = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "list",
+            "wf_beta",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("kv list beta");
+        assert_eq!(list_beta.exit_code, 0);
+        let beta_val: Value = serde_json::from_str(&list_beta.stdout).expect("beta json");
+        assert_eq!(beta_val["data"]["total"], 0);
+
+        // 5. Reject namespace injection via ':' in workflow_id or key.
+        let bad = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "kv",
+            "get",
+            "wf_alpha:cursor",
+            "x",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await;
+        assert!(bad.is_err(), "colon in workflow_id must be rejected");
+    }
+
+    #[tokio::test]
+    async fn cli_workflow_package_and_exit_10_20_formatting() {
+        let td = tempfile::Builder::new()
+            .prefix("fabushi_cli_wf_pkg_")
+            .tempdir()
+            .expect("tempdir");
+        let data_dir = td.path().display().to_string();
+
+        // 1. Create a script exiting with 10 (NO_OP / Skipped).
+        let skip_script = "printf '{\"status\":\"skipped\",\"summary\":\"no new items\",\"notify\":false}' > \"$FABUSHI_OUTPUT\"; exit 10";
+        let c1 = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "create",
+            "--data-dir",
+            &data_dir,
+            "--id",
+            "wf_noop_watch",
+            "--name",
+            "No-op Watcher",
+            "--interpreter",
+            "sh",
+            "--inline",
+            skip_script,
+            "--cron",
+            "0 8 * * *",
+            "--tz",
+            "Asia/Shanghai",
+            "--json",
+        ]))
+        .await
+        .expect("create noop");
+        assert_eq!(c1.exit_code, 0);
+
+        let run_skip_txt = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "run",
+            "wf_noop_watch",
+            "--data-dir",
+            &data_dir,
+            "--output",
+            "text",
+        ]))
+        .await
+        .expect("run skip text");
+        assert_eq!(run_skip_txt.exit_code, 0);
+        assert!(
+            run_skip_txt.stdout.contains("status=skipped")
+                && run_skip_txt.stdout.contains("SKIPPED (exit 10"),
+            "expected clear exit-10 skipped output, got:\n{}",
+            run_skip_txt.stdout
+        );
+
+        // 2. Create a script exiting with 20 (NEEDS_HUMAN / PausedForTakeover).
+        let human_script = "printf '{\"status\":\"needs_human\",\"checkpoint_reason\":\"2FA login required\",\"checkpoint_url\":\"https://example.com/login\"}' > \"$FABUSHI_OUTPUT\"; exit 20";
+        let c2 = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "create",
+            "--data-dir",
+            &data_dir,
+            "--id",
+            "wf_takeover_watch",
+            "--name",
+            "Portal Takeover",
+            "--interpreter",
+            "sh",
+            "--inline",
+            human_script,
+            "--json",
+        ]))
+        .await
+        .expect("create takeover");
+        assert_eq!(c2.exit_code, 0);
+
+        let run_human_txt = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "run",
+            "wf_takeover_watch",
+            "--data-dir",
+            &data_dir,
+            "--output",
+            "text",
+        ]))
+        .await
+        .expect("run takeover text");
+        assert_eq!(run_human_txt.exit_code, 0);
+        assert!(
+            run_human_txt.stdout.contains("status=paused_for_takeover")
+                && run_human_txt.stdout.contains("PAUSED_FOR_TAKEOVER (exit 20)")
+                && run_human_txt.stdout.contains("2FA login required"),
+            "expected clear exit-20 takeover output, got:\n{}",
+            run_human_txt.stdout
+        );
+
+        // 3. Package wf_noop_watch into a standard .zip plugin with optional UI HTML.
+        let ui_path = td.path().join("dashboard.html");
+        std::fs::write(
+            &ui_path,
+            "<!doctype html><html><body><h1>Watcher UI</h1></body></html>",
+        )
+        .expect("write ui");
+        let zip_out = td.path().join("dist").join("noop-watcher.zip");
+        let pkg = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "package",
+            "wf_noop_watch",
+            "--out",
+            &zip_out.display().to_string(),
+            "--ui-html",
+            &ui_path.display().to_string(),
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("workflow package");
+        assert_eq!(pkg.exit_code, 0);
+        let pkg_val: Value = serde_json::from_str(&pkg.stdout).expect("pkg json");
+        assert_eq!(pkg_val["data"]["has_ui"], true);
+        assert_eq!(pkg_val["data"]["requires_desktop"], true);
+        assert!(zip_out.is_file(), "packaged .zip must exist");
+
+        let raw_zip = std::fs::read(&zip_out).expect("read packaged zip");
+        let policy = fabushi_harness::apps::FappVerificationPolicy::default().allow_local_dev(true);
+        let normalized = fabushi_harness::apps::normalize_plugin_archive_for_local_install(
+            &raw_zip,
+            Some("noop-watcher.zip"),
+            &policy,
+        )
+        .expect("packaged .zip must pass standard plugin archive normalization");
+        assert!(normalized.has_zero_token_automations);
+        assert!(normalized.has_plugin_ui());
+        assert_eq!(normalized.discovered_automations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cli_workflow_show_renders_plugin_invoke_and_ai_step_bound_plugins() {
+        let td = tempfile::Builder::new()
+            .prefix("fabushi_cli_wf_plugin_show_")
+            .tempdir()
+            .expect("tempdir");
+        let data_dir = td.path().display().to_string();
+
+        let mut plug_a = FlowNode::new(
+            "fetch_step",
+            "Fetch Feed Plugin",
+            FlowNodeKind::Run {
+                ops: vec![RunOp::PluginInvoke {
+                    app_id: "com.fabushi.script-fetcher".to_string(),
+                    automation_id: Some("pull_daily".to_string()),
+                    params: BTreeMap::new(),
+                    output_key: Some("feed".to_string()),
+                }],
+                max_loop_items: 64,
+            },
+        );
+        plug_a.depends_on = vec!["trigger".to_string()];
+
+        let mut plug_b = FlowNode::new(
+            "normalize_step",
+            "Normalize Plugin",
+            FlowNodeKind::Run {
+                ops: vec![RunOp::PluginInvoke {
+                    app_id: "com.fabushi.normalizer".to_string(),
+                    automation_id: None,
+                    params: BTreeMap::new(),
+                    output_key: Some("norm".to_string()),
+                }],
+                max_loop_items: 64,
+            },
+        );
+        plug_b.depends_on = vec!["fetch_step".to_string()];
+
+        let mut bot_step = FlowNode::new(
+            "bot_step",
+            "Bot Publisher",
+            FlowNodeKind::AiStep {
+                prompt_template: "Review and publish {{ $steps.normalize_step.norm.summary }}"
+                    .to_string(),
+                model: Some("gpt-5".to_string()),
+                max_tokens: Some(1024),
+                bound_plugin_app_ids: vec![
+                    "com.fabushi.script-fetcher".to_string(),
+                    "com.fabushi.publisher".to_string(),
+                ],
+                bound_plugin_automation_id: Some("publish_post".to_string()),
+            },
+        );
+        bot_step.depends_on = vec!["normalize_step".to_string()];
+
+        let wf = DurableWorkflow {
+            workflow_id: "wf_cli_plugin_chain".to_string(),
+            name: "Plugin Chain + Bot".to_string(),
+            version: 1,
+            description: "Multi-node plugin invoke and Bot+Plugin pipeline".to_string(),
+            nodes: vec![
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
+                        source: "manual".to_string(),
+                    },
+                ),
+                plug_a,
+                plug_b,
+                bot_step,
+            ],
+            self_heal: Default::default(),
+        };
+
+        let wf_path = td.path().join("plugin_chain.json");
+        std::fs::write(&wf_path, serde_json::to_string_pretty(&wf).unwrap())
+            .expect("write plugin chain workflow json");
+
+        let created = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "create",
+            "--file",
+            &wf_path.display().to_string(),
+            "--mode",
+            "hybrid_workflow",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("create hybrid plugin workflow");
+        assert_eq!(created.exit_code, 0);
+
+        // 1. Text mode renders `plugin_invoke <app_id>[::<automation_id>]` and `bound_plugins=[...]`.
+        let show_txt = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "show",
+            "wf_cli_plugin_chain",
+            "--data-dir",
+            &data_dir,
+            "--output",
+            "text",
+        ]))
+        .await
+        .expect("workflow show text");
+        assert_eq!(show_txt.exit_code, 0);
+        assert!(
+            show_txt
+                .stdout
+                .contains("plugin_invoke com.fabushi.script-fetcher::pull_daily"),
+            "expected plugin_invoke with automation_id in text output:\n{}",
+            show_txt.stdout
+        );
+        assert!(
+            show_txt
+                .stdout
+                .contains("plugin_invoke com.fabushi.normalizer"),
+            "expected plugin_invoke without automation_id in text output:\n{}",
+            show_txt.stdout
+        );
+        assert!(
+            show_txt
+                .stdout
+                .contains("bound_plugins=[com.fabushi.script-fetcher, com.fabushi.publisher]"),
+            "expected AiStep bound_plugins in text output:\n{}",
+            show_txt.stdout
+        );
+        assert!(
+            show_txt.stdout.contains("bound_automation=publish_post"),
+            "expected AiStep bound_automation in text output:\n{}",
+            show_txt.stdout
+        );
+
+        // 2. JSON mode exposes `has_plugin_invoke`, `invoked_plugins`, `bound_plugin_app_ids`, and `node_summaries`.
+        let show_json = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "show",
+            "wf_cli_plugin_chain",
+            "--data-dir",
+            &data_dir,
+            "--json",
+        ]))
+        .await
+        .expect("workflow show json");
+        assert_eq!(show_json.exit_code, 0);
+        let val: Value = serde_json::from_str(&show_json.stdout).expect("parse show json");
+        assert_eq!(val["data"]["has_plugin_invoke"], true);
+        assert_eq!(
+            val["data"]["invoked_plugins"],
+            json!([
+                "com.fabushi.script-fetcher::pull_daily",
+                "com.fabushi.normalizer"
+            ])
+        );
+        assert_eq!(
+            val["data"]["bound_plugin_app_ids"],
+            json!(["com.fabushi.script-fetcher", "com.fabushi.publisher"])
+        );
+        let summaries = val["data"]["node_summaries"]
+            .as_array()
+            .expect("node_summaries");
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(
+            summaries[1]["summary"],
+            json!("plugin_invoke com.fabushi.script-fetcher::pull_daily")
+        );
+        assert_eq!(
+            summaries[2]["summary"],
+            json!("plugin_invoke com.fabushi.normalizer")
+        );
+        assert_eq!(
+            summaries[3]["bound_plugin_app_ids"],
+            json!(["com.fabushi.script-fetcher", "com.fabushi.publisher"])
+        );
+    }
 }
+

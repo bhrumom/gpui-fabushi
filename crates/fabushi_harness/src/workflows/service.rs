@@ -15,11 +15,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::runner::ToolExecutor;
-use crate::scheduler::{
-    FabushiScheduler, MisfirePolicy, ScheduleSpec, ScheduledFirePreview, SchedulerConfig,
-    SchedulerError,
-};
-use crate::storage::{FabushiStateDb, StorageError};
+use crate::scheduler::{FabushiScheduler, ScheduleSpec, ScheduledFirePreview, SchedulerConfig};
+use crate::storage::FabushiStateDb;
 use crate::workflows::backends::SafeWorkflowHttpClient;
 use crate::workflows::browser_bridge::{ExecutionSurface, WorkflowBrowserBackend};
 use crate::workflows::computer_bridge::WorkflowComputerBackend;
@@ -28,10 +25,11 @@ use crate::workflows::model::{
     DurableWorkflow, FlowNodeKind, ResumeDecision, RunOp, WorkflowExecutionMode,
     WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
+use crate::workflows::plugin_bridge::{ServicePluginBackend, WorkflowPluginBackend};
 use crate::workflows::runtime::{
     DurableWorkflowEngine, WorkflowAiDriver, WorkflowHttpClient, WorkflowSecretResolver,
 };
-use crate::workflows::scheduler_bridge::{RegistryWorkflowJobPayload, WorkflowSchedulerAdapter};
+use crate::workflows::scheduler_bridge::WorkflowSchedulerAdapter;
 use crate::workflows::script_store::cleanup_workflow_dir;
 pub use crate::workflows::service_types::{
     CreateWorkflowInput, QuickBrowserWorkflowRequest, QuickComputerWorkflowRequest,
@@ -46,17 +44,18 @@ use crate::workflows::validator::{ValidationReport, validate_workflow};
 
 /// Unified Layer-1 Workflow & Scheduler Service mounted by Desktop, Server, Agent, and CLI.
 pub struct FabushiWorkflowService {
-    state_db: Arc<FabushiStateDb>,
-    registry: Arc<WorkflowRegistry>,
-    engine: Arc<DurableWorkflowEngine>,
-    scheduler: Arc<FabushiScheduler>,
-    workflows_root: PathBuf,
-    default_surface: ExecutionSurface,
+    pub(super) state_db: Arc<FabushiStateDb>,
+    pub(super) registry: Arc<WorkflowRegistry>,
+    pub(super) engine: Arc<DurableWorkflowEngine>,
+    pub(super) scheduler: Arc<FabushiScheduler>,
+    pub(super) workflows_root: PathBuf,
+    pub(super) default_surface: ExecutionSurface,
 }
 
 impl FabushiWorkflowService {
     /// Creates a new [`FabushiWorkflowService`] wired to `state_db`, managed scripts directory
-    /// `workflows_root`, and a default SSRF-hardened [`SafeWorkflowHttpClient`].
+    /// `workflows_root`, a default SSRF-hardened [`SafeWorkflowHttpClient`], and a default
+    /// `Weak`-backed [`ServicePluginBackend`] for chaining installed plugin automations.
     pub fn new(state_db: Arc<FabushiStateDb>, workflows_root: impl Into<PathBuf>) -> Self {
         let root = workflows_root.into();
         let registry = Arc::new(WorkflowRegistry::new(Arc::clone(&state_db)));
@@ -66,6 +65,10 @@ impl FabushiWorkflowService {
             engine = engine.with_http_client(Arc::new(http));
         }
         let engine = Arc::new(engine);
+        engine.set_plugin_backend(Arc::new(ServicePluginBackend::new(
+            Arc::clone(&registry),
+            Arc::downgrade(&engine),
+        )));
         let scheduler = Arc::new(FabushiScheduler::new(
             Arc::clone(&state_db),
             SchedulerConfig::default(),
@@ -94,6 +97,11 @@ impl FabushiWorkflowService {
 
     pub fn with_computer_backend(self, backend: Arc<dyn WorkflowComputerBackend>) -> Self {
         self.set_computer_backend(backend);
+        self
+    }
+
+    pub fn with_plugin_backend(self, backend: Arc<dyn WorkflowPluginBackend>) -> Self {
+        self.set_plugin_backend(backend);
         self
     }
 
@@ -137,6 +145,11 @@ impl FabushiWorkflowService {
         self.engine.set_computer_backend(backend);
     }
 
+    /// Late-binds or replaces the live [`WorkflowPluginBackend`] post-init without restarting the scheduler.
+    pub fn set_plugin_backend(&self, backend: Arc<dyn WorkflowPluginBackend>) {
+        self.engine.set_plugin_backend(backend);
+    }
+
     /// Late-binds or replaces the live [`ToolExecutor`] post-init without restarting the scheduler.
     pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
         self.engine.set_tool_executor(exec);
@@ -173,6 +186,10 @@ impl FabushiWorkflowService {
 
     pub fn has_computer_backend(&self) -> bool {
         self.engine.has_computer_backend()
+    }
+
+    pub fn has_plugin_backend(&self) -> bool {
+        self.engine.has_plugin_backend()
     }
 
     pub fn has_tool_executor(&self) -> bool {
@@ -276,6 +293,9 @@ impl FabushiWorkflowService {
             last_run_id: None,
             last_run_status: None,
             last_run_at_ms: None,
+            source_plugin_app_id: input.source_plugin_app_id,
+            source_plugin_automation_id: input.source_plugin_automation_id,
+            has_plugin_ui: input.has_plugin_ui,
         };
         self.registry.insert(&record)?;
         self.sync_schedule_for_record(&record)?;
@@ -337,6 +357,9 @@ impl FabushiWorkflowService {
             schedule: req.schedule,
             misfire_policy: req.misfire_policy,
             enabled: req.enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         })
     }
 
@@ -375,6 +398,9 @@ impl FabushiWorkflowService {
             schedule: req.schedule,
             misfire_policy: req.misfire_policy,
             enabled: req.enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         })
     }
 
@@ -423,6 +449,9 @@ impl FabushiWorkflowService {
             schedule: req.schedule,
             misfire_policy: req.misfire_policy,
             enabled: req.enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         })
     }
 
@@ -470,6 +499,15 @@ impl FabushiWorkflowService {
         }
         if let Some(deliver) = patch.deliver_to_chat {
             record.deliver_to_chat = deliver;
+        }
+        if let Some(plugin_app_opt) = patch.source_plugin_app_id {
+            record.source_plugin_app_id = plugin_app_opt;
+        }
+        if let Some(plugin_auto_opt) = patch.source_plugin_automation_id {
+            record.source_plugin_automation_id = plugin_auto_opt;
+        }
+        if let Some(has_ui) = patch.has_plugin_ui {
+            record.has_plugin_ui = has_ui;
         }
 
         validate_workflow(&record.workflow, record.mode, record.schedule.as_ref())
@@ -691,105 +729,6 @@ impl FabushiWorkflowService {
             let meta = WorkflowEventMeta::from_record(record);
             emit_report_event(sink.as_ref(), &meta, report);
         }
-        Ok(())
-    }
-
-    /// Startup schedule synchronization that preserves pending overdue deadlines (for misfire
-    /// catch-up) and strictly prevents completed `OnceAt` timers from ever re-firing on restart.
-    fn sync_schedule_on_boot(&self, record: &WorkflowRecord) -> Result<(), WorkflowServiceError> {
-        let Some(ref spec) = record.schedule else {
-            return Ok(());
-        };
-        let job_id = scheduler_job_id(&record.workflow_id);
-        let existing = self.scheduler.get_job(&job_id)?;
-
-        if let ScheduleSpec::OnceAt { run_at_ms } = spec {
-            let already_finished = self
-                .scheduler
-                .store()
-                .latest_finished_scheduled_run_ms(&job_id)?
-                .is_some_and(|ran_ms| ran_ms >= *run_at_ms);
-            let already_disarmed = existing
-                .as_ref()
-                .is_some_and(|j| !j.enabled && j.next_run_at_ms.is_none());
-            if already_finished || already_disarmed {
-                if record.enabled {
-                    let _ = self.registry.set_enabled(&record.workflow_id, false);
-                }
-                if existing.as_ref().is_some_and(|j| j.enabled) {
-                    let _ = self.scheduler.pause_job(&job_id)?;
-                }
-                return Ok(());
-            }
-        }
-
-        if let Some(job) = existing {
-            let matches_cfg = job.schedule == *spec
-                && job.misfire_policy == record.misfire_policy
-                && job.enabled == record.enabled
-                && (!record.enabled || job.next_run_at_ms.is_some());
-            if matches_cfg {
-                return Ok(());
-            }
-        }
-
-        self.sync_schedule_for_record(record)
-    }
-
-    fn sync_schedule_for_record(
-        &self,
-        record: &WorkflowRecord,
-    ) -> Result<(), WorkflowServiceError> {
-        let job_id = scheduler_job_id(&record.workflow_id);
-        match &record.schedule {
-            Some(spec) => {
-                let payload = serde_json::to_value(RegistryWorkflowJobPayload {
-                    kind: "workflow_ref".to_string(),
-                    workflow_id: record.workflow_id.clone(),
-                    run_id: None,
-                    surface: self.default_surface,
-                })
-                .map_err(StorageError::Serde)?;
-                self.scheduler.upsert_job(
-                    job_id,
-                    record.name.clone(),
-                    spec.clone(),
-                    &payload,
-                    record.misfire_policy.clone(),
-                    record.enabled,
-                )?;
-            }
-            None => {
-                let _ = self.scheduler.delete_job(&job_id)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn schedule_sleep_resume(
-        &self,
-        workflow_id: &str,
-        run_id: &str,
-        resume_after_ms: i64,
-    ) -> Result<(), SchedulerError> {
-        let payload = serde_json::to_value(RegistryWorkflowJobPayload {
-            kind: "sleep_resume".to_string(),
-            workflow_id: workflow_id.to_string(),
-            run_id: Some(run_id.to_string()),
-            surface: self.default_surface,
-        })?;
-        self.scheduler.upsert_job(
-            format!("sleep_{run_id}"),
-            format!("Resume sleep for {workflow_id}"),
-            ScheduleSpec::OnceAt {
-                run_at_ms: resume_after_ms,
-            },
-            &payload,
-            MisfirePolicy::RunOnceOnWake {
-                misfire_grace_secs: None,
-            },
-            true,
-        )?;
         Ok(())
     }
 }

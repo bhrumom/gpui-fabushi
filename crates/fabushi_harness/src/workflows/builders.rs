@@ -229,6 +229,92 @@ impl DurableWorkflow {
                         prompt_template: prompt_template.into(),
                         model,
                         max_tokens,
+                        bound_plugin_app_ids: Vec::new(),
+                        bound_plugin_automation_id: None,
+                    },
+                ),
+            ],
+            self_heal: SelfHealPolicy::default(),
+        }
+    }
+
+    /// Convenience builder creating a 2-node zero-token cross-platform headless WASM automation
+    /// (`Trigger -> Run(WasmAutomation)`) bound to an installed `.zip` plugin's `logic/plugin.wasm`.
+    pub fn wasm_automation(
+        workflow_id: impl Into<String>,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        app_id: impl Into<String>,
+        automation_id: impl Into<String>,
+        params: BTreeMap<String, String>,
+    ) -> Self {
+        let name_str = name.into();
+        Self {
+            workflow_id: workflow_id.into(),
+            name: name_str.clone(),
+            version: 1,
+            description: format!("Zero-token headless WASM plugin automation: {name_str}"),
+            nodes: vec![
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
+                        source: source.into(),
+                    },
+                ),
+                FlowNode::new(
+                    "run_wasm",
+                    name_str,
+                    FlowNodeKind::Run {
+                        ops: vec![RunOp::WasmAutomation {
+                            app_id: app_id.into(),
+                            automation_id: automation_id.into(),
+                            params,
+                            output_key: Some("wasm".to_string()),
+                        }],
+                        max_loop_items: 64,
+                    },
+                ),
+            ],
+            self_heal: SelfHealPolicy::default(),
+        }
+    }
+
+    /// Convenience builder creating a 2-node zero-token workflow (`Trigger -> Run(PluginInvoke)`)
+    /// invoking an installed `.zip` plugin app's registered automation.
+    pub fn plugin_invoke(
+        workflow_id: impl Into<String>,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        app_id: impl Into<String>,
+        automation_id: Option<String>,
+        params: BTreeMap<String, String>,
+    ) -> Self {
+        let name_str = name.into();
+        Self {
+            workflow_id: workflow_id.into(),
+            name: name_str.clone(),
+            version: 1,
+            description: format!("Zero-token plugin invocation workflow: {name_str}"),
+            nodes: vec![
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
+                        source: source.into(),
+                    },
+                ),
+                FlowNode::new(
+                    "run_plugin",
+                    name_str,
+                    FlowNodeKind::Run {
+                        ops: vec![RunOp::PluginInvoke {
+                            app_id: app_id.into(),
+                            automation_id,
+                            params,
+                            output_key: Some("plugin".to_string()),
+                        }],
+                        max_loop_items: 64,
                     },
                 ),
             ],
@@ -249,6 +335,16 @@ impl DurableWorkflow {
     /// Returns `true` if any `Run` node contains a `RunOp::ShellScript` (including inside `ForEach`).
     pub fn has_shell_script(&self) -> bool {
         self.any_run_op(|op| matches!(op, RunOp::ShellScript { .. }))
+    }
+
+    /// Returns `true` if any `Run` node contains a `RunOp::WasmAutomation` (including inside `ForEach`).
+    pub fn has_wasm_automation(&self) -> bool {
+        self.any_run_op(|op| matches!(op, RunOp::WasmAutomation { .. }))
+    }
+
+    /// Returns `true` if any `Run` node contains a `RunOp::PluginInvoke` (including inside `ForEach`).
+    pub fn has_plugin_invoke(&self) -> bool {
+        self.any_run_op(|op| matches!(op, RunOp::PluginInvoke { .. }))
     }
 
     /// Returns `true` if any node in this workflow is an `AiStep`.

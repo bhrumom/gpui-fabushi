@@ -286,6 +286,9 @@ async fn late_binding_ai_driver_dry_run_context_and_chat_delivery_events() {
             schedule: None,
             misfire_policy: MisfirePolicy::default(),
             enabled: true,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         })
         .expect("create ai workflow");
     assert_eq!(rec.target_chat_id, Some(-100998877));
@@ -661,6 +664,9 @@ async fn distill_zero_token_workflow_combines_web_computer_script_and_tool_at_ze
         schedule: None,
         misfire_policy: MisfirePolicy::default(),
         enabled: true,
+        source_plugin_app_id: None,
+        source_plugin_automation_id: None,
+        has_plugin_ui: false,
     })
     .expect("create distilled workflow");
 
@@ -713,6 +719,9 @@ async fn once_at_schedule_fires_once_disables_record_and_never_refires_on_restar
             }),
             misfire_policy: MisfirePolicy::default(),
             enabled: true,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         })
         .expect("create once_at");
 

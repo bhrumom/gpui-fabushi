@@ -15,7 +15,8 @@ use super::package::{
     inspect_and_verify_fapp,
 };
 use super::preflight_scan::{
-    push_finding, scan_fapp_text_artifact, scan_hosted_website_content, scan_manifest_metadata,
+    push_finding, scan_fapp_automations_and_platforms, scan_fapp_text_artifact,
+    scan_hosted_website_content, scan_manifest_metadata,
 };
 use super::web_inspect::{
     WebsiteInspectionReport, WebsiteRenderArchitecture, analyze_website_render_signals,
@@ -252,6 +253,13 @@ pub fn run_preflight_fapp(
             }
         }
     }
+
+    scan_fapp_automations_and_platforms(
+        &verified.manifest,
+        &verified.files,
+        &mut blockers,
+        &mut warnings,
+    );
 
     let source_excerpts = extract_prioritized_fapp_excerpts(&verified);
     let excerpt_bytes: usize = source_excerpts.iter().map(|e| e.content.len()).sum();
@@ -517,11 +525,13 @@ pub fn run_preflight_hosted_url(
 
 fn is_scannable_text_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [
-        ".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".svg", ".md", ".json",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
+    super::archive_automations::is_bundled_script_path(path)
+        || [
+            ".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".svg", ".md", ".json", ".py", ".sh",
+            ".bash", ".zsh", ".ts", ".rb", ".ps1", ".toml", ".yaml", ".yml",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn extract_prioritized_fapp_excerpts(verified: &VerifiedFappPackage) -> Vec<ReviewSourceExcerpt> {
@@ -538,11 +548,19 @@ fn extract_prioritized_fapp_excerpts(verified: &VerifiedFappPackage) -> Vec<Revi
     if let Some(ui_schema) = &verified.manifest.entry.ui_schema {
         push_unique(ui_schema);
     }
+    push_unique(super::archive_automations::AUTOMATIONS_MANIFEST_PATH);
     for skill in &verified.manifest.contributions.skills {
         push_unique(&skill.path);
     }
     for wf in &verified.manifest.contributions.workflows {
         push_unique(&wf.path);
+    }
+    for path in verified.files.keys() {
+        if super::archive_automations::is_bundled_script_path(path)
+            || (path.starts_with("automations/") && path.ends_with(".json"))
+        {
+            push_unique(path);
+        }
     }
     for path in verified.files.keys() {
         if path == MANIFEST_PATH || !is_scannable_text_file(path) {

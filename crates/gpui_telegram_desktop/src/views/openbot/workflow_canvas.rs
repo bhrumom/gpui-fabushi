@@ -245,6 +245,29 @@ pub enum WorkflowSubToolPanel {
     Shape,
 }
 
+/// Active presentation mode inside `OpenBotPage::Workflows` (`画布编排` ↔ `列表与历史`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowStudioViewMode {
+    #[default]
+    Canvas,
+    Automations,
+}
+
+/// Live summary of an installed `.zip` / `.tar.gz` plugin app available for binding on
+/// Workflow Canvas `Run (plugin_app)` nodes, Bot (`Agent`) nodes, and Automations Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledPluginPickerItem {
+    pub app_id: String,
+    pub slug: String,
+    pub name: String,
+    pub has_ui: bool,
+    pub has_zero_token_automations: bool,
+    #[serde(default)]
+    pub automation_ids: Vec<String>,
+}
+
 /// Pending edge-wiring origin when connecting a node's output port to a target input port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -419,6 +442,10 @@ pub struct WorkflowCanvasState {
     #[serde(default)]
     pub available_agents: Vec<(String, String)>,
     #[serde(default)]
+    pub available_plugins: Vec<InstalledPluginPickerItem>,
+    #[serde(default)]
+    pub view_mode: WorkflowStudioViewMode,
+    #[serde(default)]
     pub pending_approval: Option<(String, String)>,
     #[serde(default)]
     pub window_topbar_hosted: bool,
@@ -507,6 +534,8 @@ impl WorkflowCanvasState {
             import_dialog_open: false,
             import_error: None,
             available_agents: Vec::new(),
+            available_plugins: Vec::new(),
+            view_mode: WorkflowStudioViewMode::Canvas,
             pending_approval: None,
             window_topbar_hosted: false,
             pointer_drag: None,
@@ -515,6 +544,19 @@ impl WorkflowCanvasState {
             clipboard_nodes: Vec::new(),
             clipboard_edges: Vec::new(),
         }
+    }
+
+    /// Resolves a human-friendly display name for an installed plugin `app_id` or `slug`.
+    pub fn plugin_display_name<'a>(&'a self, app_id: &'a str) -> &'a str {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return "";
+        }
+        self.available_plugins
+            .iter()
+            .find(|p| p.app_id == trimmed || p.slug == trimmed)
+            .map(|p| p.name.as_str())
+            .unwrap_or(trimmed)
     }
 
     /// Creates an empty zero-workflow studio state matching OpenBot's `WorkflowsEmpty` screen.
@@ -2234,24 +2276,76 @@ pub(crate) fn paint_workflow_minimap(
     }
 }
 
-pub(crate) fn node_summary_text(node: &WorkflowNode) -> String {
-    let field_str = |key: &str| -> Option<&str> {
-        match node.fields.get(key) {
-            Some(WorkflowFieldValue::Text(s)) if !s.trim().is_empty() => Some(s.as_str()),
-            _ => None,
+pub(crate) fn node_text_field<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a str> {
+    match node.fields.get(key) {
+        Some(WorkflowFieldValue::Text(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
         }
-    };
-    let raw = match node.kind {
+        _ => None,
+    }
+}
+
+pub(crate) fn node_plugin_app_id(node: &WorkflowNode) -> Option<&str> {
+    node_text_field(node, "pluginAppId").or_else(|| node_text_field(node, "plugin_app_id"))
+}
+
+pub(crate) fn node_plugin_automation_id(node: &WorkflowNode) -> Option<&str> {
+    node_text_field(node, "pluginAutomationId")
+        .or_else(|| node_text_field(node, "plugin_automation_id"))
+}
+
+pub(crate) fn is_plugin_app_run_node(node: &WorkflowNode) -> bool {
+    if node.kind != WorkflowNodeKind::Run {
+        return false;
+    }
+    let explicit = node_text_field(node, "runMode")
+        .or_else(|| node_text_field(node, "run_mode"))
+        .map(|s| s.eq_ignore_ascii_case("plugin_app"));
+    explicit.unwrap_or_else(|| node_plugin_app_id(node).is_some())
+}
+
+pub(crate) fn node_summary_text(node: &WorkflowNode) -> String {
+    let field_str = |key: &str| -> Option<&str> { node_text_field(node, key) };
+    let owned: String;
+    let raw: &str = match node.kind {
         WorkflowNodeKind::Trigger => field_str("event")
             .or_else(|| field_str("trigger"))
             .unwrap_or("Manual trigger"),
-        WorkflowNodeKind::Run => field_str("op")
-            .or_else(|| field_str("stepName"))
-            .or_else(|| field_str("target"))
-            .unwrap_or("Deterministic 0-token step"),
-        WorkflowNodeKind::Agent => field_str("task")
-            .or_else(|| field_str("agentId"))
-            .unwrap_or("Assign agent task"),
+        WorkflowNodeKind::Run => {
+            if is_plugin_app_run_node(node) {
+                if let Some(app_id) = node_plugin_app_id(node) {
+                    if let Some(auto_id) = node_plugin_automation_id(node) {
+                        owned = format!("🔌 {app_id}::{auto_id}");
+                    } else {
+                        owned = format!("🔌 {app_id}");
+                    }
+                    owned.as_str()
+                } else {
+                    "🔌 Select installed plugin app (0 Token)"
+                }
+            } else {
+                field_str("op")
+                    .or_else(|| field_str("inline_script"))
+                    .or_else(|| field_str("browser_url"))
+                    .or_else(|| field_str("computer_target_app"))
+                    .or_else(|| field_str("http_url"))
+                    .or_else(|| field_str("tool_name"))
+                    .or_else(|| field_str("stepName"))
+                    .or_else(|| field_str("target"))
+                    .unwrap_or("Deterministic 0-token step")
+            }
+        }
+        WorkflowNodeKind::Agent => {
+            if let Some(task) = field_str("task") {
+                task
+            } else if let Some(app_id) = node_plugin_app_id(node) {
+                owned = format!("🔌 {app_id}");
+                owned.as_str()
+            } else {
+                field_str("agentId").unwrap_or("Assign agent task")
+            }
+        }
         WorkflowNodeKind::Llm => field_str("prompt")
             .or_else(|| field_str("model"))
             .unwrap_or("Model completion step"),
@@ -2305,6 +2399,10 @@ fn render_workflow_node_card(
     };
     let ports = node.kind.ports();
     let is_dark = palette.scheme == OpenBotColorScheme::Dark;
+    let plugin_indigo = rgb(if is_dark { 0xa78bfa } else { 0x6d28d9 });
+    let plugin_teal = rgb(if is_dark { 0x2dd4bf } else { 0x0d9488 });
+    let is_plugin_run = is_plugin_app_run_node(node);
+    let bound_plugin_name = node_plugin_app_id(node).map(|aid| state.plugin_display_name(aid));
 
     let mut header = div()
         .flex()
@@ -2332,14 +2430,22 @@ fn render_workflow_node_card(
         }
         header_left = header_left.child(render_agent_avatar(&props, None, now_sec));
     } else {
-        header_left = header_left.child(tg_icon_rgba(node_kind_icon(node.kind), 14.0, accent));
+        header_left = header_left.child(tg_icon_rgba(
+            node_kind_icon(node.kind),
+            14.0,
+            if is_plugin_run { plugin_indigo } else { accent },
+        ));
     }
     header_left = header_left.child(
         div()
             .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(text_primary)
-            .child(node_kind_label(node.kind)),
+            .child(if is_plugin_run {
+                "🔌 插件应用 (0 Token)"
+            } else {
+                node_kind_label(node.kind)
+            }),
     );
     header = header.child(header_left).child(
         div()
@@ -2347,6 +2453,66 @@ fn render_workflow_node_card(
             .text_color(text_muted)
             .child(node.id.clone()),
     );
+
+    let plugin_chip_row = if is_plugin_run {
+        let label = match bound_plugin_name {
+            Some(pname) if !pname.is_empty() => format!("🔌 插件: {pname}"),
+            _ => "🔌 未选择插件".to_string(),
+        };
+        Some(
+            div()
+                .mx(px(10.0))
+                .mt(px(5.0))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(999.0))
+                        .bg(Rgba { a: 0.16, ..plugin_indigo })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(plugin_indigo)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(999.0))
+                        .bg(Rgba { a: 0.16, ..plugin_teal })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(plugin_teal)
+                        .child("0 Token"),
+                ),
+        )
+    } else if node.kind == WorkflowNodeKind::Agent {
+        bound_plugin_name.filter(|p| !p.is_empty()).map(|pname| {
+            div()
+                .mx(px(10.0))
+                .mt(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(999.0))
+                        .bg(Rgba { a: 0.16, ..plugin_indigo })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(plugin_indigo)
+                        .child(format!("🔌 {pname}")),
+                )
+        })
+    } else {
+        None
+    };
 
     let mut footer = div()
         .flex()
@@ -2425,6 +2591,7 @@ fn render_workflow_node_card(
         .flex_col()
         .justify_between()
         .child(header)
+        .when_some(plugin_chip_row, |el, row| el.child(row))
         .child(
             div()
                 .px(px(10.0))

@@ -10,11 +10,13 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Json, Response},
 };
+use base64::Engine as _;
 use bot_browser::script_app::{AutomationScriptApp, ScriptStep};
 use chrono::Utc;
+use fabushi_harness::apps::package_workflow_record_as_plugin;
 use fabushi_harness::{
     ComputerParameter, ComputerScriptApp, ComputerStep, CreateWorkflowInput,
     DistillAutomationRequest, DistillSegment, DurableWorkflow, ExecutionSurface,
@@ -22,8 +24,9 @@ use fabushi_harness::{
     QuickBrowserWorkflowRequest, QuickComputerWorkflowRequest, QuickScriptWorkflowRequest,
     ResumeDecision, ScheduleSpec, SchedulerError, SelfHealPolicy, UpdateWorkflowInput,
     WorkflowEngineError, WorkflowExecutionMode, WorkflowRecord, WorkflowRunOptions,
-    WorkflowRunReport, WorkflowRunState, WorkflowServiceError, distill_computer_steps_to_app,
-    distill_zero_token_workflow, format_schedule_timestamp, summarize_workflow_report,
+    WorkflowRunReport, WorkflowRunState, WorkflowRunStatus, WorkflowServiceError,
+    distill_computer_steps_to_app, distill_zero_token_workflow, format_schedule_timestamp,
+    summarize_workflow_report,
 };
 use gpui_telegram_core::types::{ChatId, UserId};
 use serde::Deserialize;
@@ -46,6 +49,11 @@ pub struct WorkflowListQuery {
 #[derive(Debug, Default, Deserialize)]
 pub struct WorkflowRunsQuery {
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkflowPackageQuery {
+    pub format: Option<String>,
 }
 
 fn parse_delay_secs_value(v: &Value) -> Result<ScheduleSpec, String> {
@@ -814,6 +822,9 @@ pub(crate) fn create_workflow_from_json(
             schedule,
             misfire_policy,
             enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         });
     }
 
@@ -975,6 +986,9 @@ pub(crate) fn create_workflow_from_json(
             schedule,
             misfire_policy,
             enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         });
     }
 
@@ -1174,9 +1188,26 @@ pub(crate) fn workflow_record_to_dto(
         Value::Bool(rec.workflow.has_shell_script()),
     );
     obj.insert(
+        "has_wasm_automation".to_string(),
+        Value::Bool(rec.workflow.has_wasm_automation()),
+    );
+    obj.insert(
         "has_ai_step".to_string(),
         Value::Bool(rec.workflow.has_ai_step()),
     );
+    obj.insert(
+        "source_plugin_app_id".to_string(),
+        rec.source_plugin_app_id
+            .clone()
+            .map_or(Value::Null, Value::String),
+    );
+    obj.insert(
+        "source_plugin_automation_id".to_string(),
+        rec.source_plugin_automation_id
+            .clone()
+            .map_or(Value::Null, Value::String),
+    );
+    obj.insert("has_plugin_ui".to_string(), Value::Bool(rec.has_plugin_ui));
     obj.insert(
         "next_run_at_ms".to_string(),
         next_run_at_ms.map_or(Value::Null, |ms| json!(ms)),
@@ -1214,10 +1245,14 @@ pub(crate) fn workflow_record_to_cron_dto(
         "target_chat_id": rec.target_chat_id,
         "deliver_to_chat": rec.deliver_to_chat,
         "bot_id": bot_id,
+        "source_plugin_app_id": rec.source_plugin_app_id,
+        "source_plugin_automation_id": rec.source_plugin_automation_id,
+        "has_plugin_ui": rec.has_plugin_ui,
         "enabled": rec.enabled,
         "version": rec.version,
         "has_computer_script": rec.workflow.has_computer_script(),
         "has_browser_script": rec.workflow.has_browser_script(),
+        "has_wasm_automation": rec.workflow.has_wasm_automation(),
         "has_ai_step": rec.workflow.has_ai_step(),
         "last_run_id": rec.last_run_id,
         "last_run_ms": rec.last_run_at_ms,
@@ -1249,14 +1284,18 @@ pub(crate) fn summarize_run_state(run: &WorkflowRunState) -> String {
                 return s.to_string();
             }
             if let Some(obj) = out.as_object() {
-                for key in ["response_text", "text", "answer", "summary", "stdout"] {
+                for key in ["response_text", "text", "answer", "summary", "reason", "stdout"] {
                     if let Some(s) = obj
                         .get(key)
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        return s.to_string();
+                        return if run.status == WorkflowRunStatus::Skipped {
+                            format!("Skipped (no-op): {s}")
+                        } else {
+                            s.to_string()
+                        };
                     }
                 }
             }
@@ -1273,6 +1312,9 @@ pub(crate) fn summarize_run_state(run: &WorkflowRunState) -> String {
                 return format!("Error: {trimmed}");
             }
         }
+    }
+    if run.status == WorkflowRunStatus::Skipped {
+        return "Skipped (no-op, exit 10)".to_string();
     }
     format!(
         "{} ({} traces, {} LLM tokens)",
@@ -1299,6 +1341,8 @@ pub(crate) fn workflow_run_state_to_history_dto(run: &WorkflowRunState) -> Value
         "finished_at_ms": run.finished_at_ms,
         "duration_ms": duration_ms,
         "status": run.status.as_str(),
+        "skipped": run.status == WorkflowRunStatus::Skipped,
+        "needs_takeover": run.status == WorkflowRunStatus::PausedForTakeover,
         "dry_run": run.dry_run,
         "trigger_source": run.trigger_source,
         "llm_tokens_used": run.llm_tokens_used,
@@ -1826,6 +1870,9 @@ pub async fn workflows_distill(
             schedule: schedule.clone(),
             misfire_policy,
             enabled,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         }) {
             Ok(rec) => Some(rec),
             Err(e) => return map_workflow_service_err(e),
@@ -2020,7 +2067,24 @@ pub async fn workflows_run(
         return resp;
     }
     match svc.run_workflow_now(&workflow_id, dry_run, inputs).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(report) => {
+            let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "skipped".to_string(),
+                    Value::Bool(report.status == WorkflowRunStatus::Skipped),
+                );
+                obj.insert(
+                    "needs_takeover".to_string(),
+                    Value::Bool(report.status == WorkflowRunStatus::PausedForTakeover),
+                );
+                obj.insert(
+                    "output_summary".to_string(),
+                    Value::String(summarize_workflow_report(&report)),
+                );
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err(e) => map_workflow_service_err(e),
     }
 }
@@ -2085,16 +2149,246 @@ pub async fn workflows_runs_list(
     }
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
     match svc.list_runs(Some(&workflow_id), limit) {
-        Ok(runs) => (
+        Ok(runs) => {
+            let summaries: Vec<Value> = runs
+                .iter()
+                .map(workflow_run_state_to_history_dto)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "workflow_id": workflow_id,
+                    "runs": runs,
+                    "history": summaries,
+                    "total": runs.len(),
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_workflow_service_err(e),
+    }
+}
+
+/// `POST /api/v1/fabushi/workflows/{id}/package`
+///
+/// Packages an authorized persisted workflow into a verified standard `.zip` Fabushi
+/// automation plugin archive (`manifest.json` + `SKILL.md` + `automations.json` + `scripts/*`
+/// + optional `ui/web/index.html` or `ui/schema.json`).
+/// Returns JSON with `zip_base64` by default, or raw `application/zip` bytes when
+/// `?format=zip` or `{"format": "zip"}` is requested.
+pub async fn workflows_package(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(workflow_id): Path<String>,
+    Query(q): Query<WorkflowPackageQuery>,
+    body: Bytes,
+) -> Response {
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_json_object(&body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    let svc = state.harness.workflow_service();
+    let rec = match svc.get_workflow(&workflow_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return map_workflow_service_err(WorkflowServiceError::NotFound(workflow_id)),
+        Err(e) => return map_workflow_service_err(e),
+    };
+    if let Err(resp) = authorize_workflow_access(&state, auth.user_id, &rec) {
+        return resp;
+    }
+
+    let skill_markdown = payload
+        .get("skill_markdown")
+        .or_else(|| payload.get("skill_md"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            let desc = if rec.description.trim().is_empty() {
+                format!("Fabushi automation plugin for {}", rec.name)
+            } else {
+                rec.description.clone()
+            };
+            Some(format!(
+                "---\nname: {}\ndescription: {}\n---\n\n# {}\n\n{}\n",
+                rec.workflow_id, desc, rec.name, desc
+            ))
+        });
+    let ui_html = payload
+        .get("ui_html")
+        .or_else(|| payload.get("ui_web_index"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let ui_schema = payload
+        .get("ui_schema")
+        .filter(|v| !v.is_null())
+        .cloned();
+
+    let packaged = match package_workflow_record_as_plugin(
+        &rec,
+        skill_markdown,
+        ui_html,
+        ui_schema,
+        None,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "workflow_package_failed",
+                &format!("Failed packaging workflow '{workflow_id}' as standard .zip plugin: {e}"),
+            );
+        }
+    };
+
+    let format_raw = q
+        .format
+        .as_deref()
+        .or_else(|| payload.get("format").and_then(Value::as_str))
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+
+    if format_raw == "zip" || format_raw == "binary" {
+        let mut resp = (StatusCode::OK, packaged.zip_bytes).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        if let Ok(disp) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"{}.zip\"",
+            packaged.manifest.slug
+        )) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+        }
+        if let Ok(sha) = HeaderValue::from_str(&packaged.package_sha256) {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-fabushi-package-sha256"),
+                sha,
+            );
+        }
+        return resp;
+    }
+
+    let zip_base64 = base64::engine::general_purpose::STANDARD.encode(&packaged.zip_bytes);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "workflow_id": rec.workflow_id,
+            "app_id": packaged.manifest.id,
+            "slug": packaged.manifest.slug,
+            "name": packaged.manifest.name,
+            "version": packaged.manifest.version,
+            "package_sha256": packaged.package_sha256,
+            "file_count": packaged.file_count,
+            "size_bytes": packaged.zip_bytes.len(),
+            "requires_desktop": packaged.requires_desktop,
+            "has_ui": packaged.has_ui,
+            "zip_base64": zip_base64,
+            "manifest": packaged.manifest,
+        })),
+    )
+        .into_response()
+}
+
+fn validate_server_kv_key(key: &str) -> Result<(), Response> {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains([':', '\0', '\r', '\n'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_kv_key",
+            "Workflow KV key must be non-empty (<= 128 chars) without ':', whitespace, or control chars",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/fabushi/workflows/{id}/kv/{key}`
+pub async fn workflows_kv_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((workflow_id, key)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = validate_server_kv_key(&key) {
+        return resp;
+    }
+    let svc = state.harness.workflow_service();
+    let rec = match svc.get_workflow(&workflow_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return map_workflow_service_err(WorkflowServiceError::NotFound(workflow_id)),
+        Err(e) => return map_workflow_service_err(e),
+    };
+    if let Err(resp) = authorize_workflow_access(&state, auth.user_id, &rec) {
+        return resp;
+    }
+    match svc.engine().state_store().kv_get(&workflow_id, &key) {
+        Ok(val) => (
             StatusCode::OK,
             Json(json!({
                 "workflow_id": workflow_id,
-                "runs": runs,
-                "total": runs.len(),
+                "key": key,
+                "found": val.is_some(),
+                "value": val,
             })),
         )
             .into_response(),
-        Err(e) => map_workflow_service_err(e),
+        Err(e) => map_workflow_service_err(WorkflowServiceError::Storage(e)),
+    }
+}
+
+/// `PUT /api/v1/fabushi/workflows/{id}/kv/{key}`
+pub async fn workflows_kv_set(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((workflow_id, key)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = validate_server_kv_key(&key) {
+        return resp;
+    }
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(value) = payload.get("value").cloned() else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "missing_kv_value",
+            "Request body must contain a `value` field",
+        );
+    };
+    let svc = state.harness.workflow_service();
+    let rec = match svc.get_workflow(&workflow_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return map_workflow_service_err(WorkflowServiceError::NotFound(workflow_id)),
+        Err(e) => return map_workflow_service_err(e),
+    };
+    if let Err(resp) = authorize_workflow_access(&state, auth.user_id, &rec) {
+        return resp;
+    }
+    match svc.engine().state_store().kv_set(&workflow_id, &key, &value) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "workflow_id": workflow_id,
+                "key": key,
+                "stored": true,
+                "value": value,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_workflow_service_err(WorkflowServiceError::Storage(e)),
     }
 }
 
@@ -3149,5 +3443,160 @@ mod tests {
                 .content_json
                 .contains("ROUTE_AI_LIVE:Prepare standup highlights")
         );
+    }
+
+    #[tokio::test]
+    async fn workflows_package_kv_and_skipped_takeover_routes_enforced_per_tenant() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        let app = build_router_with_state(Arc::clone(&state));
+
+        let auth_a = issue_bearer(&app, "wf_pkg_owner").await;
+        let auth_b = issue_bearer(&app, "wf_pkg_intruder").await;
+
+        // 1. Create an exit-10 no-op script workflow.
+        let created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows",
+            Some(&auth_a),
+            Some(
+                &json!({
+                    "workflow_id": "wf_srv_skip",
+                    "name": "Server Skip Watcher",
+                    "mode": "script",
+                    "interpreter": "sh",
+                    "inline_script": "printf '{\"status\":\"skipped\",\"summary\":\"up to date\",\"notify\":false}' > \"$FABUSHI_OUTPUT\"; exit 10",
+                    "schedule_cron": "0 8 * * *",
+                    "timezone": "Asia/Shanghai"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        // 2. Run it and verify Skipped status + history DTO.
+        let run_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows/wf_srv_skip/run",
+            Some(&auth_a),
+            Some(&json!({}).to_string()),
+        )
+        .await;
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_val = read_json(run_resp).await;
+        assert_eq!(run_val["status"], "skipped");
+        assert_eq!(run_val["skipped"], true);
+        assert_eq!(run_val["needs_takeover"], false);
+
+        let runs_resp = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/workflows/wf_srv_skip/runs",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(runs_resp.status(), StatusCode::OK);
+        let runs_val = read_json(runs_resp).await;
+        assert_eq!(runs_val["history"][0]["status"], "skipped");
+        assert_eq!(runs_val["history"][0]["skipped"], true);
+
+        // 3. Export as standard .zip plugin (JSON base64 + raw application/zip).
+        let pkg_json_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows/wf_srv_skip/package",
+            Some(&auth_a),
+            Some(
+                &json!({
+                    "ui_html": "<!doctype html><html><body><h1>Skip Watcher</h1></body></html>"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(pkg_json_resp.status(), StatusCode::OK);
+        let pkg_json = read_json(pkg_json_resp).await;
+        assert_eq!(pkg_json["has_ui"], true);
+        assert_eq!(pkg_json["requires_desktop"], true);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(pkg_json["zip_base64"].as_str().expect("zip_base64"))
+            .expect("decode base64 zip");
+        let policy = fabushi_harness::apps::FappVerificationPolicy::default().allow_local_dev(true);
+        let normalized = fabushi_harness::apps::normalize_plugin_archive_for_local_install(
+            &decoded,
+            Some("wf_srv_skip.zip"),
+            &policy,
+        )
+        .expect("server exported .zip must normalize cleanly");
+        assert!(normalized.has_zero_token_automations);
+        assert!(normalized.has_plugin_ui());
+
+        let pkg_zip_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows/wf_srv_skip/package?format=zip",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(pkg_zip_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pkg_zip_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        let raw_bytes = axum::body::to_bytes(pkg_zip_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(raw_bytes.starts_with(b"PK\x03\x04"));
+
+        // 4. Cross-tenant package & KV access must be Forbidden (403).
+        let forbidden_pkg = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows/wf_srv_skip/package",
+            Some(&auth_b),
+            None,
+        )
+        .await;
+        assert_eq!(forbidden_pkg.status(), StatusCode::FORBIDDEN);
+
+        let kv_put = send_req(
+            &app,
+            Method::PUT,
+            "/api/v1/fabushi/workflows/wf_srv_skip/kv/cursor",
+            Some(&auth_a),
+            Some(&json!({ "value": { "seq": 42 } }).to_string()),
+        )
+        .await;
+        assert_eq!(kv_put.status(), StatusCode::OK);
+
+        let kv_get = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/workflows/wf_srv_skip/kv/cursor",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(kv_get.status(), StatusCode::OK);
+        let kv_val = read_json(kv_get).await;
+        assert_eq!(kv_val["found"], true);
+        assert_eq!(kv_val["value"]["seq"], 42);
+
+        let forbidden_kv = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/workflows/wf_srv_skip/kv/cursor",
+            Some(&auth_b),
+            None,
+        )
+        .await;
+        assert_eq!(forbidden_kv.status(), StatusCode::FORBIDDEN);
     }
 }

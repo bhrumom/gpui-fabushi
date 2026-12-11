@@ -148,6 +148,10 @@ pub enum FlowNodeKind {
         model: Option<String>,
         #[serde(default)]
         max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bound_plugin_app_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_plugin_automation_id: Option<String>,
     },
     /// Human-in-the-loop approval gate persisted durably until approved or rejected.
     Approval {
@@ -286,6 +290,27 @@ pub enum RunOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
     },
+    /// Deterministic zero-token cross-platform headless WASM automation inside an installed `.zip`
+    /// plugin (`logic/plugin.wasm`), delegating to `WorkflowWasmBackend`.
+    WasmAutomation {
+        app_id: String,
+        automation_id: String,
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_key: Option<String>,
+    },
+    /// Deterministic zero-token invocation of an installed `.zip` plugin app's automation
+    /// (pure script, browser/computer script, or WASM), delegating to `WorkflowPluginBackend`.
+    PluginInvoke {
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        automation_id: Option<String>,
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_key: Option<String>,
+    },
     /// Durable external event wait (e.g., webhook callback or Telegram button press).
     WaitEvent {
         event_key: String,
@@ -384,6 +409,8 @@ pub enum WorkflowRunStatus {
     PausedForSleep,
     PausedForEvent,
     Completed,
+    /// Clean `NO_OP` termination (e.g. script exit `10` or WASM `Skipped`): no error, no notification spam.
+    Skipped,
     Failed,
     InterruptedRecovered,
     Cancelled,
@@ -398,6 +425,7 @@ impl WorkflowRunStatus {
             Self::PausedForSleep => "paused_for_sleep",
             Self::PausedForEvent => "paused_for_event",
             Self::Completed => "completed",
+            Self::Skipped => "skipped",
             Self::Failed => "failed",
             Self::InterruptedRecovered => "interrupted_recovered",
             Self::Cancelled => "cancelled",
@@ -422,6 +450,7 @@ impl WorkflowRunStatus {
             "paused_for_sleep" => Self::PausedForSleep,
             "paused_for_event" => Self::PausedForEvent,
             "completed" => Self::Completed,
+            "skipped" => Self::Skipped,
             "failed" => Self::Failed,
             "interrupted_recovered" => Self::InterruptedRecovered,
             "cancelled" => Self::Cancelled,
@@ -605,4 +634,48 @@ pub struct WorkflowRunReport {
     pub next_run_at_ms: Option<i64>,
     pub error: Option<String>,
     pub self_heal_proposal: Option<SelfHealPatchProposal>,
+}
+
+impl WorkflowRunReport {
+    /// Returns `true` when this run completed with deliverable output (not `Skipped` and no
+    /// script/WASM step explicitly set `"notify": false`).
+    pub fn should_deliver_notification(&self) -> bool {
+        if self.status != WorkflowRunStatus::Completed {
+            return false;
+        }
+        for trace in self.traces.iter().rev() {
+            if trace.node_kind == "trigger" || trace.status == "skipped" {
+                continue;
+            }
+            if let Some(ref out) = trace.output {
+                if let Some(flag) = extract_notify_flag(out) {
+                    return flag;
+                }
+            }
+        }
+        for (node_id, val) in self.step_outputs.iter().rev() {
+            if node_id == "trigger" {
+                continue;
+            }
+            if let Some(flag) = extract_notify_flag(val) {
+                return flag;
+            }
+        }
+        true
+    }
+}
+
+fn extract_notify_flag(val: &Value) -> Option<bool> {
+    let obj = val.as_object()?;
+    if let Some(flag) = obj.get("notify").and_then(Value::as_bool) {
+        return Some(flag);
+    }
+    for nested_key in ["script", "wasm", "plugin", "result"] {
+        if let Some(nested) = obj.get(nested_key) {
+            if let Some(flag) = extract_notify_flag(nested) {
+                return Some(flag);
+            }
+        }
+    }
+    None
 }

@@ -13,7 +13,12 @@ use crate::workflows::computer_bridge::ComputerStep;
 use crate::workflows::model::{
     DurableWorkflow, FlowNodeKind, RunOp, WorkflowExecutionMode,
 };
-use crate::workflows::script_store::validate_managed_segment;
+use crate::workflows::script_safety::INTERNAL_SCHEDULE_HINT;
+pub use crate::workflows::script_safety::{
+    ScriptSafetyFinding, ScriptSafetyKind, detect_external_scheduler_command,
+    detect_remote_pipe_to_shell, has_path_traversal, scan_script_safety,
+};
+use crate::workflows::script_store::{parse_pep723_metadata, validate_managed_segment};
 
 /// Single structured validation finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,25 +54,6 @@ impl ValidationReport {
         Err(summary)
     }
 }
-
-/// Patterns forbidden inside workflow scripts/commands because they install external OS timers
-/// outside Fabushi's internal `FabushiScheduler`.
-const EXTERNAL_SCHEDULER_PATTERNS: &[(&str, &str)] = &[
-    ("launchctl", "macOS launchctl"),
-    ("launchagents", "macOS LaunchAgents plist"),
-    ("launchdaemons", "macOS LaunchDaemons plist"),
-    ("crontab", "Unix crontab"),
-    ("/etc/cron", "system /etc/cron directory"),
-    ("/var/spool/cron", "system cron spool"),
-    ("schtasks", "Windows schtasks"),
-    ("register-scheduledtask", "Windows PowerShell ScheduledTask"),
-    ("systemd-run", "Linux systemd-run timer"),
-    ("systemctl enable", "Linux systemd unit enablement"),
-    ("/etc/systemd/system", "Linux system systemd unit path"),
-    (".config/systemd/user", "Linux user systemd unit path"),
-];
-
-const INTERNAL_SCHEDULE_HINT: &str = "Use Fabushi's built-in internal `schedule` field (e.g. `Cron { expression: \"0 9 1 * *\", timezone: Some(\"Asia/Shanghai\") }`) instead of installing external OS timers.";
 
 /// Validates a [`DurableWorkflow`], its [`WorkflowExecutionMode`], and optional [`ScheduleSpec`].
 pub fn validate_workflow(
@@ -147,7 +133,12 @@ pub fn validate_workflow(
                     });
                 }
             }
-            FlowNodeKind::AiStep { prompt_template, .. } => {
+            FlowNodeKind::AiStep {
+                prompt_template,
+                bound_plugin_app_ids,
+                bound_plugin_automation_id,
+                ..
+            } => {
                 if mode.is_strictly_zero_token() {
                     issues.push(ValidationIssue {
                         code: "ai_step_in_zero_token_mode".to_string(),
@@ -170,6 +161,32 @@ pub fn validate_workflow(
                         message: "AiStep prompt_template cannot be empty".to_string(),
                         hint: None,
                     });
+                }
+                for (p_idx, app_id) in bound_plugin_app_ids.iter().enumerate() {
+                    if let Err(msg) = validate_managed_segment("bound_plugin_app_id", app_id) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_plugin_app_id".to_string(),
+                            field: format!("{node_field}.bound_plugin_app_ids[{p_idx}]"),
+                            message: msg,
+                            hint: Some(
+                                "Reference an installed plugin `app_id` without path separators"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+                if let Some(aid) = bound_plugin_automation_id.as_deref() {
+                    if let Err(msg) = validate_managed_segment("bound_plugin_automation_id", aid) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_plugin_automation_id".to_string(),
+                            field: format!("{node_field}.bound_plugin_automation_id"),
+                            message: msg,
+                            hint: Some(
+                                "Reference a valid plugin automation identifier without path separators"
+                                    .to_string(),
+                            ),
+                        });
+                    }
                 }
             }
             FlowNodeKind::Approval { reason_template } => {
@@ -209,17 +226,6 @@ pub fn validate_workflow(
     }
 }
 
-/// Checks arbitrary script text or command arguments for external OS scheduler commands.
-pub fn detect_external_scheduler_command(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    for &(needle, label) in EXTERNAL_SCHEDULER_PATTERNS {
-        if lower.contains(needle) {
-            return Some(label);
-        }
-    }
-    None
-}
-
 fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
     match op {
         RunOp::ShellScript {
@@ -227,6 +233,7 @@ fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
             args,
             interpreter,
             inline_script,
+            cwd,
             ..
         } => {
             let has_inline = inline_script
@@ -246,28 +253,134 @@ fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
                 });
             }
 
-            let mut check_text = |sub_field: &str, text: &str| {
-                if let Some(found) = detect_external_scheduler_command(text) {
+            push_script_safety_issues(issues, field, "program", program);
+            push_path_traversal_issue(issues, field, "program", program);
+            if let Some(interp) = interpreter {
+                push_script_safety_issues(issues, field, "interpreter", interp);
+                push_path_traversal_issue(issues, field, "interpreter", interp);
+            }
+            if let Some(dir) = cwd {
+                push_path_traversal_issue(issues, field, "cwd", dir);
+                if dir.trim() == "/" {
                     issues.push(ValidationIssue {
-                        code: "external_os_scheduler_forbidden".to_string(),
-                        field: format!("{field}.{sub_field}"),
-                        message: format!(
-                            "external OS scheduler reference ({found}) is forbidden inside Fabushi workflow scripts"
-                        ),
-                        hint: Some(INTERNAL_SCHEDULE_HINT.to_string()),
+                        code: "unsafe_script_cwd".to_string(),
+                        field: format!("{field}.cwd"),
+                        message: "workflow script `cwd` must not be filesystem root `/`".to_string(),
+                        hint: Some("Omit `cwd` to use the isolated workflow workdir".to_string()),
                     });
                 }
-            };
-
-            check_text("program", program);
-            if let Some(interp) = interpreter {
-                check_text("interpreter", interp);
             }
             for (i, arg) in args.iter().enumerate() {
-                check_text(&format!("args[{i}]"), arg);
+                let sub = format!("args[{i}]");
+                push_script_safety_issues(issues, field, &sub, arg);
+                push_path_traversal_issue(issues, field, &sub, arg);
             }
             if let Some(script) = inline_script {
-                check_text("inline_script", script);
+                push_script_safety_issues(issues, field, "inline_script", script);
+                if let Err(err) = parse_pep723_metadata(script) {
+                    issues.push(ValidationIssue {
+                        code: "invalid_pep723_metadata".to_string(),
+                        field: format!("{field}.inline_script"),
+                        message: format!("invalid PEP 723 metadata block: {err}"),
+                        hint: Some(
+                            "Ensure `# /// script` has valid TOML (`requires-python`, `dependencies = [...]`) closed by `# ///`"
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        }
+        RunOp::WasmAutomation {
+            app_id,
+            automation_id,
+            ..
+        } => {
+            if let Err(msg) = validate_managed_segment("app_id", app_id) {
+                issues.push(ValidationIssue {
+                    code: "invalid_wasm_app_id".to_string(),
+                    field: format!("{field}.app_id"),
+                    message: msg,
+                    hint: Some("Reference an installed plugin `app_id` without path separators".to_string()),
+                });
+            }
+            if let Err(msg) = validate_managed_segment("automation_id", automation_id) {
+                issues.push(ValidationIssue {
+                    code: "invalid_wasm_automation_id".to_string(),
+                    field: format!("{field}.automation_id"),
+                    message: msg,
+                    hint: Some("Reference a valid plugin automation identifier".to_string()),
+                });
+            }
+        }
+        RunOp::PluginInvoke {
+            app_id,
+            automation_id,
+            ..
+        } => {
+            let trimmed_app = app_id.trim();
+            if trimmed_app.is_empty() {
+                issues.push(ValidationIssue {
+                    code: "invalid_plugin_app_id".to_string(),
+                    field: format!("{field}.app_id"),
+                    message: "PluginInvoke app_id cannot be empty".to_string(),
+                    hint: Some(
+                        "Reference an installed plugin `app_id` without path separators".to_string(),
+                    ),
+                });
+            } else if !trimmed_app.contains("{{") {
+                if let Err(msg) = validate_managed_segment("app_id", trimmed_app) {
+                    issues.push(ValidationIssue {
+                        code: "invalid_plugin_app_id".to_string(),
+                        field: format!("{field}.app_id"),
+                        message: msg,
+                        hint: Some(
+                            "Reference an installed plugin `app_id` without path separators"
+                                .to_string(),
+                        ),
+                    });
+                }
+            } else if has_path_traversal(trimmed_app) {
+                issues.push(ValidationIssue {
+                    code: "path_traversal_forbidden".to_string(),
+                    field: format!("{field}.app_id"),
+                    message: "PluginInvoke app_id must not contain path traversal".to_string(),
+                    hint: Some("Remove `..` or host paths from `app_id`".to_string()),
+                });
+            }
+            if let Some(aid) = automation_id.as_deref() {
+                let trimmed_aid = aid.trim();
+                if trimmed_aid.is_empty() {
+                    issues.push(ValidationIssue {
+                        code: "invalid_plugin_automation_id".to_string(),
+                        field: format!("{field}.automation_id"),
+                        message: "PluginInvoke automation_id cannot be empty when specified"
+                            .to_string(),
+                        hint: Some(
+                            "Omit `automation_id` to run the plugin's default enabled automation"
+                                .to_string(),
+                        ),
+                    });
+                } else if !trimmed_aid.contains("{{") {
+                    if let Err(msg) = validate_managed_segment("automation_id", trimmed_aid) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_plugin_automation_id".to_string(),
+                            field: format!("{field}.automation_id"),
+                            message: msg,
+                            hint: Some(
+                                "Reference a valid plugin automation identifier without path separators"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                } else if has_path_traversal(trimmed_aid) {
+                    issues.push(ValidationIssue {
+                        code: "path_traversal_forbidden".to_string(),
+                        field: format!("{field}.automation_id"),
+                        message: "PluginInvoke automation_id must not contain path traversal"
+                            .to_string(),
+                        hint: Some("Remove `..` or host paths from `automation_id`".to_string()),
+                    });
+                }
             }
         }
         RunOp::BrowserScript { app, .. } => {
@@ -354,6 +467,42 @@ fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
         | RunOp::KvDedupe { .. }
         | RunOp::Sleep { .. }
         | RunOp::WaitEvent { .. } => {}
+    }
+}
+
+fn push_script_safety_issues(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    sub_field: &str,
+    text: &str,
+) {
+    for finding in scan_script_safety(text) {
+        issues.push(ValidationIssue {
+            code: finding.code,
+            field: format!("{field}.{sub_field}"),
+            message: finding.message,
+            hint: Some(finding.hint),
+        });
+    }
+}
+
+fn push_path_traversal_issue(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    sub_field: &str,
+    text: &str,
+) {
+    if has_path_traversal(text) {
+        issues.push(ValidationIssue {
+            code: "path_traversal_forbidden".to_string(),
+            field: format!("{field}.{sub_field}"),
+            message: format!(
+                "path traversal (`..`) or sensitive host path is forbidden in `{sub_field}`"
+            ),
+            hint: Some(
+                "Keep paths inside `FABUSHI_WORKFLOW_WORKDIR` without `..` segments".to_string(),
+            ),
+        });
     }
 }
 

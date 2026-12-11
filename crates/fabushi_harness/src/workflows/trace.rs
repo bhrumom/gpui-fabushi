@@ -30,6 +30,62 @@ pub(crate) fn make_skipped_trace(node: &FlowNode, start_ms: i64, end_ms: i64) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_script_skipped_trace(
+    node: &FlowNode,
+    start_ms: i64,
+    end_ms: i64,
+    attempts: u32,
+    telemetry: RunNodeTelemetry,
+    reason: String,
+    output: Value,
+) -> NodeExecutionTrace {
+    NodeExecutionTrace {
+        node_id: node.id.clone(),
+        node_kind: node.kind.kind_name().to_string(),
+        status: "skipped".to_string(),
+        started_at_ms: start_ms,
+        finished_at_ms: end_ms,
+        duration_ms: end_ms.saturating_sub(start_ms).max(0) as u64,
+        attempts,
+        exit_code: telemetry.exit_code,
+        stdout_preview: telemetry.stdout_preview,
+        stderr_preview: telemetry.stderr_preview,
+        output: Some(output),
+        screenshot_path: telemetry.screenshot_path,
+        checkpoint_reason: Some(reason),
+        error: None,
+        llm_tokens_used: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_skipped_run_outcome(
+    state: &mut WorkflowRunState,
+    node: &FlowNode,
+    node_start_ms: i64,
+    node_end_ms: i64,
+    attempts: u32,
+    telemetry: RunNodeTelemetry,
+    reason: String,
+    safe_output: Value,
+) {
+    state.skipped_nodes.push(node.id.clone());
+    state.traces.push(make_script_skipped_trace(
+        node,
+        node_start_ms,
+        node_end_ms,
+        attempts,
+        telemetry,
+        reason,
+        safe_output.clone(),
+    ));
+    state.step_outputs.insert(node.id.clone(), safe_output);
+    state.status = crate::workflows::model::WorkflowRunStatus::Skipped;
+    state.finished_at_ms = Some(node_end_ms);
+    state.updated_at_ms = node_end_ms;
+}
+
 pub(crate) fn make_completed_trace(
     node: &FlowNode,
     start_ms: i64,

@@ -132,6 +132,12 @@ pub struct CreateWorkflowInput {
     pub misfire_policy: MisfirePolicy,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plugin_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plugin_automation_id: Option<String>,
+    #[serde(default)]
+    pub has_plugin_ui: bool,
 }
 
 fn default_true() -> bool {
@@ -154,6 +160,14 @@ pub struct UpdateWorkflowInput {
     pub target_chat_id: Option<Option<i64>>,
     #[serde(default)]
     pub deliver_to_chat: Option<bool>,
+    /// `Some(Some(id))` sets/replaces plugin app ID; `Some(None)` clears it; `None` leaves unchanged.
+    #[serde(default)]
+    pub source_plugin_app_id: Option<Option<String>>,
+    /// `Some(Some(id))` sets/replaces plugin automation ID; `Some(None)` clears it; `None` leaves unchanged.
+    #[serde(default)]
+    pub source_plugin_automation_id: Option<Option<String>>,
+    #[serde(default)]
+    pub has_plugin_ui: Option<bool>,
 }
 
 /// Ergonomic builder input for creating a pure-script scheduled workflow in one call.
@@ -296,6 +310,8 @@ pub fn summarize_workflow_report(report: &WorkflowRunReport) -> String {
             .error
             .clone()
             .unwrap_or_else(|| "Workflow execution failed".to_string()),
+        WorkflowRunStatus::Skipped => extract_skipped_reason(report)
+            .unwrap_or_else(|| "No-op skipped (exit 10)".to_string()),
         WorkflowRunStatus::PausedForApproval => report
             .pending_approval_reason
             .clone()
@@ -313,6 +329,25 @@ pub fn summarize_workflow_report(report: &WorkflowRunReport) -> String {
         }),
     };
     truncate_utf8_bytes(raw.trim(), MAX_EVENT_SUMMARY_BYTES).to_string()
+}
+
+fn extract_skipped_reason(report: &WorkflowRunReport) -> Option<String> {
+    for trace in report.traces.iter().rev() {
+        if trace.status == "skipped" {
+            if let Some(ref reason) = trace.checkpoint_reason {
+                let t = reason.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+            if let Some(ref out) = trace.output {
+                if let Some(text) = extract_display_text_from_value(out) {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_last_meaningful_output(report: &WorkflowRunReport) -> Option<String> {
@@ -351,11 +386,13 @@ fn extract_display_text_from_value(val: &Value) -> Option<String> {
         }
         Value::Object(map) => {
             for key in [
+                "markdown",
                 "response_text",
                 "response",
                 "text",
                 "answer",
                 "summary",
+                "reason",
                 "message",
                 "stdout",
             ] {
@@ -366,7 +403,17 @@ fn extract_display_text_from_value(val: &Value) -> Option<String> {
                     }
                 }
             }
-            for nested_key in ["script", "browser", "computer", "extracted", "outputs", "result"] {
+            for nested_key in [
+                "script",
+                "wasm",
+                "plugin",
+                "browser",
+                "computer",
+                "extracted",
+                "outputs",
+                "output",
+                "result",
+            ] {
                 if let Some(nested) = map.get(nested_key) {
                     if let Some(found) = extract_display_text_from_value(nested) {
                         return Some(found);
@@ -392,11 +439,14 @@ pub(crate) fn emit_report_event(
             owner_bot_id: meta.owner_bot_id.clone(),
             owner_user_id: meta.owner_user_id.clone(),
             target_chat_id: meta.target_chat_id,
-            deliver_to_chat: meta.deliver_to_chat,
+            deliver_to_chat: meta.deliver_to_chat && report.should_deliver_notification(),
             trigger_source: report.trigger_source.clone(),
             output_summary,
             report: report.clone(),
         }),
+        WorkflowRunStatus::Skipped => {
+            // Exit 10 (`NO_OP`): intentionally skip downstream notification/chat delivery cleanly.
+        }
         WorkflowRunStatus::Failed => sink.on_event(WorkflowRuntimeEvent::RunFailed {
             workflow_id: report.workflow_id.clone(),
             workflow_name: meta.workflow_name.clone(),

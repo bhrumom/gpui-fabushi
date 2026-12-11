@@ -185,7 +185,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "  workflow list|show|create|validate|run|pause|resume|delete|runs|schedule-preview  Manage & run internal Fabushi workflows"
+        "  workflow list|show|create|validate|run|pause|resume|delete|runs|schedule-preview|package|kv  Manage, package & run internal Fabushi workflows"
     );
     let _ = writeln!(
         out,
@@ -527,7 +527,7 @@ DESKTOP & LOCAL PLUGIN ARCHIVE (`.zip` / `.tar.gz` / legacy `.fapp`) LIFECYCLE:\
         )),
         "workflow" | "workflows" => Some(format!(
             "Usage: {p} workflow <COMMAND> [OPTIONS]\n\
-Manage, validate, schedule, and run internal Fabushi zero-token script, computer/software, browser & AI workflows on ~/.fabushi/fabushi_state.db.\n\
+Manage, validate, schedule, package, and run internal Fabushi zero-token script, computer/software, browser, WASM & AI workflows on ~/.fabushi/fabushi_state.db.\n\
 \n\
 COMMANDS:\n\
   list [--enabled-only] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
@@ -542,7 +542,15 @@ COMMANDS:\n\
   resume <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   delete <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   runs <id> [--limit N] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  package <id> --out <file.zip> [--skill-file <SKILL.md>] [--ui-html <index.html>] [--ui-schema <schema.json>] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  kv get <id> <key> [--data-dir DIR | --desktop-account SLUG] [--json|--output text]\n\
+  kv set <id> <key> <value> [--string] [--data-dir DIR | --desktop-account SLUG] [--json|--output text]\n\
+  kv list <id> [--data-dir DIR | --desktop-account SLUG] [--json|--output text]\n\
   schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5] [--json] | schedule-preview --delay-secs <N> [--json]\n\
+\n\
+STANDARD ZERO-TOKEN SCRIPT PROTOCOL (fabushi.automation/v1):\n\
+  Env:  FABUSHI_INPUT (JSON input), FABUSHI_OUTPUT (JSON output), FABUSHI_STATE_FILE (persisted state)\n\
+  Exit: 0 = completed, 10 = clean no-op skipped (no notification spam), 20 = human takeover checkpoint\n\
 \n\
 DATA DIRECTORY DISCOVERY:\n\
   1. --data-dir <DIR>\n\

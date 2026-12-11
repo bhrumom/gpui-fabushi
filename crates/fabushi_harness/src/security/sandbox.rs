@@ -16,13 +16,17 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
+#[path = "sandbox_io.rs"]
+mod io_helpers;
+use io_helpers::{
+    STREAM_DRAIN_TIMEOUT, await_any_first_byte, drain_bounded_task, kill_pid_group,
+    read_stream_bounded,
+};
+
 const DEFAULT_MAX_STREAM_BYTES: usize = 256 * 1024;
-const STREAM_CHUNK_BYTES: usize = 4096;
-const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Safe environment variable names allowed to pass through from the host.
 /// Crucially excludes `HOME`, `USERPROFILE`, cloud keys, and API tokens.
@@ -120,6 +124,11 @@ pub struct SupervisedCommandSpec {
     /// Canonical directories/files that MUST be read-denied at the OS sandbox layer
     /// (e.g. protected installed `.fapp` plugin directories and `entitlements.json`).
     pub denied_read_paths: Vec<PathBuf>,
+    /// Optional read-only file opened and attached to child `stdin` (avoids pipe deadlocks).
+    pub stdin_file: Option<PathBuf>,
+    /// Additional isolated per-run directories permitted for writes even under `ReadOnly` profile
+    /// (e.g. `FABUSHI_OUTPUT` / `FABUSHI_STATE_FILE` scratch directory).
+    pub extra_writable_dirs: Vec<PathBuf>,
     /// When `false`, refuses to spawn `ReadOnly` / `WorkspaceWrite` commands if no OS sandbox exists.
     pub allow_degraded_fallback: bool,
 }
@@ -146,6 +155,8 @@ impl SupervisedCommandSpec {
             max_stderr_bytes: DEFAULT_MAX_STREAM_BYTES,
             extra_env: Vec::new(),
             denied_read_paths,
+            stdin_file: None,
+            extra_writable_dirs: Vec::new(),
             allow_degraded_fallback: true,
         }
     }
@@ -380,9 +391,20 @@ impl SupervisedChild {
         std::fs::create_dir_all(&isolated_tmp)
             .map_err(|e| SandboxError::TempHomeCreate(e.to_string()))?;
 
+        let stdin_stdio = match spec.stdin_file.as_ref() {
+            Some(path) => {
+                let file = std::fs::File::open(path).map_err(|e| SandboxError::SpawnFailed {
+                    program: spec.program.clone(),
+                    reason: format!("failed opening stdin_file `{}`: {e}", path.display()),
+                })?;
+                Stdio::from(file)
+            }
+            None => Stdio::null(),
+        };
+
         let mut cmd = build_os_command(spec, &capability, isolated_home.path());
         cmd.current_dir(&spec.cwd)
-            .stdin(Stdio::null())
+            .stdin(stdin_stdio)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -610,61 +632,6 @@ impl Drop for SupervisedChild {
     }
 }
 
-/// Resolves ONLY when at least one pipe actually emits a first byte (`Ok(())`).
-/// If one or both pipes close with EOF (0 bytes), this future remains pending so `wait_fut`,
-/// `first_byte_timeout`, or `total_timeout` decides cleanly.
-async fn await_any_first_byte(
-    mut rx_out: oneshot::Receiver<()>,
-    mut rx_err: oneshot::Receiver<()>,
-) {
-    tokio::select! {
-        res = &mut rx_out => {
-            if res.is_ok() {
-                return;
-            }
-            if rx_err.await.is_ok() {
-                return;
-            }
-        }
-        res = &mut rx_err => {
-            if res.is_ok() {
-                return;
-            }
-            if rx_out.await.is_ok() {
-                return;
-            }
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
-async fn drain_bounded_task(
-    mut handle: tokio::task::JoinHandle<()>,
-    shared: &Arc<Mutex<(Vec<u8>, bool)>>,
-    pgid: Option<u32>,
-) -> (Vec<u8>, bool) {
-    let mut drain_timed_out = false;
-    match tokio::time::timeout(STREAM_DRAIN_TIMEOUT, &mut handle).await {
-        Ok(Ok(())) => {}
-        Ok(Err(join_err)) => {
-            tracing::warn!(error = %join_err, "sandbox stream reader task failed");
-            drain_timed_out = true;
-        }
-        Err(_) => {
-            // An orphaned descendant may still be holding the pipe open; kill pgid and abort task.
-            if let Some(pid) = pgid {
-                kill_pid_group(pid);
-            }
-            handle.abort();
-            drain_timed_out = true;
-        }
-    }
-    let mut guard = shared.lock();
-    let bytes = std::mem::take(&mut guard.0);
-    let truncated = guard.1 || drain_timed_out;
-    (bytes, truncated)
-}
-
 fn build_os_command(
     spec: &SupervisedCommandSpec,
     capability: &SandboxCapability,
@@ -678,12 +645,17 @@ fn build_os_command(
                 binary_path,
             },
         ) => {
-            if let Some(sbpl) = build_seatbelt_profile_with_denied_reads(
+            if let Some(mut sbpl) = build_seatbelt_profile_with_denied_reads(
                 spec.profile,
                 &spec.workspace_root,
                 isolated_home,
                 &spec.denied_read_paths,
             ) {
+                for dir in &spec.extra_writable_dirs {
+                    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                    let escaped = escape_sbpl_path(&canon);
+                    sbpl.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
+                }
                 let mut cmd = Command::new(binary_path);
                 cmd.arg("-p").arg(sbpl).arg(&spec.program).args(&spec.args);
                 return cmd;
@@ -705,6 +677,10 @@ fn build_os_command(
                     .unwrap_or_else(|_| spec.workspace_root.clone());
                 cmd.arg("--bind").arg(&canon_ws).arg(&canon_ws);
             }
+            for dir in &spec.extra_writable_dirs {
+                let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                cmd.arg("--bind").arg(&canon).arg(&canon);
+            }
             cmd.args(bwrap_denied_read_args(&spec.denied_read_paths));
             cmd.arg("--bind")
                 .arg(&canon_home)
@@ -724,58 +700,6 @@ fn build_os_command(
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     cmd
-}
-
-#[cfg(unix)]
-fn kill_pid_group(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    let pgid = pid as libc::pid_t;
-    if pgid > 0 {
-        // SAFETY: `pgid` was created with `process_group(0)` for this child process.
-        unsafe {
-            let _ = libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_pid_group(_pid: u32) {}
-
-async fn read_stream_bounded<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-    mut first_byte_tx: Option<oneshot::Sender<()>>,
-    shared: Arc<Mutex<(Vec<u8>, bool)>>,
-) {
-    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
-
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(tx) = first_byte_tx.take() {
-                    let _ = tx.send(());
-                }
-                let mut guard = shared.lock();
-                if guard.0.len() < max_bytes {
-                    let remaining = max_bytes - guard.0.len();
-                    let take = n.min(remaining);
-                    guard.0.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        guard.1 = true;
-                    }
-                } else {
-                    guard.1 = true;
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "sandbox stream read ended with IO error");
-                break;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

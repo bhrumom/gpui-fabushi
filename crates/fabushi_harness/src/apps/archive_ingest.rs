@@ -66,6 +66,8 @@ pub enum PluginPackageKind {
     StaticWebApp,
     /// Pure skill bundle containing one or more `SKILL.md` instruction files.
     SkillPack,
+    /// Zero-token or hybrid scheduled automation plugin pack (`automations.json` + optional `scripts/`, `SKILL.md`, `ui/`, or `logic/plugin.wasm`).
+    AutomationPack,
 }
 
 impl PluginPackageKind {
@@ -75,6 +77,7 @@ impl PluginPackageKind {
             Self::AgentPlugin => "agentPlugin",
             Self::StaticWebApp => "staticWebApp",
             Self::SkillPack => "skillPack",
+            Self::AutomationPack => "automationPack",
         }
     }
 
@@ -88,6 +91,8 @@ impl PluginPackageKind {
             (Self::StaticWebApp, false) => "Static Web Plugin",
             (Self::SkillPack, true) => "AI 技能包",
             (Self::SkillPack, false) => "AI Skill Pack",
+            (Self::AutomationPack, true) => "自动化插件包",
+            (Self::AutomationPack, false) => "Automation Plugin",
         }
     }
 }
@@ -305,6 +310,7 @@ const RESERVED_PLUGIN_ROOT_DIRS: &[&str] = &[
     "assets",
     "logic",
     "workflows",
+    "automations",
     "hooks",
     "scripts",
     "references",

@@ -106,6 +106,8 @@ pub struct ScheduledWorkflowItem {
     pub last_run_summary: Option<String>,
     pub pending_checkpoint_run_id: Option<String>,
     pub pending_checkpoint_reason: Option<String>,
+    pub source_plugin_app_id: Option<String>,
+    pub has_plugin_ui: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +199,10 @@ pub enum TasksWorkspaceAction {
         run_id: String,
         workflow_id: String,
     },
+    OpenAutomationsStudio {
+        workflow_id: Option<String>,
+    },
+    OpenPluginApp(String),
     SaveHeartbeat(HermesHeartbeatConfigDto),
     SearchSessions(String),
     BranchSession(String),
@@ -953,10 +959,78 @@ impl Render for GlobalTasksWorkspace {
                             .or_else(|| (!j.prompt.trim().is_empty()).then(|| j.prompt.clone())),
                         pending_checkpoint_run_id: None,
                         pending_checkpoint_reason: None,
+                        source_plugin_app_id: None,
+                        has_plugin_ui: false,
                     });
                 }
 
                 let mut rows: Vec<AnyElement> = Vec::new();
+                rows.push(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                        .border_1()
+                        .border_color(rgb(pal.accent))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(tr_str(
+                                            &lang,
+                                            "已与 Fabushi 自动化工作台实时同步",
+                                            "Synced with Fabushi Automations Studio",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(tr_str(
+                                            &lang,
+                                            "可在「自动化」中统一编辑 0-Token PEP 723 脚本、导入/导出 .zip 自动化插件并查看完整运行时间线。",
+                                            "Manage 0-Token PEP 723 scripts, .zip automation plugins, and full run timelines in Automations Studio.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(11.0))
+                                .py(px(5.5))
+                                .rounded(px(7.0))
+                                .bg(rgb(pal.accent))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.active_button_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_action = Some(
+                                            TasksWorkspaceAction::OpenAutomationsStudio {
+                                                workflow_id: None,
+                                            },
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(&lang, "打开自动化工作台 →", "Open Automations →")),
+                        )
+                        .into_any_element(),
+                );
 
                 // Interactive Create Custom Scheduled Workflow / Routine card wired to FabushiWorkflowService.
                 let active_input = self.active_input;
@@ -1360,10 +1434,17 @@ impl Render for GlobalTasksWorkspace {
                         let id_run = item.id.clone();
                         let id_tog = item.id.clone();
                         let id_del = item.id.clone();
+                        let id_studio = item.id.clone();
+                        let plugin_ui_app = item
+                            .has_plugin_ui
+                            .then(|| item.source_plugin_app_id.clone())
+                            .flatten();
                         let is_local = item.is_local_workflow;
                         let enabled = item.enabled;
                         let has_cp = item.pending_checkpoint_run_id.is_some();
-                        let mode_color = if item.is_zero_token {
+                        let mode_color = if item.source_plugin_app_id.is_some() {
+                            0x7C3AED
+                        } else if item.is_zero_token {
                             teal_zero_token
                         } else {
                             pal.accent
@@ -1372,6 +1453,8 @@ impl Render for GlobalTasksWorkspace {
                             amber
                         } else if item.last_run_status.as_deref() == Some("failed") {
                             pal.danger
+                        } else if item.last_run_status.as_deref() == Some("skipped") {
+                            teal_zero_token
                         } else if enabled {
                             pal.success
                         } else {
@@ -1421,6 +1504,19 @@ impl Render for GlobalTasksWorkspace {
                                     .text_color(rgb(status_color))
                                     .child(item.status_label.clone()),
                             );
+                        if let Some(ref plugin_id) = item.source_plugin_app_id {
+                            header_badges = header_badges.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(0x7C3AED, 0.16))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x7C3AED))
+                                    .child(format!("🧩 {plugin_id}")),
+                            );
+                        }
                         if item.deliver_to_chat {
                             let chat_tag = match item.target_chat_id {
                                 Some(cid) => {
@@ -1656,6 +1752,55 @@ impl Render for GlobalTasksWorkspace {
                                             tr_str(&lang, "恢复", "Resume")
                                         }),
                                 )
+                                .when(is_local, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(pal.input_bg))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(pal.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.pending_action = Some(
+                                                        TasksWorkspaceAction::OpenAutomationsStudio {
+                                                            workflow_id: Some(id_studio.clone()),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(&lang, "工作台详情 →", "Open in Studio →")),
+                                    )
+                                })
+                                .when_some(plugin_ui_app, |el, app_id| {
+                                    el.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(0x7C3AED, 0.16))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x7C3AED))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.pending_action = Some(
+                                                        TasksWorkspaceAction::OpenPluginApp(
+                                                            app_id.clone(),
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(&lang, "打开插件界面", "Open Plugin UI")),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .px(px(9.0))

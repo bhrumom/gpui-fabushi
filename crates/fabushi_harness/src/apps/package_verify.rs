@@ -273,6 +273,77 @@ pub(super) fn scan_verified_package_files(
                 scan_web_html_security(path, text, manifest, &mut findings);
             }
         }
+
+        // 5. Static scan ALL bundled automation scripts (`scripts/*`).
+        if super::archive_automations::is_bundled_script_path(path) {
+            match std::str::from_utf8(bytes) {
+                Ok(text) => {
+                    for issue in
+                        super::archive_automations::scan_script_content_safety(path, text)
+                    {
+                        findings.push(PackageSecurityFinding {
+                            file: issue.path,
+                            rule_id: issue.rule_id,
+                            blocked: true,
+                            message: issue.message,
+                        });
+                    }
+                }
+                Err(_) => {
+                    findings.push(PackageSecurityFinding {
+                        file: path.clone(),
+                        rule_id: "script.invalid_utf8".to_string(),
+                        blocked: true,
+                        message: "bundled script must be valid UTF-8".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Validate automations.json / automations/*.json / workflows/*.json and platform boundaries.
+    let discovered_scripts = match super::archive_automations::discover_plugin_scripts(files) {
+        Ok(s) => s,
+        Err(PackageError::SecurityScanBlocked { reasons }) => {
+            for r in reasons {
+                findings.push(PackageSecurityFinding {
+                    file: "scripts/".to_string(),
+                    rule_id: "script.safety".to_string(),
+                    blocked: true,
+                    message: r,
+                });
+            }
+            Vec::new()
+        }
+        Err(other) => return Err(other),
+    };
+    let discovered_automations =
+        match super::archive_automations::discover_plugin_automations(files, &manifest.slug) {
+            Ok(a) => a,
+            Err(PackageError::SecurityScanBlocked { reasons }) => {
+                for r in reasons {
+                    findings.push(PackageSecurityFinding {
+                        file: super::archive_automations::AUTOMATIONS_MANIFEST_PATH.to_string(),
+                        rule_id: "automation.safety".to_string(),
+                        blocked: true,
+                        message: r,
+                    });
+                }
+                Vec::new()
+            }
+            Err(other) => return Err(other),
+        };
+    if let Err(reason) = super::archive_automations::check_platform_compatibility_for_automations(
+        manifest,
+        &discovered_automations,
+        &discovered_scripts,
+    ) {
+        findings.push(PackageSecurityFinding {
+            file: "manifest.json".to_string(),
+            rule_id: "automation.platform_mismatch".to_string(),
+            blocked: true,
+            message: reason,
+        });
     }
 
     let passed = !findings.iter().any(|f| f.blocked);

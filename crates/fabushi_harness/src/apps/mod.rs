@@ -19,10 +19,14 @@
 //!   and WebMCP `FabushiToolCatalog` + `DurableWorkflow` activation.
 //! - [`mobile_ffi`]: Thread-safe UniFFI-ready [`FabushiMobileAppCore`] for iOS & Android hosts.
 
+pub mod archive_automations;
 pub mod archive_ingest;
 mod archive_metadata;
 pub mod archive_normalize;
+mod archive_script_scan;
 mod archive_synth;
+pub mod automation_lifecycle;
+pub mod automation_packager;
 pub mod category;
 pub mod domain_verify;
 mod domain_verify_parse;
@@ -75,6 +79,8 @@ mod tests_archive_ingest;
 #[cfg(test)]
 mod tests_auth_payments;
 #[cfg(test)]
+mod tests_automation_plugins;
+#[cfg(test)]
 mod tests_ecosystem;
 #[cfg(test)]
 mod tests_perf;
@@ -87,6 +93,14 @@ mod tests_security;
 #[cfg(test)]
 mod tests_wasm_headless;
 
+pub use archive_automations::{
+    AUTOMATIONS_MANIFEST_PATH, FABUSHI_AUTOMATIONS_SCHEMA_V1, PluginAutomationAsset,
+    PluginAutomationRuntime, PluginAutomationSpec, PluginScriptAsset, PluginScriptSafetyIssue,
+    check_platform_compatibility_for_automations, discover_plugin_automations,
+    discover_plugin_scripts, infer_script_interpreter, is_bundled_script_path,
+    manifest_claims_mobile_platforms, package_requires_desktop_execution, parse_pep723_metadata,
+    scan_automation_spec_safety, scan_script_content_safety,
+};
 pub use archive_ingest::{
     ExtractedPluginArchive, FABUSHI_LEGACY_FAPP_MIME_TYPE, FABUSHI_PLUGIN_ARCHIVE_EXTENSIONS,
     PluginArchiveFormat, PluginHookSpec, PluginMcpServerSpec, PluginPackageKind, PluginSkillAsset,
@@ -96,6 +110,16 @@ pub use archive_normalize::{
     NormalizedPluginPackage, PluginArchivePreviewReport, PluginSkillSummary,
     ingest_and_normalize_plugin_archive, normalize_plugin_archive_for_local_install,
     normalize_plugin_archive_for_store_publish,
+};
+pub use automation_lifecycle::{
+    HostBridgeWorkflowWasmBackend, PluginAutomationSyncOptions, PluginAutomationSyncReport,
+    build_durable_workflow_for_plugin_automation, install_standard_archive_and_sync_automations,
+    load_verified_installed_plugin_automations, plugin_scoped_workflow_id,
+    remove_plugin_automations, set_plugin_automations_enabled, sync_installed_plugin_automations,
+};
+pub use automation_packager::{
+    AutomationPluginPackageRequest, PackagedAutomationPlugin, package_automation_plugin,
+    package_workflow_record_as_plugin,
 };
 pub use category::{
     CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,

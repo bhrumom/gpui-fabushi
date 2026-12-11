@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.52.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级「Fabushi 自动化与工作流」为**「画布编排 ↔ 列表与历史」同源双视图工作台**：保留完整的可视化节点画布用于多 Bot、多插件应用整体串联编排，同时新增高信息密度 Master-Detail 列表与运行历史视图（支持按「全部 / 0-Token 脚本与插件 / AI 智能任务 / 待接管」筛选、一键启停、查看完整运行日志、行内人工接管恢复与 AI 自愈补丁审批），顶部一键无缝切换。",
+            "让标准 `.zip` / `.tar.gz` 插件应用成为工作流的一等可调用积木：画布 `+ 添加节点` 新增 **`🔌 插件应用`** 节点（`0 Token` 直接调用已安装纯脚本/WASM/小程序插件并透传上游数据，内置循环与深度防护及多租户隔离），Bot 智能体节点新增 **`🔌 挂载插件`** 绑定，让指定 Bot 带着纯脚本插件协同执行复杂长链路。",
+            "确立标准化的零 Token 自动化脚本协议（`fabushi.automation/v1`）并与标准 `.zip` / `.tar.gz` 插件压缩包生态彻底打通：统一 `$FABUSHI_INPUT` / `$FABUSHI_OUTPUT` 结构化 JSON 契约、跨次自动持久化 `$FABUSHI_STATE_FILE`、PEP 723 内联依赖与 `uv run --script` 隔离运行、标准退出码（`0` 成功交付 / `10` 无变化静默跳过 / `20` 人工接管挂起）、跨全端无头 WASM 定时执行（`HeadlessWasmOp::ScheduledRun`）、一键沉淀/导出标准 `.zip` 插件包、插件安装卸载与调度器生命周期自动同步，以及 CLI（`fabushi workflow package` / `kv`）与服务端全链路对齐。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复「晨间简报」等 AI 自动化任务执行时因字段键名错配导致传入占位触发文本、引发 Agent 反复查询临时会话 ID 消耗数万 Token 并报错的问题，以及输出节点未真正执行桌面通知/会话交付、直接复读上游诊断前缀的缺陷；同步将插件侧 `workflow.trigger` 接入本地持久化工作流引擎并消除占位提示。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded Fabushi Workflows & Automations into a unified dual-view studio ('Canvas Orchestration' ↔ 'Automations & Run History'): retains the full interactive node-graph canvas for chaining multiple Bots and plugin apps end-to-end while adding a high-density Master-Detail list & run-timeline view with filtering (All / 0-Token / AI / Needs Takeover), live toggles, full untruncated logs, inline human takeover resume, and AI self-heal patch approval.",
+            "Made installed standard `.zip` / `.tar.gz` plugin apps first-class composable workflow building blocks: added a dedicated 'Plugin App' node (`0 Token` execution chaining upstream payloads with cycle/depth guards and multi-tenant isolation) to the canvas '+ Add Node' menu, and added optional plugin binding onto Bot (Agent) nodes so assigned Bots operate pure-script plugins cleanly inside multi-step pipelines.",
+            "Standardized the zero-token automation script contract (`fabushi.automation/v1`) and unified it into standard `.zip` / `.tar.gz` plugin archives: structured `$FABUSHI_INPUT` / `$FABUSHI_OUTPUT` JSON I/O, SQLite-backed `$FABUSHI_STATE_FILE`, PEP 723 inline metadata with `uv run --script` isolation, standardized exit codes (`0` completed / `10` clean no-op skip / `20` human takeover checkpoint), cross-platform headless WASM scheduled runs (`HeadlessWasmOp::ScheduledRun`), one-click `.zip` plugin packaging/export, automatic scheduler lifecycle sync, and full CLI (`fabushi workflow package` / `kv`) & Server API parity."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the AI workflow execution bug (e.g., Morning Brief) where mismatched prompt keys substituted placeholder trigger text into the LLM and triggered runaway tool lookups consuming tens of thousands of tokens, and fixed Output nodes echoing raw diagnostic wrappers instead of executing real desktop/chat delivery; wired plugin `workflow.trigger` directly to the local durable workflow engine."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.51.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.51.0",

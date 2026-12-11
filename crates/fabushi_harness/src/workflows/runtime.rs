@@ -18,10 +18,8 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::engine::runner::ToolExecutor;
 use crate::storage::FabushiStateDb;
-use crate::workflows::browser_bridge::{ExecutionSurface, WorkflowBrowserBackend};
-use crate::workflows::computer_bridge::WorkflowComputerBackend;
+use crate::workflows::browser_bridge::ExecutionSurface;
 use crate::workflows::durable::{
     ResumeClaimFailure, ResumeClaimOutcome, WorkflowBootRecoveryReport, WorkflowStateStore,
 };
@@ -38,15 +36,20 @@ use crate::workflows::model::{
     WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
 use crate::workflows::ops::{OpOutcome, RunNodeTelemetry};
-use crate::workflows::service_types::WorkflowEventSink;
+use crate::workflows::plugin_bridge::{
+    ACTIVE_PLUGIN_CALL_CONTEXT, MAX_PLUGIN_INVOKE_DEPTH, PluginCallContext,
+    active_plugin_call_context,
+};
 use crate::workflows::trace::{
-    build_report, make_completed_trace, make_continued_error_output, make_error_takeover_request,
-    make_error_trace, make_paused_trace, make_skipped_trace, maybe_attach_self_heal_proposal,
+    apply_skipped_run_outcome, build_report, make_completed_trace, make_continued_error_output,
+    make_error_takeover_request, make_error_trace, make_paused_trace, make_skipped_trace,
+    maybe_attach_self_heal_proposal,
 };
 
 /// Zero-token durable workflow orchestrator integrating `FabushiStateDb`, `ToolExecutor` (MCP),
 /// HTTP, cross-device `WorkflowBrowserBackend`, zero-token `WorkflowComputerBackend`, managed
-/// scripts, and optional AI reasoning/self-healing via late-bindable dynamic backend slots.
+/// scripts, headless WASM plugins, installed `.zip` plugin invocation, and optional AI
+/// reasoning/self-healing via late-bindable slots.
 #[derive(Clone)]
 pub struct DurableWorkflowEngine {
     pub(crate) store: WorkflowStateStore,
@@ -61,102 +64,6 @@ impl DurableWorkflowEngine {
             backends: WorkflowBackendSlots::new(),
             managed_scripts_root: None,
         }
-    }
-
-    pub fn with_tool_executor(self, exec: Arc<dyn ToolExecutor>) -> Self {
-        self.backends.set_tool_executor(exec);
-        self
-    }
-
-    pub fn with_http_client(self, client: Arc<dyn WorkflowHttpClient>) -> Self {
-        self.backends.set_http_client(client);
-        self
-    }
-
-    pub fn with_browser_backend(self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
-        self.backends.set_browser_backend(backend);
-        self
-    }
-
-    pub fn with_computer_backend(self, backend: Arc<dyn WorkflowComputerBackend>) -> Self {
-        self.backends.set_computer_backend(backend);
-        self
-    }
-
-    pub fn with_secret_resolver(self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
-        self.backends.set_secret_resolver(resolver);
-        self
-    }
-
-    pub fn with_ai_driver(self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
-        self.backends.set_ai_driver(driver);
-        self
-    }
-
-    pub fn with_managed_scripts_root(mut self, root: PathBuf) -> Self {
-        self.managed_scripts_root = Some(root);
-        self
-    }
-
-    pub fn with_remote_daemon_available(self, available: bool) -> Self {
-        self.backends.set_remote_daemon_available(available);
-        self
-    }
-
-    pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
-        self.backends.set_tool_executor(exec);
-    }
-
-    pub fn set_http_client(&self, client: Arc<dyn WorkflowHttpClient>) {
-        self.backends.set_http_client(client);
-    }
-
-    pub fn set_browser_backend(&self, backend: Arc<dyn WorkflowBrowserBackend>) {
-        self.backends.set_browser_backend(backend);
-    }
-
-    pub fn set_computer_backend(&self, backend: Arc<dyn WorkflowComputerBackend>) {
-        self.backends.set_computer_backend(backend);
-    }
-
-    pub fn set_secret_resolver(&self, resolver: Arc<dyn WorkflowSecretResolver>) {
-        self.backends.set_secret_resolver(resolver);
-    }
-
-    pub fn set_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
-        self.backends.set_ai_driver(driver);
-    }
-
-    pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
-        self.backends.set_event_sink(sink);
-    }
-
-    pub fn set_remote_daemon_available(&self, available: bool) {
-        self.backends.set_remote_daemon_available(available);
-    }
-
-    pub fn has_tool_executor(&self) -> bool {
-        self.backends.has_tool_executor()
-    }
-
-    pub fn has_browser_backend(&self) -> bool {
-        self.backends.has_browser_backend()
-    }
-
-    pub fn has_computer_backend(&self) -> bool {
-        self.backends.has_computer_backend()
-    }
-
-    pub fn has_ai_driver(&self) -> bool {
-        self.backends.has_ai_driver()
-    }
-
-    pub fn has_event_sink(&self) -> bool {
-        self.backends.has_event_sink()
-    }
-
-    pub(crate) fn event_sink(&self) -> Option<Arc<dyn WorkflowEventSink>> {
-        self.backends.event_sink()
     }
 
     pub fn state_store(&self) -> &WorkflowStateStore {
@@ -194,6 +101,75 @@ impl DurableWorkflowEngine {
         workflow: &DurableWorkflow,
         opts: WorkflowRunOptions,
     ) -> Result<WorkflowRunReport, WorkflowEngineError> {
+        let inherited = active_plugin_call_context();
+        self.run_with_plugin_context(workflow, opts, inherited)
+            .await
+    }
+
+    /// Executes a workflow run under an explicit nested [`PluginCallContext`] enforcing
+    /// [`MAX_PLUGIN_INVOKE_DEPTH`] and cycle detection across `RunOp::PluginInvoke` chains.
+    pub(crate) async fn run_with_plugin_context(
+        &self,
+        workflow: &DurableWorkflow,
+        opts: WorkflowRunOptions,
+        mut call_ctx: PluginCallContext,
+    ) -> Result<WorkflowRunReport, WorkflowEngineError> {
+        if call_ctx.depth > MAX_PLUGIN_INVOKE_DEPTH {
+            return Err(WorkflowEngineError::NodeExecutionFailed {
+                node_id: "plugin_invoke".to_string(),
+                reason: format!(
+                    "plugin invoke max depth exceeded ({} > {MAX_PLUGIN_INVOKE_DEPTH})",
+                    call_ctx.depth
+                ),
+            });
+        }
+        if call_ctx.depth > 0
+            && call_ctx
+                .visited_workflow_ids
+                .iter()
+                .any(|id| id == &workflow.workflow_id)
+        {
+            return Err(WorkflowEngineError::NodeExecutionFailed {
+                node_id: "plugin_invoke".to_string(),
+                reason: format!(
+                    "plugin invoke cycle detected: workflow `{}` is already active in call chain {:?}",
+                    workflow.workflow_id, call_ctx.visited_workflow_ids
+                ),
+            });
+        }
+        if !call_ctx
+            .visited_workflow_ids
+            .iter()
+            .any(|id| id == &workflow.workflow_id)
+        {
+            call_ctx.visited_workflow_ids.push(workflow.workflow_id.clone());
+        }
+        let effective_strict = opts.strict_zero_token || call_ctx.strict_zero_token;
+        call_ctx.strict_zero_token = effective_strict;
+
+        let opts_owner = opts
+            .owner_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if call_ctx.depth > 0 {
+            if let (Some(caller_uid), Some(target_uid)) =
+                (call_ctx.owner_user_id.as_deref(), opts_owner.as_deref())
+            {
+                if caller_uid != target_uid {
+                    return Err(WorkflowEngineError::NodeExecutionFailed {
+                        node_id: "plugin_invoke".to_string(),
+                        reason: format!(
+                            "cross-tenant plugin execution forbidden: caller `{caller_uid}` cannot invoke workflow owned by `{target_uid}`"
+                        ),
+                    });
+                }
+            }
+        }
+        let effective_owner_user_id = opts_owner.or_else(|| call_ctx.owner_user_id.clone());
+        call_ctx.owner_user_id = effective_owner_user_id.clone();
+
         let now_ms = Utc::now().timestamp_millis();
         let state = WorkflowRunState {
             run_id: format!("wfr_{}", Uuid::new_v4().simple()),
@@ -202,9 +178,9 @@ impl DurableWorkflowEngine {
             trigger_payload: opts.inputs,
             dry_run: opts.dry_run,
             trigger_source: opts.trigger_source,
-            strict_zero_token: opts.strict_zero_token,
+            strict_zero_token: effective_strict,
             owner_bot_id: opts.owner_bot_id,
-            owner_user_id: opts.owner_user_id,
+            owner_user_id: effective_owner_user_id,
             target_chat_id: opts.target_chat_id,
             next_node_index: 0,
             resume_browser_step_index: None,
@@ -223,7 +199,11 @@ impl DurableWorkflowEngine {
             updated_at_ms: now_ms,
         };
         self.store.save_run(&state)?;
-        self.execute_from_state(workflow, state, 0, opts.surface)
+        ACTIVE_PLUGIN_CALL_CONTEXT
+            .scope(
+                call_ctx,
+                self.execute_from_state(workflow, state, 0, opts.surface),
+            )
             .await
     }
 
@@ -380,6 +360,13 @@ impl DurableWorkflowEngine {
                     state.updated_at_ms = node_end_ms;
                     steps_executed += 1;
                     self.store.save_run(&state)?;
+                }
+                Ok(NodeOutcome::SkippedRun { reason, output }) => {
+                    let safe_reason = redact_secrets_in_str(&reason, &touched_secrets);
+                    let safe_output = redact_secrets_in_value(&output, &touched_secrets);
+                    apply_skipped_run_outcome(&mut state, node, node_start_ms, node_end_ms, attempts, telemetry, safe_reason, safe_output);
+                    self.store.save_run(&state)?;
+                    return Ok(build_report(state, steps_executed, replayed_from_checkpoint));
                 }
                 Ok(NodeOutcome::PauseApproval { reason }) => {
                     let safe_reason = redact_secrets_in_str(&reason, &touched_secrets);
@@ -649,6 +636,8 @@ impl DurableWorkflowEngine {
                 prompt_template,
                 model,
                 max_tokens,
+                bound_plugin_app_ids,
+                bound_plugin_automation_id,
             } => {
                 if state.strict_zero_token {
                     return Err(
@@ -688,6 +677,8 @@ impl DurableWorkflowEngine {
                     trigger_source: state.trigger_source.clone(),
                     dry_run: state.dry_run,
                     inputs: state.trigger_payload.clone(),
+                    bound_plugin_app_ids: bound_plugin_app_ids.clone(),
+                    bound_plugin_automation_id: bound_plugin_automation_id.clone(),
                 };
                 let outcome = ai.run_ai_step_with_request(&req).await?;
                 Ok(NodeOutcome::Completed {
@@ -728,6 +719,9 @@ impl DurableWorkflowEngine {
                         .await?
                     {
                         OpOutcome::Value(v) => last_value = v,
+                        OpOutcome::SkipRun { reason, output } => {
+                            return Ok(NodeOutcome::SkippedRun { reason, output });
+                        }
                         OpOutcome::PauseTakeover(req) => return Ok(NodeOutcome::PauseTakeover(req)),
                         OpOutcome::PauseSleep { duration_ms } => {
                             return Ok(NodeOutcome::PauseSleep { duration_ms });
@@ -753,7 +747,7 @@ impl DurableWorkflowEngine {
 
                 Ok(NodeOutcome::Completed {
                     output,
-                    tokens_used: 0,
+                    tokens_used: telemetry.tokens_used,
                 })
             }
         }
@@ -762,6 +756,7 @@ impl DurableWorkflowEngine {
 
 enum NodeOutcome {
     Completed { output: Value, tokens_used: u64 },
+    SkippedRun { reason: String, output: Value },
     PauseApproval { reason: String },
     PauseTakeover(TakeoverRequest),
     PauseSleep { duration_ms: u64 },

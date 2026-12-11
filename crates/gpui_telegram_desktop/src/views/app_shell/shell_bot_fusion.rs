@@ -4245,6 +4245,8 @@ impl AppShell {
                         prompt_template: instruction.clone(),
                         model: None,
                         max_tokens: None,
+                        bound_plugin_app_ids: Vec::new(),
+                        bound_plugin_automation_id: None,
                     },
                 ),
             ],
@@ -4265,6 +4267,9 @@ impl AppShell {
                 misfire_grace_secs: Some(3600),
             },
             enabled: true,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
         };
         match self
             .ensure_fabushi_harness()
@@ -4537,6 +4542,14 @@ impl AppShell {
                                         format!("Workflow completed: {workflow_name}")
                                     };
                                     shell.show_non_chat_toast(msg, 2200, cx);
+                                }
+                                WorkflowRunStatus::Skipped => {
+                                    let msg = if is_zh {
+                                        format!("自动化无变化跳过：{workflow_name}")
+                                    } else {
+                                        format!("Automation skipped (no changes): {workflow_name}")
+                                    };
+                                    shell.show_non_chat_toast(msg, 1800, cx);
                                 }
                                 WorkflowRunStatus::PausedForApproval
                                 | WorkflowRunStatus::PausedForTakeover

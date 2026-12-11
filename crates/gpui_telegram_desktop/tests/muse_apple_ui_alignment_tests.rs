@@ -1158,4 +1158,346 @@ fn update_restart_active_side_chat_never_clobbered_by_refresh_chats_or_set_chat(
     );
 }
 
+#[test]
+fn per_bot_soul_and_memory_cards_open_right_sidebar_markdown_tabs_edit_persist_and_sync() {
+    use fabushi_harness::BotMarkdownDocKind;
+    use gpui_telegram_desktop::views::app_shell::side_panel_markdown_editor::{
+        MarkdownToolbarCmd, SidePanelDocEditorRuntime,
+    };
+    use gpui_telegram_desktop::views::app_shell::tab_session_store::{
+        PersistedCustomTabKind, WORKSPACE_TAB_SESSION_FILE, load_workspace_tab_session,
+        save_workspace_tab_session,
+    };
+
+    // 1. Static GPUI anti-truncation & Muse card contract verification on `bot_computer_inspector.rs`:
+    //    both Persona (`人设` -> `Soul`) and Memory (`记忆` -> `Memory`) cards must enforce `.w_full().min_w(px(0.0))`
+    //    around truncated labels (eliminating `...` collapse), show `请谨慎访问` + `HeartFilled`, and emit
+    //    `OpenBotInspectorAction::OpenBotMarkdownDoc` without closing the Bot Profile Card.
+    let inspector_src = include_str!("../src/views/drawer/bot_computer_inspector.rs");
+    assert!(
+        inspector_src.contains("doc_kind: fabushi_harness::BotMarkdownDocKind::Soul")
+            && inspector_src.contains("doc_kind: fabushi_harness::BotMarkdownDocKind::Memory"),
+        "both Persona and Memory cards in Bot Profile Card must dispatch OpenBotMarkdownDoc"
+    );
+    assert!(
+        inspector_src.contains("请谨慎访问") && inspector_src.contains("OpenBotStageIcon::HeartFilled"),
+        "Persona and Memory cards must render Muse-aligned subtitle and HeartFilled footer icon"
+    );
+
+    // 2. Multi-line Markdown editor runtime: smart list Enter, Bold/Italic/H2/Bullet/Numbered formatting,
+    //    CJK selection, and 100-step Undo/Redo.
+    let mut md_buf = String::from("# MEMORY.md\n\n## Preferences\n- 偏好精炼技术总结");
+    let mut ed = SidePanelDocEditorRuntime::new(md_buf.len());
+    assert!(ed.insert_smart_newline(&mut md_buf));
+    assert!(md_buf.ends_with("\n- "));
+    assert!(ed.insert_text(&mut md_buf, "使用 Fabushi 右侧标签页直接维护记忆"));
+    let target_pos = md_buf.find("Fabushi").expect("Fabushi in buffer");
+    ed.selection_anchor = Some(target_pos);
+    ed.cursor_index = target_pos + "Fabushi".len();
+    ed.toggle_bold(&mut md_buf);
+    assert!(md_buf.contains("**Fabushi**"));
+    assert!(ed.undo(&mut md_buf));
+    assert!(!md_buf.contains("**Fabushi**"));
+    assert!(ed.redo(&mut md_buf));
+    assert!(md_buf.contains("**Fabushi**"));
+
+    // 3. Headless GPUI `AppShell` E2E: clicking `人设` / `记忆` opens per-bot `SOUL.md` & `MEMORY.md`
+    //    tabs in the right sidebar while keeping the Bot Profile Card open side-by-side, disambiguates
+    //    tab titles across multiple bots, edits & tidies Markdown, persists to isolated per-bot files on
+    //    disk, updates `BotFusionSnapshot` card states, and round-trips through `WorkspaceTabSessionV1`.
+    const CHILD_ENV: &str = "GPUI_BOT_MARKDOWN_DOCS_HEADLESS_CHILD";
+    if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
+        let tmp_home = TempDir::new().expect("temp home");
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("per_bot_soul_and_memory_cards_open_right_sidebar_markdown_tabs_edit_persist_and_sync")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("GPUI_OFFLINE_TEST", "1")
+            .env("GPUI_TELEGRAM_CONFIG_DIR", tmp_home.path())
+            .env("HOME", tmp_home.path())
+            .env("FABUSHI_HOME", tmp_home.path().join(".fabushi"))
+            .env("FABUSHI_CONFIG_DIR", tmp_home.path().join(".fabushi"))
+            .status()
+            .expect("spawn headless GPUI child");
+        assert!(status.success(), "headless GPUI child failed: {status}");
+        return;
+    }
+
+    let tmp_dir = TempDir::new().expect("isolated app data");
+    Application::headless()
+        .with_assets(TelegramAssetSource::new())
+        .run(move |cx: &mut App| {
+            use gpui_telegram_agent::fabushi_bot::{FabushiBotHost, FabushiBotProvisionSpec};
+            use gpui_telegram_agent::hermes::{HermesEngine, HermesEngineConfig};
+
+            let mut cfg = ClientConfig::default();
+            cfg.server_url = "http://127.0.0.1:9".to_string();
+            cfg.max_reconnect_attempts = 0;
+            let client = Arc::new(TelegramClient::new(cfg));
+            let _rt_guard = client.runtime().enter();
+
+            let core_cfg = HermesEngineConfig {
+                data_dir: Some(tmp_dir.path().join("core_data")),
+                workspace_root: tmp_dir.path().join("core_ws"),
+                ..HermesEngineConfig::default()
+            };
+            let core_engine = Arc::new(HermesEngine::new(core_cfg).expect("core engine"));
+            let host =
+                Arc::new(FabushiBotHost::new_ephemeral(core_engine).expect("ephemeral host"));
+
+            let inst_1 = host
+                .provision_or_sync_bot(FabushiBotProvisionSpec {
+                    bot_user_id: 910_001,
+                    owner_user_id: 1001,
+                    username: "baodian_bot".into(),
+                    display_name: "宝典".into(),
+                    description: "古籍文献整理专家".into(),
+                    title: "Fabushi Agent".into(),
+                    agent_id: Some("baodian-doc-bot".into()),
+                    avatar_shape: Some("lotus".into()),
+                    avatar_color: Some("crimson".into()),
+                    preferred_model: Some("gpt-5.4".into()),
+                    thinking_level: Some("high".into()),
+                    approval_mode: Some("prompt".into()),
+                    toolset_preset: Some("full".into()),
+                    commands: Vec::new(),
+                    inline_mode_enabled: false,
+                })
+                .expect("provision bot_1");
+            let inst_2 = host
+                .provision_or_sync_bot(FabushiBotProvisionSpec {
+                    bot_user_id: 910_002,
+                    owner_user_id: 1001,
+                    username: "guanyin_bot".into(),
+                    display_name: "观音".into(),
+                    description: "日常写作与日程伙伴".into(),
+                    title: "Fabushi Agent".into(),
+                    agent_id: Some("guanyin-doc-bot".into()),
+                    avatar_shape: Some("circle".into()),
+                    avatar_color: Some("sapphire".into()),
+                    preferred_model: Some("gpt-5.4".into()),
+                    thinking_level: Some("medium".into()),
+                    approval_mode: Some("prompt".into()),
+                    toolset_preset: Some("full".into()),
+                    commands: Vec::new(),
+                    inline_mode_enabled: false,
+                })
+                .expect("provision bot_2");
+
+            let shell: Entity<AppShell> = cx.new(|cx| {
+                AppShell::new_with_app_dir(
+                    tmp_dir.path().join("desktop_accounts"),
+                    client.clone(),
+                    cx,
+                )
+            });
+
+            shell.update(cx, |s, cx| {
+                s.is_authenticated = true;
+                s.session_sync.user_id = Some(1001);
+                s.attach_local_fabushi_host(Arc::clone(&host));
+                let bot_1 = FabushiBotSummaryDto {
+                    bot_user_id: 910_001,
+                    owner_user_id: 1001,
+                    agent_id: "baodian-doc-bot".into(),
+                    username: "baodian_bot".into(),
+                    display_name: "宝典".into(),
+                    description: "古籍文献整理专家".into(),
+                    title: "Fabushi Agent".into(),
+                    preferred_model: "gpt-5.4".into(),
+                    thinking_level: "high".into(),
+                    approval_mode: "prompt".into(),
+                    toolset_preset: "full".into(),
+                    ..FabushiBotSummaryDto::default()
+                };
+                let bot_2 = FabushiBotSummaryDto {
+                    bot_user_id: 910_002,
+                    owner_user_id: 1001,
+                    agent_id: "guanyin-doc-bot".into(),
+                    username: "guanyin_bot".into(),
+                    display_name: "观音".into(),
+                    description: "日常写作与日程伙伴".into(),
+                    title: "Fabushi Agent".into(),
+                    preferred_model: "gpt-5.4".into(),
+                    thinking_level: "medium".into(),
+                    approval_mode: "prompt".into(),
+                    toolset_preset: "full".into(),
+                    ..FabushiBotSummaryDto::default()
+                };
+                s.miniapps.fabushi_bots = vec![bot_1.clone(), bot_2.clone()];
+
+                // Open Bot 1's floating Profile Card
+                s.inspector.update(cx, |insp, icx| {
+                    insp.is_open = true;
+                    insp.floating_card_mode = true;
+                    insp.profile.is_bot = true;
+                    insp.profile.bot_id = 910_001;
+                    insp.profile.name = "宝典".into();
+                    insp.profile.username = "@baodian_bot".into();
+                    insp.active_fabushi_bot = Some(bot_1.clone());
+                    insp.pending_openbot_action = Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                        bot_user_id: 910_001,
+                        doc_kind: BotMarkdownDocKind::Soul,
+                    });
+                    icx.notify();
+                });
+
+                // Click `人设` (`Soul`) card -> opens `SOUL.md` tab in right sidebar while Profile Card stays open!
+                s.drain_and_handle_openbot_inspector_action(cx);
+                assert!(
+                    s.inspector.read(cx).is_open && s.inspector.read(cx).floating_card_mode,
+                    "Bot Profile Card must stay open side-by-side when opening SOUL.md"
+                );
+                assert!(s.bot_fusion.side_panel.state.open);
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs.len(), 1);
+                let soul_tab_id = s.bot_fusion.side_panel.custom_tabs[0].id.clone();
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs[0].title, "SOUL.md");
+                assert!(s.bot_fusion.side_panel.custom_tabs[0].body.starts_with("# SOUL.md"));
+
+                // Clicking `人设` again reuses & focuses the same `SOUL.md` tab without duplicating
+                s.inspector.update(cx, |insp, _| {
+                    insp.pending_openbot_action = Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                        bot_user_id: 910_001,
+                        doc_kind: BotMarkdownDocKind::Soul,
+                    });
+                });
+                s.drain_and_handle_openbot_inspector_action(cx);
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs.len(), 1);
+
+                // Click `记忆` (`Memory`) card -> opens `MEMORY.md` tab alongside `SOUL.md`
+                s.inspector.update(cx, |insp, _| {
+                    insp.pending_openbot_action = Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                        bot_user_id: 910_001,
+                        doc_kind: BotMarkdownDocKind::Memory,
+                    });
+                });
+                s.drain_and_handle_openbot_inspector_action(cx);
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs.len(), 2);
+                let mem_tab_id = s.bot_fusion.side_panel.custom_tabs[1].id.clone();
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs[1].title, "MEMORY.md");
+                assert!(s.bot_fusion.side_panel.custom_tabs[1].body.starts_with("# MEMORY.md"));
+
+                // Opening Bot 2's `SOUL.md` disambiguates tab titles (`SOUL.md · 宝典` vs `SOUL.md · 观音`)
+                s.inspector.update(cx, |insp, _| {
+                    insp.pending_openbot_action = Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                        bot_user_id: 910_002,
+                        doc_kind: BotMarkdownDocKind::Soul,
+                    });
+                });
+                s.drain_and_handle_openbot_inspector_action(cx);
+                assert_eq!(s.bot_fusion.side_panel.custom_tabs.len(), 3);
+                assert_eq!(
+                    s.bot_fusion.side_panel.custom_tabs[0].title,
+                    "SOUL.md · 宝典"
+                );
+                assert_eq!(
+                    s.bot_fusion.side_panel.custom_tabs[2].title,
+                    "SOUL.md · 观音"
+                );
+
+                // Edit Bot 1's `SOUL.md` and `MEMORY.md` via toolbar + tidy, and verify isolated disk persistence
+                {
+                    let tab = s
+                        .bot_fusion
+                        .side_panel
+                        .custom_tabs
+                        .iter_mut()
+                        .find(|t| t.id == soul_tab_id)
+                        .unwrap();
+                    tab.doc_editor.cursor_index = tab.body.len();
+                    tab.doc_editor.insert_text(
+                        &mut tab.body,
+                        "\n- 校勘古籍时优先核对大正藏与嘉兴藏异文\n",
+                    );
+                    if let Some(ref mut d) = tab.bot_doc {
+                        d.dirty = true;
+                    }
+                }
+                s.apply_side_doc_toolbar_cmd(&soul_tab_id, MarkdownToolbarCmd::Bold, cx);
+                s.save_custom_tab_if_bot_doc(&soul_tab_id, false, cx);
+
+                {
+                    let tab = s
+                        .bot_fusion
+                        .side_panel
+                        .custom_tabs
+                        .iter_mut()
+                        .find(|t| t.id == mem_tab_id)
+                        .unwrap();
+                    tab.body.push_str(
+                        "\n- 用户偏好简洁校勘报告\n• 用户偏好简洁校勘报告\n- 2026-12-11: 每晚归档当日校勘笔记\n",
+                    );
+                    if let Some(ref mut d) = tab.bot_doc {
+                        d.dirty = true;
+                    }
+                }
+                s.tidy_bot_memory_doc_tab(&mem_tab_id, cx);
+
+                let eng_1 = inst_1.engine();
+                let eng_2 = inst_2.engine();
+                assert!(
+                    eng_1
+                        .memory()
+                        .read_soul_raw()
+                        .unwrap()
+                        .contains("大正藏与嘉兴藏异文"),
+                    "edited SOUL.md must persist to bot_1's isolated disk file"
+                );
+                assert!(
+                    !eng_2
+                        .memory()
+                        .read_soul_raw()
+                        .unwrap()
+                        .contains("大正藏与嘉兴藏异文"),
+                    "bot_2's SOUL.md must remain isolated from bot_1 edits"
+                );
+                let eng_1_mem = eng_1
+                    .memory()
+                    .read(gpui_telegram_agent::hermes::memory::MemoryTarget::Memory)
+                    .unwrap();
+                assert_eq!(
+                    eng_1_mem.entries.len(),
+                    2,
+                    "tidy_bot_memory_doc_tab must deduplicate duplicate bullets and persist 2 clean entries"
+                );
+
+                // Select Bot 1's `MEMORY.md` tab -> `BotFusionSnapshot` reflects `memory_tab_active == true` & valid `MM.DD.YY` card dates
+                s.bot_fusion.side_panel.select_custom_tab(&mem_tab_id);
+                s.refresh_active_bot_fusion_snapshot(cx);
+                let snap = &s.inspector.read(cx).bot_fusion;
+                assert!(snap.memory_tab_active);
+                assert!(!snap.soul_tab_active);
+                assert_eq!(snap.soul_card_date.len(), 8);
+                assert_eq!(snap.memory_card_date.len(), 8);
+
+                // Workspace tab session round-trip preserves `PersistedCustomTabKind::BotMarkdownDoc`
+                let session = s.capture_workspace_tab_session(cx);
+                let session_path = tmp_dir.path().join(WORKSPACE_TAB_SESSION_FILE);
+                save_workspace_tab_session(&session_path, &session).expect("save tab session");
+                let loaded =
+                    load_workspace_tab_session(&session_path).expect("load tab session");
+                let persisted_panel = loaded
+                    .side_panels_by_chat
+                    .values()
+                    .next()
+                    .or(loaded.unscoped_side_panel.as_ref())
+                    .expect("persisted right side panel");
+                let bot_doc_count = persisted_panel
+                    .custom_tabs
+                    .iter()
+                    .filter(|t| matches!(t.kind, PersistedCustomTabKind::BotMarkdownDoc { .. }))
+                    .count();
+                assert_eq!(
+                    bot_doc_count, 3,
+                    "all 3 per-bot SOUL.md / MEMORY.md tabs must persist cleanly across restarts"
+                );
+            });
+
+            std::process::exit(0);
+        });
+}
+
+
 

@@ -8,9 +8,22 @@
 //! - **L3 Cross-Session Transcript Search**: full-text CJK/ASCII search across prior sessions.
 
 mod fts;
+pub mod markdown_curation;
+pub mod markdown_docs;
 pub mod profile_export;
 pub mod service;
 
+pub use markdown_curation::{
+    classify_memory_section, insert_markdown_memory_entry, normalize_memory_entry_key,
+    parse_markdown_memory_entries, remove_markdown_memory_entry, replace_markdown_memory_entry,
+    strip_html_comments_for_prompt, tidy_memory_markdown,
+};
+pub use markdown_docs::{
+    BotMarkdownDocKind, MEMORY_DOC_MAX_CHARS, MemorySectionKind, SOUL_DOC_MAX_CHARS,
+    TidyMemoryOutcome, about_bot_markdown_doc_note, default_memory_markdown_template,
+    default_soul_markdown_template, ensure_memory_markdown_doc, ensure_soul_markdown_doc,
+    format_muse_card_date, is_legacy_autogen_soul_stub, is_markdown_memory_doc,
+};
 pub use profile_export::MemoryFactSummary;
 pub use service::{
     DEFAULT_L1_MEMORY_MAX_BYTES, DEFAULT_L1_MEMORY_MAX_LINES, DEFAULT_L1_USER_MAX_BYTES,

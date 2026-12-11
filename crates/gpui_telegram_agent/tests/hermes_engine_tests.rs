@@ -2487,5 +2487,349 @@ async fn test_transcribe_audio_bytes_multimodal_gemini_input_audio_and_adaptive_
     assert_eq!(err.code, "PROVIDER_NOT_CONFIGURED");
 }
 
+// ============================================================================
+// Per-Bot SOUL.md & MEMORY.md Markdown Curation, 14-Day Forget Guard & Non-Shadowed Prompt
+// ============================================================================
+
+#[tokio::test]
+async fn test_per_bot_soul_and_memory_markdown_docs_curation_forget_guard_and_non_shadowed_prompt() {
+    use gpui_telegram_agent::fabushi_bot::{
+        FabushiBotHost, FabushiBotPatch, FabushiBotProvisionSpec,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let root = TempDir::new().expect("temp root");
+    let core_cfg = HermesEngineConfig {
+        data_dir: Some(root.path().join("core_data")),
+        workspace_root: root.path().join("core_ws"),
+        ..HermesEngineConfig::default()
+    };
+    let core_engine = Arc::new(HermesEngine::new(core_cfg).expect("core engine"));
+    let host = FabushiBotHost::new_ephemeral(Arc::clone(&core_engine)).expect("ephemeral host");
+
+    let bot_a = host
+        .provision_or_sync_bot(FabushiBotProvisionSpec {
+            bot_user_id: 880_001,
+            owner_user_id: 1001,
+            username: "baodian_bot".into(),
+            display_name: "宝典".into(),
+            description: "专注古籍校勘与文献考据".into(),
+            title: "Fabushi Agent".into(),
+            agent_id: Some("baodian-agent".into()),
+            avatar_shape: Some("lotus".into()),
+            avatar_color: Some("crimson".into()),
+            preferred_model: Some("gpt-5.4".into()),
+            thinking_level: Some("high".into()),
+            approval_mode: Some("prompt".into()),
+            toolset_preset: Some("full".into()),
+            commands: Vec::new(),
+            inline_mode_enabled: false,
+        })
+        .expect("provision bot_a");
+
+    let bot_b = host
+        .provision_or_sync_bot(FabushiBotProvisionSpec {
+            bot_user_id: 880_002,
+            owner_user_id: 1001,
+            username: "guanyin_bot".into(),
+            display_name: "观音".into(),
+            description: "专注日常日程与写作协助".into(),
+            title: "Fabushi Agent".into(),
+            agent_id: Some("guanyin-agent".into()),
+            avatar_shape: Some("circle".into()),
+            avatar_color: Some("sapphire".into()),
+            preferred_model: Some("gpt-5.4".into()),
+            thinking_level: Some("medium".into()),
+            approval_mode: Some("prompt".into()),
+            toolset_preset: Some("full".into()),
+            commands: Vec::new(),
+            inline_mode_enabled: false,
+        })
+        .expect("provision bot_b");
+
+    // 1. Every bot automatically receives an isolated `# SOUL.md` Markdown document.
+    let soul_a_initial = bot_a.engine().memory().read_soul_raw().expect("read soul_a");
+    let soul_b_initial = bot_b.engine().memory().read_soul_raw().expect("read soul_b");
+    assert!(soul_a_initial.starts_with("# SOUL.md"));
+    assert!(soul_a_initial.contains("宝典"));
+    assert!(soul_a_initial.contains("专注古籍校勘与文献考据"));
+    assert!(soul_b_initial.starts_with("# SOUL.md"));
+    assert!(soul_b_initial.contains("观音"));
+    assert!(!soul_b_initial.contains("专注古籍校勘与文献考据"));
+    assert_ne!(
+        bot_a
+            .engine()
+            .memory()
+            .doc_file_path(fabushi_harness::BotMarkdownDocKind::Soul),
+        bot_b
+            .engine()
+            .memory()
+            .doc_file_path(fabushi_harness::BotMarkdownDocKind::Soul),
+        "each bot must own a strictly isolated SOUL.md path on disk"
+    );
+
+    // 2. User edits `bot_a`'s `SOUL.md` directly in Markdown; `update_bot` on model/avatar
+    //    must NEVER clobber the user's custom `# SOUL.md`!
+    let custom_soul_md = "# SOUL.md\n\n*治学严谨、引证必核原文的文献专家。*\n\n- **绝不臆造出处：** 凡引经据典必注明卷次与版本。\n- **直奔主题：** 省略一切寒暄客套。\n";
+    bot_a
+        .engine()
+        .memory()
+        .write_soul_raw(custom_soul_md)
+        .expect("write custom SOUL.md");
+    assert!(bot_a.engine().memory().has_custom_soul_markdown());
+
+    host.update_bot(
+        880_001,
+        FabushiBotPatch {
+            preferred_model: Some("claude-sonnet-4".into()),
+            avatar_color: Some("emerald".into()),
+            ..FabushiBotPatch::default()
+        },
+    )
+    .expect("update_bot non-persona fields");
+    assert_eq!(
+        bot_a.engine().memory().read_soul_raw().unwrap(),
+        custom_soul_md,
+        "updating unrelated bot settings must preserve user-authored SOUL.md 100% verbatim"
+    );
+
+    // 3. Prompt assembly with host `build_turn_system_prompt(...)` passed as `persona_override`
+    //    must NOT shadow the bot's custom `SOUL.md`!
+    let (host_turn_envelope, _) =
+        host.build_turn_system_prompt(880_001, 42, "", &[], &[]);
+    let assembled = bot_a.engine().assemble_prompt_for_session(
+        "sess_soul_check",
+        Some(42),
+        Some("880001"),
+        Some(&host_turn_envelope),
+        &[],
+    );
+    assert!(
+        assembled.combined_system_prompt.contains("绝不臆造出处"),
+        "custom SOUL.md directives must be injected into the assembled turn system prompt"
+    );
+    assert!(
+        assembled.combined_system_prompt.contains("## Agent Identity"),
+        "host directory envelope must also remain present alongside custom SOUL.md"
+    );
+    assert!(
+        !assembled.combined_system_prompt.contains("专注古籍校勘与文献考据"),
+        "stale initial description must not duplicate or override custom SOUL.md"
+    );
+
+    // 4. `memory` tool end-to-end: Markdown section insertion, replace, 14-day forget guard,
+    //    tidy deduplication, live session snapshot reload, HTML comment stripping, and `target: "soul"`.
+    bot_a
+        .engine()
+        .memory()
+        .ensure_memory_markdown_doc(true)
+        .expect("seed MEMORY.md");
+    let snap_before = bot_a
+        .engine()
+        .memory()
+        .capture_session_snapshot("sess_live_sync")
+        .expect("capture initial snapshot");
+    assert!(snap_before.memory_entries.is_empty());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx_a = bot_a.engine().build_tool_context_with_user(
+        "sess_live_sync",
+        Some(42),
+        Some("880001"),
+        Some("1001"),
+        1,
+        Some(ToolsetPreset::Full),
+        0,
+        cancel,
+    );
+
+    // Add preference, commitment, and fact via `memory` tool
+    let add_pref = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "add",
+            "target": "memory",
+            "content": "偏好不给标题候选，直接输出完整定稿"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(add_pref.success, "add pref failed: {:?}", add_pref.error);
+
+    let add_commit = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "add",
+            "target": "memory",
+            "section": "commitments",
+            "content": "2026-12-11: 每天早上备好 1 篇深度校勘札记"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(add_commit.success);
+
+    let add_fact = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "add",
+            "target": "memory",
+            "content": "本地藏书目录位于 ~/Documents/tripitaka/"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(add_fact.success);
+
+    let mem_doc = bot_a
+        .engine()
+        .memory()
+        .read(MemoryTarget::Memory)
+        .expect("read MEMORY.md");
+    assert!(mem_doc.raw.starts_with("# MEMORY.md"));
+    assert!(mem_doc.raw.contains("## Preferences\n- 偏好不给标题候选，直接输出完整定稿"));
+    assert!(mem_doc.raw.contains("## Commitments\n- 2026-12-11: 每天早上备好 1 篇深度校勘札记"));
+    assert!(mem_doc.raw.contains("## Facts & Context\n- 本地藏书目录位于 ~/Documents/tripitaka/"));
+
+    // Bot B's MEMORY.md remains completely untouched
+    assert!(
+        bot_b
+            .engine()
+            .memory()
+            .read(MemoryTarget::Memory)
+            .unwrap()
+            .entries
+            .is_empty(),
+        "bot_b memory must remain strictly isolated from bot_a"
+    );
+
+    // Replace in-place via `memory` tool
+    let rep_res = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "replace",
+            "target": "memory",
+            "old_text": "本地藏书目录",
+            "content": "本地藏书目录位于 ~/Documents/tripitaka-v2/（含宋元善本索引）"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(rep_res.success);
+    assert!(
+        bot_a
+            .engine()
+            .memory()
+            .read(MemoryTarget::Memory)
+            .unwrap()
+            .raw
+            .contains("tripitaka-v2")
+    );
+
+    // Forget (`remove`) records a 14-day Re-Add Guard tombstone that blocks silent tool re-addition
+    let rm_res = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "remove",
+            "target": "memory",
+            "old_text": "偏好不给标题候选，直接输出完整定稿"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(rm_res.success);
+
+    let readd_blocked = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "add",
+            "target": "memory",
+            "content": "偏好不给标题候选，直接输出完整定稿"
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(readd_blocked.success);
+    let blocked_st = readd_blocked.structured.expect("structured guard result");
+    assert_eq!(blocked_st["action"], "blocked_by_forget_guard");
+    assert_eq!(blocked_st["changed"], false);
+    assert!(
+        !bot_a
+            .engine()
+            .memory()
+            .read(MemoryTarget::Memory)
+            .unwrap()
+            .raw
+            .contains("偏好不给标题候选"),
+        "14-day Re-Add Guard must prevent silent re-addition of a user-forgotten memory"
+    );
+
+    // Direct user edit in the right-sidebar Markdown tab (`write_memory_markdown_doc`)
+    // immediately reloads active frozen session snapshots and strips HTML comments from prompts!
+    let user_edited_md = "# MEMORY.md\n\n<!-- 编辑器内联提示：不应注入系统提示词浪费 Token -->\n\n## Preferences\n- 偏好不给标题候选，直接输出完整定稿\n• 偏好不给标题候选，直接输出完整定稿\n\n## Commitments\n- 2026-12-11: 每天早上备好 1 篇深度校勘札记\n";
+    bot_a
+        .engine()
+        .memory()
+        .write_memory_markdown_doc(user_edited_md)
+        .expect("user direct Markdown edit");
+    let snap_after_user_edit = bot_a
+        .engine()
+        .memory()
+        .get_session_snapshot("sess_live_sync")
+        .expect("reloaded snapshot");
+    assert!(
+        snap_after_user_edit
+            .memory_raw
+            .contains("偏好不给标题候选，直接输出完整定稿"),
+        "user edit in right-sidebar MEMORY.md tab must live-reload active session snapshots"
+    );
+    let rendered_mem_prompt = snap_after_user_edit.render_prompt_block();
+    assert!(
+        !rendered_mem_prompt.contains("编辑器内联提示"),
+        "HTML comments in MEMORY.md must be stripped from LLM prompt blocks"
+    );
+
+    // `tidy` action deduplicates bullet variations cleanly
+    let tidy_res = HermesToolExecutor::execute(
+        "memory",
+        json!({ "action": "tidy", "target": "memory" }),
+        &ctx_a,
+    )
+    .await;
+    assert!(tidy_res.success);
+    assert_eq!(tidy_res.structured.unwrap()["duplicates_removed"], 1);
+
+    // `target: "soul"` read & `write_markdown` refinement via `memory` tool
+    let soul_read = HermesToolExecutor::execute(
+        "memory",
+        json!({ "action": "read", "target": "soul" }),
+        &ctx_a,
+    )
+    .await;
+    assert!(soul_read.success && soul_read.output.contains("绝不臆造出处"));
+
+    let refined_soul = format!("{custom_soul_md}- **主动汇报：** 每次精进人设后主动告知用户。\n");
+    let soul_write = HermesToolExecutor::execute(
+        "memory",
+        json!({
+            "action": "write_markdown",
+            "target": "soul",
+            "content": &refined_soul
+        }),
+        &ctx_a,
+    )
+    .await;
+    assert!(soul_write.success);
+    assert!(
+        bot_a
+            .engine()
+            .memory()
+            .read_soul_raw()
+            .unwrap()
+            .contains("主动汇报")
+    );
+}
+
+
 
 

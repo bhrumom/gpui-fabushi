@@ -5608,6 +5608,35 @@ pub async fn hermes_soul_get(
         }
         let engine = resolve_hermes_for_bot(&state, Some(bot_id));
         let core = state.fabushi_core();
+        if state.fabushi_bots.get_by_user_id(bot_id as i64).is_some()
+            && engine.memory().has_custom_soul_markdown()
+        {
+            if let Ok(profile) = engine.memory().read_soul() {
+                let preferred_model = state
+                    .fabushi_bots
+                    .get_by_user_id(bot_id as i64)
+                    .map(|inst| inst.settings().preferred_model)
+                    .filter(|m| !m.trim().is_empty());
+                let updated_at_ms = engine
+                    .memory()
+                    .doc_updated_at_ms(fabushi_harness::BotMarkdownDocKind::Soul)
+                    .unwrap_or_else(|| Utc::now().timestamp_millis());
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "bot_id": bot_id,
+                        "chat_id": query.chat_id,
+                        "persona_name": profile.name,
+                        "content": profile.raw_markdown,
+                        "system_prompt": profile.persona,
+                        "welcome_message": Value::Null,
+                        "model": preferred_model,
+                        "updated_at_ms": updated_at_ms,
+                    })),
+                )
+                    .into_response();
+            }
+        }
         if let Ok(Some(raw)) = core.store().kv_get("bot_soul", &bot_id.to_string()) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 return (StatusCode::OK, Json(val)).into_response();

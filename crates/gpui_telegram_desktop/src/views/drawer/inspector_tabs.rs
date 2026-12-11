@@ -286,6 +286,10 @@ pub struct BotFusionSnapshot {
     pub companion_tab: BotCompanionTab,
     pub selected_workflow_id: Option<String>,
     pub usage: BotUsageTelemetry,
+    pub soul_card_date: String,
+    pub memory_card_date: String,
+    pub soul_tab_active: bool,
+    pub memory_tab_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,6 +608,12 @@ pub enum OpenBotInspectorAction {
     /// Opens the synchronized full-screen built-in BrowserWorkspace from Bot Profile.
     OpenBuiltInBrowser {
         session_id: Option<String>,
+    },
+    /// Opens this bot's `SOUL.md` (Persona) or `MEMORY.md` (Long-Term Memory) Markdown document
+    /// in a dedicated right-sidebar tab (Muse-style side-by-side Markdown editing).
+    OpenBotMarkdownDoc {
+        bot_user_id: i64,
+        doc_kind: fabushi_harness::BotMarkdownDocKind,
     },
     /// Dismisses the right-edge floating profile card with the avatar return-to-center animation.
     CloseFloatingProfileCard,

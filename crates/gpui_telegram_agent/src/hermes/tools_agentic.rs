@@ -7577,7 +7577,7 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
                 HermesToolResult::err("memory", format!("No entry matching '{old_text}' found"))
             }
         }
-        "remove" => {
+        "remove" | "forget" => {
             let needle = if old_text.is_empty() {
                 content
             } else {
@@ -7590,6 +7590,36 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
                 "memory",
                 format!("Removed {removed} matching entry(s) from {target}"),
                 Some(json!({ "removed": removed })),
+            )
+        }
+        "write_markdown" | "set_raw" => {
+            let parsed = if fabushi_harness::is_markdown_memory_doc(content) {
+                fabushi_harness::parse_markdown_memory_entries(content)
+            } else if content.is_empty() {
+                Vec::new()
+            } else {
+                vec![content.to_string()]
+            };
+            *entries = parsed;
+            let total = content.chars().count();
+            HermesToolResult::ok(
+                "memory",
+                format!("Updated {target} Markdown ({total} chars)"),
+                Some(json!({ "target": target, "chars": total })),
+            )
+        }
+        "tidy" => {
+            let mut seen = std::collections::HashSet::new();
+            let before = entries.len();
+            entries.retain(|e| {
+                let k = fabushi_harness::normalize_memory_entry_key(e);
+                !k.is_empty() && seen.insert(k)
+            });
+            let removed = before.saturating_sub(entries.len());
+            HermesToolResult::ok(
+                "memory",
+                format!("Tidied {target}: removed {removed} duplicate(s)"),
+                Some(json!({ "duplicates_removed": removed, "entries_after": entries.len() })),
             )
         }
         other => HermesToolResult::err("memory", format!("Unsupported memory action '{other}'")),

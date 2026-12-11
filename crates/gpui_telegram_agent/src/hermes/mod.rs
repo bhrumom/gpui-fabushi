@@ -914,16 +914,21 @@ impl HermesStateBridge for ToolContextBridge {
             let action = args
                 .get("action")
                 .and_then(|v| v.as_str())
-                .unwrap_or("read");
+                .unwrap_or("read")
+                .trim();
             let target_raw = args
                 .get("target")
                 .and_then(|v| v.as_str())
-                .unwrap_or("memory");
-            let target = MemoryTarget::parse(target_raw)
-                .ok_or_else(|| format!("Invalid memory target '{target_raw}'"))?;
+                .unwrap_or("memory")
+                .trim();
+            let section_opt = args
+                .get("section")
+                .and_then(|v| v.as_str())
+                .and_then(fabushi_harness::MemorySectionKind::parse);
             let content = args
                 .get("content")
                 .or_else(|| args.get("entry"))
+                .or_else(|| args.get("markdown"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
@@ -933,6 +938,111 @@ impl HermesStateBridge for ToolContextBridge {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
 
+            if matches!(
+                target_raw.to_ascii_lowercase().as_str(),
+                "soul" | "soul.md" | "persona"
+            ) {
+                return match action {
+                    "read" | "view" => {
+                        let raw = self.memory.read_soul_raw().map_err(|e| e.to_string())?;
+                        let char_count = raw.chars().count();
+                        Ok(json!({
+                            "target": "soul",
+                            "file": "SOUL.md",
+                            "raw": raw,
+                            "char_count": char_count,
+                            "char_limit": fabushi_harness::SOUL_DOC_MAX_CHARS,
+                        }))
+                    }
+                    "write_markdown" | "set_raw" | "update" | "refine" => {
+                        if content.is_empty() {
+                            return Err(
+                                "Missing 'content' Markdown for SOUL.md update".to_string()
+                            );
+                        }
+                        let profile = self
+                            .memory
+                            .write_soul_raw(content)
+                            .map_err(|e| e.to_string())?;
+                        Ok(json!({
+                            "target": "soul",
+                            "file": "SOUL.md",
+                            "action": action,
+                            "changed": true,
+                            "name": profile.name,
+                            "char_count": content.chars().count(),
+                            "char_limit": fabushi_harness::SOUL_DOC_MAX_CHARS,
+                            "notice": "SOUL.md updated. Explicitly tell the user what you changed in your reply — it is your soul and they should know.",
+                        }))
+                    }
+                    "replace" => {
+                        let needle = old_text.trim();
+                        if needle.is_empty() || content.is_empty() {
+                            return Err(
+                                "SOUL.md replace requires non-empty 'old_text' and 'content'"
+                                    .to_string(),
+                            );
+                        }
+                        let existing = self.memory.read_soul_raw().map_err(|e| e.to_string())?;
+                        if !existing.contains(needle) {
+                            return Err(format!("No substring matching '{needle}' found in SOUL.md"));
+                        }
+                        let updated = existing.replacen(needle, content, 1);
+                        let profile = self
+                            .memory
+                            .write_soul_raw(&updated)
+                            .map_err(|e| e.to_string())?;
+                        Ok(json!({
+                            "target": "soul",
+                            "file": "SOUL.md",
+                            "action": "replace",
+                            "changed": true,
+                            "name": profile.name,
+                            "char_count": updated.chars().count(),
+                            "char_limit": fabushi_harness::SOUL_DOC_MAX_CHARS,
+                            "notice": "SOUL.md updated. Explicitly tell the user what you changed in your reply — it is your soul and they should know.",
+                        }))
+                    }
+                    "add" | "append" => {
+                        if content.is_empty() {
+                            return Err("Missing 'content' to append to SOUL.md".to_string());
+                        }
+                        let existing = self.memory.read_soul_raw().map_err(|e| e.to_string())?;
+                        let bullet = if content.starts_with("- ")
+                            || content.starts_with("* ")
+                            || content.starts_with('#')
+                        {
+                            content.to_string()
+                        } else {
+                            format!("- {content}")
+                        };
+                        let updated = if existing.trim().is_empty() {
+                            format!("# SOUL.md\n\n{bullet}\n")
+                        } else {
+                            format!("{}\n{bullet}\n", existing.trim_end())
+                        };
+                        let profile = self
+                            .memory
+                            .write_soul_raw(&updated)
+                            .map_err(|e| e.to_string())?;
+                        Ok(json!({
+                            "target": "soul",
+                            "file": "SOUL.md",
+                            "action": "add",
+                            "changed": true,
+                            "name": profile.name,
+                            "char_count": updated.chars().count(),
+                            "char_limit": fabushi_harness::SOUL_DOC_MAX_CHARS,
+                            "notice": "SOUL.md updated. Explicitly tell the user what you changed in your reply — it is your soul and they should know.",
+                        }))
+                    }
+                    other => Err(format!("Unsupported SOUL.md action '{other}'")),
+                };
+            }
+
+            let target = MemoryTarget::parse(target_raw)
+                .ok_or_else(|| format!("Invalid memory target '{target_raw}'"))?;
+
             match action {
                 "read" | "view" => {
                     let res = self.memory.read(target).map_err(|e| e.to_string())?;
@@ -941,7 +1051,7 @@ impl HermesStateBridge for ToolContextBridge {
                 "add" | "append" => {
                     let res = self
                         .memory
-                        .add(target, content)
+                        .add_with_section(target, content, section_opt, false)
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
@@ -952,7 +1062,7 @@ impl HermesStateBridge for ToolContextBridge {
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
-                "remove" | "delete" | "rm" => {
+                "remove" | "delete" | "rm" | "forget" => {
                     let needle = if old_text.is_empty() {
                         content
                     } else {
@@ -962,10 +1072,35 @@ impl HermesStateBridge for ToolContextBridge {
                         .memory
                         .remove(target, needle)
                         .map_err(|e| e.to_string())?;
+                    self.memory.reload_all_session_snapshots();
                     serde_json::to_value(res).map_err(|e| e.to_string())
+                }
+                "write_markdown" | "set_raw" => {
+                    if target == MemoryTarget::Memory {
+                        let res = self
+                            .memory
+                            .write_memory_markdown_doc(content)
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(res).map_err(|e| e.to_string())
+                    } else {
+                        let res = self
+                            .memory
+                            .set_raw(target, content)
+                            .map_err(|e| e.to_string())?;
+                        self.memory.reload_all_session_snapshots();
+                        serde_json::to_value(res).map_err(|e| e.to_string())
+                    }
+                }
+                "tidy" | "curate" => {
+                    let outcome = self
+                        .memory
+                        .tidy_memory_markdown_doc(true)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(outcome).map_err(|e| e.to_string())
                 }
                 "clear" => {
                     let res = self.memory.clear(target).map_err(|e| e.to_string())?;
+                    self.memory.reload_all_session_snapshots();
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 other => Err(format!("Unsupported memory action '{other}'")),
@@ -10147,22 +10282,38 @@ impl HermesEngine {
             .get_or_capture_session_snapshot(session_id)
             .ok();
 
+        let stored_soul = self.inner.memory.read_soul().ok();
+        let ws_soul = ws_ctx
+            .as_ref()
+            .and_then(|w| w.soul_markdown())
+            .map(SoulProfile::parse);
+        let has_custom_stored_soul = stored_soul.as_ref().is_some_and(|s| {
+            let raw = s.raw_markdown.trim();
+            !raw.is_empty()
+                && s.name != "Hermes"
+                && !fabushi_harness::is_legacy_autogen_soul_stub(raw)
+        });
+
+        let mut extra_runtime_sections: Vec<String> = Vec::new();
         let mut soul =
             if let Some(override_txt) = persona_override.map(str::trim).filter(|s| !s.is_empty()) {
-                let mut parsed = SoulProfile::parse(override_txt);
-                // Preserve base Hermes directives when override only customizes bot persona/instructions;
-                // Tier-1 Operational & Self-Learning Doctrine is also injected unconditionally by PromptBuilder.
-                if parsed.directives.is_empty() {
-                    parsed.directives = SoulProfile::default().directives;
+                let is_host_directory_envelope =
+                    override_txt.starts_with("## Agent Identity (Fabushi Agent")
+                        || override_txt.contains("\nIsolated Workspace: ");
+                if has_custom_stored_soul && is_host_directory_envelope {
+                    extra_runtime_sections.push(override_txt.to_string());
+                    stored_soul.unwrap_or_default()
+                } else {
+                    let mut parsed = SoulProfile::parse(override_txt);
+                    // Preserve base directives when override only customizes bot persona/instructions;
+                    // Tier-1 Operational & Self-Learning Doctrine is also injected unconditionally by PromptBuilder.
+                    if parsed.directives.is_empty() {
+                        parsed.directives = SoulProfile::default().directives;
+                    }
+                    parsed
                 }
-                parsed
             } else {
-                let stored = self.inner.memory.read_soul().ok();
-                let ws_soul = ws_ctx
-                    .as_ref()
-                    .and_then(|w| w.soul_markdown())
-                    .map(SoulProfile::parse);
-                match (stored, ws_soul) {
+                match (stored_soul, ws_soul) {
                     (Some(s), _) if !s.raw_markdown.trim().is_empty() && s.name != "Hermes" => s,
                     (_, Some(w)) => w,
                     (Some(s), _) => s,
@@ -10170,7 +10321,11 @@ impl HermesEngine {
                 }
             };
         if let Some(hint) = bot_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
-            if soul.name == "Hermes" || soul.name == "Fabushi Bot" || soul.name.trim().is_empty() {
+            if soul.name == "Hermes"
+                || soul.name == "Fabushi Bot"
+                || (soul.name == "Fabushi" && hint != "Fabushi")
+                || soul.name.trim().is_empty()
+            {
                 soul.name = hint.to_string();
             }
         }
@@ -10291,6 +10446,11 @@ impl HermesEngine {
             effective_prefetch.push(crate::feed_tools::personal_feed_prompt_guidance().to_string());
         }
 
+        let mut merged_structured_sections: Vec<String> =
+            Vec::with_capacity(extra_runtime_sections.len() + structured_sections.len());
+        merged_structured_sections.extend(extra_runtime_sections);
+        merged_structured_sections.extend(structured_sections.iter().cloned());
+
         PromptBuilder::new().build(PromptBuildInput {
             soul: Some(&soul),
             active_toolsets: &active_toolsets,
@@ -10298,7 +10458,7 @@ impl HermesEngine {
             memory_snapshot: mem_snap.as_ref(),
             workspace_context: ws_ctx.as_ref(),
             honcho_summary: honcho_summary.as_deref(),
-            structured_sections,
+            structured_sections: &merged_structured_sections,
             volatile: VolatileRuntimeContext {
                 session_id: session_id.to_string(),
                 chat_id,
@@ -10328,10 +10488,23 @@ impl HermesEngine {
         bot_id: Option<&str>,
         bot_name_hint: Option<&str>,
     ) -> Value {
+        let stored_soul = self.inner.memory.read_soul().ok();
+        let has_custom_stored_soul = stored_soul.as_ref().is_some_and(|s| {
+            let raw = s.raw_markdown.trim();
+            !raw.is_empty()
+                && s.name != "Hermes"
+                && !fabushi_harness::is_legacy_autogen_soul_stub(raw)
+        });
         let mut soul = if let Some(ov) = persona_override.map(str::trim).filter(|s| !s.is_empty()) {
-            SoulProfile::parse(ov)
+            let is_host_directory_envelope = ov.starts_with("## Agent Identity (Fabushi Agent")
+                || ov.contains("\nIsolated Workspace: ");
+            if has_custom_stored_soul && is_host_directory_envelope {
+                stored_soul.unwrap_or_default()
+            } else {
+                SoulProfile::parse(ov)
+            }
         } else {
-            self.inner.memory.read_soul().unwrap_or_default()
+            stored_soul.unwrap_or_default()
         };
         if let Some(hint) = bot_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
             if soul.name == "Hermes" || soul.name.trim().is_empty() {

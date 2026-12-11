@@ -127,6 +127,7 @@ pub enum SidePanelNewTabRoute {
     WebSearch { query: String, url: String },
     OpenFiles { filter: String },
     OpenCustomTab(WorkspaceCustomTabKind),
+    OpenBotMarkdownDoc(fabushi_harness::BotMarkdownDocKind),
     OpenPane(SidePanelPaneKind),
 }
 
@@ -155,6 +156,7 @@ pub enum SidePanelOmniboxAction {
     OpenFiles { filter: String },
     OpenSharedFile(String),
     OpenCustomTab(WorkspaceCustomTabKind),
+    OpenBotMarkdownDoc(fabushi_harness::BotMarkdownDocKind),
     OpenPane(SidePanelPaneKind),
 }
 
@@ -287,6 +289,10 @@ pub fn classify_side_panel_new_tab_query(
         return Some(SidePanelNewTabRoute::OpenUrl(q.to_string()));
     }
 
+    if let Some(doc_kind) = fabushi_harness::BotMarkdownDocKind::parse(q) {
+        return Some(SidePanelNewTabRoute::OpenBotMarkdownDoc(doc_kind));
+    }
+
     if shared_file_names
         .iter()
         .any(|name| name.trim().eq_ignore_ascii_case(q))
@@ -379,6 +385,8 @@ pub struct WorkspaceCustomTab {
     pub terminal_input: String,
     pub terminal_output: Vec<(String, String)>,
     pub terminal_running: bool,
+    pub bot_doc: Option<crate::views::app_shell::side_panel_markdown_editor::BotBoundMarkdownDoc>,
+    pub doc_editor: crate::views::app_shell::side_panel_markdown_editor::SidePanelDocEditorRuntime,
 }
 
 impl WorkspaceCustomTab {
@@ -432,6 +440,9 @@ impl WorkspaceCustomTab {
             terminal_input: String::new(),
             terminal_output: Vec::new(),
             terminal_running: false,
+            bot_doc: None,
+            doc_editor:
+                crate::views::app_shell::side_panel_markdown_editor::SidePanelDocEditorRuntime::default(),
         }
     }
 }
@@ -2736,7 +2747,7 @@ impl AppShell {
             .or_else(|| self.inspector.read(cx).active_fabushi_bot.clone())
     }
 
-    fn active_bot_hermes_engine(
+    pub(crate) fn active_bot_hermes_engine(
         &self,
         fab: &FabushiBotSummaryDto,
     ) -> Option<Arc<gpui_telegram_agent::hermes::HermesEngine>> {
@@ -3310,6 +3321,48 @@ impl AppShell {
             }
         };
 
+        let bot_handle = if fab.username.trim().is_empty() {
+            String::new()
+        } else if fab.username.starts_with('@') {
+            fab.username.clone()
+        } else {
+            format!("@{}", fab.username.trim())
+        };
+        if let Some(ref engine) = hermes_engine {
+            self.sync_open_bot_markdown_doc_tabs_from_engine(
+                fab.bot_user_id,
+                &bot_display_name,
+                &bot_handle,
+                is_zh,
+                engine,
+            );
+        }
+        let soul_card_date = fabushi_harness::format_muse_card_date(
+            hermes_engine.as_ref().and_then(|e| {
+                e.memory()
+                    .doc_updated_at_ms(fabushi_harness::BotMarkdownDocKind::Soul)
+            }),
+        );
+        let memory_card_date = fabushi_harness::format_muse_card_date(
+            hermes_engine.as_ref().and_then(|e| {
+                e.memory()
+                    .doc_updated_at_ms(fabushi_harness::BotMarkdownDocKind::Memory)
+            }),
+        );
+        let active_doc_kind = if self.bot_fusion.side_panel.state.open {
+            self.bot_fusion
+                .side_panel
+                .active_custom_tab()
+                .and_then(|t| t.bot_doc.as_ref())
+                .filter(|d| d.bot_user_id == fab.bot_user_id)
+                .map(|d| d.doc_kind)
+        } else {
+            None
+        };
+        let soul_tab_active = active_doc_kind == Some(fabushi_harness::BotMarkdownDocKind::Soul);
+        let memory_tab_active =
+            active_doc_kind == Some(fabushi_harness::BotMarkdownDocKind::Memory);
+
         self.inspector.update(cx, |insp, icx| {
             insp.apply_bot_runtime_policy(&bot_policy);
             icx.notify();
@@ -3335,6 +3388,10 @@ impl AppShell {
             companion_tab: self.bot_fusion.companion_tab,
             selected_workflow_id: self.bot_fusion.selected_workflow_id.clone(),
             usage,
+            soul_card_date,
+            memory_card_date,
+            soul_tab_active,
+            memory_tab_active,
         };
 
         self.bot_fusion.snapshot = snapshot.clone();
@@ -8834,7 +8891,15 @@ impl AppShell {
             });
         }
         self.bot_fusion.side_panel.select_custom_tab(&id);
-        self.cancel_floating_profile_card_immediately(cx);
+        let is_bot_doc = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .any(|t| t.id == id && t.bot_doc.is_some());
+        if !is_bot_doc {
+            self.cancel_floating_profile_card_immediately(cx);
+        }
         let term_title = self
             .bot_fusion
             .side_panel
@@ -8861,8 +8926,15 @@ impl AppShell {
             }
         } else {
             self.blur_side_terminals(cx);
+            self.bot_fusion.side_panel.custom_tab_editor_focused = true;
+            self.bot_fusion.side_panel.new_tab_search_focused = false;
+            self.composer.update(cx, |c, ccx| {
+                c.is_input_focused = false;
+                ccx.notify();
+            });
         }
         self.sync_unified_side_panel_flags(cx);
+        self.refresh_active_bot_fusion_snapshot(cx);
         self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
@@ -8871,9 +8943,12 @@ impl AppShell {
         if let Some(mut handle) = self.bot_fusion.side_terminal_sessions.remove(&id) {
             handle.kill_pty();
         }
+        self.save_custom_tab_if_bot_doc(&id, false, cx);
         self.bot_fusion.side_panel.close_custom_tab(&id);
+        self.refresh_bot_doc_tab_titles();
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
+        self.refresh_active_bot_fusion_snapshot(cx);
         self.persist_workspace_tab_session_now(cx);
         cx.notify();
     }
@@ -9555,6 +9630,29 @@ impl AppShell {
                         action: SidePanelOmniboxAction::OpenCustomTab(kind),
                     });
                 }
+                SidePanelNewTabRoute::OpenBotMarkdownDoc(doc_kind) => {
+                    let (title, subtitle) = match doc_kind {
+                        fabushi_harness::BotMarkdownDocKind::Soul => (
+                            "SOUL.md".to_string(),
+                            tr_str(lang, "打开当前助手的人设文档", "Open active bot Persona document")
+                                .to_string(),
+                        ),
+                        fabushi_harness::BotMarkdownDocKind::Memory => (
+                            "MEMORY.md".to_string(),
+                            tr_str(lang, "打开当前助手的长期记忆文档", "Open active bot Memory document")
+                                .to_string(),
+                        ),
+                    };
+                    items.push(SidePanelOmniboxItem {
+                        id: format!("nt-bot-doc-{}", doc_kind.slug()),
+                        title,
+                        subtitle,
+                        badge: tr_str(lang, "打开", "Open").to_string(),
+                        kind: SidePanelOmniboxItemKind::WorkspaceTool(WorkspaceCustomTabKind::Page),
+                        forget_history_url: None,
+                        action: SidePanelOmniboxAction::OpenBotMarkdownDoc(doc_kind),
+                    });
+                }
                 SidePanelNewTabRoute::OpenPane(pane) => {
                     let (title, subtitle, kind) = match pane {
                         SidePanelPaneKind::Feed => (
@@ -9819,6 +9917,9 @@ impl AppShell {
             SidePanelOmniboxAction::OpenCustomTab(kind) => {
                 self.open_side_panel_custom_tab(kind, cx);
             }
+            SidePanelOmniboxAction::OpenBotMarkdownDoc(doc_kind) => {
+                self.open_bot_markdown_doc_in_side_panel(0, doc_kind, cx);
+            }
             SidePanelOmniboxAction::OpenPane(pane) => {
                 self.open_unified_side_panel_pane(pane, cx);
             }
@@ -9868,6 +9969,9 @@ impl AppShell {
             }
             SidePanelNewTabRoute::OpenCustomTab(kind) => {
                 SidePanelOmniboxAction::OpenCustomTab(kind)
+            }
+            SidePanelNewTabRoute::OpenBotMarkdownDoc(doc_kind) => {
+                SidePanelOmniboxAction::OpenBotMarkdownDoc(doc_kind)
             }
             SidePanelNewTabRoute::OpenPane(pane) => SidePanelOmniboxAction::OpenPane(pane),
         };
@@ -11719,6 +11823,12 @@ impl AppShell {
                     self.cancel_floating_profile_card_immediately(cx);
                 }
                 self.open_browser_full_view_for_tab(session_id.as_deref(), cx);
+            }
+            OpenBotInspectorAction::OpenBotMarkdownDoc {
+                bot_user_id,
+                doc_kind,
+            } => {
+                self.open_bot_markdown_doc_in_side_panel(bot_user_id, doc_kind, cx);
             }
             OpenBotInspectorAction::CloseFloatingProfileCard => {
                 self.set_floating_profile_card_open(false, cx);
@@ -13915,6 +14025,7 @@ impl AppShell {
             Some(SidePanelNewTabRoute::WebSearch { .. }) => tr_str(lang, "搜索", "Search"),
             Some(SidePanelNewTabRoute::OpenFiles { .. })
             | Some(SidePanelNewTabRoute::OpenCustomTab(_))
+            | Some(SidePanelNewTabRoute::OpenBotMarkdownDoc(_))
             | Some(SidePanelNewTabRoute::OpenPane(_)) => tr_str(lang, "打开", "Open"),
             None => tr_str(lang, "搜索", "Search"),
         };
@@ -14497,7 +14608,7 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Renders interactive Page, real OS PTY Terminal, and Presentation custom workspace tabs.
+    /// Renders interactive Markdown Page / SOUL.md / MEMORY.md, real OS PTY Terminal, and Presentation custom workspace tabs.
     pub(crate) fn render_side_panel_custom_tab_body(
         &mut self,
         tab: &WorkspaceCustomTab,
@@ -14507,6 +14618,9 @@ impl AppShell {
         lang: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if tab.kind == WorkspaceCustomTabKind::Page {
+            return self.render_side_panel_markdown_page_tab(tab, pal, lang, cx);
+        }
         let ob = pal.openbot_palette();
         let focused = self.bot_fusion.side_panel.custom_tab_editor_focused;
         let tab_id = tab.id.clone();
@@ -14564,80 +14678,7 @@ impl AppShell {
             );
 
         match tab.kind {
-            WorkspaceCustomTabKind::Page => {
-                let page_placeholder = if focused {
-                    tr_str(
-                        lang,
-                        "开始输入页面笔记或文档内容…",
-                        "Start typing your page notes…",
-                    )
-                } else {
-                    tr_str(
-                        lang,
-                        "点击此处开始撰写页面笔记或文档内容…",
-                        "Click here to start writing…",
-                    )
-                };
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(toolbar)
-                    .child(
-                        div()
-                            .id("custom-page-editor-area")
-                            .flex_1()
-                            .w_full()
-                            .min_h(px(0.0))
-                            .p(px(24.0))
-                            .overflow_y_scroll()
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    crate::components::ui::notify_caret_activity();
-                                    this.blur_side_terminals(cx);
-                                    this.bot_fusion.side_panel.custom_tab_editor_focused = true;
-                                    this.bot_fusion.side_panel.new_tab_search_focused = false;
-                                    this.composer.update(cx, |c, ccx| {
-                                        c.is_input_focused = false;
-                                        ccx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(680.0))
-                                    .mx_auto()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(22.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(ob.text_primary())
-                                            .child(tab.title.clone()),
-                                    )
-                                    .child(crate::components::ui::render_unified_multiline_input(
-                                        &tab.body,
-                                        None,
-                                        page_placeholder,
-                                        focused,
-                                        false,
-                                        14.5,
-                                        crate::components::ui::ImeAnchorKey::SidePanelEditor,
-                                        pal,
-                                    )),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            WorkspaceCustomTabKind::Page => unreachable!("handled above"),
             WorkspaceCustomTabKind::Terminal => {
                 if !self.bot_fusion.side_terminal_sessions.contains_key(&tab.id) {
                     self.spawn_side_panel_pty_terminal(&tab.id, &tab.title, cx);

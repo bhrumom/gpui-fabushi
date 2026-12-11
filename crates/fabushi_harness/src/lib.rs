@@ -208,8 +208,15 @@ pub use mcp::{
     StderrRingBuffer, StdioMcpError, StdioMcpPool, StdioMcpServerConfig,
 };
 pub use memory::{
-    FabushiMemoryService, FrozenWorkingMemory, L1MemoryLimits, MemoryAddOutcome, MemoryError,
-    MemoryFactSummary, MemorySearchHit, TranscriptSearchHit,
+    BotMarkdownDocKind, FabushiMemoryService, FrozenWorkingMemory, L1MemoryLimits,
+    MEMORY_DOC_MAX_CHARS, MemoryAddOutcome, MemoryError, MemoryFactSummary, MemorySearchHit,
+    MemorySectionKind, SOUL_DOC_MAX_CHARS, TidyMemoryOutcome, TranscriptSearchHit,
+    about_bot_markdown_doc_note, classify_memory_section, default_memory_markdown_template,
+    default_soul_markdown_template, ensure_memory_markdown_doc, ensure_soul_markdown_doc,
+    format_muse_card_date, insert_markdown_memory_entry, is_legacy_autogen_soul_stub,
+    is_markdown_memory_doc, normalize_memory_entry_key, parse_markdown_memory_entries,
+    remove_markdown_memory_entry, replace_markdown_memory_entry, strip_html_comments_for_prompt,
+    tidy_memory_markdown,
 };
 pub use moderation::{
     DEFAULT_REPORT_COOLDOWN_SECS, DEFAULT_REPORT_DAILY_LIMIT, DomainModerationThresholds,

@@ -3325,8 +3325,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "memory",
             ToolsetId::Memory,
-            "Read, add, replace, or remove entries in bounded MEMORY.md (2200 chars) or USER.md (1375 chars).",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["read", "add", "replace", "remove"]}, "target": {"type": "string", "enum": ["memory", "user"]}, "content": {"type": "string"}, "old_text": {"type": "string"}}, "required": ["action"]}),
+            "Read, add, replace, remove, write_markdown, or tidy entries in curated MEMORY.md (Preferences / Commitments / Facts & Context), USER.md, or persona SOUL.md (always tell the user in your reply whenever you modify SOUL.md).",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["read", "add", "replace", "remove", "write_markdown", "tidy"]}, "target": {"type": "string", "enum": ["memory", "user", "soul"]}, "section": {"type": "string", "enum": ["preferences", "commitments", "facts"]}, "content": {"type": "string"}, "old_text": {"type": "string"}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),

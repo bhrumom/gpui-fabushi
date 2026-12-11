@@ -103,17 +103,29 @@ impl MemorySnapshot {
     pub fn render_prompt_block(&self) -> String {
         let mut sections = Vec::new();
         if !self.memory_entries.is_empty() {
-            let bullets = self
-                .memory_entries
-                .iter()
-                .map(|e| format!("- {e}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            sections.push(format!(
-                "### MEMORY.md (Frozen Snapshot: {}/{} chars)\n{bullets}",
-                self.memory_raw.chars().count(),
-                MEMORY_MAX_CHARS
-            ));
+            if fabushi_harness::is_markdown_memory_doc(&self.memory_raw) {
+                let clean_md = fabushi_harness::strip_html_comments_for_prompt(&self.memory_raw);
+                if !clean_md.trim().is_empty() {
+                    sections.push(format!(
+                        "### MEMORY.md (Curated Long-Term Memory: {}/{} chars)\n{}",
+                        self.memory_raw.chars().count(),
+                        fabushi_harness::MEMORY_DOC_MAX_CHARS,
+                        clean_md.trim()
+                    ));
+                }
+            } else {
+                let bullets = self
+                    .memory_entries
+                    .iter()
+                    .map(|e| format!("- {e}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sections.push(format!(
+                    "### MEMORY.md (Frozen Snapshot: {}/{} chars)\n{bullets}",
+                    self.memory_raw.chars().count(),
+                    MEMORY_MAX_CHARS
+                ));
+            }
         }
         if !self.user_entries.is_empty() {
             let bullets = self
@@ -228,6 +240,8 @@ impl MemoryManager {
     }
 
     fn write_blob(&self, file_name: &str, kv_key: &str, content: &str) -> Result<()> {
+        let ts_str = now_ms().to_string();
+        let meta_kv_key = format!("{kv_key}_updated_at_ms");
         if let Some(dir) = &self.base_dir {
             std::fs::create_dir_all(dir)?;
             let target_path = dir.join(file_name);
@@ -240,15 +254,84 @@ impl MemoryManager {
         }
         if let Some(store) = &self.store {
             store.kv_set("memory", &self.scoped_kv_key(kv_key), content)?;
+            let _ = store.kv_set("memory", &self.scoped_kv_key(&meta_kv_key), &ts_str);
         }
         let mut guard = self.in_memory_files.write();
         guard.insert(kv_key.to_string(), content.to_string());
+        guard.insert(meta_kv_key, ts_str);
         Ok(())
+    }
+
+    fn load_forget_tombstones(&self) -> HashMap<String, i64> {
+        let Ok(raw) = self.read_blob("MEMORY_TOMBSTONES.json", "memory_tombstones_json") else {
+            return HashMap::new();
+        };
+        if raw.trim().is_empty() {
+            return HashMap::new();
+        }
+        serde_json::from_str::<HashMap<String, i64>>(&raw).unwrap_or_default()
+    }
+
+    fn save_forget_tombstones(&self, map: &HashMap<String, i64>) {
+        if let Ok(raw) = serde_json::to_string(map) {
+            let _ = self.write_blob("MEMORY_TOMBSTONES.json", "memory_tombstones_json", &raw);
+        }
+    }
+
+    fn record_forget_tombstones(&self, removed_entries: &[String]) {
+        if removed_entries.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let ttl_ms = fabushi_harness::memory::READD_GUARD_DAYS * 24 * 60 * 60 * 1000;
+        let expires = now.saturating_add(ttl_ms);
+        let mut map = self.load_forget_tombstones();
+        map.retain(|_, &mut exp| exp > now);
+        for item in removed_entries {
+            let norm = fabushi_harness::normalize_memory_entry_key(item);
+            if !norm.is_empty() {
+                map.insert(norm, expires);
+            }
+        }
+        self.save_forget_tombstones(&map);
+    }
+
+    fn clear_forget_tombstones_for(&self, entries: &[String]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut map = self.load_forget_tombstones();
+        if map.is_empty() {
+            return;
+        }
+        let before = map.len();
+        for item in entries {
+            let norm = fabushi_harness::normalize_memory_entry_key(item);
+            if !norm.is_empty() {
+                map.remove(&norm);
+            }
+        }
+        if map.len() != before {
+            self.save_forget_tombstones(&map);
+        }
+    }
+
+    fn is_blocked_by_forget_tombstone(&self, entry: &str) -> bool {
+        let norm = fabushi_harness::normalize_memory_entry_key(entry);
+        if norm.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        let map = self.load_forget_tombstones();
+        map.get(&norm).is_some_and(|&exp| exp > now)
     }
 
     fn parse_entries(raw: &str) -> Vec<String> {
         if raw.trim().is_empty() {
             return Vec::new();
+        }
+        if fabushi_harness::is_markdown_memory_doc(raw) {
+            return fabushi_harness::parse_markdown_memory_entries(raw);
         }
         if raw.contains('§') {
             raw.split(MEMORY_DELIMITER)
@@ -275,12 +358,12 @@ impl MemoryManager {
         Ok(cleaned)
     }
 
-    fn build_read_result(
+    fn build_read_result_with_limit(
         target: MemoryTarget,
         raw: String,
         entries: Vec<String>,
+        char_limit: usize,
     ) -> MemoryReadResult {
-        let char_limit = target.char_limit();
         let char_count = raw.chars().count();
         let remaining_chars = char_limit.saturating_sub(char_count);
         let usage_percent = ((char_count as f32 / char_limit as f32) * 100.0).min(100.0);
@@ -293,6 +376,41 @@ impl MemoryManager {
             remaining_chars,
             usage_percent,
         }
+    }
+
+    fn commit_markdown_raw(
+        &self,
+        target: MemoryTarget,
+        action: &str,
+        markdown: String,
+        changed: bool,
+    ) -> Result<MemoryMutationResult> {
+        let char_limit = fabushi_harness::MEMORY_DOC_MAX_CHARS;
+        let char_count = markdown.chars().count();
+        if char_count > char_limit {
+            return Err(TelegramError::Validation(format!(
+                "{} capacity exceeded: {char_count}/{char_limit} chars (need to remove at least {} chars or tidy existing entries)",
+                target.file_name(),
+                char_count - char_limit
+            )));
+        }
+        if changed {
+            self.write_blob(target.file_name(), target.kv_key(), &markdown)?;
+        }
+        let entries = fabushi_harness::parse_markdown_memory_entries(&markdown);
+        let remaining_chars = char_limit.saturating_sub(char_count);
+        let usage_percent = ((char_count as f32 / char_limit as f32) * 100.0).min(100.0);
+        Ok(MemoryMutationResult {
+            target,
+            action: action.to_string(),
+            entries,
+            raw: markdown,
+            char_count,
+            char_limit,
+            remaining_chars,
+            usage_percent,
+            changed,
+        })
     }
 
     fn commit_entries(
@@ -334,13 +452,68 @@ impl MemoryManager {
 
     pub fn read(&self, target: MemoryTarget) -> Result<MemoryReadResult> {
         let raw = self.read_blob(target.file_name(), target.kv_key())?;
+        if target == MemoryTarget::Memory && fabushi_harness::is_markdown_memory_doc(&raw) {
+            let entries = fabushi_harness::parse_markdown_memory_entries(&raw);
+            return Ok(Self::build_read_result_with_limit(
+                target,
+                raw,
+                entries,
+                fabushi_harness::MEMORY_DOC_MAX_CHARS,
+            ));
+        }
         let entries = Self::parse_entries(&raw);
         let canonical_raw = Self::join_entries(&entries);
-        Ok(Self::build_read_result(target, canonical_raw, entries))
+        Ok(Self::build_read_result_with_limit(
+            target,
+            canonical_raw,
+            entries,
+            target.char_limit(),
+        ))
     }
 
     pub fn add(&self, target: MemoryTarget, entry: &str) -> Result<MemoryMutationResult> {
+        self.add_with_section(target, entry, None, false)
+    }
+
+    pub fn add_with_section(
+        &self,
+        target: MemoryTarget,
+        entry: &str,
+        section: Option<fabushi_harness::MemorySectionKind>,
+        user_override: bool,
+    ) -> Result<MemoryMutationResult> {
         let cleaned = Self::sanitize_entry(entry)?;
+        if !user_override && self.is_blocked_by_forget_tombstone(&cleaned) {
+            let current = self.read(target)?;
+            return Ok(MemoryMutationResult {
+                target,
+                action: "blocked_by_forget_guard".to_string(),
+                entries: current.entries,
+                raw: current.raw,
+                char_count: current.char_count,
+                char_limit: current.char_limit,
+                remaining_chars: current.remaining_chars,
+                usage_percent: current.usage_percent,
+                changed: false,
+            });
+        }
+        if user_override {
+            self.clear_forget_tombstones_for(std::slice::from_ref(&cleaned));
+        }
+        let raw_on_disk = self.read_blob(target.file_name(), target.kv_key())?;
+        if target == MemoryTarget::Memory
+            && (fabushi_harness::is_markdown_memory_doc(&raw_on_disk) || section.is_some())
+        {
+            let (updated, changed) = fabushi_harness::insert_markdown_memory_entry(
+                &raw_on_disk,
+                &cleaned,
+                section,
+                true,
+            );
+            let action = if changed { "add" } else { "add_noop_duplicate" };
+            return self.commit_markdown_raw(target, action, updated, changed);
+        }
+
         let current = self.read(target)?;
         if current.entries.iter().any(|e| e == &cleaned) {
             return self.commit_entries(target, "add_noop_duplicate", current.entries, false);
@@ -363,6 +536,24 @@ impl MemoryManager {
             ));
         }
         let cleaned_new = Self::sanitize_entry(new_entry)?;
+        let raw_on_disk = self.read_blob(target.file_name(), target.kv_key())?;
+        if target == MemoryTarget::Memory && fabushi_harness::is_markdown_memory_doc(&raw_on_disk) {
+            let updated = fabushi_harness::replace_markdown_memory_entry(
+                &raw_on_disk,
+                needle,
+                &cleaned_new,
+                true,
+            )
+            .map_err(|msg| {
+                if msg.starts_with("No entry matching") {
+                    TelegramError::NotFound(msg)
+                } else {
+                    TelegramError::Validation(msg)
+                }
+            })?;
+            return self.commit_markdown_raw(target, "replace", updated, true);
+        }
+
         let mut entries = self.read(target)?.entries;
 
         if let Some(idx) = entries.iter().position(|e| e == needle) {
@@ -402,10 +593,26 @@ impl MemoryManager {
                 "Removal match pattern cannot be empty".into(),
             ));
         }
+        let raw_on_disk = self.read_blob(target.file_name(), target.kv_key())?;
+        if target == MemoryTarget::Memory && fabushi_harness::is_markdown_memory_doc(&raw_on_disk) {
+            let (updated, removed) =
+                fabushi_harness::remove_markdown_memory_entry(&raw_on_disk, needle);
+            if removed.is_empty() {
+                return Err(TelegramError::NotFound(format!(
+                    "No entry matching '{}' found in {}",
+                    needle,
+                    target.file_name()
+                )));
+            }
+            self.record_forget_tombstones(&removed);
+            return self.commit_markdown_raw(target, "remove", updated, true);
+        }
+
         let mut entries = self.read(target)?.entries;
 
         if let Some(idx) = entries.iter().position(|e| e == needle) {
-            entries.remove(idx);
+            let removed = entries.remove(idx);
+            self.record_forget_tombstones(std::slice::from_ref(&removed));
             return self.commit_entries(target, "remove", entries, true);
         }
 
@@ -422,7 +629,8 @@ impl MemoryManager {
                 target.file_name()
             ))),
             [idx] => {
-                entries.remove(*idx);
+                let removed = entries.remove(*idx);
+                self.record_forget_tombstones(std::slice::from_ref(&removed));
                 self.commit_entries(target, "remove", entries, true)
             }
             many => Err(TelegramError::Validation(format!(
@@ -438,10 +646,64 @@ impl MemoryManager {
         self.commit_entries(target, "clear", Vec::new(), true)
     }
 
-    /// Replaces the entire file content (e.g. from Hermes Studio editor) while validating char limit.
+    /// Replaces the entire file content (preserving Markdown verbatim when `MEMORY.md` is a Markdown doc).
     pub fn set_raw(&self, target: MemoryTarget, raw_content: &str) -> Result<MemoryMutationResult> {
+        if target == MemoryTarget::Memory && fabushi_harness::is_markdown_memory_doc(raw_content) {
+            let res = self.commit_markdown_raw(
+                target,
+                "set_raw",
+                raw_content.to_string(),
+                true,
+            )?;
+            self.clear_forget_tombstones_for(&res.entries);
+            self.reload_all_session_snapshots();
+            return Ok(res);
+        }
         let entries = Self::parse_entries(raw_content);
         self.commit_entries(target, "set_raw", entries, true)
+    }
+
+    /// Ensures `MEMORY.md` exists as a clean Muse-grade `# MEMORY.md` Markdown document
+    /// (upgrading legacy `\n§\n` entries if needed) and returns the lossless raw Markdown.
+    pub fn ensure_memory_markdown_doc(&self, is_zh: bool) -> Result<String> {
+        let raw = self.read_blob("MEMORY.md", "memory_md")?;
+        let ensured = fabushi_harness::ensure_memory_markdown_doc(&raw, is_zh);
+        if raw.trim().is_empty() || !fabushi_harness::is_markdown_memory_doc(&raw) {
+            self.write_blob("MEMORY.md", "memory_md", &ensured)?;
+        }
+        Ok(ensured)
+    }
+
+    /// Atomically saves a user/agent-edited `MEMORY.md` Markdown document and live-reloads
+    /// all cached session snapshots so active conversations reflect edits immediately.
+    pub fn write_memory_markdown_doc(&self, markdown: &str) -> Result<MemoryMutationResult> {
+        let res = self.commit_markdown_raw(
+            MemoryTarget::Memory,
+            "write_markdown",
+            markdown.to_string(),
+            true,
+        )?;
+        self.clear_forget_tombstones_for(&res.entries);
+        self.reload_all_session_snapshots();
+        Ok(res)
+    }
+
+    /// Curates, deduplicates, and normalizes `MEMORY.md` Markdown sections while preserving
+    /// custom headings and comments, then live-reloads active session snapshots.
+    pub fn tidy_memory_markdown_doc(
+        &self,
+        is_zh: bool,
+    ) -> Result<fabushi_harness::TidyMemoryOutcome> {
+        let raw = self.read_blob("MEMORY.md", "memory_md")?;
+        let outcome = fabushi_harness::tidy_memory_markdown(&raw, is_zh);
+        self.commit_markdown_raw(
+            MemoryTarget::Memory,
+            "tidy",
+            outcome.markdown.clone(),
+            true,
+        )?;
+        self.reload_all_session_snapshots();
+        Ok(outcome)
     }
 
     // =========================================================================
@@ -450,7 +712,7 @@ impl MemoryManager {
 
     /// Captures and freezes `MEMORY.md` and `USER.md` for `session_id`.
     /// Subsequent live edits to disk/DB will not alter this frozen snapshot until
-    /// `reload_session_snapshot` (`/reload-memory`) or a new session starts.
+    /// `reload_session_snapshot` (`/reload-memory`), direct Markdown doc save, or a new session starts.
     pub fn capture_session_snapshot(&self, session_id: &str) -> Result<MemorySnapshot> {
         let mem = self.read(MemoryTarget::Memory)?;
         let user = self.read(MemoryTarget::User)?;
@@ -503,14 +765,57 @@ impl MemoryManager {
         self.capture_session_snapshot(session_id)
     }
 
+    /// Refreshes all currently cached session snapshots after an explicit user Markdown save
+    /// or `tidy` action so the next turn immediately reflects the edited `MEMORY.md`.
+    pub fn reload_all_session_snapshots(&self) {
+        let session_ids: Vec<String> = self.snapshots.read().keys().cloned().collect();
+        for sid in session_ids {
+            let _ = self.capture_session_snapshot(&sid);
+        }
+    }
+
     // =========================================================================
-    // SOUL.md Persona Persistence
+    // SOUL.md Persona Persistence & Document Metadata
     // =========================================================================
 
     pub fn has_soul(&self) -> bool {
         self.read_blob("SOUL.md", "soul_md")
             .map(|raw| !raw.trim().is_empty())
             .unwrap_or(false)
+    }
+
+    pub fn has_custom_soul_markdown(&self) -> bool {
+        self.read_blob("SOUL.md", "soul_md")
+            .map(|raw| {
+                let t = raw.trim();
+                !t.is_empty() && !fabushi_harness::is_legacy_autogen_soul_stub(t)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn read_soul_raw(&self) -> Result<String> {
+        self.read_blob("SOUL.md", "soul_md")
+    }
+
+    pub fn ensure_soul_markdown_doc(
+        &self,
+        bot_name: &str,
+        bot_handle: Option<&str>,
+        fallback_persona: Option<&str>,
+        is_zh: bool,
+    ) -> Result<String> {
+        let raw = self.read_blob("SOUL.md", "soul_md")?;
+        let ensured = fabushi_harness::ensure_soul_markdown_doc(
+            &raw,
+            bot_name,
+            bot_handle,
+            fallback_persona,
+            is_zh,
+        );
+        if raw.trim().is_empty() || fabushi_harness::is_legacy_autogen_soul_stub(&raw) {
+            self.write_blob("SOUL.md", "soul_md", &ensured)?;
+        }
+        Ok(ensured)
     }
 
     pub fn read_soul(&self) -> Result<SoulProfile> {
@@ -527,8 +832,52 @@ impl MemoryManager {
     }
 
     pub fn write_soul_raw(&self, markdown: &str) -> Result<SoulProfile> {
+        let char_count = markdown.chars().count();
+        if char_count > fabushi_harness::SOUL_DOC_MAX_CHARS {
+            return Err(TelegramError::Validation(format!(
+                "SOUL.md capacity exceeded: {char_count}/{} chars",
+                fabushi_harness::SOUL_DOC_MAX_CHARS
+            )));
+        }
         self.write_blob("SOUL.md", "soul_md", markdown)?;
         Ok(SoulProfile::parse(markdown))
+    }
+
+    pub fn doc_file_path(&self, kind: fabushi_harness::BotMarkdownDocKind) -> Option<PathBuf> {
+        self.base_dir.as_ref().map(|d| d.join(kind.file_name()))
+    }
+
+    pub fn doc_updated_at_ms(&self, kind: fabushi_harness::BotMarkdownDocKind) -> Option<i64> {
+        if let Some(path) = self.doc_file_path(kind) {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        let ms = dur.as_millis() as i64;
+                        if ms > 0 {
+                            return Some(ms);
+                        }
+                    }
+                }
+            }
+        }
+        let meta_kv_key = match kind {
+            fabushi_harness::BotMarkdownDocKind::Soul => "soul_md_updated_at_ms",
+            fabushi_harness::BotMarkdownDocKind::Memory => "memory_md_updated_at_ms",
+        };
+        if let Some(store) = &self.store {
+            if let Ok(Some(val)) = store.kv_get("memory", &self.scoped_kv_key(meta_kv_key)) {
+                if let Ok(ms) = val.trim().parse::<i64>() {
+                    if ms > 0 {
+                        return Some(ms);
+                    }
+                }
+            }
+        }
+        self.in_memory_files
+            .read()
+            .get(meta_kv_key)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&ms| ms > 0)
     }
 
     // =========================================================================
@@ -837,7 +1186,10 @@ impl SoulProfile {
             }
             if let Some(h1) = l.strip_prefix("# ") {
                 let heading = h1.trim();
-                if name.is_none() && !heading.eq_ignore_ascii_case("SOUL") {
+                if name.is_none()
+                    && !heading.eq_ignore_ascii_case("SOUL")
+                    && !heading.eq_ignore_ascii_case("SOUL.md")
+                {
                     name = Some(
                         heading
                             .strip_prefix("SOUL:")
@@ -964,6 +1316,16 @@ impl SoulProfile {
     }
 
     pub fn render_prompt_block(&self) -> String {
+        let raw_trimmed = self.raw_markdown.trim();
+        if !raw_trimmed.is_empty() && !fabushi_harness::is_legacy_autogen_soul_stub(raw_trimmed) {
+            let clean_md = fabushi_harness::strip_html_comments_for_prompt(raw_trimmed);
+            return format!(
+                "Identity: {} — {}\n\n### SOUL.md\n{}",
+                self.name,
+                self.role,
+                clean_md.trim()
+            );
+        }
         let mut block = format!(
             "Identity: {} — {}\nTone: {}\nPersona:\n{}",
             self.name, self.role, self.tone, self.persona

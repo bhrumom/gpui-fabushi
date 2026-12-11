@@ -269,6 +269,17 @@ impl PersistedMiniAppTab {
 #[serde(rename_all = "snake_case")]
 pub enum PersistedCustomTabKind {
     Page { #[serde(default)] body: String },
+    BotMarkdownDoc {
+        #[serde(default)]
+        bot_user_id: i64,
+        #[serde(default)]
+        bot_name: String,
+        #[serde(default)]
+        bot_handle: String,
+        doc_kind: fabushi_harness::BotMarkdownDocKind,
+        #[serde(default)]
+        body: String,
+    },
     Terminal { #[serde(default)] cwd: Option<String> },
     Presentation { #[serde(default)] slides: Vec<(String, String)>, #[serde(default)] active_slide_idx: usize },
 }
@@ -284,6 +295,11 @@ impl PersistedCustomTab {
         self.title = clean_trimmed(&self.title, MAX_TITLE_BYTES);
         match &mut self.kind {
             PersistedCustomTabKind::Page { body } => *body = truncate_utf8_str(body, MAX_PERSISTED_CUSTOM_PAGE_BODY_BYTES).to_string(),
+            PersistedCustomTabKind::BotMarkdownDoc { bot_name, bot_handle, body, .. } => {
+                *bot_name = clean_trimmed(bot_name, 128);
+                *bot_handle = clean_trimmed(bot_handle, 128);
+                *body = truncate_utf8_str(body, MAX_PERSISTED_CUSTOM_PAGE_BODY_BYTES).to_string();
+            }
             PersistedCustomTabKind::Terminal { cwd } => {
                 *cwd = cwd.as_deref().map(str::trim).filter(|p| !p.is_empty() && !p.contains('\0') && p.len() <= MAX_PATH_BYTES).map(ToString::to_string);
             }

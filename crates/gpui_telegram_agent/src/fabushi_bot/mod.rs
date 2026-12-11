@@ -2629,16 +2629,17 @@ impl FabushiBotHost {
         };
 
         // Seed SOUL.md in this bot's MemoryManager if empty and persona is provided
-        if !description.is_empty() && !bot_hermes.memory().has_soul() {
-            let _ = bot_hermes.memory().write_soul(&SoulProfile::new(
+        if !bot_hermes.memory().has_soul() {
+            let handle_opt = (!clean_username.is_empty()).then_some(clean_username.as_str());
+            let desc_opt = (!description.is_empty()).then_some(description.as_str());
+            let is_zh = display_name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                || description.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let _ = bot_hermes.memory().ensure_soul_markdown_doc(
                 &display_name,
-                if profile.title.is_empty() {
-                    "Fabushi Agent"
-                } else {
-                    profile.title.as_str()
-                },
-                &description,
-            ));
+                handle_opt,
+                desc_opt,
+                is_zh,
+            );
         }
 
         let instance = Arc::new(FabushiBotInstance {
@@ -2712,15 +2713,39 @@ impl FabushiBotHost {
             write_sand_profile_file(get_sand_profile_path(&instance.agent_dir), &prof).map_err(
                 |e| TelegramError::Internal(format!("Failed to update profile.json: {e}")),
             )?;
-            let _ = instance.hermes.memory().write_soul(&SoulProfile::new(
-                &prof.name,
-                if prof.title.is_empty() {
-                    "Fabushi Agent"
-                } else {
-                    prof.title.as_str()
-                },
-                &prof.description,
-            ));
+            if let Some(ref desc) = patch.description {
+                let trimmed_desc = desc.trim();
+                if trimmed_desc.starts_with("# SOUL")
+                    || (trimmed_desc.starts_with('#') && trimmed_desc.contains("\n- "))
+                {
+                    let _ = instance.hermes.memory().write_soul_raw(trimmed_desc);
+                } else if !instance.hermes.memory().has_custom_soul_markdown() {
+                    let is_zh = prof
+                        .name
+                        .chars()
+                        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                        || trimmed_desc
+                            .chars()
+                            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+                    let _ = instance.hermes.memory().ensure_soul_markdown_doc(
+                        &prof.name,
+                        None,
+                        (!trimmed_desc.is_empty()).then_some(trimmed_desc),
+                        is_zh,
+                    );
+                }
+            } else if !instance.hermes.memory().has_soul() {
+                let is_zh = prof
+                    .name
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+                let _ = instance.hermes.memory().ensure_soul_markdown_doc(
+                    &prof.name,
+                    None,
+                    (!prof.description.trim().is_empty()).then_some(prof.description.as_str()),
+                    is_zh,
+                );
+            }
         }
 
         {
@@ -2967,7 +2992,9 @@ impl FabushiBotHost {
         if !profile.title.trim().is_empty() {
             profile_lines.push(format!("Role: {}", profile.title));
         }
-        if !profile.description.trim().is_empty() {
+        if !instance.hermes.memory().has_custom_soul_markdown()
+            && !profile.description.trim().is_empty()
+        {
             profile_lines.push(format!("Persona & Mandate: {}", profile.description));
         }
         let effective_ws = isolated_workspace_root

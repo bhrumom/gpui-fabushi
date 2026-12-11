@@ -1683,12 +1683,18 @@ impl AppShell {
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
                 let mut mutated = false;
+                let mut save_bot_doc_tab_id: Option<String> = None;
                 if let Some(tab) = self.active_editable_custom_tab_mut() {
                     match tab.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             if !clean_multiline.is_empty() {
-                                tab.body.push_str(&clean_multiline);
-                                mutated = true;
+                                if let Some(ref mut d) = tab.bot_doc {
+                                    d.preview_mode = false;
+                                    d.more_menu_open = false;
+                                    d.dirty = true;
+                                    save_bot_doc_tab_id = Some(tab.id.clone());
+                                }
+                                mutated = tab.doc_editor.insert_text(&mut tab.body, &clean_multiline);
                             }
                         }
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
@@ -1704,7 +1710,11 @@ impl AppShell {
                     }
                 }
                 if mutated {
-                    self.schedule_workspace_tab_session_save(cx);
+                    if let Some(tid) = save_bot_doc_tab_id {
+                        self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                    } else {
+                        self.schedule_workspace_tab_session_save(cx);
+                    }
                 }
             }
             ShellInputTarget::Composer => {
@@ -3538,11 +3548,19 @@ impl AppShell {
             ShellInputTarget::SidePanelCustomTabEditor => match key {
                 "backspace" => {
                     let mut mutated = false;
+                    let mut save_bot_doc_tab_id: Option<String> = None;
                     if self.ime.ime_preedit.take().is_none() {
                         if let Some(tab) = self.active_editable_custom_tab_mut() {
                             match tab.kind {
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
-                                    mutated = backspace_string(&mut tab.body, is_alt);
+                                    mutated = tab.doc_editor.backspace(&mut tab.body, is_alt);
+                                    if mutated {
+                                        if let Some(ref mut d) = tab.bot_doc {
+                                            d.preview_mode = false;
+                                            d.dirty = true;
+                                            save_bot_doc_tab_id = Some(tab.id.clone());
+                                        }
+                                    }
                                 }
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal => {}
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation => {
@@ -3555,21 +3573,59 @@ impl AppShell {
                         }
                     }
                     if mutated {
-                        self.schedule_workspace_tab_session_save(cx);
+                        if let Some(tid) = save_bot_doc_tab_id {
+                            self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                        } else {
+                            self.schedule_workspace_tab_session_save(cx);
+                        }
                     }
                     cx.notify();
                     true
                 }
-                "enter" => {
+                "delete" => {
                     let mut mutated = false;
+                    let mut save_bot_doc_tab_id: Option<String> = None;
+                    if self.ime.ime_preedit.take().is_none() {
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            if tab.kind == crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page {
+                                mutated = tab.doc_editor.delete_forward(&mut tab.body);
+                                if mutated {
+                                    if let Some(ref mut d) = tab.bot_doc {
+                                        d.preview_mode = false;
+                                        d.dirty = true;
+                                        save_bot_doc_tab_id = Some(tab.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mutated {
+                        if let Some(tid) = save_bot_doc_tab_id {
+                            self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                        } else {
+                            self.schedule_workspace_tab_session_save(cx);
+                        }
+                    }
+                    cx.notify();
+                    true
+                }
+                "enter" | "return" => {
+                    let mut mutated = false;
+                    let mut save_bot_doc_tab_id: Option<String> = None;
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
                         let kind = self.active_editable_custom_tab().map(|t| t.kind);
                         match kind {
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {}
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
                                 if let Some(tab) = self.active_editable_custom_tab_mut() {
-                                    tab.body.push('\n');
-                                    mutated = true;
+                                    mutated = tab.doc_editor.insert_smart_newline(&mut tab.body);
+                                    if mutated {
+                                        if let Some(ref mut d) = tab.bot_doc {
+                                            d.preview_mode = false;
+                                            d.dirty = true;
+                                            save_bot_doc_tab_id = Some(tab.id.clone());
+                                        }
+                                    }
                                 }
                             }
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation) => {
@@ -3585,10 +3641,27 @@ impl AppShell {
                         }
                     }
                     if mutated {
-                        self.schedule_workspace_tab_session_save(cx);
+                        if let Some(tid) = save_bot_doc_tab_id {
+                            self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                        } else {
+                            self.schedule_workspace_tab_session_save(cx);
+                        }
                     }
                     cx.notify();
                     true
+                }
+                "left" | "right" | "up" | "down" | "home" | "end" => {
+                    if self.ime.ime_preedit.is_none() {
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            if tab.kind == crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page {
+                                if tab.doc_editor.move_cursor(&tab.body, key, is_shift, is_alt, false) {
+                                    cx.notify();
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                    false
                 }
                 _ => false,
             },

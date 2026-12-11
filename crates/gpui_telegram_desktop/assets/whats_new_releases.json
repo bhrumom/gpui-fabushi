@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.48.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.48.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出每个 Fabushi Bot 独立的人设文档（`SOUL.md`）与精炼长期记忆文档（`MEMORY.md`）右侧边栏标签页直编工作流：点击任意 Bot 资料卡中的「人设」或「记忆」卡片，即可在保持资料卡并排展开的同时，于右侧边栏标签页直接打开该 Bot 专属的 `SOUL.md` 或 `MEMORY.md` Markdown 文档进行查看、修改与新增；多 Bot 同时打开文档标签页时自动按 Bot 名称区分并支持跨重启完整恢复。",
+            "右侧边栏内置完整的多行 Markdown 文档编辑器与格式化工具栏：配备顶部 `B`（加粗）、`I`（斜体）、`H1`/`H2`/`H3` 标题、无序/有序列表、一键记忆整理、编辑/阅读预览切换、本地文件定位及「关于此文件。」非文件内联说明横幅；完整支持中英文多行鼠标拖拽选区、双击选词、三击选行、100 步撤销/重做（`Cmd/Ctrl+Z`）、智能列表回车续行与全套快捷键（`Cmd/Ctrl+A/C/X/V/B/I/S`）。",
+            "全面升级端到端人设演进与结构化长期记忆引擎：自动按 `## Preferences`（个人偏好）、`## Commitments`（长期约定）与 `## Facts & Context`（核心事实与上下文）分类沉淀并去重整理记忆条目，内置 14 天遗忘墓碑防静默回写护栏（防止用户要求忘掉的内容被工具再次自动写回）、编辑器修改实时热重载当前会话记忆快照、HTML 注释提示词自动剥离省流，以及智能体工具修改与已打开标签页的双向实时同步。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 Bot 资料卡中「人设」与「记忆」渐变卡片标题在弹性列布局下被截断显示为 `...` 的问题，并修复本地会话提示词组装与 Bot 非人设配置更新时自定义 `SOUL.md` 被默认身份模板遮蔽或覆盖的缺陷。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced per-Bot `SOUL.md` (Persona) and `MEMORY.md` (Curated Long-Term Memory) right-sidebar Markdown tab editing across all Fabushi Bots: clicking the Persona or Memory card in any Bot's Profile Card now opens that Bot's isolated `SOUL.md` or `MEMORY.md` document directly in a right-sidebar tab while keeping the Profile Card open side-by-side, with automatic multi-Bot tab title disambiguation and full tab-session persistence across restarts.",
+            "Added a full-featured multi-line Markdown document editor in the right sidebar with a top formatting toolbar (`B`, `I`, `H1`, `H2`, `H3`, bullet & numbered lists, one-click memory tidying, edit/read preview toggle, reveal on disk, and a non-file \"About this file.\" header note), full CJK/Latin mouse drag selection, double/triple-click selection, 100-step undo/redo (`Cmd/Ctrl+Z`), smart Markdown list continuation on Enter, and full keyboard shortcut parity (`Cmd/Ctrl+A/C/X/V/B/I/S`).",
+            "Upgraded the end-to-end Persona & Curated Memory engine: automatic section routing (`## Preferences`, `## Commitments`, `## Facts & Context`), bullet normalization & deduplicated tidying, a 14-day Forget Re-Add Guard preventing forgotten memories from being silently re-added, live frozen-snapshot hot-reload upon user Markdown edits, automatic HTML comment stripping before prompt injection, and two-way live sync between Agent tool updates and open editor tabs."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the GPUI flex truncation bug where Persona and Memory gradient card titles could collapse into `...` inside the Bot Profile Card, and eliminated `SOUL.md` prompt shadowing and accidental `SOUL.md` overwrites when updating unrelated Bot settings."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.47.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.47.0",

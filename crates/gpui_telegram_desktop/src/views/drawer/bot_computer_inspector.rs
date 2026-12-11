@@ -7260,33 +7260,24 @@ pub fn render_openbot_bot_settings_root(
         // TAB 2 (Muse Tab 3: Fingerprint) — Muse Identity + Persona/Memory Cards + OpenBot "Knows"
         // =========================================================================
         _ => {
-            let persona_chars = inspector.bot_draft_persona.chars().count();
-            let persona_meta = if persona_chars == 0 {
-                tr_str(lang, "默认规范", "Default").to_string()
-            } else if is_zh {
-                format!("{persona_chars} 字")
+            let soul_card_date = if snap.soul_card_date.trim().is_empty() {
+                fabushi_harness::format_muse_card_date(None)
             } else {
-                format!("{persona_chars} chars")
+                snap.soul_card_date.clone()
             };
-            let mem_count = snap.memories.len();
-            let mem_sub = if is_zh {
-                format!("已保存 {mem_count} 条")
+            let memory_card_date = if snap.memory_card_date.trim().is_empty() {
+                fabushi_harness::format_muse_card_date(None)
             } else {
-                format!("{mem_count} saved")
+                snap.memory_card_date.clone()
             };
-            let latest_mem_date = snap
-                .memories
-                .first()
-                .map(|m| m.updated_at.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| tr_str(lang, "持续学习中", "Active memory"))
-                .to_string();
+            let soul_tab_active = snap.soul_tab_active;
+            let memory_tab_active = snap.memory_tab_active;
 
             let media_total = inspector.shared_media.media_items.len()
                 + inspector.shared_media.files.len()
                 + inspector.shared_media.links.len();
 
-            // Muse-style top identity summary + full-width "✎ 编辑" pill button (`image_7.png`)
+            // Muse-style top identity summary + full-width "✎ 编辑" pill button
             let identity_header = div()
                 .w_full()
                 .p(px(12.0))
@@ -7357,29 +7348,29 @@ pub fn render_openbot_bot_settings_root(
                     )
                 });
 
-            // Muse 2-Column Rich Feature Cards: 人设/指令 (Crimson) & 记忆 (Sapphire) (`image_7.png`)
+            // Muse 2-Column Rich Feature Cards: 人设 -> SOUL.md (Crimson) & 记忆 -> MEMORY.md (Sapphire)
             let persona_grad = if is_dark {
                 linear_gradient(
-                    140.0,
-                    linear_color_stop(rgb(0x9E263D), 0.0),
-                    linear_color_stop(rgb(0x5B1525), 1.0),
+                    142.0,
+                    linear_color_stop(rgb(0xB82743), 0.0),
+                    linear_color_stop(rgb(0x5E1424), 1.0),
                 )
             } else {
                 linear_gradient(
-                    140.0,
+                    142.0,
                     linear_color_stop(rgb(0xD93855), 0.0),
                     linear_color_stop(rgb(0xA11F38), 1.0),
                 )
             };
             let memory_grad = if is_dark {
                 linear_gradient(
-                    140.0,
-                    linear_color_stop(rgb(0x2B4FC2), 0.0),
-                    linear_color_stop(rgb(0x182870), 1.0),
+                    142.0,
+                    linear_color_stop(rgb(0x2F56D6), 0.0),
+                    linear_color_stop(rgb(0x182A78), 1.0),
                 )
             } else {
                 linear_gradient(
-                    140.0,
+                    142.0,
                     linear_color_stop(rgb(0x3B67E8), 0.0),
                     linear_color_stop(rgb(0x2141A8), 1.0),
                 )
@@ -7396,6 +7387,12 @@ pub fn render_openbot_bot_settings_root(
                 b: 1.0,
                 a: 0.16,
             };
+            let card_white_active_border = Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.56,
+            };
 
             let feature_cards_row = div()
                 .w_full()
@@ -7409,12 +7406,16 @@ pub fn render_openbot_bot_settings_root(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(108.0))
-                        .p(px(11.0))
-                        .rounded(px(15.0))
+                        .h(px(110.0))
+                        .p(px(12.0))
+                        .rounded(px(16.0))
                         .bg(persona_grad)
                         .border_1()
-                        .border_color(card_white_border)
+                        .border_color(if soul_tab_active {
+                            card_white_active_border
+                        } else {
+                            card_white_border
+                        })
                         .hover(|s| s.opacity(0.93))
                         .flex()
                         .flex_col()
@@ -7423,7 +7424,21 @@ pub fn render_openbot_bot_settings_root(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Instructions);
+                                let bid = this
+                                    .active_fabushi_bot
+                                    .as_ref()
+                                    .map(|b| b.bot_user_id)
+                                    .filter(|&id| id > 0)
+                                    .or_else(|| {
+                                        (this.profile.bot_id > 0)
+                                            .then_some(this.profile.bot_id as i64)
+                                    })
+                                    .unwrap_or(0);
+                                this.pending_openbot_action =
+                                    Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                                        bot_user_id: bid,
+                                        doc_kind: fabushi_harness::BotMarkdownDocKind::Soul,
+                                    });
                                 cx.notify();
                             }),
                         )
@@ -7433,21 +7448,25 @@ pub fn render_openbot_bot_settings_root(
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(2.5))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .truncate()
-                                        .text_size(px(14.0))
+                                        .text_size(px(14.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xFFFFFF))
-                                        .child(tr_str(lang, "人设与指令", "Persona")),
+                                        .child(tr_str(lang, "人设", "Persona")),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .truncate()
                                         .text_size(px(11.0))
                                         .text_color(card_white_soft)
-                                        .child("AGENTS.md"),
+                                        .child(tr_str(lang, "请谨慎访问", "Access with care")),
                                 ),
                         )
                         .child(
@@ -7457,16 +7476,19 @@ pub fn render_openbot_bot_settings_root(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .truncate()
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(card_white_soft)
-                                        .child(persona_meta),
+                                        .child(soul_card_date),
                                 )
                                 .child(openbot_stage_icon(
-                                    OpenBotStageIcon::FileText,
+                                    OpenBotStageIcon::HeartFilled,
                                     13.5,
                                     card_white_soft,
                                 )),
@@ -7478,12 +7500,16 @@ pub fn render_openbot_bot_settings_root(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(108.0))
-                        .p(px(11.0))
-                        .rounded(px(15.0))
+                        .h(px(110.0))
+                        .p(px(12.0))
+                        .rounded(px(16.0))
                         .bg(memory_grad)
                         .border_1()
-                        .border_color(card_white_border)
+                        .border_color(if memory_tab_active {
+                            card_white_active_border
+                        } else {
+                            card_white_border
+                        })
                         .hover(|s| s.opacity(0.93))
                         .flex()
                         .flex_col()
@@ -7492,7 +7518,21 @@ pub fn render_openbot_bot_settings_root(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Memories);
+                                let bid = this
+                                    .active_fabushi_bot
+                                    .as_ref()
+                                    .map(|b| b.bot_user_id)
+                                    .filter(|&id| id > 0)
+                                    .or_else(|| {
+                                        (this.profile.bot_id > 0)
+                                            .then_some(this.profile.bot_id as i64)
+                                    })
+                                    .unwrap_or(0);
+                                this.pending_openbot_action =
+                                    Some(OpenBotInspectorAction::OpenBotMarkdownDoc {
+                                        bot_user_id: bid,
+                                        doc_kind: fabushi_harness::BotMarkdownDocKind::Memory,
+                                    });
                                 cx.notify();
                             }),
                         )
@@ -7502,21 +7542,25 @@ pub fn render_openbot_bot_settings_root(
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(2.5))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .truncate()
-                                        .text_size(px(14.0))
+                                        .text_size(px(14.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xFFFFFF))
-                                        .child(tr_str(lang, "记忆", "Memories")),
+                                        .child(tr_str(lang, "记忆", "Memory")),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .truncate()
                                         .text_size(px(11.0))
                                         .text_color(card_white_soft)
-                                        .child(mem_sub),
+                                        .child(tr_str(lang, "请谨慎访问", "Access with care")),
                                 ),
                         )
                         .child(
@@ -7526,18 +7570,19 @@ pub fn render_openbot_bot_settings_root(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .truncate()
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(card_white_soft)
-                                        .child(latest_mem_date),
+                                        .child(memory_card_date),
                                 )
                                 .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Brain,
+                                    OpenBotStageIcon::HeartFilled,
                                     13.5,
                                     card_white_soft,
                                 )),

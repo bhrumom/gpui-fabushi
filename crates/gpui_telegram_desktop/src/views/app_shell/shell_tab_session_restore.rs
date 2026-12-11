@@ -66,9 +66,43 @@ fn build_restored_custom_tab(
     is_zh: bool,
 ) -> WorkspaceCustomTab {
     let (seq, id) = bot_fusion.reserve_custom_tab_id(Some(&persisted.id));
+    let mut bot_doc = None;
     let (kind, body, slides, active_slide_idx, terminal_cwd) = match &persisted.kind {
-        PersistedCustomTabKind::Page { body } => {
-            (WorkspaceCustomTabKind::Page, body.clone(), Vec::new(), 0, resolve_user_home_dir())
+        PersistedCustomTabKind::Page { body } => (
+            WorkspaceCustomTabKind::Page,
+            body.clone(),
+            Vec::new(),
+            0,
+            resolve_user_home_dir(),
+        ),
+        PersistedCustomTabKind::BotMarkdownDoc {
+            bot_user_id,
+            bot_name,
+            bot_handle,
+            doc_kind,
+            body,
+        } => {
+            bot_doc = Some(
+                crate::views::app_shell::side_panel_markdown_editor::BotBoundMarkdownDoc {
+                    bot_user_id: *bot_user_id,
+                    bot_name: bot_name.clone(),
+                    bot_handle: bot_handle.clone(),
+                    doc_kind: *doc_kind,
+                    file_path: None,
+                    dirty: false,
+                    last_saved_at_ms: chrono::Utc::now().timestamp_millis(),
+                    last_synced_disk_content: body.clone(),
+                    preview_mode: false,
+                    more_menu_open: false,
+                },
+            );
+            (
+                WorkspaceCustomTabKind::Page,
+                body.clone(),
+                Vec::new(),
+                0,
+                String::new(),
+            )
         }
         PersistedCustomTabKind::Terminal { cwd } => {
             let valid_cwd = cwd
@@ -77,9 +111,18 @@ fn build_restored_custom_tab(
                 .filter(|p| !p.is_empty() && Path::new(p).is_dir())
                 .map(str::to_string)
                 .unwrap_or_else(resolve_user_home_dir);
-            (WorkspaceCustomTabKind::Terminal, String::new(), Vec::new(), 0, valid_cwd)
+            (
+                WorkspaceCustomTabKind::Terminal,
+                String::new(),
+                Vec::new(),
+                0,
+                valid_cwd,
+            )
         }
-        PersistedCustomTabKind::Presentation { slides, active_slide_idx } => {
+        PersistedCustomTabKind::Presentation {
+            slides,
+            active_slide_idx,
+        } => {
             let mut restored_slides = slides.clone();
             if restored_slides.is_empty() {
                 restored_slides = WorkspaceCustomTab::new(
@@ -92,14 +135,30 @@ fn build_restored_custom_tab(
                 .slides;
             }
             let clamped = (*active_slide_idx).min(restored_slides.len().saturating_sub(1));
-            (WorkspaceCustomTabKind::Presentation, String::new(), restored_slides, clamped, resolve_user_home_dir())
+            (
+                WorkspaceCustomTabKind::Presentation,
+                String::new(),
+                restored_slides,
+                clamped,
+                resolve_user_home_dir(),
+            )
         }
     };
-    let title = if persisted.title.trim().is_empty() {
+    let title = if let Some(ref d) = bot_doc {
+        if persisted.title.trim().is_empty() {
+            d.doc_kind.file_name().to_string()
+        } else {
+            persisted.title.clone()
+        }
+    } else if persisted.title.trim().is_empty() {
         kind.default_title(seq, is_zh)
     } else {
         persisted.title.clone()
     };
+    let doc_editor =
+        crate::views::app_shell::side_panel_markdown_editor::SidePanelDocEditorRuntime::new(
+            body.len(),
+        );
     WorkspaceCustomTab {
         id,
         kind,
@@ -111,6 +170,8 @@ fn build_restored_custom_tab(
         terminal_input: String::new(),
         terminal_output: Vec::new(),
         terminal_running: false,
+        bot_doc,
+        doc_editor,
     }
 }
 

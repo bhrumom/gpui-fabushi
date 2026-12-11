@@ -399,6 +399,159 @@ impl AppShell {
         let publish_modal_ime_active = target == ShellInputTarget::PublishReviewModal
             && self.is_publish_review_modal_input_active(cx);
         let content_hub_ime_active = target == ShellInputTarget::ContentHubInput;
+        if target == ShellInputTarget::SidePanelCustomTabEditor {
+            let is_page = self.active_editable_custom_tab().is_some_and(|t| {
+                t.kind == crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page
+            });
+            if is_page {
+                match key_lower.as_str() {
+                    "a" if !is_shift => {
+                        self.clear_all_ime_preedits(cx);
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            tab.doc_editor.select_all(&tab.body);
+                        }
+                        crate::components::ui::notify_caret_activity();
+                        cx.notify();
+                        return true;
+                    }
+                    "c" if !is_shift => {
+                        if let Some(sel) = self
+                            .active_editable_custom_tab()
+                            .and_then(|t| t.doc_editor.selected_text(&t.body))
+                            .map(str::to_string)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                            return true;
+                        }
+                    }
+                    "x" if !is_shift => {
+                        let mut cut_sel: Option<String> = None;
+                        let mut save_bot_doc_tab_id: Option<String> = None;
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            if let Some(s) = tab
+                                .doc_editor
+                                .selected_text(&tab.body)
+                                .map(str::to_string)
+                            {
+                                cut_sel = Some(s);
+                                tab.doc_editor.backspace(&mut tab.body, false);
+                                if let Some(ref mut d) = tab.bot_doc {
+                                    d.dirty = true;
+                                    save_bot_doc_tab_id = Some(tab.id.clone());
+                                }
+                            }
+                        }
+                        if let Some(sel) = cut_sel {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                            if let Some(tid) = save_bot_doc_tab_id {
+                                self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                            } else {
+                                self.schedule_workspace_tab_session_save(cx);
+                            }
+                            crate::components::ui::notify_caret_activity();
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                    "z" | "y" => {
+                        let do_redo = key_lower == "y" || is_shift;
+                        let mut changed = false;
+                        let mut save_bot_doc_tab_id: Option<String> = None;
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            changed = if do_redo {
+                                tab.doc_editor.redo(&mut tab.body)
+                            } else {
+                                tab.doc_editor.undo(&mut tab.body)
+                            };
+                            if changed {
+                                if let Some(ref mut d) = tab.bot_doc {
+                                    d.dirty = true;
+                                    save_bot_doc_tab_id = Some(tab.id.clone());
+                                }
+                            }
+                        }
+                        if changed {
+                            if let Some(tid) = save_bot_doc_tab_id {
+                                self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                            } else {
+                                self.schedule_workspace_tab_session_save(cx);
+                            }
+                        }
+                        crate::components::ui::notify_caret_activity();
+                        cx.notify();
+                        return true;
+                    }
+                    "b" if !is_shift => {
+                        if let Some(tid) = self.active_editable_custom_tab().map(|t| t.id.clone())
+                        {
+                            self.apply_side_doc_toolbar_cmd(
+                                &tid,
+                                crate::views::app_shell::side_panel_markdown_editor::MarkdownToolbarCmd::Bold,
+                                cx,
+                            );
+                        }
+                        return true;
+                    }
+                    "i" if !is_shift => {
+                        if let Some(tid) = self.active_editable_custom_tab().map(|t| t.id.clone())
+                        {
+                            self.apply_side_doc_toolbar_cmd(
+                                &tid,
+                                crate::views::app_shell::side_panel_markdown_editor::MarkdownToolbarCmd::Italic,
+                                cx,
+                            );
+                        }
+                        return true;
+                    }
+                    "s" if !is_shift => {
+                        self.save_active_custom_tab_if_bot_doc(true, cx);
+                        self.schedule_workspace_tab_session_save(cx);
+                        return true;
+                    }
+                    "left" | "right" | "up" | "down" => {
+                        if self.ime.ime_preedit.is_none() {
+                            if let Some(tab) = self.active_editable_custom_tab_mut() {
+                                tab.doc_editor.move_cursor(
+                                    &tab.body,
+                                    &key_lower,
+                                    is_shift,
+                                    false,
+                                    true,
+                                );
+                            }
+                            crate::components::ui::notify_caret_activity();
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                    "backspace" => {
+                        self.clear_all_ime_preedits(cx);
+                        let mut changed = false;
+                        let mut save_bot_doc_tab_id: Option<String> = None;
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
+                            changed = tab.doc_editor.delete_to_line_start(&mut tab.body);
+                            if changed {
+                                if let Some(ref mut d) = tab.bot_doc {
+                                    d.dirty = true;
+                                    save_bot_doc_tab_id = Some(tab.id.clone());
+                                }
+                            }
+                        }
+                        if changed {
+                            if let Some(tid) = save_bot_doc_tab_id {
+                                self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                            } else {
+                                self.schedule_workspace_tab_session_save(cx);
+                            }
+                        }
+                        crate::components::ui::notify_caret_activity();
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match key_lower.as_str() {
             "v" => {
                 if matches!(

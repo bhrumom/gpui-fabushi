@@ -103,6 +103,7 @@ pub(crate) use shell_tab_session::ShellTabSessionState;
 pub mod shell_theme;
 pub mod shell_truth;
 pub mod shell_updater;
+pub mod side_panel_markdown_editor;
 pub mod shell_whats_new;
 pub mod shell_ws_sync;
 pub mod support_autocomplete;

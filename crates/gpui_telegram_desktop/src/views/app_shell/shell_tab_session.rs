@@ -293,15 +293,27 @@ fn capture_miniapp_tab(tab: &SidePanelMiniAppTab, cx: &App) -> Option<PersistedM
 }
 
 fn capture_custom_tab(tab: &WorkspaceCustomTab) -> PersistedCustomTab {
-    let kind = match tab.kind {
-        WorkspaceCustomTabKind::Page => PersistedCustomTabKind::Page { body: tab.body.clone() },
-        WorkspaceCustomTabKind::Terminal => PersistedCustomTabKind::Terminal {
-            cwd: (!tab.terminal_cwd.trim().is_empty()).then(|| tab.terminal_cwd.clone()),
-        },
-        WorkspaceCustomTabKind::Presentation => PersistedCustomTabKind::Presentation {
-            slides: tab.slides.clone(),
-            active_slide_idx: tab.active_slide_idx,
-        },
+    let kind = if let Some(ref doc) = tab.bot_doc {
+        PersistedCustomTabKind::BotMarkdownDoc {
+            bot_user_id: doc.bot_user_id,
+            bot_name: doc.bot_name.clone(),
+            bot_handle: doc.bot_handle.clone(),
+            doc_kind: doc.doc_kind,
+            body: tab.body.clone(),
+        }
+    } else {
+        match tab.kind {
+            WorkspaceCustomTabKind::Page => {
+                PersistedCustomTabKind::Page { body: tab.body.clone() }
+            }
+            WorkspaceCustomTabKind::Terminal => PersistedCustomTabKind::Terminal {
+                cwd: (!tab.terminal_cwd.trim().is_empty()).then(|| tab.terminal_cwd.clone()),
+            },
+            WorkspaceCustomTabKind::Presentation => PersistedCustomTabKind::Presentation {
+                slides: tab.slides.clone(),
+                active_slide_idx: tab.active_slide_idx,
+            },
+        }
     };
     PersistedCustomTab { id: tab.id.clone(), title: tab.title.clone(), kind }
 }

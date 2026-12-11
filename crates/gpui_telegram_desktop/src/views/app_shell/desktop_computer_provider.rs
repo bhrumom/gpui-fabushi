@@ -344,10 +344,56 @@ impl DesktopComputerCloudProvider {
             frame_data_url: res.frame_data_url,
             executed_by: res.executed_by,
         };
+        reconcile_local_cursor_overlay_after_op(req_session_id, remote_op, &out);
         if let Some(coord) = self.computer_use.as_ref() {
             emit_provider_cua_events(coord, node_id, caller_label, req_session_id, remote_op, &out);
         }
         out
+    }
+}
+
+/// Immediately clears stale local agent cursor overlay/presence whenever a local CUA operation
+/// fails/is preempted OR finishes with `focus_restored == true` (meaning focus snapped back to
+/// Fabushi so the native floating cursor must never linger over Fabushi's window/titlebar).
+fn reconcile_local_cursor_overlay_after_op(
+    req_session_id: Option<&str>,
+    remote_op: &RemoteComputerOp,
+    output: &AgentComputerExecOutput,
+) {
+    let is_cua_gui_op = matches!(
+        remote_op,
+        RemoteComputerOp::TargetedAction { .. }
+            | RemoteComputerOp::GuiInput { .. }
+            | RemoteComputerOp::MouseAction { .. }
+            | RemoteComputerOp::KeyboardAction { .. }
+            | RemoteComputerOp::InvokeMenu { .. }
+            | RemoteComputerOp::WindowManage { .. }
+    );
+    if !is_cua_gui_op {
+        return;
+    }
+
+    let engine = shared_remote_engine();
+    if !output.ok {
+        if let Some(sid) = req_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_op_session_id(remote_op))
+        {
+            engine.cua_runtime.presence().leave(sid);
+        }
+        engine.cua_runtime.cursor_overlay().hide();
+        return;
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&output.stdout) {
+        let focus_restored = parsed
+            .get("focus_restored")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if focus_restored {
+            engine.cua_runtime.cursor_overlay().hide();
+        }
     }
 }
 
@@ -751,7 +797,8 @@ pub(crate) fn emit_provider_cua_events(
         WindowStreamMode::Watch,
         Some("native".to_string()),
     );
-    if let Some(ref cursor) = cursor_opt {
+    let effective_cursor = if output.ok { cursor_opt } else { None };
+    if let Some(ref cursor) = effective_cursor {
         coord.emit_agent_cursor_moved(
             session_id.clone(),
             None,
@@ -772,7 +819,7 @@ pub(crate) fn emit_provider_cua_events(
                 codec,
                 is_keyframe: true,
                 payload_b64,
-                cursor_overlay: cursor_opt.into_iter().collect(),
+                cursor_overlay: effective_cursor.into_iter().collect(),
                 dirty_rect: None,
             };
             coord
@@ -1786,8 +1833,8 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
 
             let caller_label = req
                 .caller_bot_id
-                .map(|bid| format!("Desktop Local Fabushi Bot #{bid}"))
-                .unwrap_or_else(|| format!("Desktop Device {local_dev_id}"));
+                .map(|bid| format!("Fabushi #{bid}"))
+                .unwrap_or_else(|| "Fabushi AI".to_string());
 
             // Fast-path when explicitly targeting local device even without a network round-trip.
             if let Some(ref target) = explicit_node {
@@ -2480,5 +2527,86 @@ mod tests {
             evs5[0].kind,
             ComputerWindowStreamEventKind::StreamOpened { .. }
         ));
+
+        // 5. Failed op with real coordinates MUST NOT emit AgentCursorMoved, and
+        //    reconcile_local_cursor_overlay_after_op clears presence & hides overlay on failure/focus_restored.
+        let coord6 = LiveComputerUseCoordinator::from_env_and_capabilities(
+            LiveComputerUseCoordinator::build_host_capabilities(
+                true,
+                true,
+                true,
+                true,
+                SidecarAvailability::Unavailable {
+                    reason: "test".into(),
+                    install_hint: "none".into(),
+                },
+            ),
+        );
+        let fail_out = AgentComputerExecOutput {
+            ok: false,
+            stderr: "preempted: local human takeover".to_string(),
+            ..Default::default()
+        };
+        emit_provider_cua_events(
+            &coord6,
+            "local:100500:dev-ts-abc",
+            "Fabushi AI",
+            None,
+            &op,
+            &fail_out,
+        );
+        assert!(
+            !coord6
+                .stream_event_bus()
+                .recent_events()
+                .iter()
+                .any(|e| matches!(e.kind, ComputerWindowStreamEventKind::AgentCursorMoved { .. })),
+            "failed CUA op must never emit AgentCursorMoved"
+        );
+
+        let sid = "cua-reconcile-test-session";
+        let engine = shared_remote_engine();
+        let _ = engine.cua_runtime.update_presence(
+            gpui_telegram_proto::computer_contracts::AgentCursorPresenceDto {
+                session_id: sid.to_string(),
+                label: "Fabushi AI".to_string(),
+                x: 150,
+                y: 90,
+                nx: 0.2,
+                ny: 0.1,
+                shape: "pointer".to_string(),
+                badge: Some("AI".to_string()),
+                active_action: Some("click".to_string()),
+                is_human: false,
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            engine
+                .cua_runtime
+                .list_presence()
+                .iter()
+                .any(|p| p.session_id == sid)
+        );
+        reconcile_local_cursor_overlay_after_op(Some(sid), &op, &fail_out);
+        assert!(
+            !engine
+                .cua_runtime
+                .list_presence()
+                .iter()
+                .any(|p| p.session_id == sid),
+            "failed op must immediately remove stale session cursor presence"
+        );
+        assert!(!engine.cua_runtime.cursor_overlay().state_snapshot().visible);
+
+        // focus_restored=true hides native cursor overlay immediately so it never lingers on Fabushi.
+        let restored_out = AgentComputerExecOutput {
+            ok: true,
+            stdout: r#"{"delivered_mode":"foreground","focus_restored":true}"#.to_string(),
+            ..Default::default()
+        };
+        reconcile_local_cursor_overlay_after_op(Some(sid), &op, &restored_out);
+        assert!(!engine.cua_runtime.cursor_overlay().state_snapshot().visible);
     }
 }

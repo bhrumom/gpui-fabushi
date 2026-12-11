@@ -9,7 +9,8 @@ use fabushi_remote_engine::control_lease::{
     ControlHubEvent, RemoteControlHub, is_local_in_process_session,
 };
 use fabushi_remote_engine::cua_runtime::{
-    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+    FabushiCuaRuntime, HumanTakeoverInputRequest, HumanTakeoverInputResult,
+    TargetedActionRequest, WindowStateRequest,
 };
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
 use fabushi_remote_engine::error::RemoteEngineError;
@@ -1090,6 +1091,22 @@ pub async fn execute_desktop_local_ai_op(
                 duration_ms: 0,
             };
         }
+        if let Some(human_sid) = engine.hub.has_active_local_human_takeover() {
+            return RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node_id.to_string(),
+                ok: false,
+                exit_code: 499,
+                stdout: String::new(),
+                stderr: format!(
+                    "preempted: local floating-window human takeover ({human_sid}) holds control; click Hand Back in the floating window to resume AI"
+                ),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by: format!("local-host:{}", detect_local_hostname()),
+                duration_ms: 0,
+            };
+        }
     }
 
     let mut ephemeral_guard: Option<EphemeralAiLeaseGuard> = None;
@@ -1192,6 +1209,48 @@ pub async fn execute_desktop_local_human_takeover_op(
         .await
 }
 
+/// Zero-overhead local human takeover input fast path calling directly into
+/// `FabushiCuaRuntime::execute_human_takeover_input` (zero `RemoteComputerOp` wrapping and
+/// zero JSON serialization).
+pub async fn execute_desktop_local_human_takeover_input(
+    req: &HumanTakeoverInputRequest,
+) -> Result<HumanTakeoverInputResult, String> {
+    shared_remote_engine()
+        .cua_runtime
+        .execute_human_takeover_input(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Brings a local target application window to the foreground for 1-click "Focus App".
+pub fn focus_desktop_local_target_window(pid: u32, window_id: u64) -> Result<(), String> {
+    shared_remote_engine()
+        .cua_runtime
+        .focus_target_window(pid, window_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Immediately hides the native OS CUA cursor overlay (on human takeover enter, pause, stop, or close).
+pub fn hide_desktop_local_cursor_overlay() {
+    shared_remote_engine().cua_runtime.cursor_overlay().hide();
+}
+
+/// Removes an Agent cursor presence entry (when `session_id` is non-empty) and hides the native
+/// OS cursor overlay so stale cursors never remain stuck after a CUA turn finishes or fails.
+pub fn clear_desktop_local_agent_cursor(session_id: Option<&str>) {
+    let runtime = &shared_remote_engine().cua_runtime;
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = runtime.presence().leave(sid);
+    }
+    runtime.cursor_overlay().hide();
+}
+
+/// Returns the monotonic trajectory revision counter so live stream pumps avoid cloning full
+/// trajectory histories unless a new step was actually recorded.
+pub fn local_cua_trajectory_revision() -> u64 {
+    shared_remote_engine().cua_runtime.trajectory_revision()
+}
+
 fn op_lease_session_id(op: &RemoteComputerOp) -> Option<&Option<String>> {
     match op {
         RemoteComputerOp::TargetedAction { session_id, .. }
@@ -1274,6 +1333,22 @@ pub async fn execute_local_computer_op_with_ai_lease(
                 stdout: String::new(),
                 stderr: format!(
                     "preempted: device already exclusively controlled by human session '{human_sid}'"
+                ),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by: format!("local-host:{}", detect_local_hostname()),
+                duration_ms: 0,
+            };
+        }
+        if let Some(human_sid) = engine.hub.has_active_local_human_takeover() {
+            return RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node_id.to_string(),
+                ok: false,
+                exit_code: 499,
+                stdout: String::new(),
+                stderr: format!(
+                    "preempted: local floating-window human takeover ({human_sid}) holds control; click Hand Back in the floating window to resume AI"
                 ),
                 entries: Vec::new(),
                 frame_data_url: None,
@@ -1941,6 +2016,10 @@ async fn execute_local_computer_op_with_origin(
                         .as_deref()
                         .filter(|k| !k.trim().is_empty())
                         .map(|k| fabushi_remote_engine::cursor_motion::format_key_combo_chip(k, &[]));
+                    engine
+                        .cua_runtime
+                        .cursor_overlay()
+                        .set_active_target_window(None);
                     let _ = engine.cua_runtime.update_presence(AgentCursorPresenceDto {
                         session_id: "default".to_string(),
                         label: "AI Agent".to_string(),

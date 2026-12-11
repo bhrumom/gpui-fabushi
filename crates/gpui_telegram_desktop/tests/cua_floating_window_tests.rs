@@ -744,3 +744,333 @@ fn cua_keyboard_release_chord_and_14_cursor_shape_visual_metrics() {
     assert!((rx - 0.5).abs() < 0.01, "expected rx~0.5, got {rx}");
     assert!((ry - 0.5).abs() < 0.01, "expected ry~0.5, got {ry}");
 }
+
+#[test]
+fn cua_single_active_surface_invariant_and_compact_dimensions() {
+    use gpui_telegram_desktop::views::app_shell::shell_floating_cua::{
+        FLOATING_CUA_DEFAULT_H, FLOATING_CUA_DEFAULT_W, compute_adaptive_cua_stream_tuning,
+        should_render_in_app_cua_card,
+    };
+    use gpui_telegram_desktop::views::cua_pip_window::{
+        CUA_NOTCH_PILL_H, CUA_NOTCH_PILL_W, CUA_PIP_DEFAULT_H, CUA_PIP_DEFAULT_W,
+    };
+
+    // Compact sleek default sizes (never oversized over chat cards).
+    assert_eq!(FLOATING_CUA_DEFAULT_W, 328.0);
+    assert_eq!(FLOATING_CUA_DEFAULT_H, 220.0);
+    assert_eq!(CUA_PIP_DEFAULT_W, 360.0);
+    assert_eq!(CUA_PIP_DEFAULT_H, 248.0);
+    assert_eq!(CUA_NOTCH_PILL_W, 368.0);
+    assert_eq!(CUA_NOTCH_PILL_H, 40.0);
+
+    // Rule 1: Never render in-app floating card while System PiP is open (`pip_open == true`).
+    let mut state = FloatingComputerStreamState::new_local_window(501, 77, "WeChat", "bhrum");
+    assert!(should_render_in_app_cua_card(&state));
+    state.pip_open = true;
+    assert!(!should_render_in_app_cua_card(&state));
+    let pip_win = state.to_pip_shared_state("w1", 101, true, TdesktopThemePalette::default());
+    assert!(pip_win.can_focus_target_app);
+
+    let desk_state = FloatingComputerStreamState::new_local_desktop(None, "Primary Display");
+    let pip_desk = desk_state.to_pip_shared_state("w2", 101, false, TdesktopThemePalette::default());
+    assert!(!pip_desk.can_focus_target_app);
+
+    // Rule 2: When user is in Fabushi foreground on the bound chat, NEVER auto-pop a duplicate
+    // OS System PiP window; promote only when backgrounded/off-chat or explicitly toggled.
+    let mut rt = ShellCuaRuntimeState::new();
+    assert!(!rt.should_auto_pop_system_pip_for_context("sess-fg", false, true));
+    assert!(!rt.should_auto_pop_system_pip_for_context("sess-fg", true, true));
+    assert!(rt.should_auto_pop_system_pip_for_context("sess-bg", false, false));
+    rt.mark_auto_pip_dismissed("sess-bg");
+    assert!(!rt.should_auto_pop_system_pip_for_context("sess-bg", false, false));
+    assert!(rt.should_auto_pop_system_pip_for_context("sess-bg", true, false));
+
+    // Adaptive FPS & resolution tuning scales cleanly between Watch, Interactive, and Burst.
+    assert_eq!(compute_adaptive_cua_stream_tuning(false, false, 328.0), (15, 720));
+    let (int_fps, int_dim) = compute_adaptive_cua_stream_tuning(true, false, 440.0);
+    assert_eq!(int_fps, 30);
+    assert!((960..=1280).contains(&int_dim), "got int_dim={int_dim}");
+    let (burst_fps, burst_dim) = compute_adaptive_cua_stream_tuning(true, true, 440.0);
+    assert_eq!(burst_fps, 45);
+    assert!((960..=1280).contains(&burst_dim), "got burst_dim={burst_dim}");
+}
+
+#[test]
+fn cua_coalesced_input_queue_coalesces_moves_sums_scrolls_and_orders_drags_fifo() {
+    use gpui_telegram_desktop::views::app_shell::shell_floating_cua::{
+        CoalescedInputQueue, DiscreteHumanInput, DrainedHumanInput,
+    };
+
+    let mut q = CoalescedInputQueue::new(
+        "cua-float-human-test".to_string(),
+        StreamTargetKind::Window {
+            pid: 99,
+            window_id: 1001,
+            app_name: "Notes".to_string(),
+            title: "Draft".to_string(),
+        },
+        Some([0, 0, 1000, 800]),
+        1000,
+        800,
+    );
+
+    // 1. 100 rapid pointer moves coalesce down to depth 1 at the latest coordinate.
+    for i in 1..=100u32 {
+        let f = i as f32 / 100.0;
+        q.push_move(f, f * 0.5, None, Vec::new());
+    }
+    assert!(q.has_pending_move());
+    match q.pop_next() {
+        Some(DrainedHumanInput::Move(mv)) => {
+            assert!((mv.nx - 1.0).abs() < 1e-4);
+            assert!((mv.ny - 0.5).abs() < 1e-4);
+        }
+        other => panic!("expected single coalesced Move, got {other:?}"),
+    }
+    assert!(!q.has_pending_move());
+    assert!(q.pop_next().is_none());
+
+    // 2. Rapid wheel/trackpad scroll deltas sum cleanly at the latest pointer location.
+    q.push_scroll(0.2, 0.3, 1.5, -2.0, Vec::new());
+    q.push_scroll(0.4, 0.5, 0.5, -3.5, vec!["Shift".to_string()]);
+    assert!(q.has_pending_scroll());
+    match q.pop_next() {
+        Some(DrainedHumanInput::Scroll(sc)) => {
+            assert!((sc.nx - 0.4).abs() < 1e-4);
+            assert!((sc.ny - 0.5).abs() < 1e-4);
+            assert!((sc.dx - 2.0).abs() < 1e-4);
+            assert!((sc.dy + 5.5).abs() < 1e-4);
+            assert_eq!(sc.modifiers, vec!["Shift".to_string()]);
+        }
+        other => panic!("expected accumulated Scroll, got {other:?}"),
+    }
+    assert!(q.pop_next().is_none());
+
+    // 3. Drag sequence causality: Down -> 20 Moves -> Up drains strictly as Down, latest Move, Up.
+    q.push_discrete(DiscreteHumanInput::MouseDown {
+        nx: 0.1,
+        ny: 0.2,
+        button: "left".to_string(),
+        click_count: 1,
+        modifiers: Vec::new(),
+    });
+    for i in 1..=20u32 {
+        q.push_move(
+            0.1 + i as f32 * 0.03,
+            0.2 + i as f32 * 0.02,
+            Some("left".to_string()),
+            Vec::new(),
+        );
+    }
+    q.push_discrete(DiscreteHumanInput::MouseUp {
+        nx: 0.7,
+        ny: 0.6,
+        button: "left".to_string(),
+        click_count: 1,
+        modifiers: Vec::new(),
+    });
+    assert!(matches!(
+        q.pop_next(),
+        Some(DrainedHumanInput::Discrete(DiscreteHumanInput::MouseDown { .. }))
+    ));
+    match q.pop_next() {
+        Some(DrainedHumanInput::Move(mv)) => {
+            assert_eq!(mv.pressed_button.as_deref(), Some("left"));
+            assert!((mv.nx - 0.7).abs() < 1e-3);
+            assert!((mv.ny - 0.6).abs() < 1e-3);
+        }
+        other => panic!("expected coalesced drag Move before MouseUp, got {other:?}"),
+    }
+    assert!(matches!(
+        q.pop_next(),
+        Some(DrainedHumanInput::Discrete(DiscreteHumanInput::MouseUp { .. }))
+    ));
+    assert!(q.pop_next().is_none());
+
+    // 4. Pre-click Move flushes right before Double-Click, followed by Key in strict FIFO order.
+    q.push_move(0.2, 0.2, None, Vec::new());
+    q.push_move(0.45, 0.55, None, Vec::new());
+    q.push_discrete(DiscreteHumanInput::MouseDown {
+        nx: 0.45,
+        ny: 0.55,
+        button: "left".to_string(),
+        click_count: 2,
+        modifiers: Vec::new(),
+    });
+    q.push_discrete(DiscreteHumanInput::MouseUp {
+        nx: 0.45,
+        ny: 0.55,
+        button: "left".to_string(),
+        click_count: 2,
+        modifiers: Vec::new(),
+    });
+    q.push_discrete(DiscreteHumanInput::Key {
+        action: "type".to_string(),
+        key: None,
+        text: Some("bhrum".to_string()),
+        modifiers: Vec::new(),
+    });
+    assert!(matches!(q.pop_next(), Some(DrainedHumanInput::Move(_))));
+    assert!(matches!(
+        q.pop_next(),
+        Some(DrainedHumanInput::Discrete(DiscreteHumanInput::MouseDown {
+            click_count: 2,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        q.pop_next(),
+        Some(DrainedHumanInput::Discrete(DiscreteHumanInput::MouseUp {
+            click_count: 2,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        q.pop_next(),
+        Some(DrainedHumanInput::Discrete(DiscreteHumanInput::Key {
+            text: Some(ref s),
+            ..
+        })) if s == "bhrum"
+    ));
+    assert!(q.pop_next().is_none());
+
+    // 5. Discrete queue stays strictly bounded (<= 64).
+    for i in 0..100 {
+        q.push_discrete(DiscreteHumanInput::Key {
+            action: "type".to_string(),
+            key: None,
+            text: Some(format!("k{i}")),
+            modifiers: Vec::new(),
+        });
+    }
+    assert_eq!(q.discrete_len(), 64);
+}
+
+#[test]
+fn cua_local_human_takeover_prefix_cursor_suppression_and_lease_guards() {
+    use fabushi_remote_engine::control_lease::{
+        LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX, is_local_in_process_session,
+    };
+    use gpui_telegram_client::net::api_computers::shared_remote_engine;
+    use gpui_telegram_desktop::views::app_shell::shell_floating_cua::local_human_takeover_controller_id;
+    use gpui_telegram_desktop::views::computer_workbench::remote_viewer::cursors::filter_cursors_for_cua_viewport;
+    use gpui_telegram_proto::remote_control_contracts::{
+        RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+    };
+
+    // 1. Local human takeover controller_id uses canonical prefix and stays silent in remote banner.
+    let ctrl_id = local_human_takeover_controller_id(77);
+    assert!(ctrl_id.starts_with(LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX));
+    let lease_sid = format!("cua-float-human-test-{}", uuid::Uuid::new_v4().simple());
+    let dto = RemoteSessionDto {
+        session_id: lease_sid.clone(),
+        controller_kind: RemoteControllerKind::OwnDevice,
+        controller_name: "Fabushi Human Takeover".to_string(),
+        controller_platform: std::env::consts::OS.to_string(),
+        controller_id: ctrl_id,
+        target_node_id: "local:desktop".to_string(),
+        target_device_id: "local".to_string(),
+        mode: RemoteControlMode::Desktop,
+        ..Default::default()
+    };
+    assert!(
+        is_local_in_process_session(&dto),
+        "local human takeover must be classified as local in-process so no red remote banner fires"
+    );
+
+    // 2. Interactive mode filters out redundant local human takeover cursor ghosts.
+    let agent_cursor = AgentCursorPresenceDto {
+        session_id: "agent-1".to_string(),
+        label: "Fabushi Agent".to_string(),
+        x: 100,
+        y: 120,
+        nx: 0.2,
+        ny: 0.2,
+        shape: "arrow".to_string(),
+        badge: None,
+        active_action: Some("click".to_string()),
+        is_human: false,
+        updated_at_ms: 1000,
+        cursor_shape: None,
+        motion_style: None,
+        key_combo_chip: None,
+        delivery_chip: None,
+        target_chip: None,
+        target_window_bounds: None,
+    };
+    let human_ghost = AgentCursorPresenceDto {
+        session_id: lease_sid.clone(),
+        label: "Fabushi Human Takeover".to_string(),
+        is_human: false,
+        ..agent_cursor.clone()
+    };
+    let explicit_human = AgentCursorPresenceDto {
+        session_id: "human-2".to_string(),
+        label: "Human".to_string(),
+        is_human: true,
+        ..agent_cursor.clone()
+    };
+    let all = vec![agent_cursor.clone(), human_ghost, explicit_human];
+    assert_eq!(filter_cursors_for_cua_viewport(&all, false).len(), 3);
+    let filtered = filter_cursors_for_cua_viewport(&all, true);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].session_id, "agent-1");
+
+    // 3. Orphaned lease guards: StreamOpened / TakeoverStateChanged(Agent) NEVER desync an active
+    //    human takeover lease into fake Watch mode, and StreamClosed releases the lease cleanly!
+    let engine = shared_remote_engine();
+    engine
+        .hub
+        .acquire_exclusive_lease(dto, true)
+        .expect("acquire test human takeover lease");
+
+    let mut state = FloatingComputerStreamState::new_local_window(888, 999, "WeChat", "Chat");
+    state.human_lease_session_id = Some(lease_sid.clone());
+    state.controller = TakeoverController::User;
+    state.mode = WindowStreamMode::Interactive;
+
+    let open_ev = sample_local_window_opened_event(Some(77), &state.stream_id, 888, 999);
+    state.apply_event_in_place(&open_ev);
+    assert!(state.is_interactive(), "StreamOpened must not clobber active human takeover");
+    assert_eq!(state.mode, WindowStreamMode::Interactive);
+
+    let agent_ev = ComputerWindowStreamEventDto {
+        kind: ComputerWindowStreamEventKind::TakeoverStateChanged {
+            controller: TakeoverController::Agent,
+        },
+        ..open_ev.clone()
+    };
+    state.apply_event_in_place(&agent_ev);
+    assert!(
+        state.is_interactive(),
+        "TakeoverStateChanged(Agent) must be ignored while human lease is still active in hub"
+    );
+    assert_eq!(state.human_lease_session_id.as_deref(), Some(lease_sid.as_str()));
+
+    let close_ev = ComputerWindowStreamEventDto {
+        kind: ComputerWindowStreamEventKind::StreamClosed {
+            reason: "window_closed".to_string(),
+        },
+        ..open_ev
+    };
+    state.apply_event_in_place(&close_ev);
+    assert!(!state.is_interactive());
+    assert!(state.human_lease_session_id.is_none());
+    assert!(
+        engine.hub.get_session(&lease_sid).is_none(),
+        "StreamClosed must disconnect human takeover lease from RemoteControlHub"
+    );
+}
+
+#[test]
+fn cua_raw_bgra8_owned_zero_copy_render_image_validation() {
+    use gpui_telegram_desktop::views::computer_workbench::remote_viewer::cursors::raw_bgra8_owned_to_render_image;
+
+    assert!(raw_bgra8_owned_to_render_image(0, 4, Vec::new()).is_none());
+    assert!(raw_bgra8_owned_to_render_image(4, 0, Vec::new()).is_none());
+    assert!(raw_bgra8_owned_to_render_image(4, 4, vec![0u8; 8]).is_none());
+    assert!(raw_bgra8_owned_to_render_image(9000, 1, vec![0u8; 36000]).is_none());
+    let img = raw_bgra8_owned_to_render_image(4, 4, vec![0xCCu8; 64]);
+    assert!(img.is_some());
+}
+

@@ -324,6 +324,11 @@ mod imp {
             format: i32,
             jpeg_quality: u8,
         ) -> FabushiSckStreamPollResultC;
+        fn fabushi_sck_window_stream_wait(
+            handle_id: u64,
+            last_seen_seq: u64,
+            timeout_ms: u32,
+        ) -> bool;
         fn fabushi_sck_window_stream_update_config(
             handle_id: u64,
             target_fps: u32,
@@ -338,6 +343,30 @@ mod imp {
         pub frame_hash: u64,
         pub timestamp_ms: i64,
         pub rgba: RgbaImage,
+    }
+
+    /// Fresh dirty BGRA8 frame yielded directly by a persistent macOS `SCStream` session
+    /// without BGRA->RGBA channel swapping or alpha unpremultiplication.
+    pub struct MacOsBgraFrame {
+        pub seq: u64,
+        pub frame_hash: u64,
+        pub timestamp_ms: i64,
+        pub width: u32,
+        pub height: u32,
+        pub bgra: Vec<u8>,
+    }
+
+    /// Waits on a persistent `SCStream` handle token `(handle_id, last_seen_seq)` for up to
+    /// `timeout_ms` without requiring an active borrow on [`MacOsWindowStreamHandle`].
+    pub fn wait_for_stream_handle_frame(
+        handle_id: u64,
+        last_seen_seq: u64,
+        timeout_ms: u32,
+    ) -> bool {
+        if handle_id == 0 {
+            return false;
+        }
+        unsafe { fabushi_sck_window_stream_wait(handle_id, last_seen_seq, timeout_ms) }
     }
 
     /// RAII handle to a persistent macOS ScreenCaptureKit `SCStream` single-window session.
@@ -383,7 +412,7 @@ mod imp {
             let handle_id = unsafe {
                 fabushi_sck_window_stream_start(
                     wid,
-                    target_fps.clamp(1, 30),
+                    target_fps.clamp(1, 60),
                     max_dimension.clamp(240, 2560),
                     &mut status,
                     err_buf.as_mut_ptr(),
@@ -418,6 +447,18 @@ mod imp {
 
         pub fn window_id(&self) -> u64 {
             self.window_id
+        }
+
+        /// Returns the `(handle_id, last_seen_seq)` pair needed to wait on the native condvar
+        /// outside any outer Rust session mutex.
+        pub fn wait_token(&self) -> Option<(u64, u64)> {
+            (self.handle_id != 0).then_some((self.handle_id, self.last_seen_seq))
+        }
+
+        /// Blocks up to `timeout_ms` until the persistent `SCStream` pushes a dirty frame newer
+        /// than `self.last_seen_seq` (or returns `false` on timeout / stream stop).
+        pub fn wait_for_new_frame(&self, timeout_ms: u32) -> bool {
+            wait_for_stream_handle_frame(self.handle_id, self.last_seen_seq, timeout_ms)
         }
 
         /// Polls the latest dirty RGBA8 frame from the persistent `SCStream` without blocking.
@@ -506,6 +547,89 @@ mod imp {
             }
         }
 
+        /// Polls the latest dirty BGRA8 frame directly from the persistent `SCStream` without
+        /// blocking, BGRA->RGBA channel swapping, or alpha unpremultiplication.
+        /// Returns `Ok(None)` when the window has not produced a new dirty frame since the last poll.
+        pub fn poll_latest_bgra(&mut self) -> EngineResult<Option<MacOsBgraFrame>> {
+            if self.handle_id == 0 {
+                return Err(RemoteEngineError::Unavailable(
+                    "macOS SCStream session is closed".to_string(),
+                ));
+            }
+            let raw = unsafe {
+                fabushi_sck_window_stream_poll(
+                    self.handle_id,
+                    self.last_seen_seq,
+                    FABUSHI_FMT_BGRA8,
+                    100,
+                )
+            };
+            let err_msg = cstr_array_to_string(&raw.error_msg);
+
+            if raw.status == FABUSHI_SCK_NO_NEW_FRAME {
+                if !raw.data.is_null() {
+                    unsafe { fabushi_sck_free_buffer(raw.data) };
+                }
+                return Ok(None);
+            }
+
+            if raw.status == FABUSHI_SCK_OK
+                && !raw.data.is_null()
+                && raw.data_len > 0
+                && raw.width > 0
+                && raw.height > 0
+            {
+                let bgra =
+                    unsafe { std::slice::from_raw_parts(raw.data, raw.data_len) }.to_vec();
+                unsafe { fabushi_sck_free_buffer(raw.data) };
+                let expected = (raw.width as usize)
+                    .checked_mul(raw.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| {
+                        RemoteEngineError::Other(format!(
+                            "SCStream BGRA frame dimensions overflow ({}x{})",
+                            raw.width, raw.height
+                        ))
+                    })?;
+                if bgra.len() != expected {
+                    return Err(RemoteEngineError::Other(format!(
+                        "SCStream BGRA buffer mismatch: got {}, expected {expected}",
+                        bgra.len()
+                    )));
+                }
+                self.last_seen_seq = raw.seq;
+                return Ok(Some(MacOsBgraFrame {
+                    seq: raw.seq,
+                    frame_hash: raw.frame_hash,
+                    timestamp_ms: raw.timestamp_ms,
+                    width: raw.width,
+                    height: raw.height,
+                    bgra,
+                }));
+            }
+
+            if !raw.data.is_null() {
+                unsafe { fabushi_sck_free_buffer(raw.data) };
+            }
+            let detail = if err_msg.is_empty() {
+                format!(
+                    "SCStream BGRA poll failed for window {} (status={})",
+                    self.window_id, raw.status
+                )
+            } else {
+                err_msg
+            };
+            match raw.status {
+                FABUSHI_SCK_PERMISSION_DENIED => {
+                    crate::macos_permissions::clear_sck_live_verified();
+                    Err(RemoteEngineError::PermissionDenied(detail))
+                }
+                FABUSHI_SCK_NOT_FOUND => Err(RemoteEngineError::NotFound(detail)),
+                FABUSHI_SCK_UNAVAILABLE => Err(RemoteEngineError::Unavailable(detail)),
+                _ => Err(RemoteEngineError::Other(detail)),
+            }
+        }
+
         /// Dynamically updates the active `SCStream` FPS cap and max output dimension.
         pub fn update_config(&self, target_fps: u32, max_dimension: u32) -> bool {
             if self.handle_id == 0 {
@@ -514,7 +638,7 @@ mod imp {
             unsafe {
                 fabushi_sck_window_stream_update_config(
                     self.handle_id,
-                    target_fps.clamp(1, 30),
+                    target_fps.clamp(1, 60),
                     max_dimension.clamp(240, 2560),
                 )
             }
@@ -539,6 +663,6 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    MacOsStreamFrame, MacOsWindowStreamHandle, capture_window_by_id, capture_window_rgba_by_id,
-    is_window_off_active_space,
+    MacOsBgraFrame, MacOsStreamFrame, MacOsWindowStreamHandle, capture_window_by_id,
+    capture_window_rgba_by_id, is_window_off_active_space, wait_for_stream_handle_frame,
 };

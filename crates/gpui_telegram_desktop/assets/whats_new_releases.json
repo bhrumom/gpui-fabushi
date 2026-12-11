@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.46.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面升级实时单窗口画面流与人工接管响应速度：macOS ScreenCaptureKit 持久化单窗口流升级至事件驱动 `pthread_cond_t` 即时唤醒、最高 60fps 与 O(1) 零拷贝 BGRA8 直通，搭配后台线程零拷贝 `RenderImage` 构建、自适应 Watch（15fps@720px）↔ 接管（30–45fps@960–1280px）动态调优以及单队列合并零休眠输入快路径（支持原生双击、拖拽选区与滚轮累加），彻底消除画中画卡顿、输入排队雪崩与 `静止画面` 误显。",
+            "确立「单一活动浮窗」原则并精简视觉铬件：对话内浮窗默认收缩至紧凑 `328×220`（接管时平滑自动扩展至 `440×308`，交还后智能复原），将双层标题栏整合为单行 32px 可拖拽控制顶栏并新增一键「原窗」激活真实应用；弹出系统置顶 PiP（`360×248`）或顶部灵动胶囊（`368×40`）时自动隐藏对话内重复浮窗，彻底杜绝双窗口重叠。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治 macOS 微信 / Qt / Electron 等应用 AI 操作时的焦点回弹、按键丢字与误中断：新增 macOS 14+ 协作式激活让渡（`yieldActivationToApplication`）、`FocusGuard` 实时前台确认（Fabushi 仍占前台时安全拒发防误输）与连续多步前台焦点保持、`focus_and_type` 单锁单激活原子执行、真实 ANSI 虚拟键码逐字输入（含空格 `kVK_Space`）、`window_manage` 激活支持及智能批量焦点切换过滤，大幅提升微信搜索与跨应用连续操作可靠性。",
+            "彻底修复原生 AI 蓝色光标闪烁穿透、残留与误触发「正在被远程控制」红条：为 macOS 光标叠加层启用 CoreAnimation 图层合成与纯位移零重绘、CoreGraphics 窗口遮挡与本应用自遮挡门控、操作失败/焦点恢复/3 秒空闲自动隐藏及清晰 `Fabushi` 铭牌；将本机人工接管租约与外部远程控制横幅/托盘角标彻底隔离，消除接管态重复幽灵光标，并封堵全部 5 处人工接管租约残留泄漏路径。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded real-time single-window CUA streaming and interactive human takeover to ultra-low latency: macOS ScreenCaptureKit persistent streams now use event-driven `pthread_cond_t` wakeups, up to 60fps capture, and O(1) zero-copy BGRA8 handoff paired with background-thread zero-copy `RenderImage` conversion, adaptive Watch (15fps @ 720px) ↔ Takeover (30–45fps @ 960–1280px) tuning, and a zero-sleep coalesced single-worker input fast path (native double-click, drag selection, and accumulated smooth scrolling), eliminating frame stutter, input backlog snowballs, and stuck idle badges.",
+            "Enforced a strict Single Active Surface invariant with sleek compact chrome: default in-app Watch cards shrink to `328×220` (smoothly expanding to `440×308` during Takeover and restoring on Hand Back), stacked double titlebars merge into one draggable 32px unified control bar with 1-click Focus App (`原窗`), and popping out the OS System PiP (`360×248`) or Dynamic-Notch pill (`368×40`) automatically hides the in-app duplicate so two overlapping windows never appear simultaneously."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed macOS WeChat / Qt / Electron focus snap-back, dropped keystrokes, and false-positive mid-batch aborts during AI software control: added macOS 14+ cooperative activation yielding (`yieldActivationToApplication`), live frontmost verification in `FocusGuard` (failing closed if Fabushi stays frontmost so HID never types into Fabushi), contiguous multi-step foreground focus holds, atomic single-lock `focus_and_type`, per-character ANSI virtual keycodes (including `kVK_Space`), `window_manage` activate support, and smart mid-batch focus-shift filtering.",
+            "Eliminated native AI blue-cursor flicker, occlusion bleed-through, lingering overlays, and spurious remote-control red banners: refactored the macOS cursor overlay with CoreAnimation layer compositing and move-only zero-redraw repositioning, added CoreGraphics target-window & self-app occlusion gating, auto-hide on failure/focus-restore/3s idle, and clean `Fabushi` labels; isolated local human takeover leases from remote-control banners and tray badges, suppressed redundant takeover ghost cursors, and closed all 5 orphaned human-takeover lease leaks."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.45.0",
     "date": "2026-12-10",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.45.0",

@@ -33,11 +33,24 @@ fn is_exclusive_mode(mode: RemoteControlMode) -> bool {
     )
 }
 
-/// Returns `true` when `dto` represents an in-process local Desktop AI bot or local CLI IPC
-/// session rather than an external remote-control viewer, guest, or remote MCP client.
+/// Prefix for `controller_id` on in-process Desktop human takeover sessions.
+pub const LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX: &str = "desktop-human-takeover:";
+
+/// Returns `true` when `dto` represents an in-process Desktop human takeover session
+/// (excluded from external remote-control banners while still holding an exclusive local lease).
+pub fn is_local_human_takeover_session(dto: &RemoteSessionDto) -> bool {
+    dto.controller_id
+        .starts_with(LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX)
+        || dto.session_id.starts_with("cua-float-human-")
+}
+
+/// Returns `true` when `dto` represents an in-process local Desktop AI bot, local human
+/// takeover, or local CLI IPC session rather than an external remote-control viewer, guest,
+/// or remote MCP client.
 pub fn is_local_in_process_session(dto: &RemoteSessionDto) -> bool {
     dto.controller_id.starts_with("desktop-local-ai:")
         || dto.controller_id.starts_with("local-cli:")
+        || is_local_human_takeover_session(dto)
         || (dto.controller_kind == RemoteControllerKind::Cli
             && dto.session_id.starts_with("cli-"))
 }
@@ -518,6 +531,18 @@ impl RemoteControlHub {
                     )
                     && s.mode == RemoteControlMode::Desktop
             })
+            .map(|s| s.session_id.clone())
+    }
+
+    /// Returns the active session ID if a local in-process Desktop human takeover session
+    /// currently holds control on this host (excluded from remote-control banners, but still
+    /// tracked for local AI preemption).
+    pub fn has_active_local_human_takeover(&self) -> Option<String> {
+        let guard = self.sessions.read();
+        guard
+            .values()
+            .map(|e| &e.dto)
+            .find(|s| is_local_human_takeover_session(s))
             .map(|s| s.session_id.clone())
     }
 

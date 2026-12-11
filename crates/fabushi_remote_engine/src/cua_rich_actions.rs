@@ -445,10 +445,20 @@ pub fn execute_window_manage(
     let op_low = op.trim().to_ascii_lowercase();
     if !matches!(
         op_low.as_str(),
-        "set_frame" | "set_bounds" | "move" | "resize" | "minimize" | "maximize" | "restore" | "close"
+        "set_frame"
+            | "set_bounds"
+            | "move"
+            | "resize"
+            | "minimize"
+            | "maximize"
+            | "restore"
+            | "close"
+            | "activate"
+            | "focus"
+            | "raise"
     ) {
         return Err(RemoteEngineError::InvalidArgument(format!(
-            "unsupported window_manage op '{op}': expected set_frame, minimize, maximize, restore, or close"
+            "unsupported window_manage op '{op}': expected activate, focus, raise, set_frame, minimize, maximize, restore, or close"
         )));
     }
     if pid == 0 || window_id == 0 {
@@ -912,6 +922,43 @@ mod macos_window_manage {
                     }
                     Ok(())
                 }
+                "activate" | "focus" | "raise" => {
+                    // Unminimize if needed, promote this exact window to AXMain + AXRaise,
+                    // then transfer macOS frontmost activation (with macOS 14+ cooperative yield).
+                    let min_attr = CFString::new("AXMinimized");
+                    let false_val = CFBoolean::false_value();
+                    let _ = unsafe {
+                        AXUIElementSetAttributeValue(
+                            win,
+                            min_attr.as_concrete_TypeRef(),
+                            false_val.as_CFTypeRef(),
+                        )
+                    };
+                    let main_attr = CFString::new("AXMain");
+                    let true_val = CFBoolean::true_value();
+                    let _ = unsafe {
+                        AXUIElementSetAttributeValue(
+                            win,
+                            main_attr.as_concrete_TypeRef(),
+                            true_val.as_CFTypeRef(),
+                        )
+                    };
+                    let raise = CFString::new("AXRaise");
+                    let _ = unsafe { AXUIElementPerformAction(win, raise.as_concrete_TypeRef()) };
+                    let key_res = crate::input::macos_bg::make_exact_window_key(pid, Some(window_id));
+                    let front_attr = CFString::new("AXFrontmost");
+                    let front_rc = unsafe {
+                        AXUIElementSetAttributeValue(
+                            app,
+                            front_attr.as_concrete_TypeRef(),
+                            true_val.as_CFTypeRef(),
+                        )
+                    };
+                    if key_res.is_err() && front_rc != 0 {
+                        key_res?;
+                    }
+                    Ok(())
+                }
                 "maximize" => {
                     let attr = CFString::new("AXZoomButton");
                     let mut btn: CFTypeRef = std::ptr::null();
@@ -1025,6 +1072,10 @@ mod windows_window_manage {
             "restore" => {
                 let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
             }
+            "activate" | "focus" | "raise" => {
+                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+                crate::input::windows_bg::force_foreground_window(window_id)?;
+            }
             "close" => {
                 unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
                     .map_err(|e| RemoteEngineError::Other(format!("PostMessageW(WM_CLOSE) failed: {e}")))?;
@@ -1088,6 +1139,9 @@ mod linux_window_manage {
                     "remove,hidden,maximized_vert,maximized_horz",
                 ]);
             }
+            "activate" | "focus" | "raise" => {
+                cmd.args(["-i", "-a", &wid_hex]);
+            }
             "close" => {
                 cmd.args(["-i", "-c", &wid_hex]);
             }
@@ -1131,5 +1185,11 @@ mod tests {
         assert!(execute_kill_app(Some(std::process::id()), None).is_err());
         assert!(execute_invoke_menu(100, Some(1), &[]).is_err());
         assert!(execute_invoke_menu(100, Some(1), &["File".into(), "Save".into()]).is_ok());
+
+        for op in ["activate", "focus", "raise", "restore"] {
+            let wm = execute_window_manage(100, 77, op, None, None, None, None)
+                .unwrap_or_else(|e| panic!("window_manage '{op}' should succeed: {e}"));
+            assert_eq!(wm.committed.as_deref(), Some("committed"));
+        }
     }
 }

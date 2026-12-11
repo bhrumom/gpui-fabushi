@@ -22,7 +22,9 @@ use parking_lot::RwLock;
 use crate::i18n::tr_str;
 use crate::theme::palette::TdesktopThemePalette;
 use crate::theme::{IconName, tg_icon};
-use crate::views::computer_workbench::remote_viewer::cursors::render_agent_cursors_overlay_layer;
+use crate::views::computer_workbench::remote_viewer::cursors::{
+    filter_cursors_for_cua_viewport, render_agent_cursors_overlay_layer,
+};
 use crate::views::computer_workbench::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, ViewportFitMode, compute_rendered_image_rect,
     map_viewport_point_to_remote,
@@ -34,13 +36,13 @@ use crate::views::computer_workbench::remote_viewer::input_codec::{
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 /// Default geometry for the expanded always-on-top CUA PiP floating window.
-pub const CUA_PIP_DEFAULT_W: f32 = 436.0;
-pub const CUA_PIP_DEFAULT_H: f32 = 304.0;
+pub const CUA_PIP_DEFAULT_W: f32 = 360.0;
+pub const CUA_PIP_DEFAULT_H: f32 = 248.0;
 pub const CUA_PIP_MIN_W: f32 = 280.0;
-pub const CUA_PIP_MIN_H: f32 = 44.0;
+pub const CUA_PIP_MIN_H: f32 = 40.0;
 /// Geometry for the sleek Compact Dynamic-Notch / Floating Island Pill mode.
-pub const CUA_NOTCH_PILL_W: f32 = 428.0;
-pub const CUA_NOTCH_PILL_H: f32 = 46.0;
+pub const CUA_NOTCH_PILL_W: f32 = 368.0;
+pub const CUA_NOTCH_PILL_H: f32 = 40.0;
 const CUA_PIP_SCREEN_MARGIN_PX: f32 = 24.0;
 
 /// Presentation mode of the always-on-top floating CUA HUD window.
@@ -120,6 +122,7 @@ pub struct CuaPipSharedState {
     pub target_idle: bool,
     pub trajectory_steps_count: usize,
     pub fps_estimate: f32,
+    pub can_focus_target_app: bool,
     pub is_zh: bool,
     pub palette: TdesktopThemePalette,
 }
@@ -158,6 +161,7 @@ impl CuaPipSharedState {
             target_idle: false,
             trajectory_steps_count: 0,
             fps_estimate: 0.0,
+            can_focus_target_app: false,
             is_zh,
             palette,
         }
@@ -185,6 +189,9 @@ pub enum CuaPipAction {
         chat_id: u64,
         window_id: String,
     },
+    FocusTargetApp {
+        window_id: String,
+    },
     SetPresentation {
         window_id: String,
         presentation: CuaPipPresentationMode,
@@ -208,6 +215,7 @@ pub enum CuaPipAction {
         window_id: String,
         action: String,
         button: Option<String>,
+        click_count: u8,
         nx: f32,
         ny: f32,
         dx: Option<f32>,
@@ -385,10 +393,12 @@ impl CuaPipWindowView {
         window.focus(&self.focus_handle);
         self.active_mouse_button = Some(button);
         let coords = self.map_pointer_coords(ev.position);
+        let click_count = ev.click_count.clamp(1, 255) as u8;
         let _ = self.action_tx.send(CuaPipAction::PointerEvent {
             window_id,
             action: "down".to_string(),
             button: Some(pointer_button_str(button).to_string()),
+            click_count,
             nx: coords.nx,
             ny: coords.ny,
             dx: None,
@@ -414,10 +424,12 @@ impl CuaPipWindowView {
             return;
         }
         let coords = self.map_pointer_coords(ev.position);
+        let click_count = ev.click_count.clamp(1, 255) as u8;
         let _ = self.action_tx.send(CuaPipAction::PointerEvent {
             window_id,
             action: "up".to_string(),
             button: Some(pointer_button_str(button).to_string()),
+            click_count,
             nx: coords.nx,
             ny: coords.ny,
             dx: None,
@@ -436,7 +448,7 @@ impl CuaPipWindowView {
         }
         let now = Instant::now();
         if let Some(prev) = self.last_mouse_move_at {
-            if now.duration_since(prev) < Duration::from_millis(24) {
+            if now.duration_since(prev) < Duration::from_millis(8) {
                 return;
             }
         }
@@ -450,6 +462,7 @@ impl CuaPipWindowView {
             window_id,
             action: "move".to_string(),
             button: btn,
+            click_count: 0,
             nx: coords.nx,
             ny: coords.ny,
             dx: None,
@@ -478,6 +491,7 @@ impl CuaPipWindowView {
             window_id,
             action: "scroll".to_string(),
             button: None,
+            click_count: 0,
             nx: coords.nx,
             ny: coords.ny,
             dx: Some(dx),
@@ -937,6 +951,7 @@ impl Render for CuaPipWindowView {
 
         let wid_open_chat = snap.window_id.clone();
         let wid_timeline = snap.window_id.clone();
+        let wid_focus_app = snap.window_id.clone();
         let wid_notch = snap.window_id.clone();
         let wid_pause = snap.window_id.clone();
         let wid_mode = snap.window_id.clone();
@@ -948,8 +963,9 @@ impl Render for CuaPipWindowView {
         let next_interactive = !is_interactive;
         let next_paused = !snap.paused;
 
+        let visible_cursors = filter_cursors_for_cua_viewport(&snap.agent_cursors, is_interactive);
         let cursor_layer = render_agent_cursors_overlay_layer(
-            &snap.agent_cursors,
+            &visible_cursors,
             frame_rect,
             &pal,
             lang,
@@ -970,7 +986,7 @@ impl Render for CuaPipWindowView {
         };
 
         let frame_liveness = if snap.target_idle {
-            tr_str(lang, "静止画面", "Idle").to_string()
+            tr_str(lang, "静止", "Idle").to_string()
         } else if snap.fps_estimate >= 0.5 {
             format!("{:.0}fps", snap.fps_estimate)
         } else if snap.last_frame_age_ms > 0 {
@@ -1003,13 +1019,13 @@ impl Render for CuaPipWindowView {
                 this.handle_key_down(ev, cx);
             }))
             .child(
-                // Always-visible sleek top HUD bar for immediate Pause / Take Over / Stop / Pill controls
+                // Always-visible sleek top HUD bar for immediate Take Over / Pause / Stop / App / Chat controls
                 div()
                     .id("cua-pip-hover-titlebar")
                     .w_full()
-                    .h(px(32.0))
+                    .h(px(30.0))
                     .flex_shrink_0()
-                    .px(px(8.0))
+                    .px(px(7.0))
                     .bg(rgba(0x0B1120F2))
                     .border_b_1()
                     .border_color(rgba(0xFFFFFF20))
@@ -1043,21 +1059,6 @@ impl Render for CuaPipWindowView {
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .px(px(4.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(TdesktopThemePalette::rgba_with_alpha(
-                                        snap.source_color_hex,
-                                        0.26,
-                                    ))
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xE2E8F0))
-                                    .child(snap.source_badge.clone()),
-                            )
-                            .child(
-                                div()
                                     .truncate()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1070,91 +1071,21 @@ impl Render for CuaPipWindowView {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .id("cua-pip-notch-btn")
-                                    .cursor_pointer()
-                                    .px(px(5.5))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xFFFFFF14))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF28)))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xCBD5E1))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.shared.write().presentation =
-                                                CuaPipPresentationMode::CompactNotchPill;
-                                            this.last_applied_presentation =
-                                                CuaPipPresentationMode::CompactNotchPill;
-                                            window.resize(
-                                                CuaPipPresentationMode::CompactNotchPill
-                                                    .window_size(),
-                                            );
-                                            let _ =
-                                                this.action_tx.send(CuaPipAction::SetPresentation {
-                                                    window_id: wid_notch.clone(),
-                                                    presentation:
-                                                        CuaPipPresentationMode::CompactNotchPill,
-                                                });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "灵动条", "Pill")),
-                            )
-                            .child(
-                                div()
-                                    .id("cua-pip-pause-btn")
-                                    .cursor_pointer()
-                                    .px(px(5.5))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(if snap.paused {
-                                        rgb(0xF59E0B)
-                                    } else {
-                                        rgba(0xFFFFFF14).into()
-                                    })
-                                    .hover(|s| s.opacity(0.9))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if snap.paused {
-                                        rgb(0x0B1120)
-                                    } else {
-                                        rgb(0xE2E8F0)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let _ = this.action_tx.send(CuaPipAction::TogglePause {
-                                                window_id: wid_pause.clone(),
-                                                paused: next_paused,
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if snap.paused {
-                                        tr_str(lang, "继续", "Resume")
-                                    } else {
-                                        tr_str(lang, "暂停", "Pause")
-                                    }),
-                            )
+                            .gap(px(2.5))
                             .child(
                                 div()
                                     .id("cua-pip-mode-btn")
                                     .cursor_pointer()
-                                    .px(px(6.0))
+                                    .px(px(5.5))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(if is_interactive {
-                                        rgb(0x22C55E)
+                                        rgb(0x16A34A)
                                     } else {
                                         rgb(pal.accent)
                                     })
                                     .hover(|s| s.opacity(0.9))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(
@@ -1179,21 +1110,57 @@ impl Render for CuaPipWindowView {
                                         }),
                                     )
                                     .child(if is_interactive {
-                                        tr_str(lang, "交还", "Hand Back")
+                                        tr_str(lang, "交还", "Back")
                                     } else {
-                                        tr_str(lang, "接管", "Take Over")
+                                        tr_str(lang, "接管", "Take")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("cua-pip-pause-btn")
+                                    .cursor_pointer()
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(if snap.paused {
+                                        rgb(0xF59E0B)
+                                    } else {
+                                        rgba(0xFFFFFF14).into()
+                                    })
+                                    .hover(|s| s.opacity(0.9))
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if snap.paused {
+                                        rgb(0x0B1120)
+                                    } else {
+                                        rgb(0xE2E8F0)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let _ = this.action_tx.send(CuaPipAction::TogglePause {
+                                                window_id: wid_pause.clone(),
+                                                paused: next_paused,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if snap.paused {
+                                        tr_str(lang, "继续", "Run")
+                                    } else {
+                                        tr_str(lang, "暂停", "Pause")
                                     }),
                             )
                             .child(
                                 div()
                                     .id("cua-pip-stop-btn")
                                     .cursor_pointer()
-                                    .px(px(5.5))
+                                    .px(px(5.0))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(rgb(0xDC2626))
                                     .hover(|s| s.opacity(0.9))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(
@@ -1208,42 +1175,76 @@ impl Render for CuaPipWindowView {
                                     )
                                     .child(tr_str(lang, "停止", "Stop")),
                             )
+                            .when(snap.can_focus_target_app, |row| {
+                                row.child(
+                                    div()
+                                        .id("cua-pip-focus-app-btn")
+                                        .cursor_pointer()
+                                        .px(px(4.5))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgba(0xFFFFFF14))
+                                        .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xE2E8F0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, _| {
+                                                let _ = this.action_tx.send(
+                                                    CuaPipAction::FocusTargetApp {
+                                                        window_id: wid_focus_app.clone(),
+                                                    },
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "原窗", "App")),
+                                )
+                            })
                             .child(
                                 div()
-                                    .id("cua-pip-timeline-btn")
+                                    .id("cua-pip-notch-btn")
                                     .cursor_pointer()
-                                    .px(px(5.0))
+                                    .px(px(4.5))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(rgba(0xFFFFFF12))
                                     .hover(|s| s.bg(rgba(0xFFFFFF26)))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xCBD5E1))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _, _, _| {
-                                            let _ = this.action_tx.send(CuaPipAction::OpenTimeline {
-                                                chat_id: chat_id_tl,
-                                                window_id: wid_timeline.clone(),
-                                            });
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.shared.write().presentation =
+                                                CuaPipPresentationMode::CompactNotchPill;
+                                            this.last_applied_presentation =
+                                                CuaPipPresentationMode::CompactNotchPill;
+                                            window.resize(
+                                                CuaPipPresentationMode::CompactNotchPill
+                                                    .window_size(),
+                                            );
+                                            let _ =
+                                                this.action_tx.send(CuaPipAction::SetPresentation {
+                                                    window_id: wid_notch.clone(),
+                                                    presentation:
+                                                        CuaPipPresentationMode::CompactNotchPill,
+                                                });
+                                            cx.notify();
                                         }),
                                     )
-                                    .child(if snap.trajectory_steps_count > 0 {
-                                        format!("{} {}", tr_str(lang, "轨迹", "Log"), snap.trajectory_steps_count)
-                                    } else {
-                                        tr_str(lang, "轨迹", "Log").to_string()
-                                    }),
+                                    .child(tr_str(lang, "灵动", "Pill")),
                             )
                             .child(
                                 div()
                                     .id("cua-pip-open-chat-btn")
                                     .cursor_pointer()
-                                    .px(px(5.0))
+                                    .px(px(4.5))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(rgba(0xFFFFFF12))
                                     .hover(|s| s.bg(rgba(0xFFFFFF26)))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .text_color(rgb(0xE2E8F0))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1260,8 +1261,8 @@ impl Render for CuaPipWindowView {
                                 div()
                                     .id("cua-pip-close-btn")
                                     .cursor_pointer()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
+                                    .w(px(19.0))
+                                    .h(px(19.0))
                                     .rounded(px(5.0))
                                     .bg(rgba(0xFFFFFF12))
                                     .hover(|s| s.bg(rgba(0xEF444466)))
@@ -1339,41 +1340,55 @@ impl Render for CuaPipWindowView {
                     .when_some(cursor_layer, |vp, layer| vp.child(layer)),
             )
             .child(
-                // Compact bottom live status ticker (active action, key-combo chip, delivery/target, liveness)
+                // Compact bottom live status ticker (source badge, active action, key-combo, timeline, FPS)
                 div()
                     .id("cua-pip-status-ticker")
                     .w_full()
-                    .h(px(24.0))
+                    .h(px(22.0))
                     .flex_shrink_0()
-                    .px(px(8.0))
+                    .px(px(7.0))
                     .bg(rgba(0x090E1AF0))
                     .border_t_1()
                     .border_color(rgba(0xFFFFFF16))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                        snap.source_color_hex,
+                                        0.24,
+                                    ))
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(snap.source_badge.clone()),
+                            )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .text_color(rgb(0xCBD5E1))
                                     .child(snap.active_step_label.clone().unwrap_or_else(|| {
                                         if snap.paused {
-                                            tr_str(lang, "已暂停助手操作", "Agent paused").to_string()
+                                            tr_str(lang, "已暂停助手", "Agent paused").to_string()
                                         } else if is_interactive {
-                                            tr_str(lang, "已接管 · 可直接点击输入", "Interactive takeover active")
+                                            tr_str(lang, "接管中 · 直连输入", "Takeover active")
                                                 .to_string()
                                         } else {
-                                            tr_str(lang, "Fabushi 助手实时观测中", "Fabushi Agent live view")
-                                                .to_string()
+                                            tr_str(lang, "实时观测中", "Live view").to_string()
                                         }
                                     })),
                             )
@@ -1381,11 +1396,11 @@ impl Render for CuaPipWindowView {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(px(4.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .px(px(3.5))
+                                        .py(px(0.5))
+                                        .rounded(px(3.5))
                                         .bg(rgba(0x10B98128))
-                                        .text_size(px(8.5))
+                                        .text_size(px(8.0))
                                         .text_color(rgb(0xA7F3D0))
                                         .child(deliv),
                                 )
@@ -1394,13 +1409,13 @@ impl Render for CuaPipWindowView {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(px(4.5))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.5))
                                         .bg(rgba(0xF59E0B33))
                                         .border_1()
                                         .border_color(rgb(0xFBBF24))
-                                        .text_size(px(8.5))
+                                        .text_size(px(8.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xFEF3C7))
                                         .child(combo),
@@ -1412,23 +1427,49 @@ impl Render for CuaPipWindowView {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .when(is_interactive, |row| {
                                 row.child(
                                     div()
-                                        .px(px(4.5))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.5))
                                         .bg(rgba(0xF59E0B22))
-                                        .text_size(px(8.5))
+                                        .text_size(px(8.0))
                                         .text_color(rgb(0xFDE68A))
                                         .child(chord_hint),
                                 )
                             })
+                            .child(
+                                div()
+                                    .id("cua-pip-timeline-btn")
+                                    .cursor_pointer()
+                                    .px(px(4.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xFFFFFF12))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                                    .text_size(px(8.5))
+                                    .text_color(rgb(0xCBD5E1))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, _| {
+                                            let _ = this.action_tx.send(CuaPipAction::OpenTimeline {
+                                                chat_id: chat_id_tl,
+                                                window_id: wid_timeline.clone(),
+                                            });
+                                        }),
+                                    )
+                                    .child(if snap.trajectory_steps_count > 0 {
+                                        format!("{} {}", tr_str(lang, "轨迹", "Log"), snap.trajectory_steps_count)
+                                    } else {
+                                        tr_str(lang, "轨迹", "Log").to_string()
+                                    }),
+                            )
                             .when(!frame_liveness.is_empty(), |row| {
                                 row.child(
                                     div()
-                                        .text_size(px(9.0))
+                                        .text_size(px(8.5))
                                         .text_color(rgb(0x94A3B8))
                                         .child(frame_liveness),
                                 )

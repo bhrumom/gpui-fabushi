@@ -35,6 +35,32 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Converts owned packed straight-alpha BGRA8 bytes directly into a GPUI [`RenderImage`]
+/// without copying the underlying pixel buffer.
+pub fn raw_bgra8_owned_to_render_image(
+    width: u32,
+    height: u32,
+    bgra8: Vec<u8>,
+) -> Option<Arc<gpui::RenderImage>> {
+    if width == 0
+        || height == 0
+        || width > MAX_CUA_FRAME_DIMENSION
+        || height > MAX_CUA_FRAME_DIMENSION
+    {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if expected > MAX_CUA_FRAME_DECODED_BYTES || bgra8.len() != expected {
+        return None;
+    }
+    let img_buf = image::RgbaImage::from_raw(width, height, bgra8)?;
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        img_buf,
+    )])))
+}
+
 /// Converts packed straight-alpha BGRA8 bytes directly into a GPUI [`RenderImage`].
 pub fn raw_bgra8_to_render_image(
     width: u32,
@@ -54,10 +80,7 @@ pub fn raw_bgra8_to_render_image(
     if expected > MAX_CUA_FRAME_DECODED_BYTES || bgra8.len() != expected {
         return None;
     }
-    let img_buf = image::RgbaImage::from_raw(width, height, bgra8.to_vec())?;
-    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-        img_buf,
-    )])))
+    raw_bgra8_owned_to_render_image(width, height, bgra8.to_vec())
 }
 
 /// Converts packed RGBA8 bytes into a BGRA8 GPUI [`RenderImage`] (`pixel.swap(0, 2)`).
@@ -147,7 +170,7 @@ pub fn decode_frame_payload_to_render_image(
         .ok()?;
     let lower = codec.trim().to_ascii_lowercase();
     if lower == "bgra" || lower == "bgra8" || lower == "raw_bgra8" {
-        let img = raw_bgra8_to_render_image(hint_width, hint_height, &raw)?;
+        let img = raw_bgra8_owned_to_render_image(hint_width, hint_height, raw)?;
         return Some((img, hint_width, hint_height));
     }
     if lower == "rgba" || lower == "rgba8" || lower == "raw_rgba8" {
@@ -386,6 +409,38 @@ pub fn resolve_cursor_normalized_xy(cursor: &AgentCursorPresenceDto) -> (f32, f3
             0.0
         },
     )
+}
+
+/// Returns `true` when `cursor` represents a local human takeover presence entry that would
+/// duplicate the user's own native zero-latency OS mouse pointer during interactive takeover.
+pub fn is_local_human_takeover_cursor(cursor: &AgentCursorPresenceDto) -> bool {
+    cursor.is_human
+        || cursor.session_id.starts_with("cua-float-human-")
+        || cursor.session_id.starts_with(
+            fabushi_remote_engine::control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX,
+        )
+        || cursor
+            .label
+            .to_ascii_lowercase()
+            .contains("human takeover")
+}
+
+/// Filters cursor presence entries for a live CUA viewport:
+/// - In `Watch` mode (`is_interactive == false`), preserves all active Agent/remote cursors.
+/// - In `Interactive` takeover mode (`is_interactive == true`), suppresses redundant local human
+///   cursor ghosts so the user sees only their crisp native OS pointer.
+pub fn filter_cursors_for_cua_viewport(
+    cursors: &[AgentCursorPresenceDto],
+    is_interactive: bool,
+) -> Vec<AgentCursorPresenceDto> {
+    if !is_interactive {
+        return cursors.to_vec();
+    }
+    cursors
+        .iter()
+        .filter(|c| !is_local_human_takeover_cursor(c))
+        .cloned()
+        .collect()
 }
 
 /// Renders animated multiplayer AI/human cursors over a viewport frame rectangle with:

@@ -62,6 +62,14 @@ impl CursorPresenceHub {
         self.overlay.read().clone()
     }
 
+    /// Immediately hides any attached [`NativeCursorOverlayManager`] (e.g. on human takeover,
+    /// pause, stop, or target-window focus switch).
+    pub fn hide_overlay_now(&self) {
+        if let Some(overlay) = self.overlay.read().clone() {
+            overlay.hide();
+        }
+    }
+
     pub fn agent_ttl_ms(&self) -> i64 {
         self.agent_ttl_ms
     }

@@ -8,7 +8,7 @@
 //! - Linux X11 XComposite/MIT-SHM hook & honest Wayland PipeWire portal capability reporting
 //! - Bounded frame ring with latest-frame drop policy (zero unbounded queues)
 //! - Pre-encode FNV-1a dirty-frame deduplication and bounding dirty-rect computation
-//! - Dynamic FPS (`1..=30`) and `max_dimension` (`240..=2560`) clamping
+//! - Dynamic FPS (`1..=60`) and `max_dimension` (`240..=2560`) clamping
 //! - Automatic `AgentCursorPresenceDto` overlay snapshot attachment
 
 use crate::capture::{
@@ -34,8 +34,8 @@ use tokio::sync::watch;
 pub const DEFAULT_STREAM_FPS: u32 = 15;
 /// Minimum allowed dynamic stream FPS.
 pub const MIN_STREAM_FPS: u32 = 1;
-/// Maximum allowed dynamic stream FPS (clamped to 30fps for bounded CPU/GPU usage).
-pub const MAX_STREAM_FPS: u32 = 30;
+/// Maximum allowed dynamic stream FPS (clamped to 60fps for zero-lag interactive streaming).
+pub const MAX_STREAM_FPS: u32 = 60;
 /// Default maximum frame dimension (longest edge in pixels).
 pub const DEFAULT_STREAM_MAX_DIMENSION: u32 = 1280;
 /// Minimum allowed maximum frame dimension.
@@ -633,6 +633,16 @@ impl WindowStreamSession {
         }
 
         let cfg = self.config();
+
+        #[cfg(target_os = "macos")]
+        if cfg.codec == WindowStreamCodec::Bgra8 && !is_headless_test_env() {
+            if let StreamTargetKind::Window { window_id, .. } = &cfg.target {
+                if self.capture.backend_ref().capture_window_rgba(*window_id)?.is_none() {
+                    return self.capture_next_frame_macos_bgra(*window_id, &cfg);
+                }
+            }
+        }
+
         let captured_rgba = self.capture_target_rgba(&cfg)?;
         let Some((rgba, backend_used)) = captured_rgba else {
             let mut guard = self.inner.lock();
@@ -660,18 +670,25 @@ impl WindowStreamSession {
             }
         }
 
-        let dirty_rect = {
-            let guard = self.inner.lock();
-            match guard.last_rgba.as_ref() {
-                Some((pw, ph, prev_bytes)) if *pw == width && *ph == height => {
-                    let tiles = compute_dirty_rects(prev_bytes, scaled.as_raw(), width, height, 64);
-                    merge_dirty_rects(&tiles)
+        let is_raw_bgra = cfg.codec == WindowStreamCodec::Bgra8;
+        let (dirty_rect, next_last_rgba) = if is_raw_bgra {
+            // Skip 4MB raw RGBA clone + CPU tile-diff for local in-process BGRA8 streams.
+            (None, None)
+        } else {
+            let dirty = {
+                let guard = self.inner.lock();
+                match guard.last_rgba.as_ref() {
+                    Some((pw, ph, prev_bytes)) if *pw == width && *ph == height => {
+                        let tiles =
+                            compute_dirty_rects(prev_bytes, scaled.as_raw(), width, height, 64);
+                        merge_dirty_rects(&tiles)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
+            };
+            (dirty, Some((width, height, scaled.as_raw().clone())))
         };
 
-        let raw_rgba_copy = scaled.as_raw().clone();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let encoded = encode_bounded_stream_frame(
             scaled,
@@ -704,7 +721,7 @@ impl WindowStreamSession {
 
         {
             let mut guard = self.inner.lock();
-            guard.last_rgba = Some((width, height, raw_rgba_copy));
+            guard.last_rgba = next_last_rgba;
             guard.last_frame_hash = Some(frame_hash);
             guard.last_capture_ms = streamed.timestamp_ms;
             guard.frames_captured = guard.frames_captured.saturating_add(1);
@@ -889,24 +906,258 @@ impl WindowStreamSession {
         )))
     }
 
+    #[cfg(target_os = "macos")]
+    fn capture_next_frame_macos_bgra(
+        &self,
+        window_id: u64,
+        cfg: &WindowStreamConfig,
+    ) -> EngineResult<Option<Arc<StreamedFrame>>> {
+        let Some((width, height, frame_hash, timestamp_ms, bgra, backend_used)) =
+            self.capture_macos_window_stream_bgra(window_id, cfg)?
+        else {
+            let mut guard = self.inner.lock();
+            guard.last_capture_instant = Some(Instant::now());
+            guard.frames_deduplicated = guard.frames_deduplicated.saturating_add(1);
+            return Ok(None);
+        };
+
+        {
+            let mut guard = self.inner.lock();
+            guard.last_capture_instant = Some(Instant::now());
+            guard.backend = backend_used;
+            if guard.config.skip_identical_frames && guard.last_frame_hash == Some(frame_hash) {
+                guard.frames_deduplicated = guard.frames_deduplicated.saturating_add(1);
+                return Ok(None);
+            }
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let cursor_overlay = if cfg.include_cursor_overlay {
+            self.presence.snapshot_active()
+        } else {
+            Vec::new()
+        };
+        let effective_ts = if timestamp_ms > 0 {
+            timestamp_ms
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+
+        let streamed = Arc::new(StreamedFrame {
+            session_id: self.session_id.clone(),
+            seq,
+            timestamp_ms: effective_ts,
+            width,
+            height,
+            codec: "bgra8".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            is_keyframe: true,
+            frame_hash,
+            data: bgra,
+            dirty_rect: None,
+            cursor_overlay,
+            backend: backend_used,
+        });
+
+        {
+            let mut guard = self.inner.lock();
+            guard.last_rgba = None;
+            guard.last_frame_hash = Some(frame_hash);
+            guard.last_capture_ms = streamed.timestamp_ms;
+            guard.frames_captured = guard.frames_captured.saturating_add(1);
+            guard.ring.push(Arc::clone(&streamed));
+        }
+
+        let _ = self.latest_tx.send(Some(Arc::clone(&streamed)));
+        Ok(Some(streamed))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    fn capture_macos_window_stream_bgra(
+        &self,
+        window_id: u64,
+        cfg: &WindowStreamConfig,
+    ) -> EngineResult<Option<(u32, u32, u64, i64, Vec<u8>, WindowStreamBackendKind)>> {
+        use crate::capture::macos_window::{MacOsWindowStreamHandle, capture_window_by_id};
+
+        let mut guard = self.inner.lock();
+        if !guard.macos_sck_fallback {
+            if guard.macos_sck_stream.is_none() {
+                match MacOsWindowStreamHandle::start(window_id, cfg.max_fps, cfg.max_dimension) {
+                    Ok(handle) => {
+                        guard.macos_sck_stream = Some(handle);
+                    }
+                    Err(err @ RemoteEngineError::PermissionDenied(_))
+                    | Err(err @ RemoteEngineError::NotFound(_)) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            window_id,
+                            error = %err,
+                            "persistent SCStream unavailable (BGRA8); falling back cleanly to fabushi_sck_capture_window"
+                        );
+                        guard.macos_sck_fallback = true;
+                    }
+                }
+            }
+
+            if let Some(ref mut handle) = guard.macos_sck_stream {
+                match handle.poll_latest_bgra() {
+                    Ok(Some(native)) => {
+                        return Ok(Some((
+                            native.width,
+                            native.height,
+                            native.frame_hash,
+                            native.timestamp_ms,
+                            native.bgra,
+                            WindowStreamBackendKind::MacOsScreenCaptureKitStream,
+                        )));
+                    }
+                    Ok(None) => {
+                        if guard.frames_captured == 0 {
+                            drop(guard);
+                            let frame = capture_window_by_id(
+                                window_id,
+                                Some(cfg.max_dimension),
+                                CaptureFormat::Bgra8,
+                                0,
+                            )?;
+                            let hash = compute_frame_hash(&frame.data);
+                            return Ok(Some((
+                                frame.width,
+                                frame.height,
+                                hash,
+                                frame.captured_at_ms,
+                                frame.data,
+                                WindowStreamBackendKind::MacOsScreenCaptureKitSnapshot,
+                            )));
+                        }
+                        return Ok(None);
+                    }
+                    Err(err @ RemoteEngineError::PermissionDenied(_))
+                    | Err(err @ RemoteEngineError::NotFound(_)) => {
+                        guard.macos_sck_stream = None;
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            window_id,
+                            error = %err,
+                            "persistent SCStream stopped (BGRA8); falling back cleanly to fabushi_sck_capture_window"
+                        );
+                        guard.macos_sck_stream = None;
+                        guard.macos_sck_fallback = true;
+                    }
+                }
+            }
+        }
+        drop(guard);
+
+        let frame = capture_window_by_id(
+            window_id,
+            Some(cfg.max_dimension),
+            CaptureFormat::Bgra8,
+            0,
+        )?;
+        let hash = compute_frame_hash(&frame.data);
+        Ok(Some((
+            frame.width,
+            frame.height,
+            hash,
+            frame.captured_at_ms,
+            frame.data,
+            WindowStreamBackendKind::MacOsScreenCaptureKitSnapshot,
+        )))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_stream_wait_token(&self) -> Option<(u64, u64)> {
+        let guard = self.inner.lock();
+        guard.macos_sck_stream.as_ref().and_then(|h| h.wait_token())
+    }
+
     /// Spawns a bounded background Tokio pump pushing dirty frames at `config.max_fps` until closed.
     pub fn spawn_background_pump(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let session = Arc::clone(self);
         tokio::spawn(async move {
             let mut consecutive_errors = 0u32;
+            let mut last_emit_instant: Option<Instant> = None;
             while !session.is_closed() {
+                let iter_start = Instant::now();
                 let fps = session.config().max_fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
-                let base_interval_ms = (1000u64 / u64::from(fps)).max(16);
+                let min_interval = Duration::from_micros(1_000_000u64 / u64::from(fps));
+
+                // Event-driven wakeup on macOS persistent SCStream: wait on native pthread_cond_t
+                // (up to 120ms) outside `self.inner` mutex so `close()` and `update_tuning()`
+                // never block, then emit immediately as soon as SCStream pushes a dirty frame.
+                #[cfg(target_os = "macos")]
+                let waited_on_sck = if !is_headless_test_env() {
+                    if let Some((handle_id, last_seen_seq)) = session.macos_stream_wait_token() {
+                        let _has_new = tokio::task::spawn_blocking(move || {
+                            crate::capture::macos_window::wait_for_stream_handle_frame(
+                                handle_id,
+                                last_seen_seq,
+                                120,
+                            )
+                        })
+                        .await
+                        .unwrap_or(false);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                #[cfg(not(target_os = "macos"))]
+                let waited_on_sck = false;
+
+                if session.is_closed() {
+                    break;
+                }
+
                 let session_for_blocking = Arc::clone(&session);
                 let result = tokio::task::spawn_blocking(move || {
                     session_for_blocking.capture_next_frame()
                 })
                 .await;
 
-                let sleep_ms = match result {
-                    Ok(Ok(_)) => {
+                match result {
+                    Ok(Ok(Some(_))) => {
                         consecutive_errors = 0;
-                        base_interval_ms
+                        let now = Instant::now();
+                        if let Some(prev) = last_emit_instant {
+                            if let Some(remaining) =
+                                min_interval.checked_sub(now.saturating_duration_since(prev))
+                            {
+                                if !remaining.is_zero() {
+                                    tokio::time::sleep(remaining).await;
+                                }
+                            }
+                        } else if !waited_on_sck {
+                            if let Some(remaining) = min_interval.checked_sub(iter_start.elapsed()) {
+                                if !remaining.is_zero() {
+                                    tokio::time::sleep(remaining).await;
+                                }
+                            }
+                        }
+                        last_emit_instant = Some(Instant::now());
+                    }
+                    Ok(Ok(None)) => {
+                        consecutive_errors = 0;
+                        if waited_on_sck {
+                            if iter_start.elapsed() < Duration::from_millis(2) {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        } else if let Some(remaining) = min_interval.checked_sub(iter_start.elapsed())
+                        {
+                            if !remaining.is_zero() {
+                                tokio::time::sleep(remaining).await;
+                            }
+                        }
                     }
                     Ok(Err(RemoteEngineError::PermissionDenied(_)))
                     | Ok(Err(RemoteEngineError::NotFound(_))) => {
@@ -915,10 +1166,12 @@ impl WindowStreamSession {
                     }
                     Ok(Err(_)) | Err(_) => {
                         consecutive_errors = consecutive_errors.saturating_add(1).min(8);
-                        (base_interval_ms * u64::from(1u32 << consecutive_errors.min(4))).min(2000)
+                        let base_ms = (1000u64 / u64::from(fps)).max(16);
+                        let backoff_ms =
+                            (base_ms * u64::from(1u32 << consecutive_errors.min(4))).min(2000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     }
-                };
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
             }
         })
     }
@@ -934,7 +1187,7 @@ impl WindowStreamSession {
         };
         let target_idle = !self.is_closed()
             && guard.frames_captured > 0
-            && (guard.frames_deduplicated > 0 || last_frame_age_ms >= 1_000);
+            && last_frame_age_ms >= 1_500;
         WindowStreamMetrics {
             session_id: self.session_id.clone(),
             target: guard.config.target.clone(),
@@ -1125,22 +1378,59 @@ fn encode_bounded_stream_frame(
     max_frame_bytes: usize,
     seq: u64,
 ) -> EngineResult<crate::capture::CapturedFrame> {
-    let primary = encode_rgba_image(rgba.clone(), codec.to_capture_format(), 0, seq)?;
-    if primary.data.len() <= max_frame_bytes {
-        return Ok(primary);
-    }
-    if let WindowStreamCodec::Jpeg { quality } = codec {
-        for fallback_q in [quality.min(55), 36u8] {
-            let candidate =
-                encode_rgba_image(rgba.clone(), CaptureFormat::Jpeg { quality: fallback_q }, 0, seq)?;
-            if candidate.data.len() <= max_frame_bytes {
-                return Ok(candidate);
+    match codec {
+        WindowStreamCodec::Bgra8 => {
+            let primary = encode_rgba_image(rgba, CaptureFormat::Bgra8, 0, seq)?;
+            let bgra_cap = (MAX_STREAM_MAX_DIMENSION as usize)
+                * (MAX_STREAM_MAX_DIMENSION as usize)
+                * 4;
+            if primary.data.len() <= max_frame_bytes.max(bgra_cap) {
+                return Ok(primary);
             }
+            Err(RemoteEngineError::InvalidArgument(format!(
+                "encoded bgra8 frame ({} bytes) exceeds maximum raw frame budget ({bgra_cap})",
+                primary.data.len()
+            )))
+        }
+        WindowStreamCodec::Png => {
+            let primary = encode_rgba_image(rgba, CaptureFormat::Png, 0, seq)?;
+            if primary.data.len() <= max_frame_bytes {
+                return Ok(primary);
+            }
+            Err(RemoteEngineError::InvalidArgument(format!(
+                "encoded png frame ({} bytes) exceeds bounded max_frame_bytes ({max_frame_bytes})",
+                primary.data.len()
+            )))
+        }
+        WindowStreamCodec::Jpeg { quality } => {
+            let primary = encode_rgba_image(
+                rgba.clone(),
+                CaptureFormat::Jpeg {
+                    quality: quality.clamp(20, 95),
+                },
+                0,
+                seq,
+            )?;
+            if primary.data.len() <= max_frame_bytes {
+                return Ok(primary);
+            }
+            for fallback_q in [quality.min(55), 36u8] {
+                let candidate = encode_rgba_image(
+                    rgba.clone(),
+                    CaptureFormat::Jpeg {
+                        quality: fallback_q,
+                    },
+                    0,
+                    seq,
+                )?;
+                if candidate.data.len() <= max_frame_bytes {
+                    return Ok(candidate);
+                }
+            }
+            Err(RemoteEngineError::InvalidArgument(format!(
+                "encoded jpeg frame ({} bytes) exceeds bounded max_frame_bytes ({max_frame_bytes})",
+                primary.data.len()
+            )))
         }
     }
-    Err(RemoteEngineError::InvalidArgument(format!(
-        "encoded {} frame ({} bytes) exceeds bounded max_frame_bytes ({max_frame_bytes})",
-        codec.as_str(),
-        primary.data.len()
-    )))
 }

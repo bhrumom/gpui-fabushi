@@ -18,8 +18,9 @@
 mod imp {
     use crate::error::{EngineResult, RemoteEngineError};
     use crate::input::{
-        BackgroundInputOutcome, BackgroundRefusal, MacOsTextSegment, WindowBackgroundRequest,
-        is_modifier_key, macos_virtual_keycode, split_text_for_macos_cgevent,
+        BackgroundInputOutcome, BackgroundRefusal, HumanTakeoverInputKind, MacOsTextSegment,
+        WindowBackgroundRequest, WindowHumanFastInputRequest, is_modifier_key,
+        macos_virtual_keycode, split_text_for_macos_cgevent,
     };
     use core_foundation::array::{CFArray, CFArrayCreate};
     use core_foundation::base::{CFGetTypeID, CFRetain, CFTypeID, CFTypeRef, TCFType, kCFAllocatorDefault};
@@ -44,8 +45,10 @@ mod imp {
     const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
@@ -647,6 +650,12 @@ mod imp {
                             }
                         }
                     }
+                    // On macOS 14+ Sonoma/Sequoia, SLPSSetFrontProcessWithOptions alone can be
+                    // ignored while Fabushi is frontmost; pair with cooperative NSRunningApplication
+                    // activation (`yieldActivationToApplication:`) if frontmost did not transfer.
+                    if frontmost_pid_live() != Some(pid) {
+                        let _ = unsafe { fabushi_ns_activate_pid(pid as i32) };
+                    }
                     return Ok(());
                 }
             }
@@ -949,6 +958,31 @@ mod imp {
             || exec.contains("google chrome")
             || exec.contains("microsoft edge")
             || exec.contains("brave browser")
+    }
+
+    /// Returns `true` when `pid` belongs to an application (e.g. macOS Qt/WeChat/QQ/WeCom or
+    /// Chromium/Electron) whose text input pipeline drops background `CGEventPostToPid` typing
+    /// unless the window is frontmost.
+    pub(crate) fn is_foreground_keyboard_required_pid(pid: u32) -> bool {
+        if is_chromium_or_electron_pid(pid) {
+            return true;
+        }
+        let (bundle_id, exec_path, _) = pid_app_metadata(pid);
+        let bid = bundle_id.unwrap_or_default().to_ascii_lowercase();
+        let exec = exec_path.unwrap_or_default().to_ascii_lowercase();
+        const FG_KB_BUNDLE_PREFIXES: &[&str] = &[
+            "com.tencent.xinwechat",
+            "com.tencent.wechat",
+            "com.tencent.qq",
+            "com.tencent.weworkmac",
+        ];
+        if FG_KB_BUNDLE_PREFIXES.iter().any(|p| bid.starts_with(p)) {
+            return true;
+        }
+        exec.contains("/wechat.app/")
+            || exec.contains("/qq.app/")
+            || exec.contains("/wecom.app/")
+            || exec.contains("/wework.app/")
     }
 
     // ── Background Input Primitives ────────────────────────────────────────────
@@ -1535,6 +1569,15 @@ mod imp {
     }
 
     fn execute_background_type(pid: u32, wid: u32, text: &str) -> Result<String, BackgroundRefusal> {
+        if is_foreground_keyboard_required_pid(pid) {
+            return Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!(
+                    "target app pid {pid} (Qt/WeChat/QQ/WeCom/Chromium/Electron) drops background CGEvent keyboard typing; escalate with delivery='foreground' or delivery='auto'"
+                ),
+                Some("foreground"),
+            ));
+        }
         if crate::input_pacing::needs_clipboard_paste(text) {
             return Err(BackgroundRefusal::new(
                 "background_unavailable",
@@ -1572,6 +1615,8 @@ mod imp {
                 }
             }
         }
+        // Allow target app runloop to drain posted key events before InAppKeyScope::drop deactivates it.
+        std::thread::sleep(Duration::from_millis(20));
         Ok("skylight_keyboard_auth".to_string())
     }
 
@@ -1650,6 +1695,8 @@ mod imp {
                 std::thread::sleep(Duration::from_millis(6));
             }
         }
+        // Allow target app runloop to drain posted key events before InAppKeyScope::drop deactivates it.
+        std::thread::sleep(Duration::from_millis(20));
         Ok("skylight_keyboard_auth".to_string())
     }
 
@@ -1983,17 +2030,507 @@ mod imp {
             detail,
         })
     }
+
+    fn parse_fast_button(button: &str) -> (u32, u32, u32, u32, i64) {
+        match button.trim().to_ascii_lowercase().as_str() {
+            "right" => (
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                K_CG_EVENT_RIGHT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_RIGHT,
+                1i64,
+            ),
+            "middle" | "center" => (
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+                K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                K_CG_EVENT_OTHER_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_CENTER,
+                2i64,
+            ),
+            _ => (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_LEFT,
+                0i64,
+            ),
+        }
+    }
+
+    /// Installs a non-blocking, short-timeout (250ms) focus-steal guard for discrete `MouseDown`
+    /// events without ever sleeping on the input thread, reusing a single slot across rapid clicks.
+    fn install_fast_mouse_down_focus_guard(target_pid: u32) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_FAST_GUARD_LEASE: AtomicU64 = AtomicU64::new(0);
+        const FAST_GUARD_TIMEOUT_MS: u64 = 250;
+
+        if crate::is_headless_test_env() {
+            return;
+        }
+        let Some(restore_pid) = frontmost_pid_live() else {
+            return;
+        };
+        if restore_pid == 0 || (target_pid != 0 && restore_pid == target_pid) {
+            return;
+        }
+        let prev = LAST_FAST_GUARD_LEASE.swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            unsafe {
+                let _ = fabushi_focus_steal_guard_end(prev);
+            }
+        }
+        let lease = unsafe {
+            fabushi_focus_steal_guard_begin(
+                target_pid as i32,
+                restore_pid as i32,
+                FAST_GUARD_TIMEOUT_MS,
+            )
+        };
+        if lease != 0 {
+            LAST_FAST_GUARD_LEASE.store(lease, Ordering::Release);
+        }
+    }
+
+    fn execute_fast_background_text(
+        source: &CfOwned,
+        pid: u32,
+        wid: u32,
+        text: &str,
+    ) -> Result<(), BackgroundRefusal> {
+        for seg in split_text_for_macos_cgevent(text) {
+            match seg {
+                MacOsTextSegment::Return => {
+                    post_bg_key_event(source, pid, wid, 0x24, true, FLAG_NULL, None)?;
+                    std::thread::sleep(Duration::from_millis(2));
+                    post_bg_key_event(source, pid, wid, 0x24, false, FLAG_NULL, None)?;
+                }
+                MacOsTextSegment::Tab => {
+                    post_bg_key_event(source, pid, wid, 0x30, true, FLAG_NULL, None)?;
+                    std::thread::sleep(Duration::from_millis(2));
+                    post_bg_key_event(source, pid, wid, 0x30, false, FLAG_NULL, None)?;
+                }
+                MacOsTextSegment::TextChunk(chunk) => {
+                    let utf16: Vec<u16> = chunk.encode_utf16().collect();
+                    post_bg_key_event(source, pid, wid, 0, true, FLAG_NULL, Some(&utf16))?;
+                    std::thread::sleep(Duration::from_millis(2));
+                    post_bg_key_event(source, pid, wid, 0, false, FLAG_NULL, Some(&utf16))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_fast_background_key(
+        pid: u32,
+        wid: u32,
+        action: &str,
+        key: Option<&str>,
+        text: Option<&str>,
+        modifiers: &[String],
+    ) -> Result<String, BackgroundRefusal> {
+        let source = private_event_source()?;
+        // Zero-sleep AppKit in-app key record so background AppKit text responders accept keystrokes.
+        let _key_scope = InAppKeyScope::enter(pid, wid, false);
+
+        let act = action.trim().to_ascii_lowercase();
+        if act == "release_all" {
+            for code in [0x37u16, 0x36, 0x38, 0x3C, 0x3A, 0x3D, 0x3B, 0x3E] {
+                let _ = post_bg_key_event(&source, pid, wid, code, false, FLAG_NULL, None);
+            }
+            return Ok("skylight_human_fast_key".to_string());
+        }
+
+        if matches!(act.as_str(), "type" | "type_string" | "text")
+            || (act.is_empty() && key.is_none() && text.is_some())
+        {
+            execute_fast_background_text(&source, pid, wid, text.unwrap_or(""))?;
+            return Ok("skylight_human_fast_text".to_string());
+        }
+
+        let Some(raw_key) = key.map(str::trim).filter(|k| !k.is_empty()) else {
+            if let Some(txt) = text.filter(|t| !t.is_empty()) {
+                execute_fast_background_text(&source, pid, wid, txt)?;
+                return Ok("skylight_human_fast_text".to_string());
+            }
+            return Err(BackgroundRefusal::new(
+                "invalid_argument",
+                format!("human fast key action '{act}' requires 'key' or 'text'"),
+                None::<&str>,
+            ));
+        };
+
+        let (keycode, extra_flags) = if raw_key == "+" || raw_key.eq_ignore_ascii_case("plus") {
+            (0x18u16, FLAG_SHIFT)
+        } else {
+            let code = macos_virtual_keycode(raw_key).ok_or_else(|| {
+                BackgroundRefusal::new(
+                    "invalid_argument",
+                    format!("unsupported macOS virtual key '{raw_key}'"),
+                    None::<&str>,
+                )
+            })?;
+            (code, FLAG_NULL)
+        };
+
+        if is_modifier_key(raw_key) {
+            let flag = modifier_flags_from_list(&[raw_key.to_string()]);
+            match act.as_str() {
+                "key_down" | "down" => {
+                    post_bg_key_event(&source, pid, wid, keycode, true, flag, None)?;
+                }
+                "key_up" | "up" => {
+                    post_bg_key_event(&source, pid, wid, keycode, false, FLAG_NULL, None)?;
+                }
+                _ => {
+                    post_bg_key_event(&source, pid, wid, keycode, true, flag, None)?;
+                    std::thread::sleep(Duration::from_millis(2));
+                    post_bg_key_event(&source, pid, wid, keycode, false, FLAG_NULL, None)?;
+                }
+            }
+            return Ok("skylight_human_fast_key".to_string());
+        }
+
+        let is_down_only = matches!(act.as_str(), "key_down" | "down");
+        let is_up_only = matches!(act.as_str(), "key_up" | "up");
+        let is_pair = !is_down_only && !is_up_only;
+
+        let mut mod_list: Vec<(u16, u64)> = Vec::new();
+        let mut active_flags = extra_flags;
+        for m in modifiers {
+            if let Some((mc, mf)) = modifier_keycode_and_flag(m) {
+                if !mod_list.iter().any(|&(c, _)| c == mc) {
+                    mod_list.push((mc, mf));
+                }
+            }
+        }
+
+        if is_pair {
+            for &(mc, mf) in &mod_list {
+                active_flags |= mf;
+                post_bg_key_event(&source, pid, wid, mc, true, active_flags, None)?;
+            }
+        } else {
+            active_flags |= modifier_flags_from_list(modifiers);
+        }
+
+        if !is_up_only {
+            post_bg_key_event(&source, pid, wid, keycode, true, active_flags, None)?;
+        }
+        if is_pair {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !is_down_only {
+            let up_flags = active_flags & !FLAG_COMMAND;
+            post_bg_key_event(&source, pid, wid, keycode, false, up_flags, None)?;
+        }
+
+        if is_pair {
+            for &(mc, mf) in mod_list.iter().rev() {
+                active_flags &= !mf;
+                post_bg_key_event(&source, pid, wid, mc, false, active_flags, None)?;
+            }
+        }
+
+        Ok("skylight_human_fast_key".to_string())
+    }
+
+    /// Zero-sleep human takeover background window input delivery for macOS (`SLEventPostToPid`).
+    ///
+    /// Delivers discrete `MouseMove` (or `*MouseDragged`), `MouseDown`, `MouseUp`, `Scroll`, and
+    /// `Key` events with 0ms pointer/scroll sleep, no `mouse_primer` / `click_gap` / trailing 35ms
+    /// settle, and a non-blocking short-timeout `FocusStealGuard` on `MouseDown` only.
+    pub fn execute_window_background_human_fast(
+        req: &WindowHumanFastInputRequest,
+    ) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(BackgroundRefusal::new(
+                "permission_denied",
+                "macOS Accessibility permission is required for background window input",
+                None::<&str>,
+            ));
+        }
+        let wid = u32::try_from(req.window_id)
+            .ok()
+            .filter(|&w| w != 0)
+            .ok_or_else(|| {
+                BackgroundRefusal::new(
+                    "window_not_found",
+                    format!("invalid macOS CGWindowID {}", req.window_id),
+                    None::<&str>,
+                )
+            })?;
+        if req.pid == 0 {
+            return Err(BackgroundRefusal::new(
+                "window_not_found",
+                "target PID must be non-zero",
+                None::<&str>,
+            ));
+        }
+
+        let bounds = if let Some(b) = req.window_bounds.filter(|b| b[2] > 0 && b[3] > 0) {
+            b
+        } else {
+            let live_desc = describe_window_by_id(wid).ok_or_else(|| {
+                BackgroundRefusal::new(
+                    "window_not_found",
+                    format!("macOS window {wid} no longer exists"),
+                    None::<&str>,
+                )
+            })?;
+            if live_desc.pid != req.pid {
+                return Err(BackgroundRefusal::new(
+                    "owner_pid_mismatch",
+                    format!(
+                        "macOS window {wid} is owned by pid {}, not requested pid {}",
+                        live_desc.pid, req.pid
+                    ),
+                    None::<&str>,
+                ));
+            }
+            if live_desc.bounds[2] <= 0 || live_desc.bounds[3] <= 0 {
+                return Err(BackgroundRefusal::new(
+                    "minimized_or_hidden_window",
+                    format!("macOS window {wid} has empty bounds {:?}", live_desc.bounds),
+                    Some("foreground"),
+                ));
+            }
+            live_desc.bounds
+        };
+
+        let resolve_xy = |x: i32, y: i32| -> ((f64, f64), (f64, f64)) {
+            let lx = f64::from(x);
+            let ly = f64::from(y);
+            let sx = f64::from(bounds[0]) + lx;
+            let sy = f64::from(bounds[1]) + ly;
+            ((sx, sy), (lx, ly))
+        };
+
+        match &req.kind {
+            HumanTakeoverInputKind::MouseMove {
+                x,
+                y,
+                pressed_button,
+                modifiers,
+            } => {
+                let ((sx, sy), (lx, ly)) = resolve_xy(*x, *y);
+                let source = private_event_source()?;
+                let flags = modifier_flags_from_list(modifiers);
+                let group_id = next_click_group_id();
+                let route = if let Some(btn_str) =
+                    pressed_button.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let (_, drag_ty, _, cg_btn, btn_num) = parse_fast_button(btn_str);
+                    build_and_post_mouse_event(
+                        &source,
+                        req.pid,
+                        wid,
+                        drag_ty,
+                        cg_btn,
+                        (sx, sy),
+                        (lx, ly),
+                        3,
+                        1,
+                        btn_num,
+                        0,
+                        group_id,
+                        flags,
+                    )?;
+                    "skylight_human_fast_drag"
+                } else {
+                    build_and_post_mouse_event(
+                        &source,
+                        req.pid,
+                        wid,
+                        K_CG_EVENT_MOUSE_MOVED,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        (sx, sy),
+                        (lx, ly),
+                        2,
+                        0,
+                        0,
+                        3,
+                        group_id,
+                        flags,
+                    )?;
+                    "skylight_human_fast_move"
+                };
+                let pos = (sx.round() as i32, sy.round() as i32);
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: Some(pos),
+                    focus_restored: false,
+                    route: route.to_string(),
+                    detail: format!(
+                        "fast {route} delivered to pid={} window_id={} at ({}, {})",
+                        req.pid, wid, pos.0, pos.1
+                    ),
+                })
+            }
+            HumanTakeoverInputKind::MouseDown {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                install_fast_mouse_down_focus_guard(req.pid);
+                let ((sx, sy), (lx, ly)) = resolve_xy(*x, *y);
+                let (down_ty, _, _, cg_btn, btn_num) = parse_fast_button(button);
+                let source = private_event_source()?;
+                let flags = modifier_flags_from_list(modifiers);
+                let group_id = next_click_group_id();
+                let click_state = i64::from((*click_count).max(1));
+                build_and_post_mouse_event(
+                    &source,
+                    req.pid,
+                    wid,
+                    down_ty,
+                    cg_btn,
+                    (sx, sy),
+                    (lx, ly),
+                    3,
+                    click_state,
+                    btn_num,
+                    3,
+                    group_id,
+                    flags,
+                )?;
+                let pos = (sx.round() as i32, sy.round() as i32);
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: Some(pos),
+                    focus_restored: false,
+                    route: "skylight_human_fast_mouse_down".to_string(),
+                    detail: format!(
+                        "fast mouse_down ({button}, clicks={click_state}) delivered to pid={} window_id={} at ({}, {})",
+                        req.pid, wid, pos.0, pos.1
+                    ),
+                })
+            }
+            HumanTakeoverInputKind::MouseUp {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                let ((sx, sy), (lx, ly)) = resolve_xy(*x, *y);
+                let (_, _, up_ty, cg_btn, btn_num) = parse_fast_button(button);
+                let source = private_event_source()?;
+                let flags = modifier_flags_from_list(modifiers);
+                let group_id = next_click_group_id();
+                let click_state = i64::from((*click_count).max(1));
+                build_and_post_mouse_event(
+                    &source,
+                    req.pid,
+                    wid,
+                    up_ty,
+                    cg_btn,
+                    (sx, sy),
+                    (lx, ly),
+                    3,
+                    click_state,
+                    btn_num,
+                    3,
+                    group_id,
+                    flags,
+                )?;
+                let pos = (sx.round() as i32, sy.round() as i32);
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: Some(pos),
+                    focus_restored: false,
+                    route: "skylight_human_fast_mouse_up".to_string(),
+                    detail: format!(
+                        "fast mouse_up ({button}, clicks={click_state}) delivered to pid={} window_id={} at ({}, {})",
+                        req.pid, wid, pos.0, pos.1
+                    ),
+                })
+            }
+            HumanTakeoverInputKind::Scroll {
+                x,
+                y,
+                dx,
+                dy,
+                modifiers,
+            } => {
+                let ((sx, sy), (lx, ly)) = resolve_xy(*x, *y);
+                let source = private_event_source()?;
+                let group_id = next_click_group_id();
+                let ev = CfOwned::new(unsafe {
+                    CGEventCreateScrollWheelEvent2(
+                        source.as_ptr(),
+                        K_CG_SCROLL_EVENT_UNIT_LINE,
+                        2,
+                        (*dy).clamp(-120, 120),
+                        (*dx).clamp(-120, 120),
+                        0,
+                    )
+                })
+                .ok_or_else(|| {
+                    BackgroundRefusal::new(
+                        "background_unavailable",
+                        "CGEventCreateScrollWheelEvent2 returned NULL",
+                        Some("foreground"),
+                    )
+                })?;
+                let ptr = ev.as_ptr();
+                unsafe {
+                    CGEventSetFlags(ptr, modifier_flags_from_list(modifiers));
+                    CGEventSetLocation(ptr, CgPoint { x: sx, y: sy });
+                }
+                stamp_window_location(ptr, lx, ly);
+                stamp_int_field(ptr, 40, i64::from(req.pid));
+                stamp_int_field(ptr, 51, i64::from(wid));
+                stamp_int_field(ptr, 58, group_id);
+                stamp_int_field(ptr, 91, i64::from(wid));
+                stamp_int_field(ptr, 92, i64::from(wid));
+                post_event_to_pid(req.pid, ptr, false);
+                let pos = (sx.round() as i32, sy.round() as i32);
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: Some(pos),
+                    focus_restored: false,
+                    route: "skylight_human_fast_scroll".to_string(),
+                    detail: format!(
+                        "fast scroll ({dx}, {dy}) delivered to pid={} window_id={} at ({}, {})",
+                        req.pid, wid, pos.0, pos.1
+                    ),
+                })
+            }
+            HumanTakeoverInputKind::Key {
+                action,
+                key,
+                text,
+                modifiers,
+            } => {
+                let route = execute_fast_background_key(
+                    req.pid,
+                    wid,
+                    action,
+                    key.as_deref(),
+                    text.as_deref(),
+                    modifiers,
+                )?;
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: None,
+                    focus_restored: false,
+                    route,
+                    detail: format!(
+                        "fast key action='{action}' key={key:?} delivered to pid={} window_id={}",
+                        req.pid, wid
+                    ),
+                })
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    FocusStealGuard, current_cursor_position, execute_window_background, frontmost_pid_live,
-    install_focus_steal_guard, make_exact_window_key, restore_cursor_position,
-    supports_background_window_input,
+    FocusStealGuard, current_cursor_position, execute_window_background,
+    execute_window_background_human_fast, frontmost_pid_live, install_focus_steal_guard,
+    make_exact_window_key, restore_cursor_position, supports_background_window_input,
 };
 
 #[cfg(target_os = "macos")]
 pub(crate) use imp::{
-    describe_window_by_id, is_chromium_or_electron_pid, pid_app_metadata,
-    skylight_hw_capture_window, skylight_window_is_off_active_space,
+    describe_window_by_id, is_chromium_or_electron_pid, is_foreground_keyboard_required_pid,
+    pid_app_metadata, skylight_hw_capture_window, skylight_window_is_off_active_space,
 };

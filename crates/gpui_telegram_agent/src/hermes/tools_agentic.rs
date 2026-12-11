@@ -22,8 +22,8 @@ use fabushi_harness::computer_use::{
     ComputerUsePermissionMode, ComputerUsePolicyGate, CuaActionEffect, CuaBatchExecutionPlan,
     CuaBatchInterruptReason, CuaBatchObserveConfig, CuaBatchRequest, CuaBatchResult, CuaBatchStep,
     CuaBatchStepOutcome, CuaDriverSidecarConfig, CuaFlowOp, CuaScriptFlowRunner,
-    CuaTrajectoryBudgetGuard, LiveComputerUseCoordinator, OperatorNormalizer, RecoveryHintContext,
-    SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
+    CuaTrajectoryBudgetGuard, LiveComputerUseCoordinator, OperatorNormalizer, PlannedBatchStep,
+    RecoveryHintContext, SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
     TeleportManifestProposalRequest, build_recovery_hint_and_next_call,
     detect_mid_batch_focus_or_dialog_shift, find_unique_stale_token_replacement,
     is_stale_element_token_error,
@@ -2347,8 +2347,17 @@ fn build_rich_action_from_args(action: &str, args: &Value) -> Option<RichCuaActi
             (!strokes.is_empty()).then_some(RichCuaAction::ParallelMouseDrag { strokes })
         }
         "focus_and_type" => {
-            let x = args.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok())?;
-            let y = args.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok())?;
+            let coord_arr = args.get("coordinate").and_then(Value::as_array);
+            let x = args
+                .get("x")
+                .or_else(|| coord_arr.and_then(|a| a.first()))
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())?;
+            let y = args
+                .get("y")
+                .or_else(|| coord_arr.and_then(|a| a.get(1)))
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())?;
             let text = args
                 .get("text")
                 .or_else(|| args.get("value"))
@@ -2457,6 +2466,10 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
             let Ok(mut broker) = ctx.computer_broker.lock() else {
                 return HermesToolResult::err("computer_use", "ComputerLeaseBroker lock poisoned");
             };
+            let target_device = broker
+                .active_lease()
+                .map(|l| l.target_device_id.clone())
+                .unwrap_or_else(|| "local:desktop".to_string());
             let lease_id = args
                 .get("lease_id")
                 .and_then(|v| v.as_str())
@@ -2464,6 +2477,18 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 .or_else(|| broker.active_lease().map(|l| l.lease_id.clone()))
                 .unwrap_or_default();
             let ok = broker.release_lease(&lease_id);
+            if ok {
+                if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                    let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+                    coord.emit_stream_closed(
+                        ctx.session_id.clone(),
+                        bound_chat_id,
+                        target_device,
+                        StreamTargetKind::Desktop { display_id: None },
+                        "lease_released",
+                    );
+                }
+            }
             HermesToolResult::ok(
                 "computer_use",
                 format!("Released lease '{lease_id}': {ok}"),
@@ -4807,6 +4832,129 @@ fn flatten_flow_ops_to_steps(ops: &[CuaFlowOp], out: &mut Vec<CuaBatchStep>) {
     }
 }
 
+fn is_explicit_window_activation_step(planned: &PlannedBatchStep) -> bool {
+    match planned.action.as_str() {
+        "activate" | "focus_window" | "raise" => true,
+        "window_manage" => {
+            let op = planned
+                .step
+                .raw_args
+                .as_ref()
+                .and_then(|v| v.get("op").or_else(|| v.get("window_op")))
+                .and_then(Value::as_str)
+                .unwrap_or("activate");
+            matches!(
+                op.trim().to_ascii_lowercase().as_str(),
+                "activate" | "focus" | "raise"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Identifies a single `ActionTarget::Window { pid, window_id }` in a multi-step batch that runs
+/// a focus-setting step (`click` / `Cmd+F` / `hotkey` / `focus`) followed by keyboard input
+/// (`type` / `key` / `hotkey` / `focus_and_type`) without any step explicitly demanding strict
+/// `Background` delivery.
+///
+/// Pre-activating that window ONCE before Step 0 keeps `prior_pid == target_pid` across every
+/// step in the batch so `FocusGuard` NEVER snaps focus back to Fabushi between `click`/`Cmd+F`
+/// and `type` (which previously blurred/closed WeChat & Qt search boxes mid-batch!).
+fn batch_window_needing_contiguous_focus(steps: &[PlannedBatchStep]) -> Option<(u32, u64)> {
+    let mut candidate: Option<(u32, u64)> = None;
+    let mut saw_focus_primer = false;
+    let mut saw_subsequent_keyboard = false;
+
+    for s in steps {
+        if s.action == "wait" {
+            continue;
+        }
+        let ActionTarget::Window { pid, window_id } = s.target else {
+            continue;
+        };
+        if s.delivery == InputDeliveryMode::Background {
+            return None;
+        }
+        if let Some((cpid, cwid)) = candidate {
+            if cpid != pid || cwid != window_id {
+                continue;
+            }
+        } else {
+            candidate = Some((pid, window_id));
+        }
+
+        let act = s.action.as_str();
+        let is_keyboard = matches!(
+            act,
+            "type" | "type_string" | "text" | "key" | "key_press" | "press" | "hotkey" | "focus_and_type"
+        );
+        let is_focus_primer = matches!(
+            act,
+            "click"
+                | "left_click"
+                | "double_click"
+                | "triple_click"
+                | "focus"
+                | "hotkey"
+                | "key"
+                | "key_press"
+                | "press"
+                | "focus_and_type"
+                | "activate"
+                | "focus_window"
+                | "raise"
+        );
+        if saw_focus_primer && is_keyboard {
+            saw_subsequent_keyboard = true;
+        }
+        if is_focus_primer {
+            saw_focus_primer = true;
+        }
+    }
+
+    if saw_subsequent_keyboard {
+        candidate
+    } else {
+        None
+    }
+}
+
+/// Filters `detect_mid_batch_focus_or_dialog_shift` output so routine background execution,
+/// intentional `FocusGuard` focus restoration, or Fabushi itself holding foreground focus NEVER
+/// cause false-positive `FocusShifted` batch aborts, while genuine unexpected modals
+/// (`DialogOpened`) and third-party foreground hijacks (e.g. 1Password/system auth) still stop.
+#[allow(clippy::too_many_arguments)]
+fn filter_mid_batch_interrupt(
+    raw_shift: Option<CuaBatchInterruptReason>,
+    after_windows: &[WindowInfoDto],
+    initial_focused_window: Option<(u32, u64)>,
+    target_expected_foreground: bool,
+    step_delivered_background: bool,
+    step_focus_restored: bool,
+    self_pid: u32,
+) -> Option<CuaBatchInterruptReason> {
+    match raw_shift? {
+        dialog @ CuaBatchInterruptReason::DialogOpened { .. } => Some(dialog),
+        shift @ CuaBatchInterruptReason::FocusShifted { to_window_id, .. } => {
+            if !target_expected_foreground || step_delivered_background || step_focus_restored {
+                return None;
+            }
+            let focused_pid = after_windows
+                .iter()
+                .find(|w| w.window_id == to_window_id)
+                .map(|w| w.pid);
+            if focused_pid == Some(self_pid) {
+                return None;
+            }
+            if initial_focused_window.is_some_and(|(_, init_wid)| init_wid == to_window_id) {
+                return None;
+            }
+            Some(shift)
+        }
+        other => Some(other),
+    }
+}
+
 async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let args = sanitize_cua_tool_args(&raw_args);
     let (provider, user_id, bot_id) =
@@ -4999,28 +5147,121 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
         ActionTarget::Window { pid, window_id } => Some((pid, window_id)),
         ActionTarget::Desktop { .. } => None,
     });
-    let initial_window_ids: Option<Vec<u64>> = if plan.detect_focus_or_dialog_shift {
-        if let Some((pid, _)) = primary_window_target {
-            match CuaExecutor::list_windows_via_provider(
+    let (initial_window_ids, initial_focused_window): (Option<Vec<u64>>, Option<(u32, u64)>) =
+        if plan.detect_focus_or_dialog_shift {
+            if let Some((pid, _)) = primary_window_target {
+                match CuaExecutor::list_windows_via_provider(
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    resolved_node.clone(),
+                    None,
+                )
+                .await
+                {
+                    Ok(out) if out.ok => serde_json::from_str::<Vec<WindowInfoDto>>(&out.stdout)
+                        .ok()
+                        .map(|wins| {
+                            let focused = wins
+                                .iter()
+                                .find(|w| w.focused && !w.minimized)
+                                .map(|w| (w.pid, w.window_id));
+                            let ids = wins
+                                .into_iter()
+                                .filter(|w| w.pid == pid)
+                                .map(|w| w.window_id)
+                                .collect();
+                            (Some(ids), focused)
+                        })
+                        .unwrap_or((None, None)),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+    let mut target_expected_foreground = primary_window_target
+        .zip(initial_focused_window)
+        .is_some_and(|((pid, _), (fp, _))| fp == pid);
+
+    // Pre-activate once before a multi-step focus-primer -> keyboard batch (e.g. click/Cmd+F ->
+    // type -> Return) so FocusGuard sees `prior_pid == target_pid` and NEVER snaps focus back to
+    // Fabushi between steps (which would blur/close WeChat/Qt/Electron search popovers).
+    let mut contiguous_focus_active: Option<(u32, u64)> = None;
+    if let Some((fpid, fwid)) = batch_window_needing_contiguous_focus(&plan.steps) {
+        let already_activates_first = plan
+            .steps
+            .iter()
+            .find(|s| s.action != "wait")
+            .is_some_and(is_explicit_window_activation_step);
+        if already_activates_first {
+            contiguous_focus_active = Some((fpid, fwid));
+        } else {
+            let activate_req = TargetedCuaRequest {
+                session_id: ctx.session_id.clone(),
+                target: ActionTarget::Window {
+                    pid: fpid,
+                    window_id: fwid,
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "activate".to_string(),
+                element_token: None,
+                x: None,
+                y: None,
+                end_x: None,
+                end_y: None,
+                scroll_x: None,
+                scroll_y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            };
+            let activate_opts = TargetedCuaV2Options {
+                som_id: None,
+                capture_id: None,
+                coord_space: None,
+                include_post_screenshot: Some(false),
+                rich_action: None,
+                button: None,
+            };
+            match CuaExecutor::execute_targeted_action_with_options_via_provider(
+                &activate_req,
+                &activate_opts,
+                &lease,
+                generation,
                 provider.as_ref(),
                 user_id,
                 bot_id,
                 resolved_node.clone(),
-                Some(pid),
             )
             .await
             {
-                Ok(out) if out.ok => serde_json::from_str::<Vec<WindowInfoDto>>(&out.stdout)
-                    .ok()
-                    .map(|wins| wins.into_iter().map(|w| w.window_id).collect()),
-                _ => None,
+                Ok(out) if out.ok => {
+                    contiguous_focus_active = Some((fpid, fwid));
+                    target_expected_foreground = true;
+                }
+                Ok(out) => {
+                    let err_low = out.stderr.to_ascii_lowercase();
+                    if err_low.contains("preempted") || err_low.contains("focus_activation_failed")
+                    {
+                        return build_cua_error_result("computer_run_steps", &out.stderr);
+                    }
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    let err_low = err_str.to_ascii_lowercase();
+                    if err_low.contains("preempted") || err_low.contains("focus_activation_failed")
+                    {
+                        return build_cua_error_result("computer_run_steps", &err_str);
+                    }
+                }
             }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+    }
 
     let explicit_bounds = parse_bounds_from_args(&args);
     let batch_started = std::time::Instant::now();
@@ -5031,6 +5272,16 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
         let step_started = std::time::Instant::now();
         let step = &planned.step;
         let stream_target = action_target_to_stream_target(&planned.target, &args);
+        let effective_delivery = match (&planned.target, contiguous_focus_active) {
+            (ActionTarget::Window { pid, window_id }, Some((fpid, fwid)))
+                if *pid == fpid
+                    && *window_id == fwid
+                    && planned.delivery == InputDeliveryMode::Auto =>
+            {
+                InputDeliveryMode::Foreground
+            }
+            _ => planned.delivery,
+        };
 
         if planned.action == "wait" {
             let ms = step.wait_ms.unwrap_or(200).min(10_000);
@@ -5072,7 +5323,7 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
                         cx,
                         cy,
                         &planned.action,
-                        planned.delivery,
+                        effective_delivery,
                         &stream_target,
                         step.key.as_deref(),
                         &step.modifiers,
@@ -5084,17 +5335,46 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
 
         let active_token = step.element_token.clone();
         let mut healed_token: Option<String> = None;
-        let rich_action = step.rich_action.clone().or_else(|| {
-            step.raw_args
-                .as_ref()
-                .and_then(|v| build_rich_action_from_args(&planned.action, v))
-        });
+        let rich_action = step
+            .rich_action
+            .clone()
+            .or_else(|| {
+                step.raw_args
+                    .as_ref()
+                    .and_then(|v| build_rich_action_from_args(&planned.action, v))
+            })
+            .or_else(|| {
+                if planned.action == "focus_and_type" {
+                    let (Some(x), Some(y)) = (step.x, step.y) else {
+                        return None;
+                    };
+                    Some(RichCuaAction::FocusAndType {
+                        x,
+                        y,
+                        text: step.text.clone().unwrap_or_default(),
+                        replace: step
+                            .raw_args
+                            .as_ref()
+                            .and_then(|v| v.get("replace"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        submit_enter: step
+                            .raw_args
+                            .as_ref()
+                            .and_then(|v| v.get("submit_enter"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                } else {
+                    None
+                }
+            });
 
         let attempt_exec = |token_opt: Option<String>| {
             let targeted_req = TargetedCuaRequest {
                 session_id: ctx.session_id.clone(),
                 target: planned.target.clone(),
-                delivery: planned.delivery,
+                delivery: effective_delivery,
                 action: planned.action.clone(),
                 element_token: token_opt,
                 x: step.x,
@@ -5473,6 +5753,25 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
         };
 
         let step_ok = outcome.ok;
+        let step_delivered_bg = outcome
+            .data
+            .as_ref()
+            .and_then(|v| v.get("delivered_mode"))
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("background"));
+        let step_focus_restored = outcome
+            .data
+            .as_ref()
+            .and_then(|v| v.get("focus_restored"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if step_ok {
+            if is_explicit_window_activation_step(planned) {
+                target_expected_foreground = true;
+            } else if step_focus_restored {
+                target_expected_foreground = false;
+            }
+        }
         outcomes.push(outcome);
         if !step_ok && plan.stop_on_first_failure {
             if interrupted_by.is_none() {
@@ -5502,11 +5801,20 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
                         if let Ok(after_wins) =
                             serde_json::from_str::<Vec<WindowInfoDto>>(&win_out.stdout)
                         {
-                            if let Some(shift) = detect_mid_batch_focus_or_dialog_shift(
+                            let raw_shift = detect_mid_batch_focus_or_dialog_shift(
                                 pid,
                                 wid,
                                 before_ids,
                                 &after_wins,
+                            );
+                            if let Some(shift) = filter_mid_batch_interrupt(
+                                raw_shift,
+                                &after_wins,
+                                initial_focused_window,
+                                target_expected_foreground,
+                                step_delivered_bg,
+                                step_focus_restored,
+                                std::process::id(),
                             ) {
                                 interrupted_by = Some(shift);
                                 break;
@@ -8459,6 +8767,303 @@ mod cua_v2_tests {
             b2.output.contains("budget_exceeded") && b2.output.contains("max_steps"),
             "expected budget_exceeded in res.output, got: {}",
             b2.output
+        );
+    }
+
+    #[tokio::test]
+    async fn cua_batch_focus_filter_contiguous_focus_focus_and_type_coords_and_release_cleanup() {
+        use gpui_telegram_proto::computer_contracts::ComputerWindowStreamEventKind;
+
+        // 1. filter_mid_batch_interrupt suppresses false-positive FocusShifted when Fabushi is
+        //    frontmost, target wasn't foreground, or FocusGuard restored focus, while still
+        //    stopping on genuine 3rd-party hijacks and DialogOpened.
+        let fabushi_pid = 9001u32;
+        let wechat_pid = 4242u32;
+        let after_fabushi_front = vec![
+            WindowInfoDto {
+                pid: wechat_pid,
+                window_id: 77,
+                title: "WeChat".into(),
+                app_name: "WeChat".into(),
+                focused: false,
+                minimized: false,
+                ..Default::default()
+            },
+            WindowInfoDto {
+                pid: fabushi_pid,
+                window_id: 10,
+                title: "Fabushi".into(),
+                app_name: "Fabushi".into(),
+                focused: true,
+                minimized: false,
+                ..Default::default()
+            },
+        ];
+        let raw_fabushi = detect_mid_batch_focus_or_dialog_shift(
+            wechat_pid,
+            77,
+            &[77],
+            &after_fabushi_front,
+        );
+        assert!(matches!(
+            raw_fabushi,
+            Some(CuaBatchInterruptReason::FocusShifted { .. })
+        ));
+        // Background/not-expected-foreground/focus_restored/self_pid must NOT abort!
+        assert_eq!(
+            filter_mid_batch_interrupt(
+                raw_fabushi.clone(),
+                &after_fabushi_front,
+                Some((fabushi_pid, 10)),
+                false,
+                false,
+                false,
+                fabushi_pid,
+            ),
+            None
+        );
+        assert_eq!(
+            filter_mid_batch_interrupt(
+                raw_fabushi.clone(),
+                &after_fabushi_front,
+                Some((wechat_pid, 77)),
+                true,
+                true,
+                false,
+                fabushi_pid,
+            ),
+            None
+        );
+        assert_eq!(
+            filter_mid_batch_interrupt(
+                raw_fabushi.clone(),
+                &after_fabushi_front,
+                Some((wechat_pid, 77)),
+                true,
+                false,
+                true,
+                fabushi_pid,
+            ),
+            None
+        );
+        assert_eq!(
+            filter_mid_batch_interrupt(
+                raw_fabushi,
+                &after_fabushi_front,
+                Some((wechat_pid, 77)),
+                true,
+                false,
+                false,
+                fabushi_pid,
+            ),
+            None,
+            "returning focus to self_pid (Fabushi) must not abort batch"
+        );
+
+        // Genuine 3rd-party hijack (1Password) while target was expected foreground MUST abort.
+        let after_1pass = vec![
+            WindowInfoDto {
+                pid: wechat_pid,
+                window_id: 77,
+                title: "WeChat".into(),
+                app_name: "WeChat".into(),
+                focused: false,
+                minimized: false,
+                ..Default::default()
+            },
+            WindowInfoDto {
+                pid: 8888,
+                window_id: 500,
+                title: "1Password".into(),
+                app_name: "1Password".into(),
+                focused: true,
+                minimized: false,
+                ..Default::default()
+            },
+        ];
+        let raw_1pass = detect_mid_batch_focus_or_dialog_shift(wechat_pid, 77, &[77], &after_1pass);
+        assert!(matches!(
+            filter_mid_batch_interrupt(
+                raw_1pass,
+                &after_1pass,
+                Some((fabushi_pid, 10)),
+                true,
+                false,
+                false,
+                fabushi_pid,
+            ),
+            Some(CuaBatchInterruptReason::FocusShifted { to_window_id: 500, .. })
+        ));
+
+        // DialogOpened on target PID ALWAYS interrupts even in background mode.
+        let dialog_shift = Some(CuaBatchInterruptReason::DialogOpened {
+            window_id: 99,
+            title: "Save?".into(),
+        });
+        assert!(matches!(
+            filter_mid_batch_interrupt(
+                dialog_shift,
+                &after_fabushi_front,
+                Some((fabushi_pid, 10)),
+                false,
+                true,
+                true,
+                fabushi_pid,
+            ),
+            Some(CuaBatchInterruptReason::DialogOpened { window_id: 99, .. })
+        ));
+
+        // 2. batch_window_needing_contiguous_focus detects focus-primer -> keyboard chains
+        //    and respects explicit Background delivery.
+        let mk_plan = |delivery: Option<InputDeliveryMode>, steps: Vec<CuaBatchStep>| {
+            CuaBatchExecutionPlan::compile(&CuaBatchRequest {
+                session_id: "s".into(),
+                target: Some(ActionTarget::Window {
+                    pid: wechat_pid,
+                    window_id: 77,
+                }),
+                delivery,
+                steps,
+                ..Default::default()
+            })
+            .expect("compile plan")
+        };
+        let search_plan = mk_plan(
+            None,
+            vec![
+                CuaBatchStep {
+                    action: "click".into(),
+                    x: Some(110),
+                    y: Some(55),
+                    ..Default::default()
+                },
+                CuaBatchStep {
+                    action: "type".into(),
+                    text: Some("bhrum".into()),
+                    ..Default::default()
+                },
+                CuaBatchStep {
+                    action: "key".into(),
+                    key: Some("Return".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            batch_window_needing_contiguous_focus(&search_plan.steps),
+            Some((wechat_pid, 77))
+        );
+        let strict_bg_plan = mk_plan(
+            Some(InputDeliveryMode::Background),
+            vec![
+                CuaBatchStep {
+                    action: "click".into(),
+                    x: Some(110),
+                    y: Some(55),
+                    ..Default::default()
+                },
+                CuaBatchStep {
+                    action: "type".into(),
+                    text: Some("bhrum".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            batch_window_needing_contiguous_focus(&strict_bg_plan.steps),
+            None,
+            "strict Background batch must never pre-activate foreground"
+        );
+        let scroll_only_plan = mk_plan(
+            None,
+            vec![
+                CuaBatchStep {
+                    action: "scroll".into(),
+                    scroll_y: Some(-5),
+                    ..Default::default()
+                },
+                CuaBatchStep {
+                    action: "scroll".into(),
+                    scroll_y: Some(-5),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(batch_window_needing_contiguous_focus(&scroll_only_plan.steps), None);
+
+        // 3. build_rich_action_from_args supports coordinate:[x,y] for focus_and_type.
+        let ft = build_rich_action_from_args(
+            "focus_and_type",
+            &json!({
+                "coordinate": [120, 55],
+                "text": "bhrum",
+                "replace": true,
+                "submit_enter": true
+            }),
+        )
+        .expect("focus_and_type rich action parsed");
+        assert_eq!(
+            ft,
+            RichCuaAction::FocusAndType {
+                x: 120,
+                y: 55,
+                text: "bhrum".into(),
+                replace: true,
+                submit_enter: true,
+            }
+        );
+
+        // 4. release_lease emits StreamClosed so floating window & native cursor overlay clear.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(
+                ComputerUsePermissionMode::Standard,
+                Arc::new(ApprovalLedger::new()),
+            )
+            .expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = Arc::new(LiveComputerUseCoordinator::new(
+            gate,
+            caps,
+            CuaDriverSidecarConfig::default(),
+        ));
+        let mut rx = coord.subscribe_stream_events();
+        let mut ctx =
+            HermesToolContext::new(tmp.path()).with_computer_use_coordinator(Arc::clone(&coord));
+        ctx.session_id = "sess-release-clean".into();
+        ctx.chat_id = Some(777);
+
+        let acq = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "acquire_lease", "device_id": "local:mac-test" }),
+            &ctx,
+        )
+        .await;
+        assert!(acq.success);
+        let rel = execute_agentic_tool("computer_use", json!({ "action": "release_lease" }), &ctx)
+            .await;
+        assert!(rel.success);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                ComputerWindowStreamEventKind::StreamClosed { reason } if reason == "lease_released"
+            ) && e.bound_chat_id == Some(777)),
+            "release_lease must emit StreamClosed(lease_released) for bound chat"
         );
     }
 }

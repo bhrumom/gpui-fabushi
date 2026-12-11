@@ -15,7 +15,10 @@
 //!   focus-stealing prevention).
 
 use crate::error::{EngineResult, RemoteEngineError};
-use crate::input::{BackgroundInputOutcome, BackgroundRefusal, WindowBackgroundRequest};
+use crate::input::{
+    BackgroundInputOutcome, BackgroundRefusal, HumanTakeoverInputKind, WindowBackgroundRequest,
+    WindowHumanFastInputRequest,
+};
 use std::io::Read;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -437,6 +440,267 @@ pub fn execute_window_background(
         route: "x11_send_event".to_string(),
         detail,
     })
+}
+
+/// Zero-sleep single-window human takeover input delivery for Linux X11 (`XSendEvent` direct).
+pub fn execute_window_background_human_fast(
+    req: &WindowHumanFastInputRequest,
+) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+    if is_pure_wayland() {
+        return Err(BackgroundRefusal {
+            code: "background_unavailable".to_string(),
+            reason: "Wayland security model blocks unfocused background pointer/keyboard injection"
+                .to_string(),
+            recommended_escalation: Some("foreground".to_string()),
+        });
+    }
+    let (conn, screen_num) = RustConnection::connect(None).map_err(|e| BackgroundRefusal {
+        code: "background_unavailable".to_string(),
+        reason: format!("cannot connect to X11 server for fast background input: {e}"),
+        recommended_escalation: Some("foreground".to_string()),
+    })?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .ok_or_else(|| BackgroundRefusal {
+            code: "background_unavailable".to_string(),
+            reason: "missing X11 default screen".to_string(),
+            recommended_escalation: Some("foreground".to_string()),
+        })?
+        .root;
+    let xid = u32::try_from(req.window_id)
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| BackgroundRefusal {
+            code: "window_not_found".to_string(),
+            reason: format!("invalid X11 window_id 0x{:x}", req.window_id),
+            recommended_escalation: None,
+        })?;
+    let attrs = conn
+        .get_window_attributes(xid)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .ok_or_else(|| BackgroundRefusal {
+            code: "window_not_found".to_string(),
+            reason: format!("X11 window 0x{xid:x} does not exist"),
+            recommended_escalation: None,
+        })?;
+    if attrs.map_state != MapState::VIEWABLE {
+        return Err(BackgroundRefusal {
+            code: "minimized_or_hidden_window".to_string(),
+            reason: format!("X11 window 0x{xid:x} is not viewable"),
+            recommended_escalation: Some("foreground".to_string()),
+        });
+    }
+
+    let parse_xbtn = |b: &str| match b.trim().to_ascii_lowercase().as_str() {
+        "right" => XBUTTON_RIGHT,
+        "middle" | "center" => XBUTTON_MIDDLE,
+        _ => XBUTTON_LEFT,
+    };
+
+    match &req.kind {
+        HumanTakeoverInputKind::MouseMove {
+            x,
+            y,
+            pressed_button,
+            ..
+        } => {
+            let (lx, ly, rx, ry) =
+                resolve_x11_coords(&conn, root, xid, req.window_bounds, Some(*x), Some(*y))?;
+            let held = pressed_button
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_xbtn);
+            send_x11_motion(&conn, root, xid, lx, ly, rx, ry, held)?;
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((rx, ry)),
+                focus_restored: false,
+                route: if held.is_some() {
+                    "x11_human_fast_drag".to_string()
+                } else {
+                    "x11_human_fast_move".to_string()
+                },
+                detail: format!("sent fast X11 motion ({lx}, {ly}) to window 0x{xid:x}"),
+            })
+        }
+        HumanTakeoverInputKind::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+            ..
+        } => {
+            let (lx, ly, rx, ry) =
+                resolve_x11_coords(&conn, root, xid, req.window_bounds, Some(*x), Some(*y))?;
+            let xbtn = parse_xbtn(button);
+            let press = ButtonPressEvent {
+                response_type: BUTTON_PRESS_EVENT,
+                detail: xbtn,
+                sequence: 0,
+                time: CURRENT_TIME,
+                root,
+                event: xid,
+                child: NONE,
+                root_x: rx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                root_y: ry.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                event_x: lx,
+                event_y: ly,
+                state: modifiers_state_mask(modifiers),
+                same_screen: true,
+            };
+            conn.send_event(false, xid, EventMask::BUTTON_PRESS, press)
+                .map_err(|e| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("X11 fast ButtonPress failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            let _ = conn.flush();
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((rx, ry)),
+                focus_restored: false,
+                route: "x11_human_fast_mouse_down".to_string(),
+                detail: format!("sent fast X11 button {xbtn} press to window 0x{xid:x}"),
+            })
+        }
+        HumanTakeoverInputKind::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+            ..
+        } => {
+            let (lx, ly, rx, ry) =
+                resolve_x11_coords(&conn, root, xid, req.window_bounds, Some(*x), Some(*y))?;
+            let xbtn = parse_xbtn(button);
+            let mod_mask = modifiers_state_mask(modifiers);
+            let release = ButtonReleaseEvent {
+                response_type: BUTTON_RELEASE_EVENT,
+                detail: xbtn,
+                sequence: 0,
+                time: CURRENT_TIME,
+                root,
+                event: xid,
+                child: NONE,
+                root_x: rx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                root_y: ry.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                event_x: lx,
+                event_y: ly,
+                state: KeyButMask::from(u16::from(mod_mask) | u16::from(button_state_mask(xbtn))),
+                same_screen: true,
+            };
+            conn.send_event(
+                false,
+                xid,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                release,
+            )
+            .map_err(|e| BackgroundRefusal {
+                code: "background_unavailable".to_string(),
+                reason: format!("X11 fast ButtonRelease failed: {e}"),
+                recommended_escalation: Some("foreground".to_string()),
+            })?;
+            let _ = conn.flush();
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((rx, ry)),
+                focus_restored: false,
+                route: "x11_human_fast_mouse_up".to_string(),
+                detail: format!("sent fast X11 button {xbtn} release to window 0x{xid:x}"),
+            })
+        }
+        HumanTakeoverInputKind::Scroll { x, y, dx, dy, .. } => {
+            let (lx, ly, rx, ry) =
+                resolve_x11_coords(&conn, root, xid, req.window_bounds, Some(*x), Some(*y))
+                    .or_else(|_| window_center_x11(&conn, root, xid))?;
+            if *dy != 0 {
+                let btn = if *dy < 0 {
+                    XBUTTON_SCROLL_UP
+                } else {
+                    XBUTTON_SCROLL_DOWN
+                };
+                send_x11_click(
+                    &conn,
+                    root,
+                    xid,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                    btn,
+                    dy.unsigned_abs().clamp(1, 20) as usize,
+                    &[],
+                )?;
+            }
+            if *dx != 0 {
+                let btn = if *dx < 0 {
+                    XBUTTON_SCROLL_LEFT
+                } else {
+                    XBUTTON_SCROLL_RIGHT
+                };
+                send_x11_click(
+                    &conn,
+                    root,
+                    xid,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                    btn,
+                    dx.unsigned_abs().clamp(1, 20) as usize,
+                    &[],
+                )?;
+            }
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((rx, ry)),
+                focus_restored: false,
+                route: "x11_human_fast_scroll".to_string(),
+                detail: format!("sent fast X11 scroll dx={dx} dy={dy} to window 0x{xid:x}"),
+            })
+        }
+        HumanTakeoverInputKind::Key {
+            action,
+            key,
+            text,
+            modifiers,
+        } => {
+            let act = action.trim().to_ascii_lowercase();
+            if matches!(act.as_str(), "type" | "type_string" | "text")
+                || (act.is_empty() && key.is_none() && text.is_some())
+            {
+                let txt = text.as_deref().unwrap_or("");
+                let sent = send_x11_type_text(&conn, root, xid, txt)?;
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: None,
+                    focus_restored: false,
+                    route: "x11_human_fast_key".to_string(),
+                    detail: format!("sent {sent} fast X11 text keystroke(s) to window 0x{xid:x}"),
+                })
+            } else if let Some(k) = key.as_deref().filter(|s| !s.trim().is_empty()) {
+                send_x11_key(&conn, root, xid, k, modifiers)?;
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: None,
+                    focus_restored: false,
+                    route: "x11_human_fast_key".to_string(),
+                    detail: format!("sent fast X11 key '{k}' to window 0x{xid:x}"),
+                })
+            } else if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
+                let sent = send_x11_type_text(&conn, root, xid, t)?;
+                Ok(BackgroundInputOutcome {
+                    cursor_pos: None,
+                    focus_restored: false,
+                    route: "x11_human_fast_key".to_string(),
+                    detail: format!("sent {sent} fast X11 text keystroke(s) to window 0x{xid:x}"),
+                })
+            } else {
+                Err(BackgroundRefusal {
+                    code: "invalid_argument".to_string(),
+                    reason: "human fast key input requires 'key' or 'text'".to_string(),
+                    recommended_escalation: None,
+                })
+            }
+        }
+    }
 }
 
 /// Detects Linux toolkits whose X11 backends reject synthetic `XSendEvent` (`send_event=true`)

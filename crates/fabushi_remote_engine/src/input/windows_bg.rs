@@ -16,7 +16,10 @@
 //!   cursor save/restore under Per-Monitor V2 DPI awareness.
 
 use crate::error::{EngineResult, RemoteEngineError};
-use crate::input::{BackgroundInputOutcome, BackgroundRefusal, WindowBackgroundRequest};
+use crate::input::{
+    BackgroundInputOutcome, BackgroundRefusal, HumanTakeoverInputKind, WindowBackgroundRequest,
+    WindowHumanFastInputRequest,
+};
 use std::ffi::c_void;
 use std::thread::sleep;
 use std::time::Duration;
@@ -1447,4 +1450,223 @@ fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
             | VK_DOWN
             | VK_LWIN
     )
+}
+
+/// Zero-sleep single-window human takeover input delivery for Windows (`PostMessageW` direct).
+pub fn execute_window_background_human_fast(
+    req: &WindowHumanFastInputRequest,
+) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+    let _dpi = ThreadDpiV2Guard::enter();
+    if req.window_id == 0 {
+        return Err(BackgroundRefusal {
+            code: "window_not_found".to_string(),
+            reason: "window_id 0 is not a valid HWND".to_string(),
+            recommended_escalation: None,
+        });
+    }
+    let hwnd = HWND(req.window_id as usize as *mut c_void);
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err(BackgroundRefusal {
+            code: "window_not_found".to_string(),
+            reason: format!("window 0x{:x} no longer exists", req.window_id),
+            recommended_escalation: None,
+        });
+    }
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err(BackgroundRefusal {
+            code: "minimized_or_hidden_window".to_string(),
+            reason: format!("window 0x{:x} is minimized", req.window_id),
+            recommended_escalation: Some("foreground".to_string()),
+        });
+    }
+
+    match &req.kind {
+        HumanTakeoverInputKind::MouseMove {
+            x,
+            y,
+            pressed_button,
+            ..
+        } => {
+            let (sx, sy) = resolve_screen_point(hwnd, req.window_bounds, Some(*x), Some(*y))
+                .ok_or_else(|| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "unable to resolve screen coordinates for fast mouse move".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            let (target, client) = deepest_child(hwnd, POINT { x: sx, y: sy });
+            let lparam = pack_xy_lparam(client.x, client.y)?;
+            let wparam = match pressed_button.as_deref().map(str::trim) {
+                Some(b) if b.eq_ignore_ascii_case("left") => MK_LBUTTON as usize,
+                Some(b) if b.eq_ignore_ascii_case("right") => MK_RBUTTON as usize,
+                Some(b)
+                    if b.eq_ignore_ascii_case("middle") || b.eq_ignore_ascii_case("center") =>
+                {
+                    MK_MBUTTON as usize
+                }
+                _ => 0usize,
+            };
+            unsafe { PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(wparam), lparam) }.map_err(
+                |e| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("PostMessageW(WM_MOUSEMOVE) failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                },
+            )?;
+            let route = if wparam != 0 {
+                "win32_human_fast_drag"
+            } else {
+                "win32_human_fast_move"
+            };
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((sx, sy)),
+                focus_restored: false,
+                route: route.to_string(),
+                detail: format!("posted fast mouse move to ({sx}, {sy})"),
+            })
+        }
+        HumanTakeoverInputKind::MouseDown {
+            x,
+            y,
+            button,
+            click_count,
+            ..
+        } => {
+            let (sx, sy) = resolve_screen_point(hwnd, req.window_bounds, Some(*x), Some(*y))
+                .ok_or_else(|| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "unable to resolve screen coordinates for fast mouse down".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            let (target, client) = deepest_child(hwnd, POINT { x: sx, y: sy });
+            let lparam = pack_xy_lparam(client.x, client.y)?;
+            let (down_msg, dbl_msg, mk_flag) = match button.trim().to_ascii_lowercase().as_str() {
+                "right" => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, MK_RBUTTON),
+                "middle" | "center" => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, MK_MBUTTON),
+                _ => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, MK_LBUTTON),
+            };
+            let wants_double = (*click_count >= 2)
+                && unsafe { (GetClassLongPtrW(target, GCL_STYLE) as u32 & CS_DBLCLKS.0) != 0 };
+            let msg = if wants_double { dbl_msg } else { down_msg };
+            let _noact = NoActivateGuard::arm(hwnd);
+            unsafe { PostMessageW(Some(target), msg, WPARAM(mk_flag as usize), lparam) }.map_err(
+                |e| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("PostMessageW mouse down failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                },
+            )?;
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((sx, sy)),
+                focus_restored: false,
+                route: "win32_human_fast_mouse_down".to_string(),
+                detail: format!("posted fast {button} mouse down at ({sx}, {sy})"),
+            })
+        }
+        HumanTakeoverInputKind::MouseUp { x, y, button, .. } => {
+            let (sx, sy) = resolve_screen_point(hwnd, req.window_bounds, Some(*x), Some(*y))
+                .ok_or_else(|| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "unable to resolve screen coordinates for fast mouse up".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            let (target, client) = deepest_child(hwnd, POINT { x: sx, y: sy });
+            let lparam = pack_xy_lparam(client.x, client.y)?;
+            let up_msg = match button.trim().to_ascii_lowercase().as_str() {
+                "right" => WM_RBUTTONUP,
+                "middle" | "center" => WM_MBUTTONUP,
+                _ => WM_LBUTTONUP,
+            };
+            unsafe { PostMessageW(Some(target), up_msg, WPARAM(0), lparam) }.map_err(|e| {
+                BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("PostMessageW mouse up failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                }
+            })?;
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((sx, sy)),
+                focus_restored: false,
+                route: "win32_human_fast_mouse_up".to_string(),
+                detail: format!("posted fast {button} mouse up at ({sx}, {sy})"),
+            })
+        }
+        HumanTakeoverInputKind::Scroll { x, y, dx, dy, .. } => {
+            let (sx, sy) = resolve_screen_point(hwnd, req.window_bounds, Some(*x), Some(*y))
+                .or_else(|| window_center_screen(hwnd))
+                .ok_or_else(|| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: "unable to resolve screen coordinates for fast scroll".to_string(),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            let (target, _) = deepest_child(hwnd, POINT { x: sx, y: sy });
+            let lparam = pack_xy_lparam(sx, sy)?;
+            if *dy != 0 {
+                let delta = dy
+                    .saturating_mul(WHEEL_DELTA)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                    as u16;
+                unsafe {
+                    PostMessageW(
+                        Some(target),
+                        WM_MOUSEWHEEL,
+                        WPARAM((u32::from(delta) << 16) as usize),
+                        lparam,
+                    )
+                }
+                .map_err(|e| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("PostMessageW(WM_MOUSEWHEEL) failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            }
+            if *dx != 0 {
+                let delta = dx
+                    .saturating_mul(WHEEL_DELTA)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                    as u16;
+                unsafe {
+                    PostMessageW(
+                        Some(target),
+                        WM_MOUSEHWHEEL,
+                        WPARAM((u32::from(delta) << 16) as usize),
+                        lparam,
+                    )
+                }
+                .map_err(|e| BackgroundRefusal {
+                    code: "background_unavailable".to_string(),
+                    reason: format!("PostMessageW(WM_MOUSEHWHEEL) failed: {e}"),
+                    recommended_escalation: Some("foreground".to_string()),
+                })?;
+            }
+            Ok(BackgroundInputOutcome {
+                cursor_pos: Some((sx, sy)),
+                focus_restored: false,
+                route: "win32_human_fast_scroll".to_string(),
+                detail: format!("posted fast wheel scroll dx={dx}, dy={dy} at ({sx}, {sy})"),
+            })
+        }
+        HumanTakeoverInputKind::Key {
+            action,
+            key,
+            text,
+            modifiers,
+        } => {
+            let act = action.trim().to_ascii_lowercase();
+            if matches!(act.as_str(), "type" | "type_string" | "text")
+                || (act.is_empty() && key.is_none() && text.is_some())
+            {
+                post_type_text(hwnd, text.as_deref().unwrap_or(""))
+            } else if let Some(k) = key.as_deref().filter(|s| !s.trim().is_empty()) {
+                post_key(hwnd, k, modifiers)
+            } else if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
+                post_type_text(hwnd, t)
+            } else {
+                Err(BackgroundRefusal {
+                    code: "invalid_argument".to_string(),
+                    reason: "human fast key input requires 'key' or 'text'".to_string(),
+                    recommended_escalation: None,
+                })
+            }
+        }
+    }
 }

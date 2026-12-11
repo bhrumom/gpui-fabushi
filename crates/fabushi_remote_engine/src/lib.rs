@@ -31,6 +31,10 @@ pub mod terminal;
 pub mod trajectory;
 pub mod verify_state;
 
+pub use control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX;
+pub use cua_runtime::{
+    HumanTakeoverInputKind, HumanTakeoverInputRequest, HumanTakeoverInputResult,
+};
 pub use error::{EngineResult, RemoteEngineError};
 
 use std::sync::atomic::{AtomicBool, Ordering};

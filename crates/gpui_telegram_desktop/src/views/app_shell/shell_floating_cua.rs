@@ -2,29 +2,33 @@
 //! takeover lease coordination, Consented Teleport state machine, Trajectory Replay scrubbing,
 //! System PiP sync, and Sandbox/Local Window quick-launch orchestration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fabushi_remote_engine::capture::window_stream::WindowStreamSession;
+use fabushi_remote_engine::control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX;
+use fabushi_remote_engine::cua_runtime::{HumanTakeoverInputKind, HumanTakeoverInputRequest};
 use gpui::*;
 use gpui_telegram_client::net::api_computers::{
     GuestdMediaClientCmd, GuestdMediaEvent, build_posix_ustar_teleport_archive,
-    execute_desktop_local_human_takeover_op, guestd_import_teleport, guestd_open_window_stream,
-    shared_remote_engine, spawn_guestd_media_ws_stream,
+    clear_desktop_local_agent_cursor, execute_desktop_local_human_takeover_input,
+    focus_desktop_local_target_window, guestd_import_teleport, guestd_open_window_stream,
+    hide_desktop_local_cursor_overlay, local_cua_trajectory_revision, shared_remote_engine,
+    spawn_guestd_media_ws_stream,
 };
 use gpui_telegram_proto::computer_contracts::{
     AgentCursorPresenceDto, ComputerWindowStreamEventDto, ComputerWindowStreamEventKind,
-    CuaTrajectoryDto, InputDeliveryMode, RemoteComputerOp, SandboxStreamAttachmentDto,
-    TakeoverController, TeleportApprovalDto, TeleportItemKind, TeleportManifestDto,
-    TeleportManifestItemDto, TeleportTransferResultDto, TeleportTransferStatus, TrajectoryStepDto,
-    WindowInfoDto,
+    CuaTrajectoryDto, SandboxStreamAttachmentDto, TakeoverController, TeleportApprovalDto,
+    TeleportItemKind, TeleportManifestDto, TeleportManifestItemDto, TeleportTransferResultDto,
+    TeleportTransferStatus, TrajectoryStepDto, WindowInfoDto,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     OpenWindowStreamRequest, RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
     StreamTargetKind, WindowStreamFrameDto, WindowStreamMode, WindowStreamTicketDto,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 
 use crate::i18n::tr_str;
@@ -36,24 +40,540 @@ use crate::views::app_shell::shell_floating_tabs::{
 };
 use crate::views::computer_workbench::remote_viewer::cursors::{
     decode_encoded_bytes_to_render_image, decode_frame_payload_to_render_image,
-    raw_bgra8_to_render_image, replace_render_image_slot,
+    is_local_human_takeover_cursor, raw_bgra8_owned_to_render_image, replace_render_image_slot,
 };
 use crate::views::computer_workbench::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, ViewportFitMode, map_viewport_point_to_remote,
 };
 use crate::views::cua_pip_window::{
-    CuaPipAction, CuaPipDisplayMode, CuaPipPresentationMode, CuaPipSharedState, CuaPipStatus,
-    CuaPipWindowView, open_cua_pip_window,
+    CUA_PIP_DEFAULT_W, CuaPipAction, CuaPipDisplayMode, CuaPipPresentationMode, CuaPipSharedState,
+    CuaPipStatus, CuaPipWindowView, open_cua_pip_window,
 };
 use crate::views::shell::AppShell;
 
-/// Default width/height of a newly auto-popped chat-bound CUA live software floating window.
-pub const FLOATING_CUA_DEFAULT_W: f32 = 460.0;
-pub const FLOATING_CUA_DEFAULT_H: f32 = 340.0;
+/// Default compact Watch width/height of a newly auto-popped chat-bound CUA floating window.
+pub const FLOATING_CUA_DEFAULT_W: f32 = 328.0;
+pub const FLOATING_CUA_DEFAULT_H: f32 = 220.0;
+/// Auto-expanded comfortable interactive takeover width/height when entering Take Over mode.
+pub const FLOATING_CUA_INTERACTIVE_W: f32 = 440.0;
+pub const FLOATING_CUA_INTERACTIVE_H: f32 = 308.0;
 /// Extra vertical reserve at the bottom of the chat column so the floating window sits cleanly
 /// above the chat composer without covering the send button.
 const FLOATING_CUA_COMPOSER_CLEARANCE_PX: f32 = 96.0;
 const MAX_CACHED_TRAJECTORIES_PER_CHAT: usize = 16;
+const MAX_DISCRETE_INPUT_QUEUE: usize = 64;
+const INTERACTIVE_INPUT_BURST_MS: u64 = 1_200;
+
+/// Single Active Surface invariant: returns `true` iff the in-app chat floating card should render.
+/// When the stream is popped out into the OS System PiP window (`state.pip_open == true`), the
+/// in-app floating card MUST be suppressed completely so two overlapping windows never appear.
+pub fn should_render_in_app_cua_card(state: &FloatingComputerStreamState) -> bool {
+    !state.pip_open
+}
+
+/// Canonical `RemoteSessionDto::controller_id` for local Desktop human takeover leases so
+/// `is_local_in_process_session` keeps the remote-control red banner and tray `被控` badge silent.
+pub fn local_human_takeover_controller_id(chat_id: u64) -> String {
+    format!("{LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX}chat-{chat_id}")
+}
+
+/// Computes adaptive `(max_fps, max_dimension)` for a local `WindowStreamSession`:
+/// - Compact Watch card (~328px): 15fps @ 720px (crisp Retina 2x, ~68% fewer pixels).
+/// - Interactive Takeover: 30fps (or 45fps during active pointer/scroll bursts) @ 960..1280px.
+pub fn compute_adaptive_cua_stream_tuning(
+    is_interactive: bool,
+    is_active_input_burst: bool,
+    display_width_px: f32,
+) -> (u32, u32) {
+    let fps = if is_interactive {
+        if is_active_input_burst { 45 } else { 30 }
+    } else {
+        15
+    };
+    let safe_w = if display_width_px.is_finite() {
+        display_width_px.max(240.0)
+    } else {
+        FLOATING_CUA_DEFAULT_W
+    };
+    let max_dim = if is_interactive {
+        ((safe_w * 2.2).round() as u32).clamp(960, 1280)
+    } else if safe_w <= 380.0 {
+        720
+    } else {
+        ((safe_w * 2.0).round() as u32).clamp(720, 1080)
+    };
+    (fps, max_dim)
+}
+
+/// Latest coalesced pointer motion sample (always queue depth <= 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoalescedPointerMove {
+    pub seq: u64,
+    pub nx: f32,
+    pub ny: f32,
+    pub pressed_button: Option<String>,
+    pub modifiers: Vec<String>,
+}
+
+/// Accumulated wheel/trackpad scroll deltas at the latest pointer position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoalescedScroll {
+    pub nx: f32,
+    pub ny: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub modifiers: Vec<String>,
+}
+
+/// Discrete ordered pointer/keyboard event delivered in strict FIFO order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscreteHumanInput {
+    MouseDown {
+        nx: f32,
+        ny: f32,
+        button: String,
+        click_count: u8,
+        modifiers: Vec<String>,
+    },
+    MouseUp {
+        nx: f32,
+        ny: f32,
+        button: String,
+        click_count: u8,
+        modifiers: Vec<String>,
+    },
+    Key {
+        action: String,
+        key: Option<String>,
+        text: Option<String>,
+        modifiers: Vec<String>,
+    },
+}
+
+/// Next input unit popped from [`CoalescedInputQueue`] by the single persistent worker task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrainedHumanInput {
+    Move(CoalescedPointerMove),
+    Scroll(CoalescedScroll),
+    Discrete(DiscreteHumanInput),
+}
+
+/// Bounded coalescing queue for zero-lag human takeover input:
+/// - Latest pointer move overwrites any undelivered prior move (move queue depth ALWAYS <= 1).
+/// - Rapid scroll wheel deltas accumulate `(dx, dy)` cleanly at the latest `(nx, ny)`.
+/// - Discrete `MouseDown` / `MouseUp` / `Key` events stay strictly FIFO, flushing any older
+///   `pending_move` right before `MouseDown`/`MouseUp` so clicks and drags land at exact pixels.
+#[derive(Debug)]
+pub struct CoalescedInputQueue {
+    session_id: String,
+    target: StreamTargetKind,
+    logical_bounds: Option<[i32; 4]>,
+    frame_width: u32,
+    frame_height: u32,
+    next_seq: u64,
+    pending_move: Option<CoalescedPointerMove>,
+    pending_scroll: Option<CoalescedScroll>,
+    discrete_events: VecDeque<(u64, DiscreteHumanInput)>,
+    closed: bool,
+}
+
+impl CoalescedInputQueue {
+    pub fn new(
+        session_id: String,
+        target: StreamTargetKind,
+        logical_bounds: Option<[i32; 4]>,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Self {
+        Self {
+            session_id,
+            target,
+            logical_bounds,
+            frame_width: frame_width.max(1),
+            frame_height: frame_height.max(1),
+            next_seq: 0,
+            pending_move: None,
+            pending_scroll: None,
+            discrete_events: VecDeque::with_capacity(16),
+            closed: false,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq
+    }
+
+    fn clamp_norm(v: f32) -> f32 {
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn update_geometry(
+        &mut self,
+        target: StreamTargetKind,
+        logical_bounds: Option<[i32; 4]>,
+        frame_width: u32,
+        frame_height: u32,
+    ) {
+        self.target = target;
+        if logical_bounds.is_some() {
+            self.logical_bounds = logical_bounds;
+        }
+        if frame_width > 0 {
+            self.frame_width = frame_width;
+        }
+        if frame_height > 0 {
+            self.frame_height = frame_height;
+        }
+    }
+
+    pub fn push_move(
+        &mut self,
+        nx: f32,
+        ny: f32,
+        pressed_button: Option<String>,
+        modifiers: Vec<String>,
+    ) {
+        let seq = self.alloc_seq();
+        self.pending_move = Some(CoalescedPointerMove {
+            seq,
+            nx: Self::clamp_norm(nx),
+            ny: Self::clamp_norm(ny),
+            pressed_button,
+            modifiers,
+        });
+    }
+
+    pub fn push_scroll(
+        &mut self,
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+        modifiers: Vec<String>,
+    ) {
+        let cnx = Self::clamp_norm(nx);
+        let cny = Self::clamp_norm(ny);
+        let sdx = if dx.is_finite() { dx } else { 0.0 };
+        let sdy = if dy.is_finite() { dy } else { 0.0 };
+        if let Some(ref mut prev) = self.pending_scroll {
+            prev.nx = cnx;
+            prev.ny = cny;
+            prev.dx += sdx;
+            prev.dy += sdy;
+            prev.modifiers = modifiers;
+        } else {
+            self.pending_scroll = Some(CoalescedScroll {
+                nx: cnx,
+                ny: cny,
+                dx: sdx,
+                dy: sdy,
+                modifiers,
+            });
+        }
+    }
+
+    pub fn push_discrete(&mut self, mut event: DiscreteHumanInput) {
+        match &mut event {
+            DiscreteHumanInput::MouseDown {
+                nx,
+                ny,
+                click_count,
+                ..
+            }
+            | DiscreteHumanInput::MouseUp {
+                nx,
+                ny,
+                click_count,
+                ..
+            } => {
+                *nx = Self::clamp_norm(*nx);
+                *ny = Self::clamp_norm(*ny);
+                *click_count = (*click_count).max(1);
+            }
+            DiscreteHumanInput::Key { .. } => {}
+        }
+        let seq = self.alloc_seq();
+        if self.discrete_events.len() >= MAX_DISCRETE_INPUT_QUEUE {
+            let _ = self.discrete_events.pop_front();
+        }
+        self.discrete_events.push_back((seq, event));
+    }
+
+    /// Pops the next input event preserving exact causality between pointer moves and down/up
+    /// transitions while keeping moves coalesced to <= 1 and scrolls summed cleanly.
+    pub fn pop_next(&mut self) -> Option<DrainedHumanInput> {
+        if let Some((front_seq, front_ev)) = self.discrete_events.front() {
+            let is_pointer_transition = matches!(
+                front_ev,
+                DiscreteHumanInput::MouseDown { .. } | DiscreteHumanInput::MouseUp { .. }
+            );
+            if is_pointer_transition
+                && self
+                    .pending_move
+                    .as_ref()
+                    .is_some_and(|mv| mv.seq < *front_seq)
+            {
+                return self.pending_move.take().map(DrainedHumanInput::Move);
+            }
+            return self
+                .discrete_events
+                .pop_front()
+                .map(|(_, ev)| DrainedHumanInput::Discrete(ev));
+        }
+        if let Some(mv) = self.pending_move.take() {
+            return Some(DrainedHumanInput::Move(mv));
+        }
+        if let Some(sc) = self.pending_scroll.take() {
+            return Some(DrainedHumanInput::Scroll(sc));
+        }
+        None
+    }
+
+    pub fn has_pending_move(&self) -> bool {
+        self.pending_move.is_some()
+    }
+
+    pub fn has_pending_scroll(&self) -> bool {
+        self.pending_scroll.is_some()
+    }
+
+    pub fn discrete_len(&self) -> usize {
+        self.discrete_events.len()
+    }
+}
+
+/// Persistent single-worker per-window human takeover input dispatcher backed by
+/// `Arc<(parking_lot::Mutex<CoalescedInputQueue>, tokio::sync::Notify)>`.
+/// Eliminates per-event `cx.spawn` storms and routes directly through
+/// [`execute_desktop_local_human_takeover_input`].
+pub struct HumanTakeoverInputDispatcher {
+    session_id: String,
+    shared: Arc<(Mutex<CoalescedInputQueue>, tokio::sync::Notify)>,
+    task_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HumanTakeoverInputDispatcher {
+    pub fn spawn(
+        runtime: &tokio::runtime::Handle,
+        session_id: String,
+        target: StreamTargetKind,
+        logical_bounds: Option<[i32; 4]>,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Self {
+        let queue = CoalescedInputQueue::new(
+            session_id.clone(),
+            target,
+            logical_bounds,
+            frame_width,
+            frame_height,
+        );
+        let shared = Arc::new((Mutex::new(queue), tokio::sync::Notify::new()));
+        let worker_shared = Arc::clone(&shared);
+        let task_handle = runtime.spawn(async move {
+            loop {
+                let next_work = {
+                    let mut q = worker_shared.0.lock();
+                    if q.closed {
+                        break;
+                    }
+                    q.pop_next().map(|item| {
+                        (
+                            item,
+                            q.session_id.clone(),
+                            q.target.clone(),
+                            q.logical_bounds,
+                            q.frame_width.max(1),
+                            q.frame_height.max(1),
+                        )
+                    })
+                };
+                let Some((item, sid, tgt, bounds_opt, fw_w, fw_h)) = next_work else {
+                    worker_shared.1.notified().await;
+                    continue;
+                };
+                let resolved_bounds = bounds_opt.or_else(|| {
+                    let b = resolve_live_target_logical_bounds(&tgt);
+                    if let Some(found) = b {
+                        worker_shared.0.lock().logical_bounds = Some(found);
+                    }
+                    b
+                });
+                let is_win = !tgt.is_desktop();
+                let kind = match item {
+                    DrainedHumanInput::Move(mv) => {
+                        let (x, y) = map_normalized_point_to_target_logical(
+                            mv.nx,
+                            mv.ny,
+                            resolved_bounds,
+                            fw_w,
+                            fw_h,
+                            is_win,
+                        );
+                        HumanTakeoverInputKind::MouseMove {
+                            x,
+                            y,
+                            pressed_button: mv.pressed_button,
+                            modifiers: mv.modifiers,
+                        }
+                    }
+                    DrainedHumanInput::Scroll(sc) => {
+                        let (x, y) = map_normalized_point_to_target_logical(
+                            sc.nx,
+                            sc.ny,
+                            resolved_bounds,
+                            fw_w,
+                            fw_h,
+                            is_win,
+                        );
+                        HumanTakeoverInputKind::Scroll {
+                            x,
+                            y,
+                            dx: sc.dx.round() as i32,
+                            dy: sc.dy.round() as i32,
+                            modifiers: sc.modifiers,
+                        }
+                    }
+                    DrainedHumanInput::Discrete(DiscreteHumanInput::MouseDown {
+                        nx,
+                        ny,
+                        button,
+                        click_count,
+                        modifiers,
+                    }) => {
+                        let (x, y) = map_normalized_point_to_target_logical(
+                            nx,
+                            ny,
+                            resolved_bounds,
+                            fw_w,
+                            fw_h,
+                            is_win,
+                        );
+                        HumanTakeoverInputKind::MouseDown {
+                            x,
+                            y,
+                            button,
+                            click_count: click_count.max(1),
+                            modifiers,
+                        }
+                    }
+                    DrainedHumanInput::Discrete(DiscreteHumanInput::MouseUp {
+                        nx,
+                        ny,
+                        button,
+                        click_count,
+                        modifiers,
+                    }) => {
+                        let (x, y) = map_normalized_point_to_target_logical(
+                            nx,
+                            ny,
+                            resolved_bounds,
+                            fw_w,
+                            fw_h,
+                            is_win,
+                        );
+                        HumanTakeoverInputKind::MouseUp {
+                            x,
+                            y,
+                            button,
+                            click_count: click_count.max(1),
+                            modifiers,
+                        }
+                    }
+                    DrainedHumanInput::Discrete(DiscreteHumanInput::Key {
+                        action,
+                        key,
+                        text,
+                        modifiers,
+                    }) => HumanTakeoverInputKind::Key {
+                        action,
+                        key,
+                        text,
+                        modifiers,
+                    },
+                };
+                let req = HumanTakeoverInputRequest {
+                    session_id: sid,
+                    target: tgt.to_action_target(),
+                    kind,
+                    window_bounds: resolved_bounds,
+                };
+                let _ = execute_desktop_local_human_takeover_input(&req).await;
+            }
+        });
+        Self {
+            session_id,
+            shared,
+            task_handle: Some(task_handle),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn update_geometry(
+        &self,
+        target: StreamTargetKind,
+        logical_bounds: Option<[i32; 4]>,
+        frame_width: u32,
+        frame_height: u32,
+    ) {
+        self.shared
+            .0
+            .lock()
+            .update_geometry(target, logical_bounds, frame_width, frame_height);
+    }
+
+    pub fn enqueue_move(
+        &self,
+        nx: f32,
+        ny: f32,
+        pressed_button: Option<String>,
+        modifiers: Vec<String>,
+    ) {
+        self.shared
+            .0
+            .lock()
+            .push_move(nx, ny, pressed_button, modifiers);
+        self.shared.1.notify_one();
+    }
+
+    pub fn enqueue_scroll(
+        &self,
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+        modifiers: Vec<String>,
+    ) {
+        self.shared
+            .0
+            .lock()
+            .push_scroll(nx, ny, dx, dy, modifiers);
+        self.shared.1.notify_one();
+    }
+
+    pub fn enqueue_discrete(&self, event: DiscreteHumanInput) {
+        self.shared.0.lock().push_discrete(event);
+        self.shared.1.notify_one();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shared.0.lock().closed = true;
+        self.shared.1.notify_one();
+        if let Some(handle) = self.task_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for HumanTakeoverInputDispatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -442,6 +962,7 @@ pub struct FloatingComputerStreamState {
     pub quick_launcher_open: bool,
     pub pip_open: bool,
     pub pip_presentation: CuaPipPresentationMode,
+    pub pre_takeover_window_size: Option<(f32, f32, f32, f32)>,
     pub active_mouse_button: Option<MouseButton>,
     pub last_mouse_move_at: Option<Instant>,
     pub last_error: Option<String>,
@@ -501,6 +1022,7 @@ impl FloatingComputerStreamState {
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            pre_takeover_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -551,6 +1073,7 @@ impl FloatingComputerStreamState {
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            pre_takeover_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -626,6 +1149,7 @@ impl FloatingComputerStreamState {
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            pre_takeover_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -697,6 +1221,7 @@ impl FloatingComputerStreamState {
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            pre_takeover_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -823,7 +1348,10 @@ impl FloatingComputerStreamState {
                 if let Some(t) = ticket {
                     self.media_ticket = Some(t.clone());
                 }
-                if self.mode != WindowStreamMode::SystemPip {
+                if self.mode != WindowStreamMode::SystemPip
+                    && self.controller != TakeoverController::User
+                    && self.human_lease_session_id.is_none()
+                {
                     self.mode = *mode;
                 }
                 self.source = FloatingCuaSourceKind::from_event_with_local_device(
@@ -851,27 +1379,44 @@ impl FloatingComputerStreamState {
                     message: message.clone(),
                 };
             }
-            ComputerWindowStreamEventKind::TakeoverStateChanged { controller } => {
-                self.controller = *controller;
-                match controller {
-                    TakeoverController::User => {
-                        if self.mode != WindowStreamMode::SystemPip {
-                            self.mode = WindowStreamMode::Interactive;
-                        }
-                    }
-                    TakeoverController::Agent => {
-                        self.paused = false;
-                        if self.mode == WindowStreamMode::Interactive {
-                            self.mode = WindowStreamMode::Watch;
-                        }
-                        self.checkpoint_banner = None;
-                        if self.latest_frame.is_some() {
-                            self.status = FloatingCuaConnectionStatus::Live;
-                        }
+            ComputerWindowStreamEventKind::TakeoverStateChanged { controller } => match controller {
+                TakeoverController::User => {
+                    self.controller = TakeoverController::User;
+                    if self.mode != WindowStreamMode::SystemPip {
+                        self.mode = WindowStreamMode::Interactive;
                     }
                 }
-            }
+                TakeoverController::Agent => {
+                    // Never allow an external Agent lease event to silently flip UI to Watch while
+                    // this floating window still holds an active human takeover lease in RemoteControlHub.
+                    if let Some(ref sid) = self.human_lease_session_id {
+                        if shared_remote_engine().hub.get_session(sid).is_some() {
+                            return;
+                        }
+                        self.human_lease_session_id = None;
+                    }
+                    self.controller = TakeoverController::Agent;
+                    self.paused = false;
+                    if self.mode == WindowStreamMode::Interactive {
+                        self.mode = WindowStreamMode::Watch;
+                    }
+                    self.checkpoint_banner = None;
+                    if self.latest_frame.is_some() {
+                        self.status = FloatingCuaConnectionStatus::Live;
+                    }
+                }
+            },
             ComputerWindowStreamEventKind::StreamClosed { reason } => {
+                if let Some(sid) = self.human_lease_session_id.take() {
+                    let engine = shared_remote_engine();
+                    engine.hub.disconnect_session(&sid);
+                    engine.poll_kill_switch_events();
+                }
+                self.controller = TakeoverController::Agent;
+                if self.mode == WindowStreamMode::Interactive {
+                    self.mode = WindowStreamMode::Watch;
+                }
+                self.active_mouse_button = None;
                 self.status = FloatingCuaConnectionStatus::Closed(reason.clone());
                 self.agent_cursors.clear();
                 self.checkpoint_banner = None;
@@ -1034,7 +1579,11 @@ impl FloatingComputerStreamState {
             }
             FloatingCuaConnectionStatus::Closed(m) => CuaPipStatus::Closed(m.clone()),
         };
-        let latest_agent_cursor = self.agent_cursors.iter().rev().find(|c| !c.is_human);
+        let latest_agent_cursor = self
+            .agent_cursors
+            .iter()
+            .rev()
+            .find(|c| !is_local_human_takeover_cursor(c));
         let key_combo_chip = latest_agent_cursor
             .and_then(|c| c.key_combo_chip.clone())
             .filter(|s| !s.trim().is_empty());
@@ -1076,6 +1625,7 @@ impl FloatingComputerStreamState {
                 .map(|t| t.steps.len())
                 .unwrap_or(0),
             fps_estimate: self.fps_estimate,
+            can_focus_target_app: matches!(self.source, FloatingCuaSourceKind::LocalWindow { .. }),
             is_zh,
             palette,
         }
@@ -1600,6 +2150,10 @@ pub struct ActiveCuaPipHandle {
 pub struct ShellCuaRuntimeState {
     pub pip_windows: HashMap<String, ActiveCuaPipHandle>,
     pub guestd_ws_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<GuestdMediaClientCmd>>,
+    pub human_input_dispatchers: HashMap<String, HumanTakeoverInputDispatcher>,
+    pub local_stream_sessions: HashMap<String, Arc<WindowStreamSession>>,
+    pub interactive_boost_until: HashMap<String, Instant>,
+    pub active_human_lease_sessions: HashMap<String, String>,
     pub pending_teleport_modal: Option<PendingCuaTeleportModal>,
     pub cached_local_windows: Vec<WindowInfoDto>,
     pub cached_sandbox_summary: Option<String>,
@@ -1627,8 +2181,9 @@ impl ShellCuaRuntimeState {
     }
 
     /// Returns `true` when the always-on-top System PiP / Dynamic-Notch HUD should automatically
-    /// open for `stream_id`. Always returns `true` on `HumanCheckpointTriggered` (overriding
-    /// prior dismiss), otherwise respects explicit user dismissal of the same `stream_id`.
+    /// open for `stream_id` when the user is NOT actively viewing the bound chat in Fabushi.
+    /// Always returns `true` on `HumanCheckpointTriggered` (overriding prior dismiss), otherwise
+    /// respects explicit user dismissal of the same `stream_id`.
     pub fn should_auto_pop_system_pip(&self, stream_id: &str, is_checkpoint: bool) -> bool {
         if stream_id.trim().is_empty() {
             return false;
@@ -1637,6 +2192,24 @@ impl ShellCuaRuntimeState {
             return true;
         }
         !self.auto_pip_dismissed_streams.contains(stream_id)
+    }
+
+    /// Context-aware Single Active Surface auto-PiP policy:
+    /// - When the user is already inside Fabushi looking at the bound chat
+    ///   (`app_in_foreground_on_bound_chat == true`), NEVER open a second OS System PiP window —
+    ///   keep the single compact in-app floating card cleanly visible.
+    /// - When Fabushi is backgrounded or on a different chat/panel, seamlessly promote to System
+    ///   PiP (which automatically hides the in-app duplicate via `should_render_in_app_cua_card`).
+    pub fn should_auto_pop_system_pip_for_context(
+        &self,
+        stream_id: &str,
+        is_checkpoint: bool,
+        app_in_foreground_on_bound_chat: bool,
+    ) -> bool {
+        if app_in_foreground_on_bound_chat {
+            return false;
+        }
+        self.should_auto_pop_system_pip(stream_id, is_checkpoint)
     }
 
     pub fn record_trajectory(&mut self, chat_id: u64, trajectory: CuaTrajectoryDto) {
@@ -1680,6 +2253,21 @@ impl ShellCuaRuntimeState {
             let _ = tx.send(GuestdMediaClientCmd::Close);
         }
         self.guestd_ws_senders.clear();
+        for mut dispatcher in self.human_input_dispatchers.drain().map(|(_, d)| d) {
+            dispatcher.shutdown();
+        }
+        let engine = shared_remote_engine();
+        let mut released_any = false;
+        for (_, sid) in self.active_human_lease_sessions.drain() {
+            engine.hub.disconnect_session(&sid);
+            released_any = true;
+        }
+        if released_any {
+            engine.poll_kill_switch_events();
+        }
+        hide_desktop_local_cursor_overlay();
+        self.local_stream_sessions.clear();
+        self.interactive_boost_until.clear();
         self.pip_windows.clear();
         self.pending_teleport_modal = None;
         self.cached_local_windows.clear();
@@ -1851,9 +2439,199 @@ impl AppShell {
         Some(win_id)
     }
 
-    /// Applies a [`ComputerWindowStreamEventDto`] in `AppShell`, updating chat badges,
-    /// automatically popping the always-on-top System PiP / Dynamic-Notch HUD when the Agent
-    /// begins operating the computer, syncing live frames/cursors, and starting the live frame pump.
+    /// Releases any active human takeover lease and shuts down the coalesced input worker for
+    /// `window_id` so Watch/Close/Stop transitions NEVER leave an orphaned lease blocking AI.
+    fn release_floating_cua_human_lease(&mut self, window_id: &str) {
+        if let Some(mut dispatcher) = self.cua_runtime.human_input_dispatchers.remove(window_id) {
+            dispatcher.shutdown();
+        }
+        self.cua_runtime.interactive_boost_until.remove(window_id);
+        let state_sid = self
+            .floating_tabs
+            .cua_stream_state_mut(window_id)
+            .and_then(|s| s.human_lease_session_id.take());
+        let tracked_sid = self.cua_runtime.active_human_lease_sessions.remove(window_id);
+        let engine = shared_remote_engine();
+        let mut released = false;
+        if let Some(ref sid) = state_sid {
+            engine.hub.disconnect_session(sid);
+            released = true;
+        }
+        if let Some(ref sid) = tracked_sid {
+            if state_sid.as_deref() != Some(sid.as_str()) {
+                engine.hub.disconnect_session(sid);
+                released = true;
+            }
+        }
+        if released {
+            engine.poll_kill_switch_events();
+        }
+    }
+
+    /// Dynamically updates FPS & max-dimension on the active local `WindowStreamSession` for
+    /// `window_id` based on Watch vs Interactive mode, active input bursts, and visible width.
+    pub fn apply_adaptive_cua_stream_tuning(&mut self, window_id: &str) {
+        let Some(session) = self.cua_runtime.local_stream_sessions.get(window_id).cloned() else {
+            return;
+        };
+        let Some((is_interactive, display_w)) = self.floating_tabs.windows.iter().find_map(|fw| {
+            if fw.id == window_id {
+                if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    let w = if s.pip_open {
+                        CUA_PIP_DEFAULT_W
+                    } else {
+                        fw.width
+                    };
+                    return Some((s.is_interactive(), w));
+                }
+            }
+            None
+        }) else {
+            return;
+        };
+        let is_burst = self
+            .cua_runtime
+            .interactive_boost_until
+            .get(window_id)
+            .is_some_and(|until| Instant::now() < *until);
+        let (target_fps, target_dim) =
+            compute_adaptive_cua_stream_tuning(is_interactive, is_burst, display_w);
+        let cur = session.config();
+        if cur.max_fps != target_fps || cur.max_dimension != target_dim {
+            let _ = session.update_tuning(Some(target_fps), Some(target_dim), None);
+        }
+    }
+
+    fn note_interactive_input_burst(&mut self, window_id: &str) {
+        self.cua_runtime.interactive_boost_until.insert(
+            window_id.to_string(),
+            Instant::now() + Duration::from_millis(INTERACTIVE_INPUT_BURST_MS),
+        );
+        self.apply_adaptive_cua_stream_tuning(window_id);
+    }
+
+    fn auto_expand_cua_window_for_takeover(&mut self, window_id: &str) {
+        let (chat_w, chat_h) = self
+            .floating_tabs
+            .last_chat_column_size
+            .filter(|(cw, ch)| cw.is_finite() && ch.is_finite() && *cw >= 160.0 && *ch >= 160.0)
+            .unwrap_or((760.0, 660.0));
+        let max_w = (chat_w - 24.0).max(200.0);
+        let max_h = (chat_h - 32.0).max(180.0);
+        let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        else {
+            return;
+        };
+        let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content else {
+            return;
+        };
+        if s.pip_open {
+            return;
+        }
+        if fw.width < FLOATING_CUA_INTERACTIVE_W || fw.height < FLOATING_CUA_INTERACTIVE_H {
+            let old_w = fw.width;
+            let old_h = fw.height;
+            let new_w = fw
+                .width
+                .max(FLOATING_CUA_INTERACTIVE_W)
+                .clamp(FLOATING_WINDOW_MIN_W.min(max_w), max_w);
+            let new_h = fw
+                .height
+                .max(FLOATING_CUA_INTERACTIVE_H)
+                .clamp(FLOATING_WINDOW_MIN_H.min(max_h), max_h);
+            let dw = new_w - old_w;
+            let dh = new_h - old_h;
+            fw.width = new_w;
+            fw.height = new_h;
+            let max_x = (chat_w - new_w - 12.0).max(12.0);
+            let max_y = (chat_h - new_h - 16.0).max(12.0);
+            fw.pos_x = (fw.pos_x - dw).clamp(12.0, max_x);
+            fw.pos_y = (fw.pos_y - dh).clamp(12.0, max_y);
+            if s.pre_takeover_window_size.is_none() {
+                s.pre_takeover_window_size = Some((old_w, old_h, new_w, new_h));
+            }
+        }
+    }
+
+    fn maybe_restore_cua_window_after_takeover(&mut self, window_id: &str) {
+        let (chat_w, chat_h) = self
+            .floating_tabs
+            .last_chat_column_size
+            .filter(|(cw, ch)| cw.is_finite() && ch.is_finite() && *cw >= 160.0 && *ch >= 160.0)
+            .unwrap_or((760.0, 660.0));
+        let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        else {
+            return;
+        };
+        let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content else {
+            return;
+        };
+        let Some((old_w, old_h, exp_w, exp_h)) = s.pre_takeover_window_size.take() else {
+            return;
+        };
+        if (fw.width - exp_w).abs() < 2.0 && (fw.height - exp_h).abs() < 2.0 {
+            let dw = fw.width - old_w;
+            let dh = fw.height - old_h;
+            fw.width = old_w;
+            fw.height = old_h;
+            let max_x = (chat_w - old_w - 12.0).max(12.0);
+            let max_y = (chat_h - old_h - 16.0).max(12.0);
+            fw.pos_x = (fw.pos_x + dw).clamp(12.0, max_x);
+            fw.pos_y = (fw.pos_y + dh).clamp(12.0, max_y);
+        }
+    }
+
+    /// Ensures a single persistent coalesced input worker exists for `window_id`'s active human
+    /// takeover lease and refreshes its target geometry metadata.
+    fn ensure_human_input_dispatcher(
+        &mut self,
+        window_id: &str,
+    ) -> Option<&HumanTakeoverInputDispatcher> {
+        let (lease_sid, target, logical_bounds, fw_w, fw_h) =
+            self.floating_tabs.cua_stream_state(window_id).and_then(|s| {
+                let lease_sid = s.human_lease_session_id.clone()?;
+                Some((
+                    lease_sid,
+                    s.target.clone(),
+                    s.target_logical_bounds,
+                    s.frame_width.max(1),
+                    s.frame_height.max(1),
+                ))
+            })?;
+        let needs_spawn = self
+            .cua_runtime
+            .human_input_dispatchers
+            .get(window_id)
+            .is_none_or(|d| d.session_id() != lease_sid);
+        if needs_spawn {
+            let dispatcher = HumanTakeoverInputDispatcher::spawn(
+                self.client.runtime().handle(),
+                lease_sid,
+                target,
+                logical_bounds,
+                fw_w,
+                fw_h,
+            );
+            self.cua_runtime
+                .human_input_dispatchers
+                .insert(window_id.to_string(), dispatcher);
+        } else if let Some(d) = self.cua_runtime.human_input_dispatchers.get(window_id) {
+            d.update_geometry(target, logical_bounds, fw_w, fw_h);
+        }
+        self.cua_runtime.human_input_dispatchers.get(window_id)
+    }
+
+    /// Applies a [`ComputerWindowStreamEventDto`] in `AppShell`, preserving the Single Active
+    /// Surface invariant (staying cleanly in-app when the user is already inside Fabushi on the
+    /// bound chat, promoting to System PiP only when backgrounded/off-chat or on checkpoint).
     pub fn handle_incoming_cua_stream_event(
         &mut self,
         mut ev: ComputerWindowStreamEventDto,
@@ -1863,6 +2641,10 @@ impl AppShell {
             ev.bound_chat_id = self.stage.read(cx).active_chat_id.or(Some(0));
         }
         let is_closed_ev = matches!(ev.kind, ComputerWindowStreamEventKind::StreamClosed { .. });
+        let is_checkpoint_ev = matches!(
+            ev.kind,
+            ComputerWindowStreamEventKind::HumanCheckpointTriggered { .. }
+        );
         let local_dev = self.client.device_id();
         let host_nid = self.computers.current_host_node_id.clone();
         let outcome = self.floating_tabs.apply_cua_stream_event_with_local_device(
@@ -1878,7 +2660,17 @@ impl AppShell {
             } => {
                 self.sync_floating_counts_to_sidebar(cx);
                 self.spawn_floating_cua_frame_loop(window_id.clone(), cx);
-                if !is_closed_ev && self.cua_runtime.should_auto_pop_system_pip(&stream_id, false) {
+                let app_in_foreground_on_bound_chat = self.active_panel
+                    == crate::views::shell::ActiveWorkspacePanel::Chats
+                    && self.stage.read(cx).active_chat_id == Some(chat_id)
+                    && cx.active_window().is_some();
+                if !is_closed_ev
+                    && self.cua_runtime.should_auto_pop_system_pip_for_context(
+                        &stream_id,
+                        is_checkpoint_ev,
+                        app_in_foreground_on_bound_chat,
+                    )
+                {
                     self.ensure_cua_system_pip_open_for_window(&window_id, cx);
                 }
                 self.sync_cua_pip_window_state(&window_id, cx);
@@ -1892,13 +2684,23 @@ impl AppShell {
                 surfaced_checkpoint,
                 chat_id,
             } => {
-                if surfaced_checkpoint {
-                    self.cua_runtime.clear_auto_pip_dismissed(&stream_id);
-                    self.ensure_cua_system_pip_open_for_window(&window_id, cx);
-                } else if !is_closed_ev
-                    && !self.cua_runtime.pip_windows.contains_key(&window_id)
-                    && self.cua_runtime.should_auto_pop_system_pip(&stream_id, false)
+                if is_closed_ev {
+                    self.release_floating_cua_human_lease(&window_id);
+                    clear_desktop_local_agent_cursor(Some(&ev.session_id));
+                    self.apply_adaptive_cua_stream_tuning(&window_id);
+                }
+                let app_in_foreground_on_bound_chat = self.active_panel
+                    == crate::views::shell::ActiveWorkspacePanel::Chats
+                    && self.stage.read(cx).active_chat_id == Some(chat_id)
+                    && cx.active_window().is_some();
+                if surfaced_checkpoint
+                    && self.cua_runtime.should_auto_pop_system_pip_for_context(
+                        &stream_id,
+                        true,
+                        app_in_foreground_on_bound_chat,
+                    )
                 {
+                    self.cua_runtime.clear_auto_pip_dismissed(&stream_id);
                     self.ensure_cua_system_pip_open_for_window(&window_id, cx);
                 }
                 self.sync_cua_pip_window_state(&window_id, cx);
@@ -1956,6 +2758,7 @@ impl AppShell {
         if paused {
             self.preempt_agent_computer_lease();
             shared_remote_engine().set_local_ai_control_enabled(false);
+            hide_desktop_local_cursor_overlay();
         } else {
             shared_remote_engine().set_local_ai_control_enabled(true);
         }
@@ -1998,15 +2801,22 @@ impl AppShell {
     ) {
         let lang = self.active_lang_id().to_string();
         self.preempt_agent_computer_lease();
+        hide_desktop_local_cursor_overlay();
+        self.release_floating_cua_human_lease(window_id);
         if chat_id > 0 {
             self.stop_all_local_turns_for_chat(chat_id);
             let _ = self.stop_active_group_turns(chat_id, cx);
         }
         if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
             s.paused = true;
+            s.controller = TakeoverController::Agent;
+            if s.mode == WindowStreamMode::Interactive {
+                s.mode = WindowStreamMode::Watch;
+            }
             s.active_step_label =
                 Some(tr_str(&lang, "已停止助手任务", "AI turn stopped").to_string());
         }
+        self.apply_adaptive_cua_stream_tuning(window_id);
         if chat_id > 0 {
             self.show_chat_toast(
                 chat_id,
@@ -2026,7 +2836,7 @@ impl AppShell {
 
     /// Switches a floating CUA window between `Watch` (default safe observation) and `Interactive`
     /// (preempts Agent lease via `ComputerLeaseBroker::emergency_takeover()` + `control_lease`
-    /// and forwards pointer/keyboard directly to target).
+    /// and forwards pointer/keyboard directly through the coalesced single-worker pipeline).
     pub fn set_floating_cua_interactive_mode(
         &mut self,
         window_id: &str,
@@ -2056,24 +2866,73 @@ impl AppShell {
         };
 
         if interactive {
+            // Release any OTHER floating window's human takeover lease first so at most one
+            // floating window holds an active local takeover lease at a time.
+            let other_takeover_wids: Vec<String> = self
+                .floating_tabs
+                .windows
+                .iter()
+                .filter_map(|fw| {
+                    if fw.id != window_id {
+                        if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                            if s.human_lease_session_id.is_some() || s.is_interactive() {
+                                return Some(fw.id.clone());
+                            }
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for other_wid in other_takeover_wids {
+                self.release_floating_cua_human_lease(&other_wid);
+                if let Some(other_s) = self.floating_tabs.cua_stream_state_mut(&other_wid) {
+                    other_s.human_lease_session_id = None;
+                    other_s.controller = TakeoverController::Agent;
+                    other_s.active_mouse_button = None;
+                    if other_s.mode == WindowStreamMode::Interactive {
+                        other_s.mode = WindowStreamMode::Watch;
+                    }
+                }
+                self.apply_adaptive_cua_stream_tuning(&other_wid);
+                self.sync_cua_pip_window_state(&other_wid, cx);
+            }
+
             self.preempt_agent_computer_lease();
+            hide_desktop_local_cursor_overlay();
             let lease_sid = prev_lease
                 .unwrap_or_else(|| format!("cua-float-human-{}", uuid::Uuid::new_v4().simple()));
             let engine = shared_remote_engine();
-            let _ = engine.hub.acquire_exclusive_lease(
+            if let Err(err) = engine.hub.acquire_exclusive_lease(
                 RemoteSessionDto {
                     session_id: lease_sid.clone(),
                     controller_kind: RemoteControllerKind::OwnDevice,
                     controller_name: "Fabushi Human Takeover".to_string(),
                     controller_platform: std::env::consts::OS.to_string(),
-                    controller_id: format!("desktop-chat-{chat_id}"),
+                    controller_id: local_human_takeover_controller_id(chat_id),
                     target_node_id: node_id.clone(),
                     target_device_id: self.client.device_id(),
                     mode: RemoteControlMode::Desktop,
                     ..Default::default()
                 },
                 true,
-            );
+            ) {
+                if chat_id > 0 {
+                    self.show_chat_toast(
+                        chat_id,
+                        format!(
+                            "{}: {err}",
+                            tr_str(&lang, "无法获取接管租约", "Failed to acquire takeover lease")
+                        ),
+                        2400,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            self.cua_runtime
+                .active_human_lease_sessions
+                .insert(window_id.to_string(), lease_sid.clone());
             if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
                 s.human_lease_session_id = Some(lease_sid);
                 s.controller = TakeoverController::User;
@@ -2082,9 +2941,13 @@ impl AppShell {
                     s.mode = WindowStreamMode::Interactive;
                 }
             }
+            self.auto_expand_cua_window_for_takeover(window_id);
             if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.get(window_id) {
                 let _ = ws_tx.send(GuestdMediaClientCmd::Takeover);
+            } else {
+                let _ = self.ensure_human_input_dispatcher(window_id);
             }
+            self.apply_adaptive_cua_stream_tuning(window_id);
             self.ensure_fabushi_harness()
                 .computer_use_coordinator()
                 .emit_takeover_state_changed(
@@ -2094,7 +2957,13 @@ impl AppShell {
                     target,
                     TakeoverController::User,
                 );
-            self.floating_tabs.focused_cua_stream_window_id = Some(window_id.to_string());
+            if !self
+                .floating_tabs
+                .cua_stream_state(window_id)
+                .is_some_and(|s| s.pip_open)
+            {
+                self.floating_tabs.focused_cua_stream_window_id = Some(window_id.to_string());
+            }
             if chat_id > 0 {
                 self.show_chat_toast(
                     chat_id,
@@ -2112,15 +2981,16 @@ impl AppShell {
             if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.get(window_id) {
                 let _ = ws_tx.send(GuestdMediaClientCmd::Handback);
             }
+            self.release_floating_cua_human_lease(window_id);
             if let Some(sid) = prev_lease {
                 shared_remote_engine().hub.disconnect_session(&sid);
                 shared_remote_engine().poll_kill_switch_events();
             }
-            shared_remote_engine().set_local_ai_control_enabled(true);
             if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
                 s.human_lease_session_id = None;
                 s.controller = TakeoverController::Agent;
                 s.paused = false;
+                s.active_mouse_button = None;
                 if s.mode == WindowStreamMode::Interactive {
                     s.mode = WindowStreamMode::Watch;
                 }
@@ -2129,6 +2999,32 @@ impl AppShell {
                     s.status = FloatingCuaConnectionStatus::Live;
                 }
             }
+            // If no other floating window holds a human takeover lease, also clear any orphaned
+            // local human takeover sessions from RemoteControlHub so AI is never permanently blocked.
+            let any_other_human_lease = self.floating_tabs.windows.iter().any(|fw| {
+                matches!(
+                    &fw.content,
+                    FloatingTabContent::ComputerWindowStream(s)
+                        if s.human_lease_session_id.is_some()
+                )
+            });
+            if !any_other_human_lease {
+                let engine = shared_remote_engine();
+                let mut cleared_orphan = false;
+                for _ in 0..8 {
+                    let Some(orphan_sid) = engine.hub.has_active_local_human_takeover() else {
+                        break;
+                    };
+                    engine.hub.disconnect_session(&orphan_sid);
+                    cleared_orphan = true;
+                }
+                if cleared_orphan {
+                    engine.poll_kill_switch_events();
+                }
+            }
+            shared_remote_engine().set_local_ai_control_enabled(true);
+            self.maybe_restore_cua_window_after_takeover(window_id);
+            self.apply_adaptive_cua_stream_tuning(window_id);
             self.ensure_fabushi_harness()
                 .computer_use_coordinator()
                 .emit_takeover_state_changed(
@@ -2159,6 +3055,43 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Brings the real local OS application window behind `window_id` to the foreground (1-click
+    /// "原窗口 / Focus App").
+    pub fn focus_floating_cua_target_window(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        let lang = self.active_lang_id().to_string();
+        let target_info = self.floating_tabs.windows.iter().find_map(|fw| {
+            if fw.id == window_id {
+                if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    if let FloatingCuaSourceKind::LocalWindow {
+                        pid,
+                        window_id: wid,
+                        ..
+                    } = s.source
+                    {
+                        return Some((fw.bound_chat_id, pid, wid));
+                    }
+                }
+            }
+            None
+        });
+        let Some((chat_id, pid, wid)) = target_info else {
+            return;
+        };
+        if let Err(err) = focus_desktop_local_target_window(pid, wid) {
+            if chat_id > 0 {
+                self.show_chat_toast(
+                    chat_id,
+                    format!(
+                        "{}: {err}",
+                        tr_str(&lang, "无法切换到原窗口", "Failed to focus target window")
+                    ),
+                    2400,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Releases any active human takeover lease and cleans up PiP/frame resources when a floating
     /// CUA window is explicitly closed by the user.
     pub fn cleanup_closing_floating_cua_window(
@@ -2172,9 +3105,12 @@ impl AppShell {
             .mark_cua_stream_dismissed(bound_chat_id, &state.stream_id);
         self.cua_runtime.mark_auto_pip_dismissed(&state.stream_id);
         self.cua_runtime.bump_stream_generation(window_id);
+        hide_desktop_local_cursor_overlay();
         if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.remove(window_id) {
             let _ = ws_tx.send(GuestdMediaClientCmd::Close);
         }
+        self.cua_runtime.local_stream_sessions.remove(window_id);
+        self.release_floating_cua_human_lease(window_id);
         if self.floating_tabs.focused_cua_stream_window_id.as_deref() == Some(window_id) {
             self.floating_tabs.focused_cua_stream_window_id = None;
         }
@@ -2182,6 +3118,7 @@ impl AppShell {
             shared_remote_engine().hub.disconnect_session(&sid);
             shared_remote_engine().poll_kill_switch_events();
         }
+        shared_remote_engine().set_local_ai_control_enabled(true);
         replace_render_image_slot(&mut state.latest_frame, None);
         shared_remote_engine()
             .cua_runtime
@@ -2208,6 +3145,29 @@ impl AppShell {
             node_id
         };
         self.open_remote_workbench_for_node(target_node, cx);
+    }
+
+    /// Docks an open OS System PiP window cleanly back into the single in-app chat floating card
+    /// (guaranteeing two overlapping windows NEVER stay open simultaneously).
+    pub fn dock_cua_pip_back_to_chat(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        if let Some(sid) = self
+            .floating_tabs
+            .cua_stream_state(window_id)
+            .map(|s| s.stream_id.clone())
+        {
+            self.cua_runtime.mark_auto_pip_dismissed(&sid);
+        }
+        self.close_cua_pip_window_for(window_id, cx);
+        if let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        {
+            fw.collapsed = false;
+        }
+        self.floating_tabs.bring_to_front(window_id);
+        self.apply_adaptive_cua_stream_tuning(window_id);
     }
 
     /// Ensures the borderless always-on-top System PiP / Dynamic-Notch HUD window is open for
@@ -2255,6 +3215,10 @@ impl AppShell {
                     s.pip_open = true;
                     s.mode = WindowStreamMode::SystemPip;
                 }
+                if self.floating_tabs.focused_cua_stream_window_id.as_deref() == Some(window_id) {
+                    self.floating_tabs.focused_cua_stream_window_id = None;
+                }
+                self.apply_adaptive_cua_stream_tuning(window_id);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     while let Some(action) = rx.recv().await {
                         let keep_going = weak
@@ -2279,17 +3243,10 @@ impl AppShell {
     }
 
     /// Pops the specified chat-bound CUA floating window out into a borderless always-on-top GPUI
-    /// System PiP window (`WindowKind::PopUp`), or closes it if already popped out.
+    /// System PiP window (`WindowKind::PopUp`), or docks it back into chat if already popped out.
     pub fn toggle_cua_system_pip_for_window(&mut self, window_id: &str, cx: &mut Context<Self>) {
         if self.cua_runtime.pip_windows.contains_key(window_id) {
-            if let Some(sid) = self
-                .floating_tabs
-                .cua_stream_state(window_id)
-                .map(|s| s.stream_id.clone())
-            {
-                self.cua_runtime.mark_auto_pip_dismissed(&sid);
-            }
-            self.close_cua_pip_window_for(window_id, cx);
+            self.dock_cua_pip_back_to_chat(window_id, cx);
             cx.notify();
             return;
         }
@@ -2313,18 +3270,11 @@ impl AppShell {
                         scx.notify();
                     });
                 }
-                if let Some(fw) = self
-                    .floating_tabs
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.id == window_id)
-                {
-                    fw.collapsed = false;
-                }
-                self.floating_tabs.bring_to_front(&window_id);
+                // Single Active Surface: close System PiP and dock back into the single in-app card.
+                self.dock_cua_pip_back_to_chat(&window_id, cx);
                 cx.activate(true);
                 cx.notify();
-                true
+                false
             }
             CuaPipAction::OpenTimeline { chat_id, window_id } => {
                 self.active_panel = crate::views::shell::ActiveWorkspacePanel::Chats;
@@ -2334,20 +3284,27 @@ impl AppShell {
                         scx.notify();
                     });
                 }
-                if let Some(fw) = self
-                    .floating_tabs
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.id == window_id)
-                {
-                    fw.collapsed = false;
-                    if let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content {
-                        s.timeline_open = true;
+                // Single Active Surface: close System PiP and open the timeline drawer in-app.
+                self.dock_cua_pip_back_to_chat(&window_id, cx);
+                let cached_traj = if chat_id > 0 {
+                    self.cua_runtime.latest_trajectory_for_chat(chat_id).cloned()
+                } else {
+                    None
+                };
+                if let Some(s) = self.floating_tabs.cua_stream_state_mut(&window_id) {
+                    s.timeline_open = true;
+                    if s.trajectory.is_none() {
+                        if let Some(t) = cached_traj {
+                            s.set_trajectory(t);
+                        }
                     }
                 }
-                self.floating_tabs.bring_to_front(&window_id);
                 cx.activate(true);
                 cx.notify();
+                false
+            }
+            CuaPipAction::FocusTargetApp { window_id } => {
+                self.focus_floating_cua_target_window(&window_id, cx);
                 true
             }
             CuaPipAction::SetPresentation {
@@ -2384,14 +3341,24 @@ impl AppShell {
                 window_id,
                 action,
                 button,
+                click_count,
                 nx,
                 ny,
                 dx,
                 dy,
                 modifiers,
             } => {
-                self.dispatch_floating_cua_pointer_event(
-                    &window_id, action, button, nx, ny, dx, dy, modifiers, cx,
+                self.dispatch_floating_cua_pointer_event_with_clicks(
+                    &window_id,
+                    action,
+                    button,
+                    click_count,
+                    nx,
+                    ny,
+                    dx,
+                    dy,
+                    modifiers,
+                    cx,
                 );
                 true
             }
@@ -2407,18 +3374,29 @@ impl AppShell {
             }
             CuaPipAction::Close { window_id } => {
                 self.cua_runtime.pip_windows.remove(&window_id);
+                hide_desktop_local_cursor_overlay();
+                let was_holding_takeover = self
+                    .floating_tabs
+                    .cua_stream_state(&window_id)
+                    .is_some_and(|s| s.human_lease_session_id.is_some() || s.is_interactive());
+                if was_holding_takeover {
+                    self.set_floating_cua_interactive_mode(&window_id, false, cx);
+                } else {
+                    self.release_floating_cua_human_lease(&window_id);
+                    shared_remote_engine().set_local_ai_control_enabled(true);
+                }
                 if let Some(s) = self.floating_tabs.cua_stream_state_mut(&window_id) {
                     let sid = s.stream_id.clone();
                     s.pip_open = false;
-                    if s.mode == WindowStreamMode::SystemPip {
-                        s.mode = if s.controller == TakeoverController::User {
-                            WindowStreamMode::Interactive
-                        } else {
-                            WindowStreamMode::Watch
-                        };
+                    s.controller = TakeoverController::Agent;
+                    s.active_mouse_button = None;
+                    if matches!(s.mode, WindowStreamMode::SystemPip | WindowStreamMode::Interactive)
+                    {
+                        s.mode = WindowStreamMode::Watch;
                     }
                     self.cua_runtime.mark_auto_pip_dismissed(&sid);
                 }
+                self.apply_adaptive_cua_stream_tuning(&window_id);
                 cx.notify();
                 false
             }
@@ -2470,7 +3448,77 @@ impl AppShell {
     }
 
     /// Forwards an interactive pointer event from a floating CUA window (or System PiP) to the
-    /// target window/sandbox/node using exact OS logical bounds (preventing Retina overshoot).
+    /// target window/sandbox/node via the zero-lag single-worker coalescing pipeline (zero
+    /// per-event `cx.spawn` storms, full `down`/`move(drag)`/`up`/`click_count`/`scroll` support).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_floating_cua_pointer_event_with_clicks(
+        &mut self,
+        window_id: &str,
+        action: String,
+        button: Option<String>,
+        click_count: u8,
+        nx: f32,
+        ny: f32,
+        dx: Option<f32>,
+        dy: Option<f32>,
+        modifiers: Vec<String>,
+        _cx: &mut Context<Self>,
+    ) {
+        if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.get(window_id) {
+            let mapped_action = match (action.as_str(), button.as_deref()) {
+                ("down", Some("right")) => "right_click",
+                ("down", Some("middle")) => "middle_click",
+                ("down", _) if click_count >= 2 => "double_click",
+                ("down", _) => "click",
+                ("scroll", _) => "scroll",
+                ("move", _) => "move",
+                _ => return,
+            };
+            let _ = ws_tx.send(GuestdMediaClientCmd::Pointer {
+                action: mapped_action.to_string(),
+                nx: nx.clamp(0.0, 1.0),
+                ny: ny.clamp(0.0, 1.0),
+                scroll_x: dx.map(|v| v.round() as i32),
+                scroll_y: dy.map(|v| v.round() as i32),
+            });
+            return;
+        }
+
+        self.note_interactive_input_burst(window_id);
+        let Some(dispatcher) = self.ensure_human_input_dispatcher(window_id) else {
+            return;
+        };
+        match action.as_str() {
+            "move" => dispatcher.enqueue_move(nx, ny, button, modifiers),
+            "scroll" => {
+                dispatcher.enqueue_scroll(
+                    nx,
+                    ny,
+                    dx.unwrap_or(0.0),
+                    dy.unwrap_or(0.0),
+                    modifiers,
+                );
+            }
+            "down" => dispatcher.enqueue_discrete(DiscreteHumanInput::MouseDown {
+                nx,
+                ny,
+                button: button.unwrap_or_else(|| "left".to_string()),
+                click_count: click_count.max(1),
+                modifiers,
+            }),
+            "up" => dispatcher.enqueue_discrete(DiscreteHumanInput::MouseUp {
+                nx,
+                ny,
+                button: button.unwrap_or_else(|| "left".to_string()),
+                click_count: click_count.max(1),
+                modifiers,
+            }),
+            _ => {}
+        }
+    }
+
+    /// Compatibility wrapper delegating to [`Self::dispatch_floating_cua_pointer_event_with_clicks`]
+    /// with `click_count = 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_floating_cua_pointer_event(
         &mut self,
@@ -2484,85 +3532,13 @@ impl AppShell {
         modifiers: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let mapped_action = match (action.as_str(), button.as_deref()) {
-            ("down", Some("right")) => "right_click",
-            ("down", Some("middle")) => "middle_click",
-            ("down", _) => "click",
-            ("scroll", _) => "scroll",
-            ("move", _) => "move",
-            _ => return,
-        };
-        if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.get(window_id) {
-            let _ = ws_tx.send(GuestdMediaClientCmd::Pointer {
-                action: mapped_action.to_string(),
-                nx: nx.clamp(0.0, 1.0),
-                ny: ny.clamp(0.0, 1.0),
-                scroll_x: dx.map(|v| v.round() as i32),
-                scroll_y: dy.map(|v| v.round() as i32),
-            });
-            return;
-        }
-        let Some((human_lease_sid, target, logical_bounds, fw_w, fw_h)) =
-            self.floating_tabs.cua_stream_state(window_id).and_then(|s| {
-                let lease_sid = s.human_lease_session_id.clone()?;
-                Some((
-                    lease_sid,
-                    s.target.clone(),
-                    s.target_logical_bounds,
-                    s.frame_width.max(1),
-                    s.frame_height.max(1),
-                ))
-            })
-        else {
-            return;
-        };
-        let mapped_action_owned = mapped_action.to_string();
-        let scroll_x = dx.map(|v| v.round() as i32);
-        let scroll_y = dy.map(|v| v.round() as i32);
-        let runtime = self.client.runtime().clone();
-        cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
-            let _ = runtime
-                .spawn(async move {
-                    let resolved_bounds =
-                        logical_bounds.or_else(|| resolve_live_target_logical_bounds(&target));
-                    let (x, y) = map_normalized_point_to_target_logical(
-                        nx,
-                        ny,
-                        resolved_bounds,
-                        fw_w,
-                        fw_h,
-                        !target.is_desktop(),
-                    );
-                    let op = RemoteComputerOp::TargetedAction {
-                        session_id: Some(human_lease_sid.clone()),
-                        target: target.to_action_target(),
-                        delivery: InputDeliveryMode::Auto,
-                        action: mapped_action_owned,
-                        element_token: None,
-                        x: Some(x),
-                        y: Some(y),
-                        end_x: None,
-                        end_y: None,
-                        scroll_x,
-                        scroll_y,
-                        text: None,
-                        key: None,
-                        modifiers,
-                        expected_frame_id: None,
-                        som_id: None,
-                        capture_id: None,
-                        coord_space: Some("logical".to_string()),
-                        include_post_screenshot: None,
-                        rich_action: None,
-                    };
-                    let _ = execute_desktop_local_human_takeover_op(&op, &human_lease_sid).await;
-                })
-                .await;
-        })
-        .detach();
+        self.dispatch_floating_cua_pointer_event_with_clicks(
+            window_id, action, button, 1, nx, ny, dx, dy, modifiers, cx,
+        );
     }
 
-    /// Forwards an interactive keyboard/text event from a focused floating CUA window (or System PiP).
+    /// Forwards an interactive keyboard/text event from a focused floating CUA window (or System PiP)
+    /// through the ordered single-worker human input pipeline.
     pub fn dispatch_floating_cua_key_event(
         &mut self,
         window_id: &str,
@@ -2570,7 +3546,7 @@ impl AppShell {
         key: Option<String>,
         text: Option<String>,
         modifiers: Vec<String>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         let mapped_action = if text.is_some() {
             "type".to_string()
@@ -2590,45 +3566,16 @@ impl AppShell {
             });
             return;
         }
-        let Some((human_lease_sid, target)) =
-            self.floating_tabs.cua_stream_state(window_id).and_then(|s| {
-                let lease_sid = s.human_lease_session_id.clone()?;
-                Some((lease_sid, s.target.clone()))
-            })
-        else {
+        self.note_interactive_input_burst(window_id);
+        let Some(dispatcher) = self.ensure_human_input_dispatcher(window_id) else {
             return;
         };
-        let op = RemoteComputerOp::TargetedAction {
-            session_id: Some(human_lease_sid.clone()),
-            target: target.to_action_target(),
-            delivery: InputDeliveryMode::Auto,
+        dispatcher.enqueue_discrete(DiscreteHumanInput::Key {
             action: mapped_action,
-            element_token: None,
-            x: None,
-            y: None,
-            end_x: None,
-            end_y: None,
-            scroll_x: None,
-            scroll_y: None,
-            text,
             key,
+            text,
             modifiers,
-            expected_frame_id: None,
-            som_id: None,
-            capture_id: None,
-            coord_space: Some("logical".to_string()),
-            include_post_screenshot: None,
-            rich_action: None,
-        };
-        let runtime = self.client.runtime().clone();
-        cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
-            let _ = runtime
-                .spawn(async move {
-                    let _ = execute_desktop_local_human_takeover_op(&op, &human_lease_sid).await;
-                })
-                .await;
-        })
-        .detach();
+        });
     }
 
     /// Opens the Consented Teleport checklist modal when the user drops files onto a sandbox
@@ -2883,6 +3830,11 @@ impl AppShell {
         let init_info = self.floating_tabs.windows.iter().find_map(|fw| {
             if fw.id == window_id {
                 if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    let display_w = if s.pip_open {
+                        CUA_PIP_DEFAULT_W
+                    } else {
+                        fw.width
+                    };
                     return Some((
                         fw.bound_chat_id,
                         s.source.clone(),
@@ -2890,16 +3842,29 @@ impl AppShell {
                         s.stream_id.clone(),
                         s.media_ticket.clone(),
                         s.guestd_endpoint_loopback.clone(),
+                        s.is_interactive(),
+                        display_w,
                     ));
                 }
             }
             None
         });
-        let Some((bound_chat_id, source, target, stream_id, ticket_opt, guestd_endpoint_opt)) =
-            init_info
+        let Some((
+            bound_chat_id,
+            source,
+            target,
+            stream_id,
+            ticket_opt,
+            guestd_endpoint_opt,
+            initial_interactive,
+            initial_display_w,
+        )) = init_info
         else {
             return;
         };
+
+        let (init_fps, init_dim) =
+            compute_adaptive_cua_stream_tuning(initial_interactive, false, initial_display_w);
 
         // Branch 1: Local single-window OR local desktop live stream backed directly by
         // `WindowStreamHub` (zero base64, native ScreenCaptureKit / WGC / X11 capture).
@@ -2921,8 +3886,8 @@ impl AppShell {
                         window_title,
                     );
                 cfg.codec = fabushi_remote_engine::capture::window_stream::WindowStreamCodec::Bgra8;
-                cfg.max_fps = 15;
-                cfg.max_dimension = 1280;
+                cfg.max_fps = init_fps;
+                cfg.max_dimension = init_dim;
                 Some(cfg)
             }
             FloatingCuaSourceKind::LocalDesktop { display_id, .. } => {
@@ -2931,14 +3896,23 @@ impl AppShell {
                         display_id,
                     );
                 cfg.codec = fabushi_remote_engine::capture::window_stream::WindowStreamCodec::Bgra8;
-                cfg.max_fps = 15;
-                cfg.max_dimension = 1280;
+                cfg.max_fps = init_fps;
+                cfg.max_dimension = init_dim;
                 Some(cfg)
             }
             _ => None,
         };
 
         if let Some(cfg) = local_stream_cfg {
+            struct DecodedLocalFrame {
+                image: Arc<gpui::RenderImage>,
+                width: u32,
+                height: u32,
+                seq: u64,
+                timestamp_ms: i64,
+                cursor_overlay: Vec<AgentCursorPresenceDto>,
+            }
+
             let target_for_bounds = target.clone();
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                 let hub = shared_remote_engine().cua_runtime.window_streams();
@@ -2965,6 +3939,24 @@ impl AppShell {
                         return;
                     }
                 };
+                let registered_session = weak
+                    .update(app, |shell, _| {
+                        if shell.cua_runtime.current_stream_generation(&window_id) != my_gen {
+                            return false;
+                        }
+                        shell
+                            .cua_runtime
+                            .local_stream_sessions
+                            .insert(window_id.clone(), Arc::clone(&session));
+                        shell.apply_adaptive_cua_stream_tuning(&window_id);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !registered_session {
+                    hub.close_session(&stream_id);
+                    return;
+                }
+
                 let mut rx = session.subscribe_latest();
                 let pump_session = Arc::clone(&session);
                 let _pump_handle = runtime.spawn(async move {
@@ -2973,11 +3965,15 @@ impl AppShell {
 
                 let mut last_bounds_refresh: Option<Instant> = None;
                 let mut cached_logical_bounds: Option<[i32; 4]> = None;
+                let mut last_decoded_seq: u64 = 0;
+                let mut last_traj_rev: u64 = 0;
 
                 loop {
                     let should_refresh_bounds = last_bounds_refresh
                         .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(1));
                     let target_bg = target_for_bounds.clone();
+                    let prev_decoded_seq = last_decoded_seq;
+                    let prev_traj_rev = last_traj_rev;
                     let changed = runtime
                         .spawn({
                             let mut rx_wait = rx.clone();
@@ -2987,20 +3983,104 @@ impl AppShell {
                                     rx_wait.changed(),
                                 )
                                 .await;
-                                let frame = rx_wait.borrow().clone();
+                                let frame_opt = rx_wait.borrow().clone();
+                                let decoded_frame = frame_opt.and_then(|frame_arc| {
+                                    if frame_arc.seq == prev_decoded_seq && prev_decoded_seq > 0 {
+                                        return None;
+                                    }
+                                    let seq = frame_arc.seq;
+                                    let timestamp_ms = frame_arc.timestamp_ms;
+                                    if frame_arc.codec.eq_ignore_ascii_case("bgra8") {
+                                        match Arc::try_unwrap(frame_arc) {
+                                            Ok(owned) => {
+                                                let image = raw_bgra8_owned_to_render_image(
+                                                    owned.width,
+                                                    owned.height,
+                                                    owned.data,
+                                                )?;
+                                                Some(DecodedLocalFrame {
+                                                    image,
+                                                    width: owned.width,
+                                                    height: owned.height,
+                                                    seq,
+                                                    timestamp_ms,
+                                                    cursor_overlay: owned.cursor_overlay,
+                                                })
+                                            }
+                                            Err(shared) => {
+                                                let image = raw_bgra8_owned_to_render_image(
+                                                    shared.width,
+                                                    shared.height,
+                                                    shared.data.clone(),
+                                                )?;
+                                                Some(DecodedLocalFrame {
+                                                    image,
+                                                    width: shared.width,
+                                                    height: shared.height,
+                                                    seq,
+                                                    timestamp_ms,
+                                                    cursor_overlay: shared.cursor_overlay.clone(),
+                                                })
+                                            }
+                                        }
+                                    } else {
+                                        let (image, w, h) =
+                                            decode_encoded_bytes_to_render_image(&frame_arc.data)?;
+                                        Some(DecodedLocalFrame {
+                                            image,
+                                            width: w,
+                                            height: h,
+                                            seq,
+                                            timestamp_ms,
+                                            cursor_overlay: frame_arc.cursor_overlay.clone(),
+                                        })
+                                    }
+                                });
                                 let refreshed_bounds = if should_refresh_bounds {
                                     resolve_live_target_logical_bounds(&target_bg)
                                 } else {
                                     None
                                 };
-                                (res, frame, rx_wait, refreshed_bounds)
+                                let cursors = shared_remote_engine().cua_runtime.list_presence();
+                                let cur_traj_rev = local_cua_trajectory_revision();
+                                let latest_traj = if cur_traj_rev != prev_traj_rev {
+                                    shared_remote_engine()
+                                        .cua_runtime
+                                        .list_trajectories()
+                                        .into_iter()
+                                        .last()
+                                } else {
+                                    None
+                                };
+                                (
+                                    res,
+                                    decoded_frame,
+                                    rx_wait,
+                                    refreshed_bounds,
+                                    cursors,
+                                    cur_traj_rev,
+                                    latest_traj,
+                                )
                             }
                         })
                         .await;
-                    let Ok((wait_res, frame_opt, next_rx, refreshed_bounds)) = changed else {
+                    let Ok((
+                        wait_res,
+                        decoded_opt,
+                        next_rx,
+                        refreshed_bounds,
+                        cursors,
+                        cur_traj_rev,
+                        latest_traj,
+                    )) = changed
+                    else {
                         break;
                     };
                     rx = next_rx;
+                    last_traj_rev = cur_traj_rev;
+                    if let Some(ref df) = decoded_opt {
+                        last_decoded_seq = df.seq;
+                    }
                     if should_refresh_bounds {
                         last_bounds_refresh = Some(Instant::now());
                         if refreshed_bounds.is_some() {
@@ -3016,17 +4096,17 @@ impl AppShell {
                             if shell.cua_runtime.current_stream_generation(&window_id) != my_gen {
                                 return false;
                             }
-                            let cursors = shared_remote_engine().cua_runtime.list_presence();
-                            let latest_traj = shared_remote_engine()
-                                .cua_runtime
-                                .list_trajectories()
-                                .into_iter()
-                                .last();
                             if let Some(ref t) = latest_traj {
                                 if bound_chat_id > 0 {
                                     shell.cua_runtime.record_trajectory(bound_chat_id, t.clone());
                                 }
                             }
+                            let mut dispatcher_geom: Option<(
+                                StreamTargetKind,
+                                Option<[i32; 4]>,
+                                u32,
+                                u32,
+                            )> = None;
                             if let Some(st) = shell.floating_tabs.cua_stream_state_mut(&window_id) {
                                 st.last_frame_age_ms = metrics.last_frame_age_ms;
                                 st.target_idle = metrics.target_idle;
@@ -3039,37 +4119,55 @@ impl AppShell {
                                 if let Some(t) = latest_traj {
                                     st.set_trajectory(t);
                                 }
-                                if let Some(frame) = frame_opt {
-                                    let img_opt = if frame.codec.eq_ignore_ascii_case("bgra8") {
-                                        raw_bgra8_to_render_image(
-                                            frame.width,
-                                            frame.height,
-                                            &frame.data,
-                                        )
-                                        .map(|img| (img, frame.width, frame.height))
-                                    } else {
-                                        decode_encoded_bytes_to_render_image(&frame.data)
-                                    };
-                                    if let Some((img, w, h)) = img_opt {
-                                        replace_render_image_slot(&mut st.latest_frame, Some(img));
-                                        st.frame_width = w;
-                                        st.frame_height = h;
-                                        st.frame_seq = frame.seq;
-                                        st.last_frame_ms = frame.timestamp_ms;
-                                        if !matches!(
-                                            st.status,
-                                            FloatingCuaConnectionStatus::HumanCheckpoint { .. }
-                                        ) {
-                                            st.status = FloatingCuaConnectionStatus::Live;
-                                        }
+                                if let Some(decoded) = decoded_opt {
+                                    if decoded.timestamp_ms > 0
+                                        && st.last_frame_ms > 0
+                                        && decoded.timestamp_ms > st.last_frame_ms
+                                    {
+                                        let dt_ms =
+                                            (decoded.timestamp_ms - st.last_frame_ms).max(1) as f32;
+                                        let instant_fps = (1000.0 / dt_ms).clamp(0.1, 120.0);
+                                        st.fps_estimate = if st.fps_estimate <= 0.01 {
+                                            instant_fps
+                                        } else {
+                                            st.fps_estimate * 0.75 + instant_fps * 0.25
+                                        };
                                     }
-                                    if !frame.cursor_overlay.is_empty() {
-                                        st.agent_cursors = frame.cursor_overlay.clone();
+                                    replace_render_image_slot(
+                                        &mut st.latest_frame,
+                                        Some(decoded.image),
+                                    );
+                                    st.frame_width = decoded.width;
+                                    st.frame_height = decoded.height;
+                                    st.frame_seq = decoded.seq;
+                                    st.last_frame_ms = decoded.timestamp_ms;
+                                    if !matches!(
+                                        st.status,
+                                        FloatingCuaConnectionStatus::HumanCheckpoint { .. }
+                                    ) {
+                                        st.status = FloatingCuaConnectionStatus::Live;
+                                    }
+                                    if !decoded.cursor_overlay.is_empty() {
+                                        st.agent_cursors = decoded.cursor_overlay;
                                     }
                                 }
+                                dispatcher_geom = Some((
+                                    st.target.clone(),
+                                    st.target_logical_bounds,
+                                    st.frame_width,
+                                    st.frame_height,
+                                ));
                             } else {
                                 return false;
                             }
+                            if let Some((tgt, bnd, fw_w, fw_h)) = dispatcher_geom {
+                                if let Some(d) =
+                                    shell.cua_runtime.human_input_dispatchers.get(&window_id)
+                                {
+                                    d.update_geometry(tgt, bnd, fw_w, fw_h);
+                                }
+                            }
+                            shell.apply_adaptive_cua_stream_tuning(&window_id);
                             shell.sync_cua_pip_window_state(&window_id, cx);
                             cx.notify();
                             true
@@ -3079,6 +4177,11 @@ impl AppShell {
                         break;
                     }
                 }
+                let _ = weak.update(app, |shell, _| {
+                    if shell.cua_runtime.current_stream_generation(&window_id) == my_gen {
+                        shell.cua_runtime.local_stream_sessions.remove(&window_id);
+                    }
+                });
                 hub.close_session(&stream_id);
             })
             .detach();
@@ -3339,7 +4442,6 @@ impl AppShell {
                                 .add_cua_window_bottom_right(chat_id, state);
                             shell.sync_floating_counts_to_sidebar(cx);
                             shell.spawn_floating_cua_frame_loop(wid.clone(), cx);
-                            shell.ensure_cua_system_pip_open_for_window(&wid, cx);
                             cx.notify();
                         }
                         Ok(Err(err)) => {

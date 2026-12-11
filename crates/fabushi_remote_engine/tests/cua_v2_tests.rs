@@ -1788,3 +1788,212 @@ fn cua_2_0_parity_pacing_scale_motion_diff_cjk_marker_and_shapes() {
         assert_eq!(CursorShape::parse_opt(shape.as_str()), Some(shape));
     }
 }
+
+#[test]
+fn cursor_overlay_occlusion_gate_dedup_human_guard_and_hide_now() {
+    use fabushi_remote_engine::cursor_overlay::{
+        CursorOverlayBackend, CursorOverlayCapabilities, CursorOverlayRenderCommand,
+        NativeCursorOverlayManager,
+    };
+    use gpui_telegram_proto::NativeCursorOverlayConfigDto;
+    use std::sync::atomic::AtomicBool;
+
+    struct MockOccludingOverlayBackend {
+        point_visible: AtomicBool,
+        covered_by_self: AtomicBool,
+        rendered: Mutex<Vec<CursorOverlayRenderCommand>>,
+        hide_calls: AtomicUsize,
+        visibility_queries: Mutex<Vec<(u64, i32, i32)>>,
+    }
+
+    impl MockOccludingOverlayBackend {
+        fn new() -> Self {
+            Self {
+                point_visible: AtomicBool::new(true),
+                covered_by_self: AtomicBool::new(false),
+                rendered: Mutex::new(Vec::new()),
+                hide_calls: AtomicUsize::new(0),
+                visibility_queries: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_point_visible(&self, visible: bool) {
+            self.point_visible.store(visible, Ordering::SeqCst);
+        }
+
+        fn set_covered_by_self(&self, covered: bool) {
+            self.covered_by_self.store(covered, Ordering::SeqCst);
+        }
+
+        fn render_count(&self) -> usize {
+            self.rendered.lock().len()
+        }
+
+        fn hide_count(&self) -> usize {
+            self.hide_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CursorOverlayBackend for MockOccludingOverlayBackend {
+        fn capabilities(&self) -> CursorOverlayCapabilities {
+            CursorOverlayCapabilities {
+                supported: true,
+                backend: Some("mock_occluding_overlay".to_string()),
+                click_through_guaranteed: true,
+                limitation: None,
+            }
+        }
+
+        fn render(&self, cmd: &CursorOverlayRenderCommand) -> EngineResult<bool> {
+            self.rendered.lock().push(cmd.clone());
+            Ok(true)
+        }
+
+        fn hide(&self) {
+            self.hide_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn is_target_point_visible(&self, window_id: u64, x: i32, y: i32) -> bool {
+            self.visibility_queries.lock().push((window_id, x, y));
+            self.point_visible.load(Ordering::SeqCst)
+        }
+
+        fn is_point_covered_by_self_app(&self, _x: i32, _y: i32) -> bool {
+            self.covered_by_self.load(Ordering::SeqCst)
+        }
+    }
+
+    init_headless();
+    let backend = Arc::new(MockOccludingOverlayBackend::new());
+    let overlay = Arc::new(NativeCursorOverlayManager::with_backend(
+        NativeCursorOverlayConfigDto::default(),
+        backend.clone(),
+    ));
+    let presence = CursorPresenceHub::new();
+    presence.attach_overlay(Arc::clone(&overlay));
+
+    // Target window tracking ignores 0 and preserves non-zero IDs.
+    assert_eq!(overlay.active_target_window(), None);
+    overlay.set_active_target_window(Some(0));
+    assert_eq!(overlay.active_target_window(), None);
+    overlay.set_active_target_window(Some(777));
+    assert_eq!(overlay.active_target_window(), Some(777));
+
+    let t0 = 12_000_000i64;
+
+    // 1. Human cursor MUST NEVER render the virtual Agent overlay (via direct sync or presence hub).
+    let human_cursor = AgentCursorPresenceDto {
+        session_id: "human-takeover".to_string(),
+        label: "Owner".to_string(),
+        x: 300,
+        y: 220,
+        nx: 0.3,
+        ny: 0.3,
+        active_action: Some("click".to_string()),
+        is_human: true,
+        updated_at_ms: t0,
+        ..Default::default()
+    };
+    assert!(!overlay.sync_from_presence(&human_cursor).unwrap());
+    presence.update_at(human_cursor, t0).unwrap();
+    assert_eq!(backend.render_count(), 0);
+    assert!(!overlay.state_snapshot().visible);
+
+    // 2. Visible target window renders cleanly and deduplicates identical non-ripple updates.
+    let agent_move = AgentCursorPresenceDto {
+        session_id: "ai-agent-1".to_string(),
+        label: "Fabushi".to_string(),
+        x: 420,
+        y: 260,
+        nx: 0.4,
+        ny: 0.4,
+        active_action: Some("move".to_string()),
+        is_human: false,
+        updated_at_ms: t0 + 50,
+        ..Default::default()
+    };
+    assert!(overlay.sync_from_presence(&agent_move).unwrap());
+    assert_eq!(backend.render_count(), 1);
+    assert!(overlay.state_snapshot().visible);
+    assert_eq!(overlay.state_snapshot().update_count, 1);
+    assert_eq!(*backend.visibility_queries.lock(), vec![(777, 420, 260)]);
+
+    // Identical non-ripple update at same coordinates & style is deduplicated (no backend render).
+    let mut agent_move_dup = agent_move.clone();
+    agent_move_dup.updated_at_ms = t0 + 80;
+    assert!(overlay.sync_from_presence(&agent_move_dup).unwrap());
+    assert_eq!(backend.render_count(), 1);
+    assert_eq!(overlay.state_snapshot().update_count, 1);
+
+    // Moving to new coordinates renders immediately.
+    let mut agent_move_2 = agent_move.clone();
+    agent_move_2.x = 480;
+    agent_move_2.y = 300;
+    agent_move_2.updated_at_ms = t0 + 110;
+    assert!(overlay.sync_from_presence(&agent_move_2).unwrap());
+    assert_eq!(backend.render_count(), 2);
+
+    // Same coordinates WITH click ripple MUST NOT be deduplicated.
+    let mut agent_click = agent_move_2.clone();
+    agent_click.active_action = Some("click".to_string());
+    agent_click.updated_at_ms = t0 + 140;
+    assert!(overlay.sync_from_presence(&agent_click).unwrap());
+    assert_eq!(backend.render_count(), 3);
+    assert_eq!(overlay.state_snapshot().ripple_count, 1);
+
+    // Changed composed label (key_combo_chip) MUST re-render, then identical repeat deduplicates.
+    let mut agent_chip = agent_move_2.clone();
+    agent_chip.key_combo_chip = Some("⌘C".to_string());
+    agent_chip.updated_at_ms = t0 + 170;
+    assert!(overlay.sync_from_presence(&agent_chip).unwrap());
+    assert_eq!(backend.render_count(), 4);
+    agent_chip.updated_at_ms = t0 + 200;
+    assert!(overlay.sync_from_presence(&agent_chip).unwrap());
+    assert_eq!(backend.render_count(), 4);
+
+    // 3. When target window becomes occluded, sync_from_presence auto-hides and returns Ok(false).
+    backend.set_point_visible(false);
+    let hides_before_occlude = backend.hide_count();
+    let mut occluded_update = agent_chip.clone();
+    occluded_update.updated_at_ms = t0 + 240;
+    assert!(!overlay.sync_from_presence(&occluded_update).unwrap());
+    assert!(backend.hide_count() > hides_before_occlude);
+    assert!(!overlay.state_snapshot().visible);
+    assert!(!overlay.state_snapshot().native_rendered);
+    assert_eq!(backend.render_count(), 4);
+
+    // 4. Once exposed again, even the exact same coordinates/label re-render cleanly.
+    backend.set_point_visible(true);
+    occluded_update.updated_at_ms = t0 + 280;
+    assert!(overlay.sync_from_presence(&occluded_update).unwrap());
+    assert_eq!(backend.render_count(), 5);
+    assert!(overlay.state_snapshot().visible);
+
+    // 5. CursorPresenceHub::hide_overlay_now() immediately hides the active overlay.
+    let hides_before_now = backend.hide_count();
+    presence.hide_overlay_now();
+    assert_eq!(backend.hide_count(), hides_before_now + 1);
+    assert!(!overlay.state_snapshot().visible);
+    assert!(!overlay.state_snapshot().native_rendered);
+
+    // 6. Desktop-scoped updates (no target window) suppress painting over Fabushi's own window.
+    overlay.set_active_target_window(None);
+    backend.set_covered_by_self(true);
+    let mut desktop_over_self = agent_move.clone();
+    desktop_over_self.x = 40;
+    desktop_over_self.y = 40;
+    desktop_over_self.label = "Desktop".to_string();
+    desktop_over_self.updated_at_ms = t0 + 320;
+    assert!(!overlay.sync_from_presence(&desktop_over_self).unwrap());
+    assert!(!overlay.state_snapshot().visible);
+    assert_eq!(backend.render_count(), 5);
+
+    backend.set_covered_by_self(false);
+    desktop_over_self.x = 900;
+    desktop_over_self.y = 400;
+    desktop_over_self.updated_at_ms = t0 + 360;
+    assert!(overlay.sync_from_presence(&desktop_over_self).unwrap());
+    assert!(overlay.state_snapshot().visible);
+    assert_eq!(backend.render_count(), 6);
+}
+

@@ -6,12 +6,18 @@ use parking_lot::Mutex as SyncMutex;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Default post-mutation settle delay on macOS before checking whether the target app
 /// reflexively stole frontmost focus.
 pub const DEFAULT_FOCUS_SETTLE_MS: u64 = 50;
+/// Polling cadence while verifying that foreground activation actually landed on `target_pid`.
+pub const DEFAULT_ACTIVATION_POLL_MS: u64 = 15;
+/// Maximum time to wait for OS window activation before failing closed if Fabushi stays frontmost.
+pub const DEFAULT_ACTIVATION_TIMEOUT_MS: u64 = 360;
+/// Brief post-confirmation settle so AppKit/Qt/Electron finishes `didBecomeActive` key-window focus.
+pub const DEFAULT_POST_ACTIVATION_SETTLE_MS: u64 = 25;
 
 tokio::task_local! {
     static HELD_MUTATION_PIDS: SyncMutex<HashSet<u32>>;
@@ -322,19 +328,27 @@ mod macos_focus {
         }
 
         fn activate_pid(&self, pid: u32) -> EngineResult<()> {
-            if Self::activate_via_ax_frontmost(pid).is_ok() {
+            let key_res = crate::input::macos_bg::make_exact_window_key(pid, None);
+            if key_res.is_ok() {
+                if self.frontmost_pid() == Some(pid) {
+                    return Ok(());
+                }
+                let _ = Self::activate_via_ax_frontmost(pid);
                 return Ok(());
             }
-            crate::input::macos_bg::make_exact_window_key(pid, None)
+            Self::activate_via_ax_frontmost(pid).or(key_res)
         }
 
         fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
-            if window_id.is_some()
-                && crate::input::macos_bg::make_exact_window_key(pid, window_id).is_ok()
-            {
+            let key_res = crate::input::macos_bg::make_exact_window_key(pid, window_id);
+            if key_res.is_ok() {
+                if self.frontmost_pid() == Some(pid) {
+                    return Ok(());
+                }
+                let _ = Self::activate_via_ax_frontmost(pid);
                 return Ok(());
             }
-            self.activate_pid(pid)
+            Self::activate_via_ax_frontmost(pid).or(key_res)
         }
 
         fn supports_focus_restore(&self) -> bool {
@@ -520,11 +534,63 @@ fn foreground_escalation_lock() -> &'static AsyncMutex<()> {
     LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
+#[derive(Debug, Clone)]
+struct ForegroundFocusHoldState {
+    target_pid: u32,
+    target_window_id: Option<u64>,
+    prior_pid: Option<u32>,
+    prior_window_id: Option<u64>,
+    prior_cursor: Option<(i32, i32)>,
+    supported: bool,
+    depth: usize,
+}
+
+/// RAII scope holding foreground focus on a target `(pid, window_id)` across a multi-step
+/// sequence (such as `FocusAndType` or a keyboard batch) so intermediate steps never snap focus
+/// back to Fabushi between `click`/`Cmd+F` and `type`, restoring prior app/window and cursor ONCE
+/// when finished or dropped.
+pub struct ForegroundFocusHoldGuard {
+    guard: Arc<FocusGuard>,
+    target_pid: u32,
+    finished: bool,
+}
+
+impl std::fmt::Debug for ForegroundFocusHoldGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForegroundFocusHoldGuard")
+            .field("target_pid", &self.target_pid)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+impl ForegroundFocusHoldGuard {
+    /// Releases the foreground hold early and returns the final restoration metadata.
+    pub fn finish(mut self) -> FocusRestoreOutcome {
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> FocusRestoreOutcome {
+        if self.finished {
+            return FocusRestoreOutcome::default();
+        }
+        self.finished = true;
+        self.guard.release_foreground_hold(self.target_pid)
+    }
+}
+
+impl Drop for ForegroundFocusHoldGuard {
+    fn drop(&mut self) {
+        let _ = self.release_inner();
+    }
+}
+
 /// Guards background mutations against reflexive focus theft and provides serialized
 /// foreground escalation with guaranteed prior app/window and mouse cursor restoration.
 pub struct FocusGuard {
     controller: Arc<dyn FocusController>,
     settle_delay: Duration,
+    foreground_hold: SyncMutex<Option<ForegroundFocusHoldState>>,
 }
 
 impl std::fmt::Debug for FocusGuard {
@@ -532,6 +598,10 @@ impl std::fmt::Debug for FocusGuard {
         f.debug_struct("FocusGuard")
             .field("supported", &self.controller.supports_focus_restore())
             .field("settle_delay", &self.settle_delay)
+            .field(
+                "foreground_hold_pid",
+                &self.foreground_hold.lock().as_ref().map(|h| h.target_pid),
+            )
             .finish()
     }
 }
@@ -583,11 +653,20 @@ impl FocusGuard {
         Self {
             controller,
             settle_delay: effective_delay,
+            foreground_hold: SyncMutex::new(None),
         }
     }
 
     pub fn supports_focus_restore(&self) -> bool {
         self.controller.supports_focus_restore()
+    }
+
+    /// Returns `true` when an active [`ForegroundFocusHoldGuard`] is holding focus on `target_pid`.
+    pub fn is_foreground_hold_active_for(&self, target_pid: u32) -> bool {
+        self.foreground_hold
+            .lock()
+            .as_ref()
+            .is_some_and(|h| h.target_pid == target_pid && h.depth > 0)
     }
 
     /// Explicitly activates / raises `pid` as the frontmost application when supported.
@@ -598,6 +677,255 @@ impl FocusGuard {
     /// Explicitly activates / raises a specific target window (or its owning `pid`) when supported.
     pub fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
         self.controller.activate_window(pid, window_id)
+    }
+
+    /// Activates `(target_pid, target_window_id)` and, on live interactive hosts, verifies that
+    /// `frontmost_pid()` actually transitioned to `target_pid` before returning.
+    ///
+    /// Fails closed with `RemoteEngineError::Unavailable("focus_activation_failed: ...")` if
+    /// Fabushi's own process remains frontmost after retries so foreground HID keystrokes/clicks
+    /// NEVER accidentally type into Fabushi itself.
+    pub async fn activate_window_verified(
+        &self,
+        target_pid: u32,
+        target_window_id: Option<u64>,
+    ) -> EngineResult<bool> {
+        if !self.controller.supports_focus_restore() {
+            return Ok(false);
+        }
+        if is_headless_test_env() {
+            let _ = self
+                .controller
+                .activate_window(target_pid, target_window_id);
+            return Ok(true);
+        }
+        self.activate_window_verified_with_timing(
+            target_pid,
+            target_window_id,
+            Duration::from_millis(DEFAULT_ACTIVATION_POLL_MS),
+            Duration::from_millis(DEFAULT_ACTIVATION_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_POST_ACTIVATION_SETTLE_MS),
+            std::process::id(),
+        )
+        .await
+    }
+
+    async fn activate_window_verified_with_timing(
+        &self,
+        target_pid: u32,
+        target_window_id: Option<u64>,
+        poll_interval: Duration,
+        max_wait: Duration,
+        post_confirm_settle: Duration,
+        self_pid: u32,
+    ) -> EngineResult<bool> {
+        let _ = self
+            .controller
+            .activate_window(target_pid, target_window_id);
+
+        let started = Instant::now();
+        let retry_1_at = max_wait / 3;
+        let retry_2_at = (max_wait * 2) / 3;
+        let mut retried_1 = false;
+        let mut retried_2 = false;
+        let mut polls = 0u32;
+
+        loop {
+            if self.controller.frontmost_pid() == Some(target_pid) {
+                if !post_confirm_settle.is_zero() {
+                    tokio::time::sleep(post_confirm_settle).await;
+                }
+                return Ok(true);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= max_wait || (poll_interval.is_zero() && polls >= 16) {
+                break;
+            }
+            if !retried_1 && (elapsed >= retry_1_at || (poll_interval.is_zero() && polls == 5)) {
+                retried_1 = true;
+                let _ = self
+                    .controller
+                    .activate_window(target_pid, target_window_id);
+            } else if !retried_2
+                && (elapsed >= retry_2_at || (poll_interval.is_zero() && polls == 10))
+            {
+                retried_2 = true;
+                let _ = self.controller.activate_pid(target_pid);
+            }
+            polls = polls.saturating_add(1);
+            if !poll_interval.is_zero() {
+                let remaining = max_wait.saturating_sub(elapsed);
+                tokio::time::sleep(poll_interval.min(remaining)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let current_front = self.controller.frontmost_pid();
+        if current_front == Some(target_pid) {
+            if !post_confirm_settle.is_zero() {
+                tokio::time::sleep(post_confirm_settle).await;
+            }
+            return Ok(true);
+        }
+        if current_front == Some(self_pid) && target_pid != self_pid {
+            tracing::warn!(
+                target_pid,
+                target_window_id = ?target_window_id,
+                self_pid,
+                waited_ms = max_wait.as_millis() as u64,
+                "FocusGuard refused foreground HID dispatch: Fabushi remained frontmost after activation retries"
+            );
+            return Err(crate::error::RemoteEngineError::Unavailable(format!(
+                "focus_activation_failed: target pid {target_pid} did not become frontmost within {}ms (Fabushi pid {self_pid} remained frontmost); refusing to dispatch foreground HID input into Fabushi",
+                max_wait.as_millis()
+            )));
+        }
+        tracing::debug!(
+            target_pid,
+            target_window_id = ?target_window_id,
+            current_front = ?current_front,
+            "FocusGuard could not confirm exact frontmost PID after activation; continuing cautiously"
+        );
+        Ok(false)
+    }
+
+    /// Acquires an RAII foreground focus hold on `(target_pid, target_window_id)` so multi-step
+    /// sequences (click/Cmd+F -> type -> Return) keep the target app active across steps and
+    /// restore prior app/window + cursor ONCE when the returned guard finishes or drops.
+    pub async fn begin_foreground_hold(
+        self: &Arc<Self>,
+        target_pid: u32,
+        target_window_id: Option<u64>,
+    ) -> EngineResult<ForegroundFocusHoldGuard> {
+        let supported = self.controller.supports_focus_restore();
+        {
+            let mut hold = self.foreground_hold.lock();
+            if let Some(existing) = hold.as_mut() {
+                if existing.target_pid == target_pid {
+                    existing.depth = existing.depth.saturating_add(1);
+                    if target_window_id.is_some() {
+                        existing.target_window_id = target_window_id;
+                    }
+                    return Ok(ForegroundFocusHoldGuard {
+                        guard: Arc::clone(self),
+                        target_pid,
+                        finished: false,
+                    });
+                }
+            }
+        }
+
+        let _fg_lock = foreground_escalation_lock().lock().await;
+        let prior_pid = if supported {
+            self.controller.frontmost_pid()
+        } else {
+            None
+        };
+        let prior_window_id = if supported {
+            self.controller.frontmost_window_id()
+        } else {
+            None
+        };
+        let prior_cursor = self.controller.current_cursor_position();
+
+        if supported {
+            if let Err(err) = self
+                .activate_window_verified(target_pid, target_window_id)
+                .await
+            {
+                if let Some((cx, cy)) = prior_cursor {
+                    let _ = self.controller.restore_cursor_position(cx, cy);
+                }
+                return Err(err);
+            }
+        }
+
+        *self.foreground_hold.lock() = Some(ForegroundFocusHoldState {
+            target_pid,
+            target_window_id,
+            prior_pid,
+            prior_window_id,
+            prior_cursor,
+            supported,
+            depth: 1,
+        });
+
+        Ok(ForegroundFocusHoldGuard {
+            guard: Arc::clone(self),
+            target_pid,
+            finished: false,
+        })
+    }
+
+    fn release_foreground_hold(&self, target_pid: u32) -> FocusRestoreOutcome {
+        let state = {
+            let mut hold = self.foreground_hold.lock();
+            let Some(existing) = hold.as_mut() else {
+                return FocusRestoreOutcome::default();
+            };
+            if existing.target_pid != target_pid {
+                return FocusRestoreOutcome::default();
+            }
+            existing.depth = existing.depth.saturating_sub(1);
+            if existing.depth > 0 {
+                return FocusRestoreOutcome {
+                    prior_frontmost_pid: existing.prior_pid,
+                    post_action_frontmost_pid: Some(target_pid),
+                    prior_frontmost_window_id: existing.prior_window_id,
+                    prior_cursor_pos: existing.prior_cursor,
+                    restored_focus: false,
+                    restored_cursor: false,
+                    supported: existing.supported,
+                };
+            }
+            hold.take()
+        };
+
+        let Some(st) = state else {
+            return FocusRestoreOutcome::default();
+        };
+
+        let post_pid = if st.supported {
+            self.controller.frontmost_pid()
+        } else {
+            None
+        };
+
+        let mut restored_cursor = false;
+        if let Some((cx, cy)) = st.prior_cursor {
+            if self.controller.restore_cursor_position(cx, cy).is_ok() {
+                restored_cursor = true;
+            }
+        }
+
+        let mut restored_focus = false;
+        if st.supported {
+            let need_restore = match (st.prior_pid, st.prior_window_id) {
+                (Some(p), _) if p != st.target_pid => true,
+                (_, Some(w)) if st.target_window_id.is_some_and(|tw| tw != w) => true,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if need_restore
+                && self
+                    .controller
+                    .restore_foreground(st.prior_pid, st.prior_window_id)
+                    .is_ok()
+            {
+                restored_focus = true;
+            }
+        }
+
+        FocusRestoreOutcome {
+            prior_frontmost_pid: st.prior_pid,
+            post_action_frontmost_pid: post_pid,
+            prior_frontmost_window_id: st.prior_window_id,
+            prior_cursor_pos: st.prior_cursor,
+            restored_focus,
+            restored_cursor,
+            supported: st.supported,
+        }
     }
 
     /// Executes an async mutation targeting `target_pid` in the background, installing any
@@ -619,6 +947,22 @@ impl FocusGuard {
                 FocusRestoreOutcome {
                     supported: false,
                     ..Default::default()
+                },
+            );
+        }
+
+        if self.is_foreground_hold_active_for(target_pid) {
+            let res = op().await;
+            return (
+                res,
+                FocusRestoreOutcome {
+                    prior_frontmost_pid: Some(target_pid),
+                    post_action_frontmost_pid: self.controller.frontmost_pid(),
+                    prior_frontmost_window_id: self.controller.frontmost_window_id(),
+                    prior_cursor_pos: self.controller.current_cursor_position(),
+                    restored_focus: false,
+                    restored_cursor: false,
+                    supported: true,
                 },
             );
         }
@@ -683,10 +1027,12 @@ impl FocusGuard {
     /// Executes an explicit foreground-escalated action against `(target_pid, target_window_id)`
     /// while serialized globally across foreground turns:
     /// 1. Captures prior frontmost application/window AND prior mouse cursor position.
-    /// 2. Briefly activates the target window.
+    /// 2. Activates the target window and verifies frontmost switch on live hosts (failing closed
+    ///    if Fabushi remains frontmost so HID input never leaks into Fabushi).
     /// 3. Runs `op`.
     /// 4. **ALWAYS restores prior frontmost app/window AND prior cursor position** before returning
-    ///    (even when `op` returns an error), reporting `restored_focus` / `restored_cursor`.
+    ///    (even when `op` returns an error), unless an outer [`ForegroundFocusHoldGuard`] is
+    ///    intentionally holding focus across a multi-step sequence for `target_pid`.
     pub async fn run_with_foreground_restore<F, Fut, T>(
         &self,
         target_pid: u32,
@@ -697,8 +1043,45 @@ impl FocusGuard {
         F: FnOnce() -> Fut,
         Fut: Future<Output = EngineResult<T>>,
     {
-        let _fg_lock = foreground_escalation_lock().lock().await;
         let supported = self.controller.supports_focus_restore();
+        if self.is_foreground_hold_active_for(target_pid) {
+            if supported && self.controller.frontmost_pid() != Some(target_pid) {
+                if let Err(err) = self
+                    .activate_window_verified(target_pid, target_window_id)
+                    .await
+                {
+                    return (
+                        Err(err),
+                        FocusRestoreOutcome {
+                            prior_frontmost_pid: Some(target_pid),
+                            post_action_frontmost_pid: self.controller.frontmost_pid(),
+                            supported,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            let res = op().await;
+            let post_pid = if supported {
+                self.controller.frontmost_pid()
+            } else {
+                None
+            };
+            return (
+                res,
+                FocusRestoreOutcome {
+                    prior_frontmost_pid: Some(target_pid),
+                    post_action_frontmost_pid: post_pid,
+                    prior_frontmost_window_id: target_window_id,
+                    prior_cursor_pos: self.controller.current_cursor_position(),
+                    restored_focus: false,
+                    restored_cursor: false,
+                    supported,
+                },
+            );
+        }
+
+        let _fg_lock = foreground_escalation_lock().lock().await;
         let prior_pid = if supported {
             self.controller.frontmost_pid()
         } else {
@@ -712,11 +1095,28 @@ impl FocusGuard {
         let prior_cursor = self.controller.current_cursor_position();
 
         if supported {
-            let _ = self
-                .controller
-                .activate_window(target_pid, target_window_id);
-            if !is_headless_test_env() {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            if let Err(act_err) = self
+                .activate_window_verified(target_pid, target_window_id)
+                .await
+            {
+                let mut restored_cursor = false;
+                if let Some((cx, cy)) = prior_cursor {
+                    if self.controller.restore_cursor_position(cx, cy).is_ok() {
+                        restored_cursor = true;
+                    }
+                }
+                return (
+                    Err(act_err),
+                    FocusRestoreOutcome {
+                        prior_frontmost_pid: prior_pid,
+                        post_action_frontmost_pid: self.controller.frontmost_pid(),
+                        prior_frontmost_window_id: prior_window_id,
+                        prior_cursor_pos: prior_cursor,
+                        restored_focus: false,
+                        restored_cursor,
+                        supported,
+                    },
+                );
             }
         }
 
@@ -802,6 +1202,22 @@ impl FocusGuard {
             );
         }
 
+        if self.is_foreground_hold_active_for(target_pid) {
+            let res = op();
+            return (
+                res,
+                FocusRestoreOutcome {
+                    prior_frontmost_pid: Some(target_pid),
+                    post_action_frontmost_pid: self.controller.frontmost_pid(),
+                    prior_frontmost_window_id: self.controller.frontmost_window_id(),
+                    prior_cursor_pos: self.controller.current_cursor_position(),
+                    restored_focus: false,
+                    restored_cursor: false,
+                    supported: true,
+                },
+            );
+        }
+
         let prior = self.controller.frontmost_pid();
         let prior_window_id = self.controller.frontmost_window_id();
         let prior_cursor = self.controller.current_cursor_position();
@@ -852,5 +1268,168 @@ impl FocusGuard {
                 supported: true,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockDelayedFocusController {
+        frontmost: SyncMutex<(u32, Option<u64>)>,
+        cursor: SyncMutex<(i32, i32)>,
+        activations: SyncMutex<Vec<(u32, Option<u64>)>>,
+        restored_cursors: SyncMutex<Vec<(i32, i32)>>,
+        /// Number of `frontmost_pid()` polls before switching to the activated target PID.
+        switch_after_polls: usize,
+        poll_count: AtomicUsize,
+        pending_target: SyncMutex<Option<(u32, Option<u64>)>>,
+        refuse_switch: bool,
+    }
+
+    impl MockDelayedFocusController {
+        fn new(initial_pid: u32, initial_wid: u64, switch_after_polls: usize, refuse_switch: bool) -> Self {
+            Self {
+                frontmost: SyncMutex::new((initial_pid, Some(initial_wid))),
+                cursor: SyncMutex::new((320, 240)),
+                activations: SyncMutex::new(Vec::new()),
+                restored_cursors: SyncMutex::new(Vec::new()),
+                switch_after_polls,
+                poll_count: AtomicUsize::new(0),
+                pending_target: SyncMutex::new(None),
+                refuse_switch,
+            }
+        }
+    }
+
+    impl FocusController for MockDelayedFocusController {
+        fn frontmost_pid(&self) -> Option<u32> {
+            let count = self.poll_count.fetch_add(1, Ordering::SeqCst);
+            if !self.refuse_switch && count >= self.switch_after_polls {
+                if let Some((pid, wid)) = self.pending_target.lock().take() {
+                    *self.frontmost.lock() = (pid, wid);
+                }
+            }
+            Some(self.frontmost.lock().0)
+        }
+
+        fn frontmost_window_id(&self) -> Option<u64> {
+            self.frontmost.lock().1
+        }
+
+        fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+            self.activate_window(pid, None)
+        }
+
+        fn activate_window(&self, pid: u32, window_id: Option<u64>) -> EngineResult<()> {
+            self.activations.lock().push((pid, window_id));
+            if !self.refuse_switch {
+                if self.switch_after_polls == 0 {
+                    *self.frontmost.lock() = (pid, window_id);
+                } else {
+                    *self.pending_target.lock() = Some((pid, window_id));
+                }
+            }
+            Ok(())
+        }
+
+        fn supports_focus_restore(&self) -> bool {
+            true
+        }
+
+        fn current_cursor_position(&self) -> Option<(i32, i32)> {
+            Some(*self.cursor.lock())
+        }
+
+        fn restore_cursor_position(&self, x: i32, y: i32) -> EngineResult<()> {
+            *self.cursor.lock() = (x, y);
+            self.restored_cursors.lock().push((x, y));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn activate_window_verified_waits_for_delayed_frontmost_switch() {
+        let ctrl = Arc::new(MockDelayedFocusController::new(9001, 10, 3, false));
+        let guard = FocusGuard::with_controller(ctrl.clone(), Duration::ZERO);
+
+        let confirmed = guard
+            .activate_window_verified_with_timing(
+                4242,
+                Some(77),
+                Duration::ZERO,
+                Duration::from_secs(5),
+                Duration::ZERO,
+                9001,
+            )
+            .await
+            .expect("delayed frontmost switch should confirm");
+        assert!(confirmed);
+        assert_eq!(ctrl.frontmost.lock().0, 4242);
+    }
+
+    #[tokio::test]
+    async fn activate_window_verified_fails_closed_when_fabushi_remains_frontmost() {
+        let ctrl = Arc::new(MockDelayedFocusController::new(9001, 10, 0, true));
+        let guard = FocusGuard::with_controller(ctrl.clone(), Duration::ZERO);
+
+        let err = guard
+            .activate_window_verified_with_timing(
+                4242,
+                Some(77),
+                Duration::ZERO,
+                Duration::from_secs(5),
+                Duration::ZERO,
+                9001,
+            )
+            .await
+            .expect_err("must fail closed if self PID stays frontmost");
+        assert!(
+            err.to_string().contains("focus_activation_failed"),
+            "unexpected error: {err}"
+        );
+        // Should have retried activation before refusing.
+        assert!(ctrl.activations.lock().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn foreground_hold_keeps_target_focused_across_steps_and_restores_once() {
+        let ctrl = Arc::new(MockDelayedFocusController::new(9001, 10, 0, false));
+        let guard = Arc::new(FocusGuard::with_controller(ctrl.clone(), Duration::ZERO));
+
+        let hold = guard
+            .begin_foreground_hold(4242, Some(77))
+            .await
+            .expect("acquire hold");
+        assert!(guard.is_foreground_hold_active_for(4242));
+        assert_eq!(ctrl.frontmost.lock().0, 4242);
+
+        // Step 1 (click) and Step 2 (type) must NOT restore focus back to 9001 in between.
+        let (r1, o1) = guard
+            .run_with_foreground_restore(4242, Some(77), || async { Ok::<_, crate::error::RemoteEngineError>("clicked") })
+            .await;
+        assert_eq!(r1.unwrap(), "clicked");
+        assert!(!o1.restored_focus);
+        assert_eq!(ctrl.frontmost.lock().0, 4242);
+
+        let (r2, o2) = guard
+            .guard_async(4242, || async { Ok::<_, crate::error::RemoteEngineError>("typed") })
+            .await;
+        assert_eq!(r2.unwrap(), "typed");
+        assert!(!o2.restored_focus);
+        assert_eq!(ctrl.frontmost.lock().0, 4242);
+
+        // Finishing the hold restores prior app (9001) and cursor ONCE.
+        let final_out = hold.finish();
+        assert!(final_out.restored_focus);
+        assert!(final_out.restored_cursor);
+        assert!(!guard.is_foreground_hold_active_for(4242));
+        assert_eq!(ctrl.frontmost.lock().0, 9001);
+        assert_eq!(ctrl.restored_cursors.lock().as_slice(), &[(320, 240)]);
+        assert_eq!(
+            ctrl.activations.lock().as_slice(),
+            &[(4242, Some(77)), (9001, Some(10))]
+        );
     }
 }

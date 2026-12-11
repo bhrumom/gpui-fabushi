@@ -12,7 +12,7 @@ use crate::capture::window_stream::WindowStreamHub;
 use crate::capture::{CaptureFormat, ScreenCaptureEngine};
 use crate::clipboard::ClipboardSyncEngine;
 use crate::codec::compute_frame_hash;
-use crate::control_lease::RemoteControlHub;
+use crate::control_lease::{LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX, RemoteControlHub};
 use crate::cua_rich_actions;
 use crate::cursor_motion::format_key_combo_chip;
 use crate::cursor_overlay::NativeCursorOverlayManager;
@@ -25,7 +25,7 @@ use crate::focus_guard::{FocusGuard, PerPidMutationLock};
 use crate::grounding::{GroundedWindowView, GroundingOptions, VisualGrounder};
 use crate::input::{
     BackgroundRefusal, KeyboardActionParams, MouseActionParams, NativeInputEngine,
-    WindowBackgroundRequest, effective_logical_dimensions,
+    WindowBackgroundRequest, WindowHumanFastInputRequest, effective_logical_dimensions,
 };
 use crate::input_pacing::{DamageSample, InputPacingConfig, wait_for_damage_settle};
 use crate::presence::CursorPresenceHub;
@@ -37,13 +37,35 @@ use crate::trajectory::{RecordStepInput, TrajectoryRecorder};
 use crate::verify_state::{VerifyStateEngine, VerifyStateRequest};
 use gpui_telegram_proto::{
     ActionTarget, AgentCursorPresenceDto, AppInfoDto, CuaTrajectoryDto, CursorShape,
-    HostCapabilitiesDto, InputDeliveryMode, NativeCursorOverlayConfigDto, RichCuaAction,
-    VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
+    HostCapabilitiesDto, InputDeliveryMode, NativeCursorOverlayConfigDto, RemoteControllerKind,
+    RichCuaAction, VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+pub use crate::input::HumanTakeoverInputKind;
+
+/// Zero-sleep human takeover input request routed directly to a target window or desktop
+/// without AI focus-settle delays, damage polling, trajectory recording, or fake agent cursors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanTakeoverInputRequest {
+    pub session_id: String,
+    pub target: ActionTarget,
+    pub kind: HumanTakeoverInputKind,
+    #[serde(default)]
+    pub window_bounds: Option<[i32; 4]>,
+}
+
+/// Low-latency delivery result returned by [`FabushiCuaRuntime::execute_human_takeover_input`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HumanTakeoverInputResult {
+    pub delivered: bool,
+    pub route: String,
+    pub elapsed_us: u64,
+}
 
 /// Request payload for [`FabushiCuaRuntime::get_window_state`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -191,6 +213,7 @@ pub struct FabushiCuaRuntime {
     cursor_overlay: Arc<NativeCursorOverlayManager>,
     grounder: Arc<VisualGrounder>,
     trajectory: Arc<TrajectoryRecorder>,
+    trajectory_revision: AtomicU64,
     verify_engine: VerifyStateEngine,
     daemon_version: String,
 }
@@ -282,6 +305,7 @@ impl FabushiCuaRuntime {
             cursor_overlay,
             grounder,
             trajectory,
+            trajectory_revision: AtomicU64::new(0),
             verify_engine,
             daemon_version: daemon_version.into(),
         }
@@ -359,6 +383,233 @@ impl FabushiCuaRuntime {
 
     pub fn trajectory(&self) -> &Arc<TrajectoryRecorder> {
         &self.trajectory
+    }
+
+    /// Monotonic revision counter bumped whenever an AI trajectory step (or verify outcome) is recorded.
+    pub fn trajectory_revision(&self) -> u64 {
+        self.trajectory_revision.load(Ordering::Acquire)
+    }
+
+    /// Explicitly activates and brings `(pid, window_id)` to the foreground for direct user control,
+    /// hiding any active Agent cursor overlay first.
+    pub fn focus_target_window(&self, pid: u32, window_id: u64) -> EngineResult<()> {
+        if pid == 0 && window_id == 0 {
+            return Err(RemoteEngineError::InvalidArgument(
+                "focus_target_window requires a non-zero pid or window_id".to_string(),
+            ));
+        }
+        self.cursor_overlay.hide();
+        self.focus_guard
+            .activate_window(pid, (window_id != 0).then_some(window_id))
+    }
+
+    /// Hides the local native Agent cursor overlay and optionally removes `session_id`
+    /// from active cursor presence so stale cursors never linger after a turn finishes or fails.
+    pub fn hide_cursor_overlay_for_session(&self, session_id: Option<&str>) {
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.presence.leave(sid);
+        }
+        self.cursor_overlay.hide();
+    }
+
+    /// Executes a zero-sleep human takeover pointer, scroll, or keyboard input event directly
+    /// against a target window or desktop without AI focus-settle delays, damage sampling,
+    /// AX hit-testing, foreground escalation hijacks, trajectory recording, or agent cursor updates.
+    pub async fn execute_human_takeover_input(
+        &self,
+        req: &HumanTakeoverInputRequest,
+    ) -> EngineResult<HumanTakeoverInputResult> {
+        let started = Instant::now();
+        self.control_hub
+            .verify_control_lease(Some(&req.session_id), None)?;
+        if self.cursor_overlay.state_snapshot().visible {
+            self.cursor_overlay.hide();
+        }
+
+        match &req.target {
+            ActionTarget::Window { pid, window_id } => {
+                #[cfg(target_os = "macos")]
+                let window_bounds = req.window_bounds.filter(|b| b[2] > 0 && b[3] > 0);
+                #[cfg(not(target_os = "macos"))]
+                let window_bounds = req
+                    .window_bounds
+                    .filter(|b| b[2] > 0 && b[3] > 0)
+                    .or_else(|| self.resolve_window_bounds(Some(&req.session_id), *pid, *window_id));
+
+                let fast_req = WindowHumanFastInputRequest {
+                    pid: *pid,
+                    window_id: *window_id,
+                    kind: req.kind.clone(),
+                    window_bounds,
+                };
+                let outcome = self
+                    .input
+                    .execute_window_background_human_fast(&fast_req)
+                    .map_err(BackgroundRefusal::into_engine_error)?;
+                Ok(HumanTakeoverInputResult {
+                    delivered: true,
+                    route: outcome.route,
+                    elapsed_us: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                })
+            }
+            ActionTarget::Desktop { .. } => {
+                let (_, _, origin) =
+                    self.resolve_target_origin(Some(&req.session_id), &req.target);
+                let route = match &req.kind {
+                    HumanTakeoverInputKind::MouseMove {
+                        x,
+                        y,
+                        pressed_button,
+                        ..
+                    } => {
+                        let abs_x = origin.0.saturating_add(*x);
+                        let abs_y = origin.1.saturating_add(*y);
+                        let (action, button, clicks, route) = if let Some(btn) = pressed_button
+                            .as_deref()
+                            .filter(|b| !b.trim().is_empty())
+                        {
+                            (
+                                "drag".to_string(),
+                                Some(btn.to_string()),
+                                Some(1u8),
+                                "desktop_hid_human_fast_drag",
+                            )
+                        } else {
+                            (
+                                "move".to_string(),
+                                Some("left".to_string()),
+                                None,
+                                "desktop_hid_human_fast_move",
+                            )
+                        };
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action,
+                            x: Some(abs_x),
+                            y: Some(abs_y),
+                            dx: None,
+                            dy: None,
+                            button,
+                            clicks,
+                            scroll_x: None,
+                            scroll_y: None,
+                            relative: false,
+                        })?;
+                        route
+                    }
+                    HumanTakeoverInputKind::MouseDown {
+                        x,
+                        y,
+                        button,
+                        click_count,
+                        ..
+                    } => {
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action: "down".to_string(),
+                            x: Some(origin.0.saturating_add(*x)),
+                            y: Some(origin.1.saturating_add(*y)),
+                            dx: None,
+                            dy: None,
+                            button: Some(button.clone()),
+                            clicks: Some((*click_count).max(1)),
+                            scroll_x: None,
+                            scroll_y: None,
+                            relative: false,
+                        })?;
+                        "desktop_hid_human_fast_mouse_down"
+                    }
+                    HumanTakeoverInputKind::MouseUp {
+                        x,
+                        y,
+                        button,
+                        click_count,
+                        ..
+                    } => {
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action: "up".to_string(),
+                            x: Some(origin.0.saturating_add(*x)),
+                            y: Some(origin.1.saturating_add(*y)),
+                            dx: None,
+                            dy: None,
+                            button: Some(button.clone()),
+                            clicks: Some((*click_count).max(1)),
+                            scroll_x: None,
+                            scroll_y: None,
+                            relative: false,
+                        })?;
+                        "desktop_hid_human_fast_mouse_up"
+                    }
+                    HumanTakeoverInputKind::Scroll { x, y, dx, dy, .. } => {
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action: "scroll".to_string(),
+                            x: Some(origin.0.saturating_add(*x)),
+                            y: Some(origin.1.saturating_add(*y)),
+                            dx: None,
+                            dy: None,
+                            button: Some("left".to_string()),
+                            clicks: None,
+                            scroll_x: Some(*dx),
+                            scroll_y: Some(*dy),
+                            relative: false,
+                        })?;
+                        "desktop_hid_human_fast_scroll"
+                    }
+                    HumanTakeoverInputKind::Key {
+                        action,
+                        key,
+                        text,
+                        modifiers,
+                    } => {
+                        let act = action.trim().to_ascii_lowercase();
+                        let kb_action = match act.as_str() {
+                            "type" | "type_string" | "text" => "type",
+                            "key_down" | "down" => "down",
+                            "key_up" | "up" => "up",
+                            "release_all" => "release_all",
+                            "key" | "key_press" | "press" | "hotkey" => {
+                                if modifiers.is_empty() {
+                                    "press"
+                                } else {
+                                    "hotkey"
+                                }
+                            }
+                            "" => {
+                                if key.is_some() {
+                                    if modifiers.is_empty() {
+                                        "press"
+                                    } else {
+                                        "hotkey"
+                                    }
+                                } else if text.is_some() {
+                                    "type"
+                                } else {
+                                    return Err(RemoteEngineError::InvalidArgument(
+                                        "human takeover key input requires action, key, or text"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            other => {
+                                return Err(RemoteEngineError::InvalidArgument(format!(
+                                    "unsupported human takeover keyboard action '{other}'"
+                                )));
+                            }
+                        };
+                        self.input.execute_keyboard_action(&KeyboardActionParams {
+                            action: kb_action.to_string(),
+                            text: text.clone(),
+                            key: key.clone(),
+                            modifiers: modifiers.clone(),
+                        })?;
+                        "desktop_hid_human_fast_key"
+                    }
+                };
+                Ok(HumanTakeoverInputResult {
+                    delivered: true,
+                    route: route.to_string(),
+                    elapsed_us: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                })
+            }
+        }
     }
 
     /// Updates local click-through Agent cursor overlay configuration.
@@ -764,7 +1015,9 @@ impl FabushiCuaRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            self.trajectory.attach_verify_result(sid, None, &result);
+            if self.trajectory.attach_verify_result(sid, None, &result) {
+                self.trajectory_revision.fetch_add(1, Ordering::Release);
+            }
         }
         Ok(result)
     }
@@ -791,6 +1044,7 @@ impl FabushiCuaRuntime {
 
     /// Clears all active cursor presence entries and cached snapshots (e.g. on global disconnect).
     pub fn clear_all_sessions(&self) {
+        self.cursor_overlay.set_active_target_window(None);
         self.presence.clear();
         let _ = self.snapshot_store.clear_all();
         self.capture_scales.clear_all();
@@ -815,7 +1069,13 @@ impl FabushiCuaRuntime {
             None
         };
         let started = Instant::now();
-        let result = self.execute_targeted_action_inner(req).await?;
+        let result = match self.execute_targeted_action_inner(req).await {
+            Ok(res) => res,
+            Err(err) => {
+                self.cursor_overlay.hide();
+                return Err(err);
+            }
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
         let after_frame = if capture_thumbs {
             self.capture_trajectory_thumbnail_frame(&req.target)
@@ -831,24 +1091,30 @@ impl FabushiCuaRuntime {
             .unwrap_or("default");
         let (cursor_x, cursor_y) = self.resolve_recorded_cursor_coords(req);
         let target_summary = format_action_target_summary(req, &result);
-        let _ = self.trajectory.record_step(
-            traj_id,
-            RecordStepInput {
-                timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-                action_name: result.action.clone(),
-                target_summary,
-                cursor_x,
-                cursor_y,
-                delivery_mode: result.delivered_mode,
-                before_frame,
-                after_frame,
-                before_frame_b64: None,
-                after_frame_b64: None,
-                verify_passed: None,
-                verify_summary: None,
-                duration_ms,
-            },
-        );
+        if self
+            .trajectory
+            .record_step(
+                traj_id,
+                RecordStepInput {
+                    timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+                    action_name: result.action.clone(),
+                    target_summary,
+                    cursor_x,
+                    cursor_y,
+                    delivery_mode: result.delivered_mode,
+                    before_frame,
+                    after_frame,
+                    before_frame_b64: None,
+                    after_frame_b64: None,
+                    verify_passed: None,
+                    verify_summary: None,
+                    duration_ms,
+                },
+            )
+            .is_ok()
+        {
+            self.trajectory_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(result)
     }
 
@@ -1431,6 +1697,7 @@ impl FabushiCuaRuntime {
                             None,
                             "bg",
                             target_chip_override.unwrap_or("ax"),
+                            Some(outcome.record.window_id),
                             target_bounds,
                         );
                     }
@@ -1593,6 +1860,7 @@ impl FabushiCuaRuntime {
                     "fg",
                     "desktop",
                     None,
+                    None,
                 );
             }
             return Ok(TargetedActionResult {
@@ -1655,6 +1923,7 @@ impl FabushiCuaRuntime {
                                 None,
                                 "bg",
                                 target_chip_override.unwrap_or("ax"),
+                                Some(target_wid),
                                 window_bounds,
                             );
                         }
@@ -1790,6 +2059,7 @@ impl FabushiCuaRuntime {
                             key_chip.clone(),
                             "bg",
                             target_chip_override.unwrap_or("px"),
+                            Some(target_wid),
                             window_bounds,
                         );
                     }
@@ -1885,6 +2155,7 @@ impl FabushiCuaRuntime {
                 key_chip,
                 "fg",
                 target_chip_override.unwrap_or("px"),
+                Some(target_wid),
                 window_bounds,
             );
         }
@@ -2108,85 +2379,459 @@ impl FabushiCuaRuntime {
                 replace,
                 submit_enter,
             } => {
-                // Step 1: click at (x, y) honoring capture_id / coord_space scaling.
-                let mut click_req = req.clone();
-                click_req.rich_action = None;
-                click_req.action = "click".to_string();
-                click_req.x = Some(x);
-                click_req.y = Some(y);
-                click_req.include_post_screenshot = Some(false);
-                let click_res = Box::pin(self.execute_targeted_action_core(&click_req)).await?;
-
-                if !crate::is_headless_test_env() {
-                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-                }
-
-                // Step 2: optional select-all replace before typing.
-                if replace {
-                    let select_all_mod = if cfg!(target_os = "macos") {
-                        "cmd"
-                    } else {
-                        "ctrl"
-                    };
-                    let mut sel_req = req.clone();
-                    sel_req.rich_action = None;
-                    sel_req.capture_id = None;
-                    sel_req.action = "hotkey".to_string();
-                    sel_req.key = Some("a".to_string());
-                    sel_req.modifiers = vec![select_all_mod.to_string()];
-                    sel_req.include_post_screenshot = Some(false);
-                    let _ = Box::pin(self.execute_targeted_action_core(&sel_req)).await;
-                }
-
-                // Step 3: type text (automatically uses clipboard-guarded paste for CJK/Unicode!).
-                let mut type_req = req.clone();
-                type_req.rich_action = None;
-                type_req.capture_id = None;
-                type_req.action = "type".to_string();
-                type_req.text = Some(text.clone());
-                type_req.include_post_screenshot = Some(false);
-                let mut type_res = Box::pin(self.execute_targeted_action_core(&type_req)).await?;
-
-                // Step 4: optional Return submit.
-                if submit_enter {
-                    let mut enter_req = req.clone();
-                    enter_req.rich_action = None;
-                    enter_req.capture_id = None;
-                    enter_req.action = "key".to_string();
-                    enter_req.key = Some("return".to_string());
-                    enter_req.modifiers.clear();
-                    enter_req.include_post_screenshot = Some(false);
-                    let _ = Box::pin(self.execute_targeted_action_core(&enter_req)).await?;
-                }
-
-                let target_bounds = match &req.target {
-                    ActionTarget::Window { pid, window_id } => {
-                        self.resolve_window_bounds(Some(sid), *pid, *window_id)
+                // Apply one-use capture_id & coord_space scaling once up front to (x, y).
+                let requested_space = CoordinateSpace::parse_opt(req.coord_space.as_deref())?;
+                let consumed_geom = if let Some(cid) = req
+                    .capture_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(
+                        self.capture_scales
+                            .consume_capture_id(sid, cid, &req.target)?,
+                    )
+                } else {
+                    None
+                };
+                let mut mapped_x = x;
+                let mut mapped_y = y;
+                let effective_space = match (requested_space, consumed_geom.as_ref()) {
+                    (Some(s), _) => Some(s),
+                    (None, Some(geom))
+                        if geom.image_width != geom.logical_width
+                            || geom.image_height != geom.logical_height
+                            || geom.crop_bounds.is_some() =>
+                    {
+                        Some(CoordinateSpace::Image)
                     }
                     _ => None,
                 };
-                self.record_agent_cursor_rich(
-                    sid,
-                    x,
-                    y,
-                    "focus_and_type",
-                    submit_enter.then(|| "↩".to_string()),
-                    if type_res.delivered_mode == InputDeliveryMode::Background {
-                        "bg"
-                    } else {
-                        "fg"
-                    },
-                    "px",
-                    target_bounds,
-                );
+                if let Some(space) = effective_space {
+                    if space != CoordinateSpace::Logical {
+                        if let Some(geom) = consumed_geom
+                            .clone()
+                            .or_else(|| self.resolve_target_geometry_for_scaling(sid, &req.target))
+                        {
+                            let (lx, ly) = geom.map_to_logical(space, x, y);
+                            mapped_x = lx;
+                            mapped_y = ly;
+                        }
+                    }
+                }
+                if let Some(expected_frame) = req.expected_frame_id {
+                    match &req.target {
+                        ActionTarget::Window { window_id, .. } => {
+                            self.snapshot_store
+                                .validate_frame(sid, *window_id, expected_frame)?;
+                        }
+                        ActionTarget::Desktop { .. } => {
+                            return Err(RemoteEngineError::InvalidArgument(
+                                "expected_frame_id requires a Window target or element_token"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
 
-                type_res.action = "focus_and_type".to_string();
-                type_res.focus_restored |= click_res.focus_restored;
-                type_res.detail = format!(
-                    "clicked ({x}, {y}) and typed {} chars (replace={replace}, submit_enter={submit_enter})",
-                    text.chars().count()
-                );
-                Ok(type_res)
+                let preemption = self.control_hub.preemption_token();
+                let select_all_mod = if cfg!(target_os = "macos") {
+                    "cmd"
+                } else {
+                    "ctrl"
+                };
+
+                match &req.target {
+                    ActionTarget::Desktop { .. } => {
+                        if req.delivery == InputDeliveryMode::Background {
+                            return Err(RemoteEngineError::background_refusal(
+                                "background_unavailable",
+                                "desktop-scoped focus_and_type requires foreground HID delivery; target a specific Window or pass delivery='foreground'/'auto'",
+                                Some("foreground"),
+                            ));
+                        }
+                        let (_, _, origin) =
+                            self.resolve_target_origin(Some(sid), &req.target);
+                        let abs_x = origin.0.saturating_add(mapped_x);
+                        let abs_y = origin.1.saturating_add(mapped_y);
+                        preemption.check()?;
+                        self.input.execute_mouse_action(&MouseActionParams {
+                            action: "click".to_string(),
+                            x: Some(abs_x),
+                            y: Some(abs_y),
+                            dx: None,
+                            dy: None,
+                            button: Some("left".to_string()),
+                            clicks: Some(1),
+                            scroll_x: None,
+                            scroll_y: None,
+                            relative: false,
+                        })?;
+                        if !crate::is_headless_test_env() {
+                            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                        }
+                        if replace {
+                            preemption.check()?;
+                            self.input.execute_keyboard_action(&KeyboardActionParams {
+                                action: "hotkey".to_string(),
+                                text: None,
+                                key: Some("a".to_string()),
+                                modifiers: vec![select_all_mod.to_string()],
+                            })?;
+                            if !crate::is_headless_test_env() {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            }
+                        }
+                        preemption.check()?;
+                        self.input.execute_keyboard_action(&KeyboardActionParams {
+                            action: "type".to_string(),
+                            text: Some(text.clone()),
+                            key: None,
+                            modifiers: Vec::new(),
+                        })?;
+                        if !crate::is_headless_test_env() {
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        }
+                        if submit_enter {
+                            preemption.check()?;
+                            self.input.execute_keyboard_action(&KeyboardActionParams {
+                                action: "press".to_string(),
+                                text: None,
+                                key: Some("return".to_string()),
+                                modifiers: Vec::new(),
+                            })?;
+                            if !crate::is_headless_test_env() {
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            }
+                        }
+                        self.record_agent_cursor_rich(
+                            sid,
+                            abs_x,
+                            abs_y,
+                            "focus_and_type",
+                            submit_enter.then(|| "↩".to_string()),
+                            "fg",
+                            "desktop",
+                            None,
+                            None,
+                        );
+                        Ok(TargetedActionResult {
+                            delivered_mode: InputDeliveryMode::Foreground,
+                            action: "focus_and_type".to_string(),
+                            override_epoch,
+                            delivery_route: Some("foreground_desktop_focus_and_type".to_string()),
+                            detail: format!(
+                                "clicked ({abs_x}, {abs_y}) and typed {} chars (replace={replace}, submit_enter={submit_enter})",
+                                text.chars().count()
+                            ),
+                            ..TargetedActionResult::default()
+                        })
+                    }
+                    ActionTarget::Window { pid, window_id } => {
+                        let win_pid = *pid;
+                        let win_id = *window_id;
+                        let window_bounds =
+                            self.resolve_window_bounds(Some(sid), win_pid, win_id);
+                        let origin = window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
+                        let abs_x = origin.0.saturating_add(mapped_x);
+                        let abs_y = origin.1.saturating_add(mapped_y);
+
+                        #[cfg(target_os = "macos")]
+                        let macos_requires_fg_kb = !crate::is_headless_test_env()
+                            && crate::input::macos_bg::is_foreground_keyboard_required_pid(win_pid);
+                        #[cfg(not(target_os = "macos"))]
+                        let macos_requires_fg_kb = false;
+
+                        let try_background = matches!(
+                            req.delivery,
+                            InputDeliveryMode::Background | InputDeliveryMode::Auto
+                        ) && !(req.delivery == InputDeliveryMode::Auto
+                            && (crate::input_pacing::needs_clipboard_paste(&text)
+                                || macos_requires_fg_kb));
+
+                        if try_background {
+                            let pre_hash = if !crate::is_headless_test_env() {
+                                self.sample_window_damage(win_pid, win_id, Some(sid))
+                                    .map(|s| s.frame_hash)
+                            } else {
+                                None
+                            };
+                            let text_bg = text.clone();
+                            let (bg_res, focus_outcome) = self
+                                .pid_lock
+                                .run_serialized(win_pid, || async {
+                                    self.focus_guard
+                                        .guard_async(win_pid, || async {
+                                            preemption.check()?;
+                                            let click_out = match self.input.execute_window_background(
+                                                &WindowBackgroundRequest {
+                                                    pid: win_pid,
+                                                    window_id: win_id,
+                                                    action: "click".to_string(),
+                                                    x: Some(mapped_x),
+                                                    y: Some(mapped_y),
+                                                    window_bounds,
+                                                    ..Default::default()
+                                                },
+                                            ) {
+                                                Ok(o) => o,
+                                                Err(refusal) => return Ok(Err(refusal)),
+                                            };
+                                            let mut restored = click_out.focus_restored;
+                                            if !crate::is_headless_test_env() {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(55),
+                                                )
+                                                .await;
+                                            }
+                                            if replace {
+                                                preemption.check()?;
+                                                match self.input.execute_window_background(
+                                                    &WindowBackgroundRequest {
+                                                        pid: win_pid,
+                                                        window_id: win_id,
+                                                        action: "hotkey".to_string(),
+                                                        key: Some("a".to_string()),
+                                                        modifiers: vec![select_all_mod.to_string()],
+                                                        window_bounds,
+                                                        ..Default::default()
+                                                    },
+                                                ) {
+                                                    Ok(o) => restored |= o.focus_restored,
+                                                    Err(refusal) => return Ok(Err(refusal)),
+                                                }
+                                                if !crate::is_headless_test_env() {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(25),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            preemption.check()?;
+                                            let type_out = match self.input.execute_window_background(
+                                                &WindowBackgroundRequest {
+                                                    pid: win_pid,
+                                                    window_id: win_id,
+                                                    action: "type".to_string(),
+                                                    text: Some(text_bg.clone()),
+                                                    window_bounds,
+                                                    ..Default::default()
+                                                },
+                                            ) {
+                                                Ok(o) => o,
+                                                Err(refusal) => return Ok(Err(refusal)),
+                                            };
+                                            restored |= type_out.focus_restored;
+                                            if submit_enter {
+                                                if !crate::is_headless_test_env() {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(35),
+                                                    )
+                                                    .await;
+                                                }
+                                                preemption.check()?;
+                                                match self.input.execute_window_background(
+                                                    &WindowBackgroundRequest {
+                                                        pid: win_pid,
+                                                        window_id: win_id,
+                                                        action: "key".to_string(),
+                                                        key: Some("return".to_string()),
+                                                        window_bounds,
+                                                        ..Default::default()
+                                                    },
+                                                ) {
+                                                    Ok(o) => restored |= o.focus_restored,
+                                                    Err(refusal) => return Ok(Err(refusal)),
+                                                }
+                                            }
+                                            Ok::<_, RemoteEngineError>(Ok((type_out.route, restored)))
+                                        })
+                                        .await
+                                })
+                                .await;
+
+                            match bg_res? {
+                                Ok((route, bg_restored)) => {
+                                    let mut escalate_fg = false;
+                                    let mut effect = "confirmed".to_string();
+                                    let mut hint = None;
+                                    if !crate::is_headless_test_env() && pre_hash.is_some() {
+                                        let settle = wait_for_damage_settle(
+                                            pre_hash,
+                                            self.pacing_config(),
+                                            || self.sample_window_damage(win_pid, win_id, Some(sid)),
+                                        )
+                                        .await;
+                                        if !settle.changed {
+                                            if req.delivery == InputDeliveryMode::Auto
+                                                && self.input.is_available()
+                                            {
+                                                escalate_fg = true;
+                                            } else {
+                                                effect = "suspected_noop".to_string();
+                                                hint = Some(format!(
+                                                    "Background focus_and_type produced no visual change in window {win_id}; retry with delivery='foreground'."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if !escalate_fg {
+                                        self.record_agent_cursor_rich(
+                                            sid,
+                                            abs_x,
+                                            abs_y,
+                                            "focus_and_type",
+                                            submit_enter.then(|| "↩".to_string()),
+                                            "bg",
+                                            "px",
+                                            Some(win_id),
+                                            window_bounds,
+                                        );
+                                        return Ok(TargetedActionResult {
+                                            delivered_mode: InputDeliveryMode::Background,
+                                            action: "focus_and_type".to_string(),
+                                            override_epoch,
+                                            window_id: Some(win_id),
+                                            pid: Some(win_pid),
+                                            focus_restored: focus_outcome.restored_focus
+                                                || bg_restored,
+                                            delivery_route: Some(route),
+                                            detail: format!(
+                                                "clicked ({mapped_x}, {mapped_y}) and typed {} chars in background (replace={replace}, submit_enter={submit_enter})",
+                                                text.chars().count()
+                                            ),
+                                            effect,
+                                            hint,
+                                            ..TargetedActionResult::default()
+                                        });
+                                    }
+                                }
+                                Err(refusal) => {
+                                    let can_auto_escalate = req.delivery == InputDeliveryMode::Auto
+                                        && refusal.recommended_escalation.as_deref()
+                                            == Some("foreground")
+                                        && self.input.is_available();
+                                    if !can_auto_escalate {
+                                        return Err(refusal.into_engine_error());
+                                    }
+                                    tracing::debug!(
+                                        pid = win_pid,
+                                        window_id = win_id,
+                                        code = %refusal.code,
+                                        reason = %refusal.reason,
+                                        "background focus_and_type declined under Auto delivery; escalating atomically to foreground with single focus+cursor restore"
+                                    );
+                                }
+                            }
+                        }
+
+                        // Atomic Foreground pass: keep target frontmost across click -> [Cmd+A] ->
+                        // type -> [Return] and restore prior app/cursor ONCE at the end.
+                        let text_fg = text.clone();
+                        let (fg_res, focus_outcome) = self
+                            .pid_lock
+                            .run_serialized(win_pid, || async {
+                                self.focus_guard
+                                    .run_with_foreground_restore(win_pid, Some(win_id), || async {
+                                        preemption.check()?;
+                                        self.input.execute_mouse_action(&MouseActionParams {
+                                            action: "click".to_string(),
+                                            x: Some(abs_x),
+                                            y: Some(abs_y),
+                                            dx: None,
+                                            dy: None,
+                                            button: Some("left".to_string()),
+                                            clicks: Some(1),
+                                            scroll_x: None,
+                                            scroll_y: None,
+                                            relative: false,
+                                        })?;
+                                        if !crate::is_headless_test_env() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(75))
+                                                .await;
+                                        }
+                                        if replace {
+                                            preemption.check()?;
+                                            self.input.execute_keyboard_action(
+                                                &KeyboardActionParams {
+                                                    action: "hotkey".to_string(),
+                                                    text: None,
+                                                    key: Some("a".to_string()),
+                                                    modifiers: vec![select_all_mod.to_string()],
+                                                },
+                                            )?;
+                                            if !crate::is_headless_test_env() {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(25),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        preemption.check()?;
+                                        self.input.execute_keyboard_action(
+                                            &KeyboardActionParams {
+                                                action: "type".to_string(),
+                                                text: Some(text_fg.clone()),
+                                                key: None,
+                                                modifiers: Vec::new(),
+                                            },
+                                        )?;
+                                        if !crate::is_headless_test_env() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(40))
+                                                .await;
+                                        }
+                                        if submit_enter {
+                                            preemption.check()?;
+                                            self.input.execute_keyboard_action(
+                                                &KeyboardActionParams {
+                                                    action: "press".to_string(),
+                                                    text: None,
+                                                    key: Some("return".to_string()),
+                                                    modifiers: Vec::new(),
+                                                },
+                                            )?;
+                                            if !crate::is_headless_test_env() {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(40),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        Ok::<(), RemoteEngineError>(())
+                                    })
+                                    .await
+                            })
+                            .await;
+                        fg_res?;
+
+                        self.record_agent_cursor_rich(
+                            sid,
+                            abs_x,
+                            abs_y,
+                            "focus_and_type",
+                            submit_enter.then(|| "↩".to_string()),
+                            "fg",
+                            "px",
+                            Some(win_id),
+                            window_bounds,
+                        );
+
+                        Ok(TargetedActionResult {
+                            delivered_mode: InputDeliveryMode::Foreground,
+                            action: "focus_and_type".to_string(),
+                            override_epoch,
+                            window_id: Some(win_id),
+                            pid: Some(win_pid),
+                            focus_restored: focus_outcome.restored_focus,
+                            delivery_route: Some("foreground_focus_and_type_atomic".to_string()),
+                            detail: format!(
+                                "clicked ({mapped_x}, {mapped_y}) and typed {} chars atomically in foreground (replace={replace}, submit_enter={submit_enter})",
+                                text.chars().count()
+                            ),
+                            ..TargetedActionResult::default()
+                        })
+                    }
+                }
             }
         }
     }
@@ -2287,6 +2932,7 @@ impl FabushiCuaRuntime {
             None,
             "bg",
             "ax",
+            Some(window_id),
             window_bounds,
         );
         Ok(Ok(TargetedActionResult {
@@ -2381,6 +3027,7 @@ impl FabushiCuaRuntime {
             None,
             "fg",
             "ax",
+            Some(window_id),
             window_bounds,
         );
         Ok(TargetedActionResult {
@@ -2615,6 +3262,7 @@ impl FabushiCuaRuntime {
         key_combo_chip: Option<String>,
         delivery_chip: &str,
         target_chip: &str,
+        target_window_id: Option<u64>,
         target_window_bounds: Option<[i32; 4]>,
     ) {
         // Fix single-window PiP + Retina cursor pin bug: when operating on a bounded window,
@@ -2647,15 +3295,37 @@ impl FabushiCuaRuntime {
             )
         };
 
-        let label = self
-            .control_hub
-            .get_session(session_id)
+        let session_opt = self.control_hub.get_session(session_id);
+        let is_human = session_id.starts_with("cua-float-human-")
+            || session_opt.as_ref().is_some_and(|s| {
+                matches!(
+                    s.controller_kind,
+                    RemoteControllerKind::OwnDevice | RemoteControllerKind::AssistGuest
+                ) || s
+                    .controller_id
+                    .starts_with(LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX)
+                    || s.controller_id.starts_with("desktop-chat-")
+                    || s.session_id.starts_with("cua-float-human-")
+            });
+
+        let label = session_opt
             .map(|s| s.controller_name)
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| "AI Agent".to_string());
+            .unwrap_or_else(|| {
+                if is_human {
+                    "Human".to_string()
+                } else {
+                    "AI Agent".to_string()
+                }
+            });
 
         let cursor_shape = infer_cursor_shape_for_action(action);
         let motion_style = self.cursor_overlay.config().style.to_motion_style();
+
+        if !is_human {
+            self.cursor_overlay
+                .set_active_target_window(target_window_id);
+        }
 
         let _ = self.presence.update(AgentCursorPresenceDto {
             session_id: session_id.to_string(),
@@ -2665,9 +3335,9 @@ impl FabushiCuaRuntime {
             nx,
             ny,
             shape: cursor_shape.as_str().to_string(),
-            badge: Some("AI".to_string()),
+            badge: Some(if is_human { "Human" } else { "AI" }.to_string()),
             active_action: Some(action.to_string()),
-            is_human: false,
+            is_human,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
             cursor_shape: Some(cursor_shape),
             motion_style: Some(motion_style),

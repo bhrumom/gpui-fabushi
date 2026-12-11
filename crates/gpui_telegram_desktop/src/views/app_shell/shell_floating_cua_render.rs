@@ -12,16 +12,19 @@ use gpui_telegram_proto::computer_contracts::{
 };
 
 use crate::i18n::tr_str;
-use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon, tg_icon_rgba};
 use crate::views::app_shell::modal_container::{
     macos_modal_backdrop_rgba, macos_modal_card, macos_primary_pill_btn, macos_secondary_pill_btn,
 };
 use crate::views::app_shell::shell_floating_cua::{
-    FloatingComputerStreamState, FloatingCuaConnectionStatus,
+    FloatingComputerStreamState, FloatingCuaConnectionStatus, FloatingCuaSourceKind,
 };
-use crate::views::app_shell::shell_floating_tabs::FloatingTabContent;
+use crate::views::app_shell::shell_floating_tabs::{
+    FloatingTabContent, TabDragGhostView, TabDragPayload,
+};
 use crate::views::computer_workbench::remote_viewer::cursors::{
-    decode_frame_payload_to_render_image, render_agent_cursors_overlay_layer,
+    decode_frame_payload_to_render_image, filter_cursors_for_cua_viewport,
+    render_agent_cursors_overlay_layer,
 };
 use crate::views::computer_workbench::remote_viewer::geometry::{
     ViewportFitMode, compute_rendered_image_rect,
@@ -34,7 +37,327 @@ use crate::views::shell::AppShell;
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 impl AppShell {
-    /// Renders the live interactive body of a [`FloatingTabContent::ComputerWindowStream`] window.
+    /// Renders ONE unified sleek 32px draggable header bar for an in-app CUA floating window
+    /// (eliminating the legacy double-stacked generic titlebar + CUA toolbar).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_floating_cua_unified_header(
+        &mut self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        collapsed: bool,
+        drag_payload: TabDragPayload,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let is_zh = lang.starts_with("zh");
+        let is_interactive = state.is_interactive();
+        let is_checkpoint = matches!(
+            state.status,
+            FloatingCuaConnectionStatus::HumanCheckpoint { .. }
+        );
+        let is_local_window = matches!(state.source, FloatingCuaSourceKind::LocalWindow { .. });
+        let source_color = state.source.badge_color_hex();
+        let title = state.display_title(is_zh);
+        let next_interactive = !is_interactive;
+        let next_paused = !state.paused;
+
+        let status_dot_col = if is_checkpoint || state.paused {
+            0xF59E0B
+        } else if is_interactive {
+            0x22C55E
+        } else if matches!(state.status, FloatingCuaConnectionStatus::Live) {
+            0x10B981
+        } else if matches!(
+            state.status,
+            FloatingCuaConnectionStatus::Unavailable(_) | FloatingCuaConnectionStatus::Closed(_)
+        ) {
+            0x64748B
+        } else {
+            source_color
+        };
+
+        let fps_chip = if state.target_idle {
+            Some(tr_str(lang, "静止", "Idle").to_string())
+        } else if state.fps_estimate >= 0.5 {
+            Some(format!("{:.0}fps", state.fps_estimate))
+        } else {
+            None
+        };
+
+        let win_id = window_id.to_string();
+        let wid_mode = win_id.clone();
+        let wid_pause = win_id.clone();
+        let wid_stop = win_id.clone();
+        let wid_focus_app = win_id.clone();
+        let wid_pip = win_id.clone();
+        let wid_collapse = win_id.clone();
+        let wid_close = win_id;
+
+        div()
+            .id(("chat-floating-cua-unified-hdr", idx))
+            .h(px(32.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(7.0))
+            .bg(ob.bg_surface())
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id(("chat-floating-cua-drag-zone", idx))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .cursor_grab()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                        cx.new(|_| TabDragGhostView::from_payload(payload))
+                    })
+                    .child(
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .bg(rgb(status_dot_col)),
+                    )
+                    .child(tg_icon_rgba(
+                        IconName::ComputerDesktop,
+                        12.0,
+                        rgb(source_color).into(),
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(title),
+                    )
+                    .when_some(fps_chip, |row, chip| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .py(px(0.5))
+                                .rounded(px(4.0))
+                                .bg(rgba(0xFFFFFF12))
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_muted())
+                                .child(chip),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.5))
+                    .child(
+                        div()
+                            .id(("cua-float-mode-btn", idx))
+                            .cursor_pointer()
+                            .px(px(5.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if is_interactive {
+                                rgb(0x16A34A)
+                            } else {
+                                rgb(pal.accent)
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_floating_cua_interactive_mode(
+                                        &wid_mode,
+                                        next_interactive,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if is_interactive {
+                                tr_str(lang, "交还", "Back")
+                            } else {
+                                tr_str(lang, "接管", "Take")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-pause-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if state.paused {
+                                rgb(0xF59E0B)
+                            } else {
+                                rgba(0xFFFFFF12)
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if state.paused {
+                                rgb(0x0B1120).into()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_floating_cua_paused(&wid_pause, next_paused, cx);
+                                }),
+                            )
+                            .child(if state.paused {
+                                tr_str(lang, "继续", "Run")
+                            } else {
+                                tr_str(lang, "暂停", "Pause")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-stop-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(0xDC2626))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let cid = this
+                                        .floating_tabs
+                                        .windows
+                                        .iter()
+                                        .find(|w| w.id == wid_stop)
+                                        .map(|w| w.bound_chat_id)
+                                        .or_else(|| this.stage.read(cx).active_chat_id)
+                                        .unwrap_or(0);
+                                    this.stop_floating_cua_agent_turn(cid, &wid_stop, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "停止", "Stop")),
+                    )
+                    .when(is_local_window, |row| {
+                        row.child(
+                            div()
+                                .id(("cua-float-focus-app-btn", idx))
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0xFFFFFF10))
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_floating_cua_target_window(&wid_focus_app, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "原窗", "App")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("cua-float-pip-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_cua_system_pip_for_window(&wid_pip, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "置顶", "PiP")),
+                    )
+                    .child(
+                        div()
+                            .id(("chat-floating-win-collapse", idx))
+                            .cursor_pointer()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(ob.text_muted())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.floating_tabs.toggle_collapsed(&wid_collapse);
+                                    this.persist_workspace_tab_session_now(cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if collapsed { "▢" } else { "—" }),
+                    )
+                    .child(
+                        div()
+                            .id(("chat-floating-win-close", idx))
+                            .cursor_pointer()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(rgba(0xEF444433)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_floating_window(&wid_close, cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Close,
+                                10.0,
+                                ob.text_muted(),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the live interactive body of a [`FloatingTabContent::ComputerWindowStream`] window
+    /// (checkpoint banner, zero-lag interactive viewport, compact 22px bottom tool strip, and
+    /// optional Trajectory Timeline drawer).
     #[allow(clippy::too_many_arguments)]
     pub fn render_floating_cua_window_body(
         &mut self,
@@ -71,355 +394,19 @@ impl AppShell {
                 )
             });
 
-        // 1. Compact Control Toolbar (Source Badge + Watch/Interactive + Pause + Stop + PiP + Workbench + Timeline + Spaces)
-        let wid_mode = win_id.clone();
-        let wid_pause = win_id.clone();
-        let wid_stop = win_id.clone();
-        let wid_pip = win_id.clone();
-        let wid_wb = win_id.clone();
-        let wid_tl = win_id.clone();
-        let wid_launch = win_id.clone();
-        let wid_tp = win_id.clone();
-        let next_interactive = !is_interactive;
-        let next_paused = !state.paused;
-        let chord_hint = crate::views::computer_workbench::remote_viewer::input_codec::keyboard_release_chord_hint(is_zh);
-
-        let toolbar = div()
-            .h(px(30.0))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(8.0))
-            .bg(ob.bg_surface())
-            .border_b_1()
-            .border_color(ob.border_hairline())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .px(px(5.5))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(source_color, 0.20))
-                            .border_1()
-                            .border_color(TdesktopThemePalette::rgba_with_alpha(source_color, 0.55))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(source_color))
-                            .child(source_badge),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-mode-btn", idx))
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(if is_interactive {
-                                rgb(0x16A34A)
-                            } else {
-                                rgb(pal.accent)
-                            })
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_floating_cua_interactive_mode(
-                                        &wid_mode,
-                                        next_interactive,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(if is_interactive {
-                                tr_str(lang, "交还助手", "Hand Back")
-                            } else {
-                                tr_str(lang, "接管", "Take Over")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-pause-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if state.paused {
-                                rgb(0xF59E0B)
-                            } else {
-                                rgba(0xFFFFFF12)
-                            })
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if state.paused {
-                                rgb(0x0B1120).into()
-                            } else {
-                                ob.text_secondary()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_floating_cua_paused(&wid_pause, next_paused, cx);
-                                }),
-                            )
-                            .child(if state.paused {
-                                tr_str(lang, "继续", "Resume")
-                            } else {
-                                tr_str(lang, "暂停", "Pause")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-stop-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(0xDC2626))
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let cid = this
-                                        .floating_tabs
-                                        .windows
-                                        .iter()
-                                        .find(|w| w.id == wid_stop)
-                                        .map(|w| w.bound_chat_id)
-                                        .or_else(|| this.stage.read(cx).active_chat_id)
-                                        .unwrap_or(0);
-                                    this.stop_floating_cua_agent_turn(cid, &wid_stop, cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "停止", "Stop")),
-                    )
-                    .when(is_interactive, |row| {
-                        row.child(
-                            div()
-                                .px(px(4.5))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(rgba(0xF59E0B22))
-                                .text_size(px(8.5))
-                                .text_color(rgb(0xFDE68A))
-                                .child(chord_hint),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .when(is_sandbox, |row| {
-                        row.child(
-                            div()
-                                .id(("cua-float-teleport-btn", idx))
-                                .cursor_pointer()
-                                .px(px(5.5))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgba(0x8B5CF622))
-                                .hover(|s| s.bg(rgba(0x8B5CF63D)))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xC4B5FD))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let sample_paths = this
-                                            .composer
-                                            .read(cx)
-                                            .editor
-                                            .attachments
-                                            .clone();
-                                        this.open_cua_teleport_modal_for_paths(
-                                            &wid_tp,
-                                            sample_paths,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(tr_str(lang, "传送", "Teleport")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("cua-float-timeline-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if state.timeline_open {
-                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25)
-                            } else {
-                                rgba(0xFFFFFF10)
-                            })
-                            .hover(|s| s.bg(ob.bg_control_hover()))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if state.timeline_open {
-                                ob.accent()
-                            } else {
-                                ob.text_secondary()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let active_cid = this.stage.read(cx).active_chat_id;
-                                    let coord_traj = active_cid.and_then(|cid| {
-                                        this.ensure_fabushi_harness()
-                                            .computer_use_coordinator()
-                                            .list_chat_trajectories(cid)
-                                            .into_iter()
-                                            .next()
-                                    });
-                                    let engine_traj = gpui_telegram_client::net::api_computers::shared_remote_engine()
-                                        .cua_runtime
-                                        .list_trajectories()
-                                        .into_iter()
-                                        .last();
-                                    let cached_traj = coord_traj
-                                        .or_else(|| {
-                                            active_cid.and_then(|cid| {
-                                                this.cua_runtime
-                                                    .latest_trajectory_for_chat(cid)
-                                                    .cloned()
-                                            })
-                                        })
-                                        .or(engine_traj);
-                                    if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_tl)
-                                    {
-                                        s.timeline_open = !s.timeline_open;
-                                        if s.timeline_open {
-                                            if let Some(t) = cached_traj {
-                                                s.set_trajectory(t);
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "轨迹", "Timeline")),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-launch-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if state.quick_launcher_open {
-                                TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.28)
-                            } else {
-                                rgba(0xFFFFFF10)
-                            })
-                            .hover(|s| s.bg(ob.bg_control_hover()))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_secondary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let open_now = this
-                                        .floating_tabs
-                                        .cua_stream_state_mut(&wid_launch)
-                                        .map(|s| {
-                                            s.quick_launcher_open = !s.quick_launcher_open;
-                                            s.quick_launcher_open
-                                        })
-                                        .unwrap_or(false);
-                                    if open_now {
-                                        this.refresh_cua_local_windows_and_sandboxes(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(tr_str(lang, "沙盒", "Spaces")),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-pip-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if state.pip_open {
-                                TdesktopThemePalette::rgba_with_alpha(0x38BDF8, 0.28)
-                            } else {
-                                rgba(0xFFFFFF10)
-                            })
-                            .hover(|s| s.bg(ob.bg_control_hover()))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if state.pip_open {
-                                rgb(0x38BDF8).into()
-                            } else {
-                                ob.text_secondary()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_cua_system_pip_for_window(&wid_pip, cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "置顶PiP", "PiP")),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-expand-wb-btn", idx))
-                            .cursor_pointer()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(ob.bg_control_hover()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.expand_floating_cua_to_workbench(&wid_wb, cx);
-                                }),
-                            )
-                            .child(openbot_stage_icon(
-                                OpenBotStageIcon::MaximizeDiagonal,
-                                11.0,
-                                ob.text_muted(),
-                            )),
-                    ),
+        let chord_hint =
+            crate::views::computer_workbench::remote_viewer::input_codec::keyboard_release_chord_hint(
+                is_zh,
             );
 
-        // 2. Checkpoint Alert Banner (if HumanCheckpointTriggered)
+        // 1. Checkpoint Alert Banner (if HumanCheckpointTriggered)
         let checkpoint_banner = state.checkpoint_banner.clone().map(|(reason, msg)| {
             let wid_cp = win_id.clone();
             div()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(5.0))
+                .py(px(4.5))
                 .bg(rgba(0x78350FE6))
                 .border_b_1()
                 .border_color(rgb(0xF59E0B))
@@ -432,7 +419,7 @@ impl AppShell {
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xFEF3C7))
                         .child(format!("{reason}: {msg}")),
@@ -442,11 +429,11 @@ impl AppShell {
                         .id(("cua-float-cp-takeover", idx))
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(7.0))
+                        .px(px(6.5))
                         .py(px(2.0))
                         .rounded(px(5.0))
                         .bg(rgb(0xF59E0B))
-                        .text_size(px(10.0))
+                        .text_size(px(9.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0x0B1120))
                         .on_mouse_down(
@@ -460,7 +447,7 @@ impl AppShell {
                 )
         });
 
-        // 3. Live RenderImage Viewport + Multi-Cursor Overlay + Bounds Tracker
+        // 2. Live RenderImage Viewport + Filtered Multi-Cursor Overlay + Bounds Tracker
         let vp_bounds = state.viewport_bounds.clone();
         let bounds_canvas = canvas(
             |bounds, _, _| bounds,
@@ -519,51 +506,54 @@ impl AppShell {
             div()
                 .size_full()
                 .bg(rgb(0x070B14))
-                .p(px(14.0))
+                .p(px(12.0))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0))
-                .child(tg_icon(IconName::ComputerDesktop, 28.0, icon_col))
+                .gap(px(5.0))
+                .child(tg_icon(IconName::ComputerDesktop, 24.0, icon_col))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xF1F5F9))
                         .child(headline),
                 )
                 .child(
                     div()
-                        .max_w(px(320.0))
-                        .text_size(px(10.5))
+                        .max_w(px(280.0))
+                        .text_size(px(10.0))
                         .text_color(rgb(0x94A3B8))
                         .child(detail),
                 )
                 .when(is_sandbox, |box_el| {
                     box_el.child(
                         div()
-                            .mt(px(4.0))
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .mt(px(3.0))
+                            .px(px(7.0))
+                            .py(px(2.5))
                             .rounded(px(999.0))
                             .bg(rgba(0x8B5CF620))
                             .border_1()
                             .border_color(rgba(0x8B5CF655))
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .text_color(rgb(0xC4B5FD))
                             .child(tr_str(
                                 lang,
-                                "可将本地文件拖放至此窗口触发安全 Teleport 确认清单",
-                                "Drop files here for consented SHA-256 Teleport",
+                                "拖放本地文件至此触发 SHA-256 传送",
+                                "Drop files for SHA-256 Teleport",
                             )),
                     )
                 })
                 .into_any_element()
         };
 
+        // Suppress redundant local human takeover ghost cursors during Interactive takeover so
+        // the user sees only their native zero-latency OS mouse pointer!
+        let visible_cursors = filter_cursors_for_cua_viewport(&state.agent_cursors, is_interactive);
         let cursor_layer = render_agent_cursors_overlay_layer(
-            &state.agent_cursors,
+            &visible_cursors,
             frame_rect,
             pal,
             lang,
@@ -573,6 +563,10 @@ impl AppShell {
 
         let wid_down_l = win_id.clone();
         let wid_down_r = win_id.clone();
+        let wid_down_m = win_id.clone();
+        let wid_up_l = win_id.clone();
+        let wid_up_r = win_id.clone();
+        let wid_up_m = win_id.clone();
         let wid_move = win_id.clone();
         let wid_scroll = win_id.clone();
         let wid_drop = win_id.clone();
@@ -582,7 +576,7 @@ impl AppShell {
             .relative()
             .flex_1()
             .w_full()
-            .min_h(px(110.0))
+            .min_h(px(100.0))
             .bg(rgb(0x050811))
             .overflow_hidden()
             .drag_over::<gpui::ExternalPaths>(move |style, _paths: &gpui::ExternalPaths, _, _| {
@@ -609,15 +603,20 @@ impl AppShell {
                         return;
                     }
                     this.floating_tabs.focused_cua_stream_window_id = Some(wid_down_l.clone());
-                    if let Some(coords) = this
+                    let coords = this
                         .floating_tabs
-                        .cua_stream_state(&wid_down_l)
-                        .map(|s| s.map_pointer_coords(ev.position))
-                    {
-                        this.dispatch_floating_cua_pointer_event(
+                        .cua_stream_state_mut(&wid_down_l)
+                        .map(|s| {
+                            s.active_mouse_button = Some(MouseButton::Left);
+                            s.map_pointer_coords(ev.position)
+                        });
+                    if let Some(coords) = coords {
+                        let click_count = ev.click_count.clamp(1, 255) as u8;
+                        this.dispatch_floating_cua_pointer_event_with_clicks(
                             &wid_down_l,
                             "down".to_string(),
                             Some(pointer_button_str(MouseButton::Left).to_string()),
+                            click_count,
                             coords.nx,
                             coords.ny,
                             None,
@@ -635,16 +634,21 @@ impl AppShell {
                     cx.stop_propagation();
                     let Some(coords) = this
                         .floating_tabs
-                        .cua_stream_state(&wid_down_r)
+                        .cua_stream_state_mut(&wid_down_r)
                         .filter(|s| s.is_interactive())
-                        .map(|s| s.map_pointer_coords(ev.position))
+                        .map(|s| {
+                            s.active_mouse_button = Some(MouseButton::Right);
+                            s.map_pointer_coords(ev.position)
+                        })
                     else {
                         return;
                     };
-                    this.dispatch_floating_cua_pointer_event(
+                    let click_count = ev.click_count.clamp(1, 255) as u8;
+                    this.dispatch_floating_cua_pointer_event_with_clicks(
                         &wid_down_r,
                         "down".to_string(),
                         Some(pointer_button_str(MouseButton::Right).to_string()),
+                        click_count,
                         coords.nx,
                         coords.ny,
                         None,
@@ -654,8 +658,134 @@ impl AppShell {
                     );
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let Some(coords) = this
+                        .floating_tabs
+                        .cua_stream_state_mut(&wid_down_m)
+                        .filter(|s| s.is_interactive())
+                        .map(|s| {
+                            s.active_mouse_button = Some(MouseButton::Middle);
+                            s.map_pointer_coords(ev.position)
+                        })
+                    else {
+                        return;
+                    };
+                    let click_count = ev.click_count.clamp(1, 255) as u8;
+                    this.dispatch_floating_cua_pointer_event_with_clicks(
+                        &wid_down_m,
+                        "down".to_string(),
+                        Some(pointer_button_str(MouseButton::Middle).to_string()),
+                        click_count,
+                        coords.nx,
+                        coords.ny,
+                        None,
+                        None,
+                        gpui_modifiers_to_vec(ev.modifiers),
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    let coords = this
+                        .floating_tabs
+                        .cua_stream_state_mut(&wid_up_l)
+                        .and_then(|s| {
+                            if s.active_mouse_button == Some(MouseButton::Left) {
+                                s.active_mouse_button = None;
+                            }
+                            if !s.is_interactive() {
+                                return None;
+                            }
+                            Some(s.map_pointer_coords(ev.position))
+                        });
+                    if let Some(coords) = coords {
+                        let click_count = ev.click_count.clamp(1, 255) as u8;
+                        this.dispatch_floating_cua_pointer_event_with_clicks(
+                            &wid_up_l,
+                            "up".to_string(),
+                            Some(pointer_button_str(MouseButton::Left).to_string()),
+                            click_count,
+                            coords.nx,
+                            coords.ny,
+                            None,
+                            None,
+                            gpui_modifiers_to_vec(ev.modifiers),
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    let coords = this
+                        .floating_tabs
+                        .cua_stream_state_mut(&wid_up_r)
+                        .and_then(|s| {
+                            if s.active_mouse_button == Some(MouseButton::Right) {
+                                s.active_mouse_button = None;
+                            }
+                            if !s.is_interactive() {
+                                return None;
+                            }
+                            Some(s.map_pointer_coords(ev.position))
+                        });
+                    if let Some(coords) = coords {
+                        let click_count = ev.click_count.clamp(1, 255) as u8;
+                        this.dispatch_floating_cua_pointer_event_with_clicks(
+                            &wid_up_r,
+                            "up".to_string(),
+                            Some(pointer_button_str(MouseButton::Right).to_string()),
+                            click_count,
+                            coords.nx,
+                            coords.ny,
+                            None,
+                            None,
+                            gpui_modifiers_to_vec(ev.modifiers),
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    let coords = this
+                        .floating_tabs
+                        .cua_stream_state_mut(&wid_up_m)
+                        .and_then(|s| {
+                            if s.active_mouse_button == Some(MouseButton::Middle) {
+                                s.active_mouse_button = None;
+                            }
+                            if !s.is_interactive() {
+                                return None;
+                            }
+                            Some(s.map_pointer_coords(ev.position))
+                        });
+                    if let Some(coords) = coords {
+                        let click_count = ev.click_count.clamp(1, 255) as u8;
+                        this.dispatch_floating_cua_pointer_event_with_clicks(
+                            &wid_up_m,
+                            "up".to_string(),
+                            Some(pointer_button_str(MouseButton::Middle).to_string()),
+                            click_count,
+                            coords.nx,
+                            coords.ny,
+                            None,
+                            None,
+                            gpui_modifiers_to_vec(ev.modifiers),
+                            cx,
+                        );
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let coords_opt = this
+                let moved = this
                     .floating_tabs
                     .cua_stream_state_mut(&wid_move)
                     .and_then(|s| {
@@ -664,18 +794,23 @@ impl AppShell {
                         }
                         let now = Instant::now();
                         if let Some(prev) = s.last_mouse_move_at {
-                            if now.duration_since(prev) < Duration::from_millis(32) {
+                            if now.duration_since(prev) < Duration::from_millis(8) {
                                 return None;
                             }
                         }
                         s.last_mouse_move_at = Some(now);
-                        Some(s.map_pointer_coords(ev.position))
+                        let btn = ev
+                            .pressed_button
+                            .or(s.active_mouse_button)
+                            .map(|b| pointer_button_str(b).to_string());
+                        Some((s.map_pointer_coords(ev.position), btn))
                     });
-                if let Some(coords) = coords_opt {
-                    this.dispatch_floating_cua_pointer_event(
+                if let Some((coords, pressed_btn)) = moved {
+                    this.dispatch_floating_cua_pointer_event_with_clicks(
                         &wid_move,
                         "move".to_string(),
-                        ev.pressed_button.map(|b| pointer_button_str(b).to_string()),
+                        pressed_btn,
+                        0,
                         coords.nx,
                         coords.ny,
                         None,
@@ -701,10 +836,11 @@ impl AppShell {
                 else {
                     return;
                 };
-                this.dispatch_floating_cua_pointer_event(
+                this.dispatch_floating_cua_pointer_event_with_clicks(
                     &wid_scroll,
                     "scroll".to_string(),
                     None,
+                    0,
                     coords.nx,
                     coords.ny,
                     Some(dx),
@@ -720,6 +856,239 @@ impl AppShell {
                 vp.child(self.render_floating_cua_quick_launcher(idx, window_id, pal, lang, cx))
             });
 
+        // 3. Sleek 22px Bottom Status & Secondary Tools Strip (Trajectory, Spaces, Teleport, Workbench)
+        let wid_tl = win_id.clone();
+        let wid_launch = win_id.clone();
+        let wid_tp = win_id.clone();
+        let wid_wb = win_id;
+        let traj_steps = state.trajectory.as_ref().map(|t| t.steps.len()).unwrap_or(0);
+        let status_label = if is_interactive {
+            chord_hint.to_string()
+        } else {
+            state.active_step_label.clone().unwrap_or_else(|| {
+                if state.paused {
+                    tr_str(lang, "已暂停", "Paused").to_string()
+                } else {
+                    tr_str(lang, "实时观测", "Watching").to_string()
+                }
+            })
+        };
+
+        let bottom_strip = div()
+            .id(("cua-float-bottom-strip", idx))
+            .h(px(22.0))
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(7.0))
+            .pr(px(16.0))
+            .bg(ob.bg_surface())
+            .border_t_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(source_color, 0.20))
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(source_color))
+                            .child(source_badge),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(8.5))
+                            .text_color(if is_interactive {
+                                rgb(0xFDE68A).into()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .child(status_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .when(is_sandbox, |row| {
+                        row.child(
+                            div()
+                                .id(("cua-float-teleport-btn", idx))
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x8B5CF622))
+                                .hover(|s| s.bg(rgba(0x8B5CF63D)))
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xC4B5FD))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let sample_paths = this
+                                            .composer
+                                            .read(cx)
+                                            .editor
+                                            .attachments
+                                            .clone();
+                                        this.open_cua_teleport_modal_for_paths(
+                                            &wid_tp,
+                                            sample_paths,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tr_str(lang, "传送", "Teleport")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("cua-float-timeline-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if state.timeline_open {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25)
+                            } else {
+                                rgba(0xFFFFFF0D)
+                            })
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if state.timeline_open {
+                                ob.accent()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let active_cid = this.stage.read(cx).active_chat_id;
+                                    let coord_traj = active_cid.and_then(|cid| {
+                                        this.ensure_fabushi_harness()
+                                            .computer_use_coordinator()
+                                            .list_chat_trajectories(cid)
+                                            .into_iter()
+                                            .next()
+                                    });
+                                    let engine_traj = gpui_telegram_client::net::api_computers::shared_remote_engine()
+                                        .cua_runtime
+                                        .list_trajectories()
+                                        .into_iter()
+                                        .last();
+                                    let cached_traj = coord_traj
+                                        .or_else(|| {
+                                            active_cid.and_then(|cid| {
+                                                this.cua_runtime
+                                                    .latest_trajectory_for_chat(cid)
+                                                    .cloned()
+                                            })
+                                        })
+                                        .or(engine_traj);
+                                    if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_tl)
+                                    {
+                                        s.timeline_open = !s.timeline_open;
+                                        if s.timeline_open {
+                                            if let Some(t) = cached_traj {
+                                                s.set_trajectory(t);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if traj_steps > 0 {
+                                format!("{} {traj_steps}", tr_str(lang, "轨迹", "Log"))
+                            } else {
+                                tr_str(lang, "轨迹", "Log").to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-launch-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if state.quick_launcher_open {
+                                TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.28)
+                            } else {
+                                rgba(0xFFFFFF0D)
+                            })
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let open_now = this
+                                        .floating_tabs
+                                        .cua_stream_state_mut(&wid_launch)
+                                        .map(|s| {
+                                            s.quick_launcher_open = !s.quick_launcher_open;
+                                            s.quick_launcher_open
+                                        })
+                                        .unwrap_or(false);
+                                    if open_now {
+                                        this.refresh_cua_local_windows_and_sandboxes(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(tr_str(lang, "沙盒", "Spaces")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-float-expand-wb-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0xFFFFFF0D))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .text_size(px(8.5))
+                            .text_color(ob.text_muted())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.expand_floating_cua_to_workbench(&wid_wb, cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::MaximizeDiagonal,
+                                9.5,
+                                ob.text_muted(),
+                            ))
+                            .child(tr_str(lang, "工作台", "Desk")),
+                    ),
+            );
+
         // 4. Optional Trajectory Timeline & Replay Drawer
         let timeline_drawer = if state.timeline_open {
             Some(self.render_floating_cua_timeline_drawer(idx, window_id, state, pal, lang, cx))
@@ -733,9 +1102,9 @@ impl AppShell {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .child(toolbar)
             .when_some(checkpoint_banner, |col, b| col.child(b))
             .child(viewport)
+            .child(bottom_strip)
             .when_some(timeline_drawer, |col, drawer| col.child(drawer))
             .into_any_element()
     }
@@ -1820,6 +2189,7 @@ impl AppShell {
                     Some((
                         fw.id.clone(),
                         fw.collapsed,
+                        s.pip_open,
                         s.display_title(lang.starts_with("zh")),
                         s.source.badge_label(lang.starts_with("zh")),
                         s.source.badge_color_hex(),
@@ -1839,20 +2209,22 @@ impl AppShell {
             return None;
         }
         let ob = pal.openbot_palette();
-        let (win_id_opt, collapsed, label, badge, badge_col, tl_open, steps) = match active_cua {
-            Some((wid, col, title, b, c, tl, st)) => {
-                (Some(wid), col, title, b, c, tl, st.max(cached_traj_steps))
-            }
-            None => (
-                None,
-                true,
-                tr_str(lang, "Fabushi 电脑操作轨迹", "Fabushi Computer Trajectory").to_string(),
-                tr_str(lang, "轨迹", "Replay"),
-                pal.accent,
-                false,
-                cached_traj_steps,
-            ),
-        };
+        let (win_id_opt, collapsed, pip_open, label, badge, badge_col, tl_open, steps) =
+            match active_cua {
+                Some((wid, col, pip, title, b, c, tl, st)) => {
+                    (Some(wid), col, pip, title, b, c, tl, st.max(cached_traj_steps))
+                }
+                None => (
+                    None,
+                    true,
+                    false,
+                    tr_str(lang, "Fabushi 电脑操作轨迹", "Fabushi Computer Trajectory").to_string(),
+                    tr_str(lang, "轨迹", "Replay"),
+                    pal.accent,
+                    false,
+                    cached_traj_steps,
+                ),
+            };
         let wid_focus = win_id_opt.clone();
         let wid_tl = win_id_opt;
 
@@ -1907,27 +2279,50 @@ impl AppShell {
                                     .px(px(7.0))
                                     .py(px(2.5))
                                     .rounded(px(6.0))
-                                    .bg(ob.bg_control())
+                                    .bg(if pip_open {
+                                        TdesktopThemePalette::rgba_with_alpha(0x38BDF8, 0.22)
+                                    } else {
+                                        ob.bg_control()
+                                    })
                                     .hover(|s| s.bg(ob.bg_control_hover()))
                                     .text_size(px(10.5))
-                                    .text_color(ob.text_primary())
+                                    .font_weight(if pip_open {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if pip_open {
+                                        rgb(0x38BDF8).into()
+                                    } else {
+                                        ob.text_primary()
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            if let Some(fw) = this
+                                            if this
                                                 .floating_tabs
-                                                .windows
-                                                .iter_mut()
-                                                .find(|w| w.id == wid)
+                                                .cua_stream_state(&wid)
+                                                .is_some_and(|s| s.pip_open)
                                             {
-                                                fw.collapsed = false;
+                                                this.dock_cua_pip_back_to_chat(&wid, cx);
+                                            } else {
+                                                if let Some(fw) = this
+                                                    .floating_tabs
+                                                    .windows
+                                                    .iter_mut()
+                                                    .find(|w| w.id == wid)
+                                                {
+                                                    fw.collapsed = false;
+                                                }
+                                                this.floating_tabs.bring_to_front(&wid);
                                             }
-                                            this.floating_tabs.bring_to_front(&wid);
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if collapsed {
+                                    .child(if pip_open {
+                                        tr_str(lang, "置顶小窗中 · 收回对话", "In PiP · Dock to Chat")
+                                    } else if collapsed {
                                         tr_str(lang, "展开软件窗", "Show Window")
                                     } else {
                                         tr_str(lang, "前置软件窗", "Focus Window")
@@ -1959,6 +2354,13 @@ impl AppShell {
                                             .latest_trajectory_for_chat(chat_id)
                                             .cloned();
                                         if let Some(ref wid) = wid_tl {
+                                            if this
+                                                .floating_tabs
+                                                .cua_stream_state(wid)
+                                                .is_some_and(|s| s.pip_open)
+                                            {
+                                                this.dock_cua_pip_back_to_chat(wid, cx);
+                                            }
                                             if let Some(fw) = this
                                                 .floating_tabs
                                                 .windows

@@ -82,6 +82,16 @@ pub trait CursorOverlayBackend: Send + Sync {
     /// `Ok(false)` if honestly unavailable on this host/environment.
     fn render(&self, cmd: &CursorOverlayRenderCommand) -> EngineResult<bool>;
     fn hide(&self);
+    /// Returns `true` when `(x, y)` on `window_id` is visibly exposed on screen (not covered by
+    /// another opaque normal-layer window such as Fabushi's main window, minimized, or off-Space).
+    fn is_target_point_visible(&self, _window_id: u64, _x: i32, _y: i32) -> bool {
+        true
+    }
+    /// Returns `true` when `(x, y)` sits directly over Fabushi's own normal-layer app window
+    /// (prevents stray Desktop-scoped AI cursors from painting over Fabushi's titlebar or chat UI).
+    fn is_point_covered_by_self_app(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
 }
 
 /// Parses `#RRGGBB` or `#RRGGBBAA` into `0xAARRGGBB`, falling back safely to `#3B82F6`.
@@ -418,6 +428,12 @@ mod macos_overlay {
             label_utf8: *const c_char,
         ) -> bool;
         fn fabushi_cursor_overlay_hide();
+        fn fabushi_is_point_visible_for_window(
+            window_id: u32,
+            screen_x: f64,
+            screen_y: f64,
+        ) -> bool;
+        fn fabushi_is_point_covered_by_self_window(screen_x: f64, screen_y: f64) -> bool;
     }
 
     pub fn capabilities() -> CursorOverlayCapabilities {
@@ -471,6 +487,20 @@ mod macos_overlay {
             unsafe {
                 fabushi_cursor_overlay_hide();
             }
+        }
+
+        fn is_target_point_visible(&self, window_id: u64, x: i32, y: i32) -> bool {
+            let Ok(wid) = u32::try_from(window_id) else {
+                return false;
+            };
+            if wid == 0 {
+                return false;
+            }
+            unsafe { fabushi_is_point_visible_for_window(wid, f64::from(x), f64::from(y)) }
+        }
+
+        fn is_point_covered_by_self_app(&self, x: i32, y: i32) -> bool {
+            unsafe { fabushi_is_point_covered_by_self_window(f64::from(x), f64::from(y)) }
         }
     }
 }
@@ -1056,6 +1086,8 @@ pub struct NativeCursorOverlayManager {
     state: RwLock<CursorOverlayRenderState>,
     last_trajectory: RwLock<Option<crate::cursor_motion::PlannedTrajectory>>,
     chips: RwLock<CursorHudChipsSnapshot>,
+    active_target_window_id: RwLock<Option<u64>>,
+    last_rendered_cmd: RwLock<Option<CursorOverlayRenderCommand>>,
     backend: Arc<dyn CursorOverlayBackend>,
 }
 
@@ -1079,6 +1111,7 @@ impl std::fmt::Debug for NativeCursorOverlayManager {
         f.debug_struct("NativeCursorOverlayManager")
             .field("config", &*self.config.read())
             .field("state", &*self.state.read())
+            .field("active_target_window_id", &*self.active_target_window_id.read())
             .finish()
     }
 }
@@ -1121,6 +1154,8 @@ impl NativeCursorOverlayManager {
             state: RwLock::new(initial_state),
             last_trajectory: RwLock::new(None),
             chips: RwLock::new(initial_chips),
+            active_target_window_id: RwLock::new(None),
+            last_rendered_cmd: RwLock::new(None),
             backend,
         }
     }
@@ -1131,6 +1166,17 @@ impl NativeCursorOverlayManager {
 
     pub fn config(&self) -> NativeCursorOverlayConfigDto {
         self.config.read().clone()
+    }
+
+    /// Sets (or clears) the OS window ID currently controlled by the Agent so the occlusion gate
+    /// suppresses the native overlay whenever the target window is covered or off-Space.
+    pub fn set_active_target_window(&self, window_id: Option<u64>) {
+        *self.active_target_window_id.write() = window_id.filter(|&id| id != 0);
+    }
+
+    /// Returns the currently tracked target OS window ID for occlusion gating, if any.
+    pub fn active_target_window(&self) -> Option<u64> {
+        *self.active_target_window_id.read()
     }
 
     /// Returns the most recently planned 120Hz cursor trajectory for smooth UI playback.
@@ -1169,6 +1215,9 @@ impl NativeCursorOverlayManager {
                 st.native_rendered = false;
             }
         }
+        if !enabled {
+            *self.last_rendered_cmd.write() = None;
+        }
         self.chips.write().motion_style = config.style.to_motion_style();
         if !enabled {
             self.backend.hide();
@@ -1187,13 +1236,28 @@ impl NativeCursorOverlayManager {
     /// key-combo/delivery/target HUD chips and target window border glow bounds.
     ///
     /// Human cursors (`is_human == true`) are ignored so the virtual Agent overlay never shadows
-    /// the local user's hardware pointer.
+    /// the local user's hardware pointer. When an active target window is registered and its
+    /// target point is occluded (e.g. behind Fabushi's main window or on another Space), the
+    /// overlay is automatically hidden.
     pub fn sync_from_presence(&self, cursor: &AgentCursorPresenceDto) -> EngineResult<bool> {
         if cursor.is_human {
             return Ok(false);
         }
         let cfg = self.config();
         if !cfg.enabled {
+            return Ok(false);
+        }
+
+        // Occlusion gate: never draw a floating Agent cursor "through" Fabushi's main window
+        // or another covering app when the controlled target window is occluded or off-Space,
+        // and for Desktop-scoped updates never paint over Fabushi's own titlebar/chat window.
+        if let Some(target_wid) = self.active_target_window() {
+            if !self.backend.is_target_point_visible(target_wid, cursor.x, cursor.y) {
+                self.hide();
+                return Ok(false);
+            }
+        } else if self.backend.is_point_covered_by_self_app(cursor.x, cursor.y) {
+            self.hide();
             return Ok(false);
         }
 
@@ -1208,15 +1272,70 @@ impl NativeCursorOverlayManager {
             .or_else(|| gpui_telegram_proto::CursorShape::parse_opt(&cursor.shape))
             .unwrap_or(gpui_telegram_proto::CursorShape::Arrow);
 
-        // Plan a 120Hz smooth trajectory from the previous position when the pointer moved.
-        let prev_pos = {
+        // Compose rich HUD label carrying optional key-combo chip (e.g. `Agent · ⌘C`).
+        let mut display_label = cursor.label.clone();
+        if let Some(ref combo) = cursor.key_combo_chip {
+            if !combo.trim().is_empty() {
+                display_label = format!("{display_label} · {}", combo.trim());
+            }
+        }
+
+        let cmd = CursorOverlayRenderCommand {
+            session_id: cursor.session_id.clone(),
+            label: display_label,
+            x: cursor.x,
+            y: cursor.y,
+            argb_color: argb,
+            style: cfg.style,
+            show_halo: cfg.halo,
+            trigger_ripple,
+            active_action: cursor.active_action.clone(),
+        };
+
+        let (was_visible, prev_native_rendered, prev_pos) = {
             let st = self.state.read();
-            if st.visible {
+            let pos = if st.visible {
                 crate::cursor_motion::Pt::new(f64::from(st.x), f64::from(st.y))
             } else {
                 crate::cursor_motion::Pt::new(f64::from(cursor.x), f64::from(cursor.y))
-            }
+            };
+            (st.visible, st.native_rendered, pos)
         };
+
+        // Deduplicate no-op visual updates when already visible with identical position/style/label
+        // and no click ripple, avoiding redundant native AppKit/Win32 redraws.
+        let is_redundant = !trigger_ripple
+            && was_visible
+            && self.last_rendered_cmd.read().as_ref().is_some_and(|prev| {
+                prev.x == cmd.x
+                    && prev.y == cmd.y
+                    && prev.argb_color == cmd.argb_color
+                    && prev.style == cmd.style
+                    && prev.show_halo == cmd.show_halo
+                    && prev.label == cmd.label
+            });
+
+        if is_redundant {
+            *self.chips.write() = CursorHudChipsSnapshot {
+                cursor_shape,
+                motion_style,
+                key_combo_chip: cursor.key_combo_chip.clone(),
+                delivery_chip: cursor.delivery_chip.clone(),
+                target_chip: cursor.target_chip.clone(),
+                target_window_bounds: cursor.target_window_bounds,
+            };
+            let mut st = self.state.write();
+            st.active_session_id = Some(cursor.session_id.clone());
+            st.last_action = cursor.active_action.clone();
+            st.updated_at_ms = if cursor.updated_at_ms > 0 {
+                cursor.updated_at_ms
+            } else {
+                chrono::Utc::now().timestamp_millis()
+            };
+            return Ok(prev_native_rendered);
+        }
+
+        // Plan a 120Hz smooth trajectory from the previous position when the pointer moved.
         let next_pos = crate::cursor_motion::Pt::new(f64::from(cursor.x), f64::from(cursor.y));
         let motion_params = crate::cursor_motion::MotionParams {
             style: motion_style,
@@ -1247,31 +1366,12 @@ impl NativeCursorOverlayManager {
         );
         *self.last_trajectory.write() = Some(planned);
 
-        // Compose rich HUD label carrying optional key-combo chip (e.g. `Agent · ⌘C`).
-        let mut display_label = cursor.label.clone();
-        if let Some(ref combo) = cursor.key_combo_chip {
-            if !combo.trim().is_empty() {
-                display_label = format!("{display_label} · {}", combo.trim());
-            }
-        }
-
-        let cmd = CursorOverlayRenderCommand {
-            session_id: cursor.session_id.clone(),
-            label: display_label,
-            x: cursor.x,
-            y: cursor.y,
-            argb_color: argb,
-            style: cfg.style,
-            show_halo: cfg.halo,
-            trigger_ripple,
-            active_action: cursor.active_action.clone(),
-        };
-
         let native_rendered = match self.backend.render(&cmd) {
             Ok(rendered) => rendered,
             Err(RemoteEngineError::Unavailable(_)) => false,
             Err(err) => return Err(err),
         };
+        *self.last_rendered_cmd.write() = Some(cmd);
 
         *self.chips.write() = CursorHudChipsSnapshot {
             cursor_shape,
@@ -1310,13 +1410,18 @@ impl NativeCursorOverlayManager {
     /// Hides the native overlay window and resets visibility state.
     pub fn hide(&self) {
         self.backend.hide();
-        let mut st = self.state.write();
-        st.visible = false;
-        st.native_rendered = false;
+        *self.last_rendered_cmd.write() = None;
+        {
+            let mut st = self.state.write();
+            st.visible = false;
+            st.native_rendered = false;
+        }
         *self.last_trajectory.write() = None;
-        let mut chips = self.chips.write();
-        chips.key_combo_chip = None;
-        chips.target_window_bounds = None;
+        {
+            let mut chips = self.chips.write();
+            chips.key_combo_chip = None;
+            chips.target_window_bounds = None;
+        }
     }
 
     pub fn state_snapshot(&self) -> CursorOverlayRenderState {

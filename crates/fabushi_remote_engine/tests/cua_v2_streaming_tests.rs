@@ -9,8 +9,12 @@ use fabushi_remote_engine::capture::{
     CaptureFormat, CapturedFrame, HeadlessMockCaptureBackend, ScreenCaptureBackend,
     ScreenCaptureEngine,
 };
+use fabushi_remote_engine::control_lease::{
+    LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX, RemoteControlHub, is_local_in_process_session,
+};
 use fabushi_remote_engine::cua_runtime::{
-    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+    FabushiCuaRuntime, HumanTakeoverInputKind, HumanTakeoverInputRequest, TargetedActionRequest,
+    WindowStateRequest,
 };
 use fabushi_remote_engine::cursor_overlay::{
     CursorOverlayBackend, CursorOverlayCapabilities, CursorOverlayRenderCommand,
@@ -23,6 +27,7 @@ use fabushi_remote_engine::grounding::{
     VisualGrounder, ZoomCropRequest, crop_and_zoom_rgba, crop_local_to_window_coords,
     probe_ocr_capabilities,
 };
+use fabushi_remote_engine::input::macos_ascii_char_keycode;
 use fabushi_remote_engine::presence::CursorPresenceHub;
 use fabushi_remote_engine::set_headless_test_mode;
 use fabushi_remote_engine::trajectory::{
@@ -911,4 +916,393 @@ fn cursor_overlay_plans_120hz_trajectory_and_tracks_chips_and_stream_liveness() 
     let m = sess.metrics();
     assert_eq!(m.frames_captured, 1);
     assert!(m.last_frame_age_ms < 5_000);
+}
+
+#[test]
+fn local_human_takeover_lease_isolated_from_remote_banner_while_preempting_ai() {
+    init_headless();
+    let hub = RemoteControlHub::new();
+
+    // 1. Register an active local AI MCP session.
+    let ai_sess = make_agent_session("ai-takeover-target");
+    hub.acquire_exclusive_lease(ai_sess, false)
+        .expect("AI lease acquired");
+    assert_eq!(hub.active_count(), 1);
+    assert!(hub.has_active_local_human_takeover().is_none());
+
+    // 2. Acquire a local human takeover lease using LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX.
+    let human_dto = RemoteSessionDto {
+        session_id: "local-human-sess-1".to_string(),
+        controller_kind: RemoteControllerKind::OwnDevice,
+        controller_name: "Local Human Takeover".to_string(),
+        controller_platform: "macos".to_string(),
+        controller_id: format!("{LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX}chat-42"),
+        target_node_id: "local".to_string(),
+        target_device_id: "local-dev".to_string(),
+        mode: RemoteControlMode::Desktop,
+        ..Default::default()
+    };
+    assert!(is_local_in_process_session(&human_dto));
+    hub.acquire_exclusive_lease(human_dto, true)
+        .expect("local human takeover preempts AI");
+
+    // Must NOT appear in external remote banner / tray counts.
+    assert!(hub.active_remote_sessions().is_empty());
+    assert_eq!(hub.active_remote_count(), 0);
+    assert!(hub.has_active_remote_human_desktop_session().is_none());
+
+    // MUST remain tracked by has_active_local_human_takeover() and block new AI leases!
+    assert_eq!(
+        hub.has_active_local_human_takeover().as_deref(),
+        Some("local-human-sess-1")
+    );
+    let ai_retry = hub.acquire_exclusive_lease(make_agent_session("ai-retry"), false);
+    assert!(
+        ai_retry.is_err(),
+        "local AI must remain preempted while local human takeover holds exclusive lease"
+    );
+
+    hub.disconnect_session("local-human-sess-1");
+    assert!(hub.has_active_local_human_takeover().is_none());
+
+    // 3. Defensive safeguard: legacy session_id prefix "cua-float-human-" is also treated as local.
+    let legacy_human = RemoteSessionDto {
+        session_id: "cua-float-human-legacy-1".to_string(),
+        controller_kind: RemoteControllerKind::OwnDevice,
+        controller_name: "Legacy Floating Takeover".to_string(),
+        controller_platform: "macos".to_string(),
+        controller_id: "legacy-controller".to_string(),
+        target_node_id: "local".to_string(),
+        target_device_id: "local-dev".to_string(),
+        mode: RemoteControlMode::Desktop,
+        ..Default::default()
+    };
+    assert!(is_local_in_process_session(&legacy_human));
+    hub.acquire_exclusive_lease(legacy_human, true)
+        .expect("legacy local takeover lease");
+    assert_eq!(hub.active_remote_count(), 0);
+    assert_eq!(
+        hub.has_active_local_human_takeover().as_deref(),
+        Some("cua-float-human-legacy-1")
+    );
+    hub.disconnect_session("cua-float-human-legacy-1");
+
+    // 4. Genuine external OwnDevice session STILL shows up as an active remote session.
+    let external_remote = RemoteSessionDto {
+        session_id: "remote-own-device-1".to_string(),
+        controller_kind: RemoteControllerKind::OwnDevice,
+        controller_name: "MacBook Pro".to_string(),
+        controller_platform: "macos".to_string(),
+        controller_id: "user:999:device:mbp".to_string(),
+        target_node_id: "local".to_string(),
+        target_device_id: "local-dev".to_string(),
+        mode: RemoteControlMode::Desktop,
+        ..Default::default()
+    };
+    assert!(!is_local_in_process_session(&external_remote));
+    hub.acquire_exclusive_lease(external_remote, true)
+        .expect("external remote lease");
+    assert_eq!(hub.active_remote_count(), 1);
+    assert_eq!(hub.active_remote_sessions().len(), 1);
+    assert_eq!(
+        hub.has_active_remote_human_desktop_session().as_deref(),
+        Some("remote-own-device-1")
+    );
+    assert!(hub.has_active_local_human_takeover().is_none());
+}
+
+#[tokio::test]
+async fn human_takeover_fast_path_zero_pollution_hides_overlay_and_honest_human_cursor() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    let runtime = FabushiCuaRuntime::headless();
+    let target = runtime.list_windows(None).unwrap()[0].clone();
+    assert_eq!(runtime.trajectory_revision(), 0);
+
+    // 1. AI action increments trajectory_revision, activates overlay, and tracks active target window.
+    let ai_sess = make_agent_session("ai-fast-test-1");
+    runtime.control_hub().acquire_exclusive_lease(ai_sess, false).unwrap();
+    let ai_res = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("ai-fast-test-1".to_string()),
+            target: ActionTarget::Window {
+                pid: target.pid,
+                window_id: target.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            x: Some(80),
+            y: Some(60),
+            ..Default::default()
+        })
+        .await
+        .expect("AI window click succeeds");
+    assert_eq!(ai_res.delivered_mode, InputDeliveryMode::Background);
+    assert_eq!(runtime.trajectory_revision(), 1);
+    assert!(runtime.cursor_overlay().state_snapshot().visible);
+    assert_eq!(
+        runtime.cursor_overlay().active_target_window(),
+        Some(target.window_id)
+    );
+
+    // 2. Acquire local human takeover lease (preempting AI).
+    let human_sid = "cua-float-human-fast-1".to_string();
+    runtime
+        .control_hub()
+        .acquire_exclusive_lease(
+            RemoteSessionDto {
+                session_id: human_sid.clone(),
+                controller_kind: RemoteControllerKind::OwnDevice,
+                controller_name: "Fabushi Human Takeover".to_string(),
+                controller_platform: "macos".to_string(),
+                controller_id: format!("{LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX}chat-99"),
+                target_node_id: "local".to_string(),
+                target_device_id: "local-dev".to_string(),
+                mode: RemoteControlMode::Desktop,
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("human takeover acquires exclusive lease");
+
+    let rev_before_human = runtime.trajectory_revision();
+    let traj_count_before = runtime.list_trajectories().len();
+
+    // Reject stale/unregistered session ID.
+    let stale_err = runtime
+        .execute_human_takeover_input(&HumanTakeoverInputRequest {
+            session_id: "stale-human-session".to_string(),
+            target: ActionTarget::Window {
+                pid: target.pid,
+                window_id: target.window_id,
+            },
+            kind: HumanTakeoverInputKind::MouseMove {
+                x: 10,
+                y: 10,
+                pressed_button: None,
+                modifiers: Vec::new(),
+            },
+            window_bounds: Some(target.bounds),
+        })
+        .await;
+    assert!(matches!(stale_err, Err(RemoteEngineError::Preempted(_))));
+
+    // Exercise ALL 5 HumanTakeoverInputKind variants (including drag!) on Window target.
+    let win_inputs = vec![
+        HumanTakeoverInputKind::MouseMove {
+            x: 120,
+            y: 90,
+            pressed_button: None,
+            modifiers: Vec::new(),
+        },
+        HumanTakeoverInputKind::MouseDown {
+            x: 120,
+            y: 90,
+            button: "left".to_string(),
+            click_count: 2,
+            modifiers: Vec::new(),
+        },
+        HumanTakeoverInputKind::MouseMove {
+            x: 200,
+            y: 140,
+            pressed_button: Some("left".to_string()),
+            modifiers: vec!["shift".to_string()],
+        },
+        HumanTakeoverInputKind::MouseUp {
+            x: 200,
+            y: 140,
+            button: "left".to_string(),
+            click_count: 2,
+            modifiers: Vec::new(),
+        },
+        HumanTakeoverInputKind::Scroll {
+            x: 150,
+            y: 110,
+            dx: 0,
+            dy: -6,
+            modifiers: Vec::new(),
+        },
+        HumanTakeoverInputKind::Key {
+            action: "type".to_string(),
+            key: None,
+            text: Some("bhrum".to_string()),
+            modifiers: Vec::new(),
+        },
+    ];
+    for kind in win_inputs {
+        let out = runtime
+            .execute_human_takeover_input(&HumanTakeoverInputRequest {
+                session_id: human_sid.clone(),
+                target: ActionTarget::Window {
+                    pid: target.pid,
+                    window_id: target.window_id,
+                },
+                kind,
+                window_bounds: Some(target.bounds),
+            })
+            .await
+            .expect("human takeover window fast input succeeds");
+        assert!(out.delivered);
+        assert!(out.route.contains("human_fast"));
+        assert!(
+            !runtime.cursor_overlay().state_snapshot().visible,
+            "human takeover must hide native AI cursor overlay"
+        );
+    }
+
+    // Exercise Desktop target fast path as well.
+    let desktop_out = runtime
+        .execute_human_takeover_input(&HumanTakeoverInputRequest {
+            session_id: human_sid.clone(),
+            target: ActionTarget::Desktop {
+                display_id: "primary".to_string(),
+            },
+            kind: HumanTakeoverInputKind::Key {
+                action: "press".to_string(),
+                key: Some("return".to_string()),
+                text: None,
+                modifiers: Vec::new(),
+            },
+            window_bounds: None,
+        })
+        .await
+        .expect("human takeover desktop fast input succeeds");
+    assert!(desktop_out.delivered);
+    assert_eq!(desktop_out.route, "desktop_hid_human_fast_key");
+
+    // Zero trajectory pollution, zero trajectory_revision bumps, zero is_human=false cursor entries for human!
+    assert_eq!(runtime.trajectory_revision(), rev_before_human);
+    assert_eq!(runtime.list_trajectories().len(), traj_count_before);
+    assert!(runtime.trajectory().get_trajectory(&human_sid).is_none());
+    assert!(
+        !runtime
+            .list_presence()
+            .iter()
+            .any(|p| p.session_id == human_sid),
+        "fast human takeover must not spam cursor presence"
+    );
+
+    // 3. Even if legacy execute_targeted_action is invoked under a human session,
+    //    record_agent_cursor_rich marks is_human = true and never renders the AI cursor overlay!
+    let legacy_res = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(human_sid.clone()),
+            target: ActionTarget::Window {
+                pid: target.pid,
+                window_id: target.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            x: Some(50),
+            y: Some(50),
+            ..Default::default()
+        })
+        .await
+        .expect("legacy targeted action under human session succeeds");
+    assert_eq!(legacy_res.delivered_mode, InputDeliveryMode::Background);
+    let human_cursor = runtime
+        .list_presence()
+        .into_iter()
+        .find(|p| p.session_id == human_sid)
+        .expect("presence entry recorded for legacy action");
+    assert!(
+        human_cursor.is_human,
+        "record_agent_cursor_rich must set is_human=true for human takeover sessions"
+    );
+    assert_eq!(human_cursor.badge.as_deref(), Some("Human"));
+    assert!(
+        !runtime.cursor_overlay().state_snapshot().visible,
+        "human session must never show virtual AI cursor overlay"
+    );
+
+    // 4. focus_target_window succeeds and hides any active cursor overlay.
+    runtime
+        .focus_target_window(target.pid, target.window_id)
+        .expect("focus_target_window succeeds");
+    assert!(!runtime.cursor_overlay().state_snapshot().visible);
+
+    // 5. hide_cursor_overlay_for_session removes presence entry and hides overlay.
+    runtime.hide_cursor_overlay_for_session(Some(&human_sid));
+    assert!(
+        !runtime
+            .list_presence()
+            .iter()
+            .any(|p| p.session_id == human_sid)
+    );
+    assert!(!runtime.cursor_overlay().state_snapshot().visible);
+
+    // 6. Verify macos_virtual_keycode & macos_ascii_char_keycode map ASCII (including space) accurately and return None for CJK.
+    assert_eq!(
+        fabushi_remote_engine::input::macos_virtual_keycode(" "),
+        Some(0x31)
+    );
+    assert_eq!(macos_ascii_char_keycode('a'), Some((0x00, false)));
+    assert_eq!(macos_ascii_char_keycode('A'), Some((0x00, true)));
+    assert_eq!(macos_ascii_char_keycode('!'), Some((0x12, true)));
+    assert_eq!(macos_ascii_char_keycode(' '), Some((0x31, false)));
+    assert_eq!(macos_ascii_char_keycode('微'), None);
+}
+
+#[test]
+fn window_stream_60fps_tuning_and_target_idle_clears_on_fresh_frame_after_dedup() {
+    init_headless();
+    assert_eq!(MAX_STREAM_FPS, 60);
+
+    let mock_backend = Arc::new(HeadlessMockCaptureBackend::default());
+    let capture = Arc::new(ScreenCaptureEngine::with_backend(mock_backend.clone()));
+    let presence = Arc::new(CursorPresenceHub::new());
+    let hub = WindowStreamHub::new(capture, presence);
+
+    let cfg = WindowStreamConfig::for_window(1234, 5678, "WeChat", "Search");
+    let session = hub.open_session_with_id("idle-60fps-test", cfg).unwrap();
+
+    // Dynamic tuning supports 45fps / 60fps and clamps values above 60 cleanly.
+    let tuned_45 = session.update_tuning(Some(45), Some(960), Some(WindowStreamCodec::Bgra8));
+    assert_eq!(tuned_45.max_fps, 45);
+    assert_eq!(tuned_45.max_dimension, 960);
+    assert_eq!(tuned_45.codec, WindowStreamCodec::Bgra8);
+
+    let tuned_60 = session.update_tuning(Some(120), None, None);
+    assert_eq!(tuned_60.max_fps, 60);
+
+    // Frame 1 emitted -> target_idle is false.
+    let f1 = session
+        .capture_next_frame()
+        .unwrap()
+        .expect("frame 1 emitted");
+    assert_eq!(f1.codec, "bgra8");
+    assert!(!session.metrics().target_idle);
+
+    // Deduplicated frame -> frames_deduplicated increments, but target_idle stays false while < 1500ms!
+    assert!(session.capture_next_frame().unwrap().is_none());
+    let m_dedup = session.metrics();
+    assert_eq!(m_dedup.frames_deduplicated, 1);
+    assert!(
+        !m_dedup.target_idle,
+        "frames_deduplicated > 0 must NOT latch target_idle while recent frame is < 1500ms old"
+    );
+
+    // After >= 1500ms with no new frame, target_idle flips to true.
+    std::thread::sleep(std::time::Duration::from_millis(1_550));
+    let m_idle = session.metrics();
+    assert!(
+        m_idle.target_idle,
+        "target_idle should become true once last_frame_age_ms >= 1500 (age={})",
+        m_idle.last_frame_age_ms
+    );
+
+    // Fresh frame arrives -> target_idle IMMEDIATELY resets to false even with frames_deduplicated >= 1!
+    mock_backend.bump_pattern();
+    let f2 = session
+        .capture_next_frame()
+        .unwrap()
+        .expect("frame 2 emitted");
+    assert_eq!(f2.seq, 2);
+    let m_resumed = session.metrics();
+    assert_eq!(m_resumed.frames_deduplicated, 1);
+    assert!(
+        !m_resumed.target_idle,
+        "target_idle must clear immediately when live frames resume"
+    );
 }

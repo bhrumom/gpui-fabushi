@@ -41,6 +41,54 @@ pub struct WindowBackgroundRequest {
     pub window_bounds: Option<[i32; 4]>,
 }
 
+/// Typed low-latency input event kind for local human takeover of a target window or desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HumanTakeoverInputKind {
+    MouseMove {
+        x: i32,
+        y: i32,
+        pressed_button: Option<String>,
+        modifiers: Vec<String>,
+    },
+    MouseDown {
+        x: i32,
+        y: i32,
+        button: String,
+        click_count: u8,
+        modifiers: Vec<String>,
+    },
+    MouseUp {
+        x: i32,
+        y: i32,
+        button: String,
+        click_count: u8,
+        modifiers: Vec<String>,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        modifiers: Vec<String>,
+    },
+    Key {
+        action: String,
+        key: Option<String>,
+        text: Option<String>,
+        modifiers: Vec<String>,
+    },
+}
+
+/// Zero-sleep single-window human takeover input payload routed directly to OS background drivers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowHumanFastInputRequest {
+    pub pid: u32,
+    pub window_id: u64,
+    pub kind: HumanTakeoverInputKind,
+    #[serde(default)]
+    pub window_bounds: Option<[i32; 4]>,
+}
+
 /// Successful background window input delivery metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundInputOutcome {
@@ -209,6 +257,9 @@ pub fn map_normalized_to_display(display: &DisplayInfoDto, nx: f32, ny: f32) -> 
 /// digits, punctuation, modifiers (`Command`/`Meta`/`Super`/`Shift`/`Control`/`Option`),
 /// navigation keys, and `F1`–`F20`.
 pub fn macos_virtual_keycode(raw: &str) -> Option<u16> {
+    if raw == " " {
+        return Some(0x31);
+    }
     let key = raw.trim().to_ascii_lowercase();
     Some(match key.as_str() {
         // ANSI Letters
@@ -313,6 +364,42 @@ pub fn macos_virtual_keycode(raw: &str) -> Option<u16> {
     })
 }
 
+/// Maps a printable ASCII character to `(macos_virtual_keycode, needs_shift)` so macOS foreground
+/// typing emits real ANSI virtual keycodes with Shift flags instead of `keycode = 0`.
+pub fn macos_ascii_char_keycode(ch: char) -> Option<(u16, bool)> {
+    if ch == ' ' {
+        return Some((0x31, false));
+    }
+    let shifted = ch.is_ascii_uppercase()
+        || matches!(
+            ch,
+            '!' | '@'
+                | '#'
+                | '$'
+                | '%'
+                | '^'
+                | '&'
+                | '*'
+                | '('
+                | ')'
+                | '_'
+                | '+'
+                | '{'
+                | '}'
+                | '|'
+                | ':'
+                | '"'
+                | '<'
+                | '>'
+                | '?'
+                | '~'
+        );
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    let code = macos_virtual_keycode(s)?;
+    Some((code, shifted))
+}
+
 /// Returns `true` when `raw` names a standalone modifier key.
 pub fn is_modifier_key(raw: &str) -> bool {
     matches!(
@@ -376,6 +463,14 @@ pub trait NativeInputBackend: Send + Sync {
     ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
         None
     }
+    /// Optional backend override for zero-sleep single-window human takeover input delivery.
+    /// Returning `None` delegates to the OS driver.
+    fn execute_window_background_human_fast(
+        &self,
+        _req: &WindowHumanFastInputRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -389,6 +484,120 @@ impl HeadlessInputBackend {
         out.sort();
         out
     }
+}
+
+fn execute_headless_window_human_fast(
+    req: &WindowHumanFastInputRequest,
+) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+    if req.pid == 0 && req.window_id == 0 {
+        return Err(BackgroundRefusal::new(
+            "invalid_argument",
+            "human fast background input requires a non-zero pid or window_id",
+            None::<String>,
+        ));
+    }
+    let origin = req.window_bounds.map(|b| (b[0], b[1])).unwrap_or((0, 0));
+    let (cursor_pos, route, detail) = match &req.kind {
+        HumanTakeoverInputKind::MouseMove {
+            x,
+            y,
+            pressed_button,
+            ..
+        } => {
+            let pos = (origin.0.saturating_add(*x), origin.1.saturating_add(*y));
+            let kind = if pressed_button
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+            {
+                "drag"
+            } else {
+                "move"
+            };
+            (
+                Some(pos),
+                format!("headless_human_fast_{kind}"),
+                format!(
+                    "executed headless fast {kind} (pid={}, window_id={}) at ({}, {})",
+                    req.pid, req.window_id, pos.0, pos.1
+                ),
+            )
+        }
+        HumanTakeoverInputKind::MouseDown {
+            x,
+            y,
+            button,
+            click_count,
+            ..
+        } => {
+            let pos = (origin.0.saturating_add(*x), origin.1.saturating_add(*y));
+            (
+                Some(pos),
+                "headless_human_fast_mouse_down".to_string(),
+                format!(
+                    "executed headless fast mouse_down ({button}, clicks={}) at ({}, {})",
+                    (*click_count).max(1),
+                    pos.0,
+                    pos.1
+                ),
+            )
+        }
+        HumanTakeoverInputKind::MouseUp {
+            x,
+            y,
+            button,
+            click_count,
+            ..
+        } => {
+            let pos = (origin.0.saturating_add(*x), origin.1.saturating_add(*y));
+            (
+                Some(pos),
+                "headless_human_fast_mouse_up".to_string(),
+                format!(
+                    "executed headless fast mouse_up ({button}, clicks={}) at ({}, {})",
+                    (*click_count).max(1),
+                    pos.0,
+                    pos.1
+                ),
+            )
+        }
+        HumanTakeoverInputKind::Scroll { x, y, dx, dy, .. } => {
+            let pos = (origin.0.saturating_add(*x), origin.1.saturating_add(*y));
+            (
+                Some(pos),
+                "headless_human_fast_scroll".to_string(),
+                format!(
+                    "executed headless fast scroll ({dx}, {dy}) at ({}, {})",
+                    pos.0, pos.1
+                ),
+            )
+        }
+        HumanTakeoverInputKind::Key {
+            action, key, text, ..
+        } => {
+            let act = action.trim();
+            if act.is_empty() && key.is_none() && text.is_none() {
+                return Err(BackgroundRefusal::new(
+                    "invalid_argument",
+                    "human fast key input requires action, key, or text",
+                    None::<String>,
+                ));
+            }
+            (
+                None,
+                "headless_human_fast_key".to_string(),
+                format!(
+                    "executed headless fast key action='{act}' key={key:?} (pid={}, window_id={})",
+                    req.pid, req.window_id
+                ),
+            )
+        }
+    };
+    Ok(BackgroundInputOutcome {
+        cursor_pos,
+        focus_restored: false,
+        route,
+        detail,
+    })
 }
 
 fn execute_headless_window_background(
@@ -513,6 +722,13 @@ impl NativeInputBackend for HeadlessInputBackend {
     ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
         Some(execute_headless_window_background(req))
     }
+
+    fn execute_window_background_human_fast(
+        &self,
+        req: &WindowHumanFastInputRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        Some(execute_headless_window_human_fast(req))
+    }
 }
 
 /// Fail-closed backend used in production whenever the native OS HID driver cannot initialize.
@@ -557,6 +773,17 @@ impl NativeInputBackend for UnavailableInputBackend {
     fn execute_window_background(
         &self,
         _req: &WindowBackgroundRequest,
+    ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
+        Some(Err(BackgroundRefusal::new(
+            "background_unavailable",
+            self.reason.clone(),
+            Some("foreground"),
+        )))
+    }
+
+    fn execute_window_background_human_fast(
+        &self,
+        _req: &WindowHumanFastInputRequest,
     ) -> Option<Result<BackgroundInputOutcome, BackgroundRefusal>> {
         Some(Err(BackgroundRefusal::new(
             "background_unavailable",
@@ -806,6 +1033,7 @@ mod macos_input {
                     for segment in split_text_for_macos_cgevent(text) {
                         match segment {
                             MacOsTextSegment::Return => {
+                                let char_gap = std::time::Duration::from_millis(4);
                                 let down =
                                     CGEvent::new_keyboard_event(Self::source()?, 0x24, true)
                                         .map_err(|_| {
@@ -815,6 +1043,7 @@ mod macos_input {
                                         })?;
                                 down.set_flags(CGEventFlags::CGEventFlagNull);
                                 down.post(CGEventTapLocation::HID);
+                                crate::input_pacing::pace_sleep_blocking(char_gap);
                                 let up =
                                     CGEvent::new_keyboard_event(Self::source()?, 0x24, false)
                                         .map_err(|_| {
@@ -824,8 +1053,10 @@ mod macos_input {
                                         })?;
                                 up.set_flags(CGEventFlags::CGEventFlagNull);
                                 up.post(CGEventTapLocation::HID);
+                                crate::input_pacing::pace_sleep_blocking(char_gap);
                             }
                             MacOsTextSegment::Tab => {
+                                let char_gap = std::time::Duration::from_millis(4);
                                 let down =
                                     CGEvent::new_keyboard_event(Self::source()?, 0x30, true)
                                         .map_err(|_| {
@@ -835,6 +1066,7 @@ mod macos_input {
                                         })?;
                                 down.set_flags(CGEventFlags::CGEventFlagNull);
                                 down.post(CGEventTapLocation::HID);
+                                crate::input_pacing::pace_sleep_blocking(char_gap);
                                 let up =
                                     CGEvent::new_keyboard_event(Self::source()?, 0x30, false)
                                         .map_err(|_| {
@@ -844,22 +1076,35 @@ mod macos_input {
                                         })?;
                                 up.set_flags(CGEventFlags::CGEventFlagNull);
                                 up.post(CGEventTapLocation::HID);
+                                crate::input_pacing::pace_sleep_blocking(char_gap);
                             }
                             MacOsTextSegment::TextChunk(chunk) => {
-                                let down = CGEvent::new_keyboard_event(Self::source()?, 0, true)
-                                    .map_err(|_| {
-                                        RemoteEngineError::Other("CGEvent keyboard failed".into())
-                                    })?;
-                                down.set_string(&chunk);
-                                down.set_flags(CGEventFlags::CGEventFlagNull);
-                                down.post(CGEventTapLocation::HID);
-                                let up = CGEvent::new_keyboard_event(Self::source()?, 0, false)
-                                    .map_err(|_| {
-                                        RemoteEngineError::Other("CGEvent keyboard failed".into())
-                                    })?;
-                                up.set_string(&chunk);
-                                up.set_flags(CGEventFlags::CGEventFlagNull);
-                                up.post(CGEventTapLocation::HID);
+                                let char_gap = std::time::Duration::from_millis(4);
+                                let mut single_buf = [0u8; 4];
+                                for ch in chunk.chars() {
+                                    let s = ch.encode_utf8(&mut single_buf);
+                                    let (code, flags) = match macos_ascii_char_keycode(ch) {
+                                        Some((vk, true)) => (vk, CGEventFlags::CGEventFlagShift),
+                                        Some((vk, false)) => (vk, CGEventFlags::CGEventFlagNull),
+                                        None => (0u16, CGEventFlags::CGEventFlagNull),
+                                    };
+                                    let down = CGEvent::new_keyboard_event(Self::source()?, code, true)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other("CGEvent keyboard failed".into())
+                                        })?;
+                                    down.set_string(s);
+                                    down.set_flags(flags);
+                                    down.post(CGEventTapLocation::HID);
+                                    crate::input_pacing::pace_sleep_blocking(char_gap);
+                                    let up = CGEvent::new_keyboard_event(Self::source()?, code, false)
+                                        .map_err(|_| {
+                                            RemoteEngineError::Other("CGEvent keyboard failed".into())
+                                        })?;
+                                    up.set_string(s);
+                                    up.set_flags(flags);
+                                    up.post(CGEventTapLocation::HID);
+                                    crate::input_pacing::pace_sleep_blocking(char_gap);
+                                }
                             }
                         }
                     }
@@ -1378,6 +1623,43 @@ impl NativeInputEngine {
         #[cfg(target_os = "linux")]
         {
             linux_bg::execute_window_background(req)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!(
+                    "native background window input is not supported on {}",
+                    std::env::consts::OS
+                ),
+                Some("foreground"),
+            ))
+        }
+    }
+
+    /// Zero-sleep single-window human takeover input delivery (no primer sleeps, no blocking
+    /// FocusStealGuard settle, discrete MouseDown/MouseUp/MouseMove/Dragged/Scroll/Key events).
+    pub fn execute_window_background_human_fast(
+        &self,
+        req: &WindowHumanFastInputRequest,
+    ) -> Result<BackgroundInputOutcome, BackgroundRefusal> {
+        if let Some(res) = self.backend.execute_window_background_human_fast(req) {
+            return res;
+        }
+        if is_headless_test_env() {
+            return execute_headless_window_human_fast(req);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_bg::execute_window_background_human_fast(req)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_bg::execute_window_background_human_fast(req)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_bg::execute_window_background_human_fast(req)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {

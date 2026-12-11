@@ -10,6 +10,7 @@
 #import <Vision/Vision.h>
 #import <mach-o/dyld.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <libproc.h>
 #include <math.h>
 #include <pthread.h>
@@ -1369,7 +1370,31 @@ bool fabushi_ns_activate_pid(int32_t pid) {
         if (!app || app.terminated) {
             return false;
         }
-        return [app activateWithOptions:(NSApplicationActivationOptions)0] ? true : false;
+        // macOS 14+ cooperative activation: when Fabushi itself is frontmost, WindowServer
+        // silently ignores [app activateWithOptions:0] unless NSApp yields activation first.
+        if (pid != (int32_t)getpid()) {
+            if (@available(macOS 14.0, *)) {
+                if (NSApp != nil && [NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) {
+                    if ([NSThread isMainThread]) {
+                        [NSApp yieldActivationToApplication:app];
+                    } else {
+                        dispatch_semaphore_t yieldSem = dispatch_semaphore_create(0);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            @autoreleasepool {
+                                [NSApp yieldActivationToApplication:app];
+                            }
+                            dispatch_semaphore_signal(yieldSem);
+                        });
+                        dispatch_semaphore_wait(
+                            yieldSem,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC))
+                        );
+                    }
+                }
+            }
+        }
+        // NSApplicationActivateIgnoringOtherApps = (1ULL << 1); raw cast avoids deprecation warning.
+        return [app activateWithOptions:(NSApplicationActivationOptions)(1ULL << 1)] ? true : false;
     }
 }
 
@@ -1719,6 +1744,7 @@ API_AVAILABLE(macos(12.3))
 @interface FabushiSckWindowStreamSession : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     pthread_mutex_t _frameLock;
+    pthread_cond_t _frameCond;
     uint8_t *_latestBgra;
     size_t _latestLen;
     uint32_t _latestWidth;
@@ -1750,6 +1776,7 @@ API_AVAILABLE(macos(12.3))
     self = [super init];
     if (self) {
         pthread_mutex_init(&_frameLock, NULL);
+        pthread_cond_init(&_frameCond, NULL);
         _latestBgra = NULL;
         _latestLen = 0;
         _latestWidth = 0;
@@ -1771,12 +1798,15 @@ API_AVAILABLE(macos(12.3))
 
 - (void)dealloc {
     pthread_mutex_lock(&_frameLock);
+    _stopped = true;
     if (_latestBgra) {
         free(_latestBgra);
         _latestBgra = NULL;
     }
     _latestLen = 0;
+    pthread_cond_broadcast(&_frameCond);
     pthread_mutex_unlock(&_frameLock);
+    pthread_cond_destroy(&_frameCond);
     pthread_mutex_destroy(&_frameLock);
 }
 
@@ -1875,6 +1905,7 @@ API_AVAILABLE(macos(12.3))
     _latestSeq += 1;
     _latestTimestampMs = nowMs;
     _hasUnreadFrame = true;
+    pthread_cond_broadcast(&_frameCond);
     pthread_mutex_unlock(&_frameLock);
 }
 
@@ -1895,6 +1926,7 @@ API_AVAILABLE(macos(12.3))
         _lastErrorStatus = FABUSHI_SCK_ERROR;
         strlcpy(_lastErrorMsg, "SCStream stopped unexpectedly", sizeof(_lastErrorMsg));
     }
+    pthread_cond_broadcast(&_frameCond);
     pthread_mutex_unlock(&_frameLock);
 }
 
@@ -1973,7 +2005,7 @@ uint64_t fabushi_sck_window_stream_start(
                 return 0;
             }
 
-            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 30 ? 30 : target_fps);
+            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 60 ? 60 : target_fps);
             uint32_t clampedMaxDim = max_dimension == 0 ? 1280 : (max_dimension < 240 ? 240 : (max_dimension > 2560 ? 2560 : max_dimension));
 
             dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
@@ -2174,6 +2206,57 @@ uint64_t fabushi_sck_window_stream_start(
     }
 }
 
+bool fabushi_sck_window_stream_wait(
+    uint64_t handle_id,
+    uint64_t last_seen_seq,
+    uint32_t timeout_ms
+) {
+    if (handle_id == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        if (@available(macOS 12.3, *)) {
+            FabushiSckWindowStreamSession *session = nil;
+            pthread_mutex_lock(&g_window_streams_mutex);
+            if (g_window_streams) {
+                session = (FabushiSckWindowStreamSession *)g_window_streams[@(handle_id)];
+            }
+            pthread_mutex_unlock(&g_window_streams_mutex);
+
+            if (!session) {
+                return false;
+            }
+
+            uint32_t clamped_ms = timeout_ms < 1 ? 1 : (timeout_ms > 2000 ? 2000 : timeout_ms);
+            uint64_t deadline_ns = fabushi_monotonic_ns() + (uint64_t)clamped_ms * 1000000ULL;
+
+            pthread_mutex_lock(&session->_frameLock);
+            while (!session->_stopped &&
+                   !(session->_hasUnreadFrame && session->_latestSeq > last_seen_seq && session->_latestBgra != NULL)) {
+                uint64_t now_ns = fabushi_monotonic_ns();
+                if (now_ns >= deadline_ns) {
+                    break;
+                }
+                uint64_t rem_ns = deadline_ns - now_ns;
+                struct timespec rel;
+                rel.tv_sec = (time_t)(rem_ns / 1000000000ULL);
+                rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
+                int rc = pthread_cond_timedwait_relative_np(&session->_frameCond, &session->_frameLock, &rel);
+                if (rc == ETIMEDOUT || (rc != 0 && rc != EINTR)) {
+                    break;
+                }
+            }
+            bool ready = (!session->_stopped &&
+                          session->_hasUnreadFrame &&
+                          session->_latestSeq > last_seen_seq &&
+                          session->_latestBgra != NULL);
+            pthread_mutex_unlock(&session->_frameLock);
+            return ready;
+        }
+        return false;
+    }
+}
+
 FabushiSckStreamPollResultC fabushi_sck_window_stream_poll(
     uint64_t handle_id,
     uint64_t last_seen_seq,
@@ -2230,7 +2313,11 @@ FabushiSckStreamPollResultC fabushi_sck_window_stream_poll(
                 pthread_mutex_unlock(&session->_frameLock);
                 return out;
             }
-            if (!session->_hasUnreadFrame || session->_latestSeq == 0 || session->_latestSeq == last_seen_seq || !session->_latestBgra) {
+            if (!session->_hasUnreadFrame ||
+                session->_latestSeq == 0 ||
+                session->_latestSeq <= last_seen_seq ||
+                !session->_latestBgra ||
+                session->_latestLen == 0) {
                 out.status = FABUSHI_SCK_NO_NEW_FRAME;
                 out.seq = session->_latestSeq;
                 out.frame_hash = session->_latestHash;
@@ -2238,22 +2325,22 @@ FabushiSckStreamPollResultC fabushi_sck_window_stream_poll(
                 pthread_mutex_unlock(&session->_frameLock);
                 return out;
             }
+            // Move ownership of _latestBgra directly out under O(1) lock, eliminating
+            // a ~4MB malloc + memcpy per frame while _hasUnreadFrame = false prevents re-reads.
+            bgraCopy = session->_latestBgra;
             bgraLen = session->_latestLen;
             width = session->_latestWidth;
             height = session->_latestHeight;
             seq = session->_latestSeq;
             hash = session->_latestHash;
             tsMs = session->_latestTimestampMs;
-            bgraCopy = (uint8_t *)malloc(bgraLen);
-            if (bgraCopy) {
-                memcpy(bgraCopy, session->_latestBgra, bgraLen);
-                session->_hasUnreadFrame = false;
-            }
+            session->_latestBgra = NULL;
+            session->_latestLen = 0;
+            session->_hasUnreadFrame = false;
             pthread_mutex_unlock(&session->_frameLock);
 
-            if (!bgraCopy) {
-                out.status = FABUSHI_SCK_ERROR;
-                strlcpy(out.error_msg, "Out of memory copying SCStream frame", sizeof(out.error_msg));
+            if (!bgraCopy || bgraLen == 0) {
+                out.status = FABUSHI_SCK_NO_NEW_FRAME;
                 return out;
             }
 
@@ -2357,7 +2444,7 @@ bool fabushi_sck_window_stream_update_config(
                 return false;
             }
 
-            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 30 ? 30 : target_fps);
+            uint32_t clampedFps = target_fps < 1 ? 15 : (target_fps > 60 ? 60 : target_fps);
             uint32_t clampedMaxDim = max_dimension == 0 ? 1280 : (max_dimension < 240 ? 240 : (max_dimension > 2560 ? 2560 : max_dimension));
 
             size_t pixelW = session.basePixelWidth > 0 ? session.basePixelWidth : 1280;
@@ -2412,6 +2499,13 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
 
             pthread_mutex_lock(&session->_frameLock);
             session->_stopped = true;
+            if (session->_latestBgra) {
+                free(session->_latestBgra);
+                session->_latestBgra = NULL;
+            }
+            session->_latestLen = 0;
+            session->_hasUnreadFrame = false;
+            pthread_cond_broadcast(&session->_frameCond);
             pthread_mutex_unlock(&session->_frameLock);
 
             SCStream *stream = session.stream;
@@ -2430,7 +2524,143 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
 
 // ============================================================================
 // CUA 2.0 Native Click-Through Transparent Agent Cursor Overlay (AppKit)
+// + CoreGraphics Window Occlusion Visibility Gate
 // ============================================================================
+
+static int64_t g_cursor_overlay_window_number = 0;
+
+static const CGFloat kFabushiOverlayWidth = 168.0;
+static const CGFloat kFabushiOverlayHeight = 80.0;
+static const CGFloat kFabushiOverlayTipX = 28.0;
+static const CGFloat kFabushiOverlayTipY = 54.0;
+
+bool fabushi_is_point_visible_for_window(
+    uint32_t window_id,
+    double screen_x,
+    double screen_y
+) {
+    if (window_id == 0 || !isfinite(screen_x) || !isfinite(screen_y)) {
+        return false;
+    }
+    @autoreleasepool {
+        CFArrayRef windowList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!windowList) {
+            return false;
+        }
+        NSArray *windows = CFBridgingRelease(windowList);
+        int64_t overlayWinNum = __atomic_load_n(&g_cursor_overlay_window_number, __ATOMIC_RELAXED);
+        CGPoint pt = CGPointMake((CGFloat)screen_x, (CGFloat)screen_y);
+
+        for (NSDictionary *win in windows) {
+            NSNumber *winIdNum = win[(__bridge NSString *)kCGWindowNumber];
+            if (!winIdNum) {
+                continue;
+            }
+            int64_t curId = winIdNum.longLongValue;
+            if (curId <= 0 || (overlayWinNum > 0 && curId == overlayWinNum)) {
+                continue;
+            }
+
+            NSNumber *layerNum = win[(__bridge NSString *)kCGWindowLayer];
+            if (layerNum && layerNum.intValue != 0) {
+                continue;
+            }
+
+            NSNumber *alphaNum = win[(__bridge NSString *)kCGWindowAlpha];
+            if (alphaNum && alphaNum.doubleValue <= 0.05) {
+                continue;
+            }
+
+            NSDictionary *boundsDict = win[(__bridge NSString *)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (!boundsDict ||
+                !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (bounds.size.width <= 1.0 || bounds.size.height <= 1.0) {
+                continue;
+            }
+
+            if ((uint64_t)curId == (uint64_t)window_id) {
+                // Allow a small 16pt margin around target bounds for edge/titlebar coordinates.
+                CGRect expanded = CGRectInset(bounds, -16.0, -16.0);
+                return CGRectContainsPoint(expanded, pt) ? true : false;
+            }
+
+            // Another opaque normal-layer window (e.g. Fabushi main window) covers (screen_x, screen_y)
+            // in front of the target window.
+            if (CGRectContainsPoint(bounds, pt)) {
+                return false;
+            }
+        }
+
+        // Target window is not in the on-screen list (minimized, hidden, or on another macOS Space).
+        return false;
+    }
+}
+
+bool fabushi_is_point_covered_by_self_window(
+    double screen_x,
+    double screen_y
+) {
+    if (!isfinite(screen_x) || !isfinite(screen_y)) {
+        return false;
+    }
+    @autoreleasepool {
+        CFArrayRef windowList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!windowList) {
+            return false;
+        }
+        NSArray *windows = CFBridgingRelease(windowList);
+        int64_t overlayWinNum = __atomic_load_n(&g_cursor_overlay_window_number, __ATOMIC_RELAXED);
+        pid_t selfPid = getpid();
+        CGPoint pt = CGPointMake((CGFloat)screen_x, (CGFloat)screen_y);
+
+        for (NSDictionary *win in windows) {
+            NSNumber *winIdNum = win[(__bridge NSString *)kCGWindowNumber];
+            if (!winIdNum) {
+                continue;
+            }
+            int64_t curId = winIdNum.longLongValue;
+            if (curId <= 0 || (overlayWinNum > 0 && curId == overlayWinNum)) {
+                continue;
+            }
+
+            NSNumber *layerNum = win[(__bridge NSString *)kCGWindowLayer];
+            if (layerNum && layerNum.intValue != 0) {
+                continue;
+            }
+
+            NSNumber *alphaNum = win[(__bridge NSString *)kCGWindowAlpha];
+            if (alphaNum && alphaNum.doubleValue <= 0.05) {
+                continue;
+            }
+
+            NSDictionary *boundsDict = win[(__bridge NSString *)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (!boundsDict ||
+                !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (bounds.size.width <= 1.0 || bounds.size.height <= 1.0) {
+                continue;
+            }
+
+            if (CGRectContainsPoint(bounds, pt)) {
+                NSNumber *ownerPidNum = win[(__bridge NSString *)kCGWindowOwnerPID];
+                return (ownerPidNum && (pid_t)ownerPidNum.intValue == selfPid) ? true : false;
+            }
+        }
+
+        return false;
+    }
+}
 
 @interface FabushiCursorOverlayView : NSView
 @property (nonatomic, assign) uint32_t argbColor;
@@ -2456,70 +2686,115 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
     CGFloat b = ((CGFloat)(self.argbColor & 0xFF)) / 255.0;
     NSColor *accent = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
 
-    // Anchor pointer tip at (36, 92) in bottom-left AppKit coordinates inside 128x128 view.
-    NSPoint tip = NSMakePoint(36.0, 92.0);
+    // Anchor pointer tip at (28, 54) in bottom-left AppKit coordinates inside 168x80 view.
+    NSPoint tip = NSMakePoint(kFabushiOverlayTipX, kFabushiOverlayTipY);
 
-    // 1. Halo ring around the tip.
+    // 1. Subtle soft halo around the tip (11-14pt radius).
     if (self.showHalo) {
-        CGFloat haloRadius = (self.styleCode == 1) ? 24.0 : ((self.styleCode == 2) ? 20.0 : 16.0);
+        CGFloat haloRadius = (self.styleCode == 1) ? 14.0 : ((self.styleCode == 2) ? 12.5 : 11.0);
         NSRect haloRect = NSMakeRect(tip.x - haloRadius, tip.y - haloRadius, haloRadius * 2.0, haloRadius * 2.0);
         NSBezierPath *haloFill = [NSBezierPath bezierPathWithOvalInRect:haloRect];
-        [[accent colorWithAlphaComponent:0.18] setFill];
+        [[accent colorWithAlphaComponent:0.14] setFill];
         [haloFill fill];
-        [[accent colorWithAlphaComponent:0.55] setStroke];
-        haloFill.lineWidth = (self.styleCode == 1) ? 2.2 : 1.5;
+        [[accent colorWithAlphaComponent:0.46] setStroke];
+        haloFill.lineWidth = (self.styleCode == 1) ? 1.5 : 1.15;
         [haloFill stroke];
     }
 
     // 2. Expanding click ripple ring.
     if (self.rippleProgress > 0.0 && self.rippleProgress < 1.0) {
-        CGFloat radius = 8.0 + (CGFloat)self.rippleProgress * 26.0;
-        CGFloat alpha = (1.0 - (CGFloat)self.rippleProgress) * 0.85;
+        CGFloat radius = 6.0 + (CGFloat)self.rippleProgress * 16.0;
+        CGFloat alpha = (1.0 - (CGFloat)self.rippleProgress) * 0.82;
         NSRect rippleRect = NSMakeRect(tip.x - radius, tip.y - radius, radius * 2.0, radius * 2.0);
         NSBezierPath *ripple = [NSBezierPath bezierPathWithOvalInRect:rippleRect];
         [[accent colorWithAlphaComponent:alpha] setStroke];
-        ripple.lineWidth = 2.5;
+        ripple.lineWidth = 1.8;
         [ripple stroke];
     }
 
-    // 3. Vector Agent pointer arrow with crisp white outline.
+    // 3. Refined compact vector Agent pointer (~16pt tall) with subtle drop shadow & white outline.
     NSBezierPath *arrow = [NSBezierPath bezierPath];
     [arrow moveToPoint:tip];
-    [arrow lineToPoint:NSMakePoint(tip.x + 0.0, tip.y - 21.0)];
-    [arrow lineToPoint:NSMakePoint(tip.x + 5.5, tip.y - 16.0)];
-    [arrow lineToPoint:NSMakePoint(tip.x + 10.5, tip.y - 25.0)];
-    [arrow lineToPoint:NSMakePoint(tip.x + 13.8, tip.y - 23.3)];
-    [arrow lineToPoint:NSMakePoint(tip.x + 8.8, tip.y - 14.5)];
-    [arrow lineToPoint:NSMakePoint(tip.x + 15.5, tip.y - 14.2)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 0.0, tip.y - 13.5)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 3.6, tip.y - 10.4)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 6.8, tip.y - 16.0)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 9.0, tip.y - 14.9)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 5.8, tip.y - 9.4)];
+    [arrow lineToPoint:NSMakePoint(tip.x + 10.4, tip.y - 9.2)];
     [arrow closePath];
+    arrow.lineJoinStyle = NSLineJoinStyleRound;
 
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *arrowShadow = [[NSShadow alloc] init];
+    arrowShadow.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.28];
+    arrowShadow.shadowOffset = NSMakeSize(0.0, -1.0);
+    arrowShadow.shadowBlurRadius = 2.5;
+    [arrowShadow set];
     [accent setFill];
     [arrow fill];
+    [NSGraphicsContext restoreGraphicsState];
+
     [[NSColor whiteColor] setStroke];
-    arrow.lineWidth = 1.6;
+    arrow.lineWidth = 1.35;
     [arrow stroke];
 
-    // 4. Compact non-intrusive label pill next to the arrow.
+    // 4. Crisp single-line auto-sized capsule label pill (max 116pt, tail-truncated, never wraps).
     NSString *badge = self.labelText.length > 0 ? self.labelText : @"AI";
-    if (badge.length > 18) {
-        badge = [[badge substringToIndex:17] stringByAppendingString:@"…"];
+    if ([badge rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) {
+        badge = [[badge componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]
+            componentsJoinedByString:@" "];
     }
+    if (badge.length > 64) {
+        badge = [badge substringToIndex:64];
+    }
+
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineBreakMode = NSLineBreakByTruncatingTail;
+    para.alignment = NSTextAlignmentLeft;
+
+    NSFont *font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
     NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
+        NSFontAttributeName: font,
         NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSParagraphStyleAttributeName: para,
     };
+
     NSSize textSize = [badge sizeWithAttributes:attrs];
-    CGFloat pillW = fmin(textSize.width + 12.0, 82.0);
-    CGFloat pillH = 18.0;
-    NSRect pillRect = NSMakeRect(tip.x + 16.0, tip.y - 34.0, pillW, pillH);
-    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:6.0 yRadius:6.0];
+    CGFloat horizPad = 7.0;
+    CGFloat maxPillW = 116.0;
+    CGFloat pillW = fmax(24.0, fmin(ceil(textSize.width) + horizPad * 2.0, maxPillW));
+    CGFloat pillH = 17.0;
+    NSRect pillRect = NSMakeRect(tip.x + 14.0, tip.y - 29.0, pillW, pillH);
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect
+                                                         xRadius:(pillH * 0.5)
+                                                         yRadius:(pillH * 0.5)];
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *pillShadow = [[NSShadow alloc] init];
+    pillShadow.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.24];
+    pillShadow.shadowOffset = NSMakeSize(0.0, -1.0);
+    pillShadow.shadowBlurRadius = 2.5;
+    [pillShadow set];
     [[accent colorWithAlphaComponent:0.92] setFill];
     [pill fill];
-    [[[NSColor whiteColor] colorWithAlphaComponent:0.7] setStroke];
-    pill.lineWidth = 1.0;
+    [NSGraphicsContext restoreGraphicsState];
+
+    [[[NSColor whiteColor] colorWithAlphaComponent:0.55] setStroke];
+    pill.lineWidth = 0.75;
     [pill stroke];
-    [badge drawInRect:NSMakeRect(pillRect.origin.x + 6.0, pillRect.origin.y + 2.0, pillW - 10.0, pillH - 3.0)
-       withAttributes:attrs];
+
+    CGFloat lineH = ceil(textSize.height);
+    CGFloat textY = pillRect.origin.y + floor((pillH - lineH) * 0.5);
+    NSRect textRect = NSMakeRect(
+        pillRect.origin.x + horizPad,
+        textY,
+        fmax(1.0, pillW - horizPad * 2.0),
+        lineH
+    );
+    [badge drawWithRect:textRect
+                options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine)
+             attributes:attrs
+                context:nil];
 }
 
 @end
@@ -2528,7 +2803,16 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) FabushiCursorOverlayView *cursorView;
 @property (nonatomic, strong) NSTimer *rippleTimer;
+@property (nonatomic, strong) NSTimer *idleHideTimer;
 @property (nonatomic, assign) NSTimeInterval rippleStartUptime;
+@property (nonatomic, assign) BOOL hasRenderedOnce;
+@property (nonatomic, assign) uint32_t lastArgb;
+@property (nonatomic, assign) int32_t lastStyle;
+@property (nonatomic, assign) BOOL lastShowHalo;
+@property (nonatomic, copy) NSString *lastLabel;
+@property (nonatomic, assign) double lastRippleProgress;
+@property (nonatomic, assign) BOOL hasLastOrigin;
+@property (nonatomic, assign) NSPoint lastOrigin;
 @end
 
 @implementation FabushiCursorOverlayController
@@ -2546,7 +2830,7 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
     if (self.window) {
         return;
     }
-    NSRect frame = NSMakeRect(0.0, 0.0, 128.0, 128.0);
+    NSRect frame = NSMakeRect(0.0, 0.0, kFabushiOverlayWidth, kFabushiOverlayHeight);
     NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
                                                 styleMask:NSWindowStyleMaskBorderless
                                                   backing:NSBackingStoreBuffered
@@ -2565,9 +2849,16 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
         NSWindowCollectionBehaviorIgnoresCycle;
 
     FabushiCursorOverlayView *view = [[FabushiCursorOverlayView alloc] initWithFrame:frame];
+    view.wantsLayer = YES;
+    view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
     win.contentView = view;
     self.window = win;
     self.cursorView = view;
+
+    NSInteger winNum = win.windowNumber;
+    if (winNum > 0) {
+        __atomic_store_n(&g_cursor_overlay_window_number, (int64_t)winNum, __ATOMIC_RELAXED);
+    }
 }
 
 - (void)tickRipple:(NSTimer *)timer {
@@ -2576,12 +2867,20 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
     double progress = elapsed / 0.32;
     if (progress >= 1.0) {
         self.cursorView.rippleProgress = 0.0;
+        self.lastRippleProgress = 0.0;
         [self.rippleTimer invalidate];
         self.rippleTimer = nil;
     } else {
         self.cursorView.rippleProgress = progress;
+        self.lastRippleProgress = progress;
     }
     [self.cursorView setNeedsDisplay:YES];
+}
+
+- (void)onIdleHideTimer:(NSTimer *)timer {
+    (void)timer;
+    self.idleHideTimer = nil;
+    [self hideOverlay];
 }
 
 - (void)updateScreenX:(double)screenX
@@ -2596,22 +2895,40 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
         return;
     }
 
+    NSInteger winNum = self.window.windowNumber;
+    if (winNum > 0) {
+        __atomic_store_n(&g_cursor_overlay_window_number, (int64_t)winNum, __ATOMIC_RELAXED);
+    }
+
     NSScreen *primary = [[NSScreen screens] firstObject];
     CGFloat primaryH = primary ? primary.frame.size.height : 1080.0;
     CGFloat appkitY = primaryH - (CGFloat)screenY;
 
-    // Align pointer tip (36, 92) with Quartz (screenX, screenY).
-    NSPoint origin = NSMakePoint((CGFloat)screenX - 36.0, appkitY - 92.0);
-    [self.window setFrameOrigin:origin];
+    // Align pointer tip (kFabushiOverlayTipX, kFabushiOverlayTipY) with Quartz (screenX, screenY).
+    NSPoint origin = NSMakePoint(
+        round((CGFloat)screenX - kFabushiOverlayTipX),
+        round(appkitY - kFabushiOverlayTipY)
+    );
+    if (!self.hasLastOrigin || origin.x != self.lastOrigin.x || origin.y != self.lastOrigin.y) {
+        [self.window setFrameOrigin:origin];
+        self.lastOrigin = origin;
+        self.hasLastOrigin = YES;
+    }
 
-    self.cursorView.argbColor = argbColor;
-    self.cursorView.styleCode = styleCode;
-    self.cursorView.showHalo = showHalo;
-    self.cursorView.labelText = label ?: @"AI";
+    NSString *effectiveLabel = (label && label.length > 0) ? label : @"AI";
+    BOOL wasHidden = !self.window.isVisible;
+    BOOL labelEqual = (self.lastLabel == effectiveLabel) || [self.lastLabel isEqualToString:effectiveLabel];
+    BOOL visualChanged = !self.hasRenderedOnce
+        || wasHidden
+        || self.lastArgb != argbColor
+        || self.lastStyle != styleCode
+        || self.lastShowHalo != showHalo
+        || !labelEqual;
 
     if (triggerRipple) {
         self.rippleStartUptime = [[NSProcessInfo processInfo] systemUptime];
         self.cursorView.rippleProgress = 0.05;
+        visualChanged = YES;
         if (!self.rippleTimer) {
             self.rippleTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
                                                                 target:self
@@ -2619,22 +2936,62 @@ void fabushi_sck_window_stream_stop(uint64_t handle_id) {
                                                               userInfo:nil
                                                                repeats:YES];
         }
+    } else if (self.cursorView.rippleProgress != self.lastRippleProgress) {
+        visualChanged = YES;
     }
 
-    [self.cursorView setNeedsDisplay:YES];
-    // Non-activating orderFrontRegardless so the user's active window NEVER loses focus!
-    [self.window orderFrontRegardless];
+    // Only redraw the CoreAnimation layer when visual attributes/ripple change or transitioning
+    // from hidden to visible — pure coordinate moves only reposition the composited window!
+    if (visualChanged) {
+        self.cursorView.argbColor = argbColor;
+        self.cursorView.styleCode = styleCode;
+        self.cursorView.showHalo = showHalo;
+        self.cursorView.labelText = effectiveLabel;
+
+        self.lastArgb = argbColor;
+        self.lastStyle = styleCode;
+        self.lastShowHalo = showHalo;
+        self.lastLabel = effectiveLabel;
+        self.lastRippleProgress = self.cursorView.rippleProgress;
+        self.hasRenderedOnce = YES;
+
+        [self.cursorView setNeedsDisplay:YES];
+    }
+
+    // Non-activating orderFrontRegardless ONLY on hidden -> shown transition; never re-order on
+    // every coordinate update (repeated z-reordering causes visible WindowServer flicker).
+    if (wasHidden) {
+        [self.window orderFrontRegardless];
+    }
+
+    // Safety auto-hide after 3.0s of inactivity so a stale Agent cursor can never remain
+    // glued to the desktop after a turn finishes, fails, or switches back to chat.
+    if (self.idleHideTimer) {
+        [self.idleHideTimer invalidate];
+        self.idleHideTimer = nil;
+    }
+    self.idleHideTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                          target:self
+                                                        selector:@selector(onIdleHideTimer:)
+                                                        userInfo:nil
+                                                         repeats:NO];
 }
 
 - (void)hideOverlay {
+    if (self.idleHideTimer) {
+        [self.idleHideTimer invalidate];
+        self.idleHideTimer = nil;
+    }
     if (self.rippleTimer) {
         [self.rippleTimer invalidate];
         self.rippleTimer = nil;
     }
-    if (self.cursorView) {
+    if (self.cursorView && self.cursorView.rippleProgress != 0.0) {
         self.cursorView.rippleProgress = 0.0;
+        self.lastRippleProgress = 0.0;
+        [self.cursorView setNeedsDisplay:YES];
     }
-    if (self.window) {
+    if (self.window && self.window.isVisible) {
         [self.window orderOut:nil];
     }
 }
@@ -2657,21 +3014,23 @@ bool fabushi_cursor_overlay_update(
     if (NSApp == nil) {
         return false;
     }
-    NSString *label = (label_utf8 && label_utf8[0] != '\0')
-        ? [NSString stringWithUTF8String:label_utf8]
-        : @"AI";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            [[FabushiCursorOverlayController shared] updateScreenX:screen_x
-                                                           screenY:screen_y
-                                                         argbColor:argb_color
-                                                         styleCode:style_code
-                                                          showHalo:(show_halo ? YES : NO)
-                                                     triggerRipple:(trigger_ripple ? YES : NO)
-                                                             label:label];
-        }
-    });
-    return true;
+    @autoreleasepool {
+        NSString *label = (label_utf8 && label_utf8[0] != '\0')
+            ? [NSString stringWithUTF8String:label_utf8]
+            : @"AI";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [[FabushiCursorOverlayController shared] updateScreenX:screen_x
+                                                               screenY:screen_y
+                                                             argbColor:argb_color
+                                                             styleCode:style_code
+                                                              showHalo:(show_halo ? YES : NO)
+                                                         triggerRipple:(trigger_ripple ? YES : NO)
+                                                                 label:label];
+            }
+        });
+        return true;
+    }
 }
 
 void fabushi_cursor_overlay_hide(void) {

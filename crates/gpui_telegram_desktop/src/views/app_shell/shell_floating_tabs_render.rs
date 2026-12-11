@@ -14,6 +14,9 @@ use gpui::*;
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::app_shell::shell_bot_fusion::browser_compact_host_label;
+use crate::views::app_shell::shell_floating_cua::{
+    FloatingCuaConnectionStatus, should_render_in_app_cua_card,
+};
 use crate::views::app_shell::shell_floating_tabs::{
     FLOATING_WINDOW_COLLAPSED_H, FloatingTabContent, FloatingWindowResizeState, TabDragGhostView,
     TabDragPayload, TabDragSource,
@@ -50,6 +53,14 @@ impl AppShell {
 
         let mut elements = Vec::with_capacity(windows.len());
         for (idx, fw) in windows.into_iter().enumerate() {
+            // Single Active Surface invariant: when a CUA window is popped out into the OS System
+            // PiP window (`pip_open == true`), NEVER render a duplicate overlapping in-app card!
+            if let FloatingTabContent::ComputerWindowStream(ref cua_state) = fw.content {
+                if !should_render_in_app_cua_card(cua_state) {
+                    continue;
+                }
+            }
+
             let win_id = fw.id.clone();
             let win_id_focus = win_id.clone();
             let win_id_collapse = win_id.clone();
@@ -72,8 +83,6 @@ impl AppShell {
                 FloatingTabContent::SidePane(_) => String::new(),
                 FloatingTabContent::ComputerWindowStream(state) => state.source.subtitle(),
             };
-            let is_cua_stream =
-                matches!(fw.content, FloatingTabContent::ComputerWindowStream(_));
             let drag_payload = TabDragPayload {
                 source: TabDragSource::FloatingWindow {
                     window_id: win_id.clone(),
@@ -83,181 +92,207 @@ impl AppShell {
                 subtitle: subtitle.clone(),
                 badge: badge.clone(),
             };
-            let card_h = if fw.collapsed {
-                FLOATING_WINDOW_COLLAPSED_H
-            } else {
-                fw.height
-            };
-            let body_h = (fw.height - FLOATING_WINDOW_COLLAPSED_H).max(120.0);
 
-            let kind_icon: AnyElement = match &fw.content {
-                FloatingTabContent::MiniApp(_) => {
-                    tg_icon_rgba(IconName::HubAppStore, 13.0, ob.accent()).into_any_element()
-                }
-                FloatingTabContent::BrowserTab { .. } => {
-                    openbot_stage_icon(OpenBotStageIcon::Globe, 13.0, ob.text_primary())
-                        .into_any_element()
-                }
-                FloatingTabContent::CustomTab(tab) => {
-                    openbot_stage_icon(tab.kind.stage_icon(), 13.0, ob.text_primary())
-                        .into_any_element()
-                }
-                FloatingTabContent::SidePane(pane) => {
-                    tg_icon_rgba(pane.icon(), 13.0, ob.text_primary()).into_any_element()
-                }
+            let (header, header_h, card_border_col): (AnyElement, f32, Rgba) = match &fw.content {
                 FloatingTabContent::ComputerWindowStream(state) => {
-                    tg_icon_rgba(
-                        IconName::ComputerDesktop,
-                        13.0,
-                        rgb(state.source.badge_color_hex()).into(),
-                    )
-                    .into_any_element()
+                    let border_col = if matches!(
+                        state.status,
+                        FloatingCuaConnectionStatus::HumanCheckpoint { .. }
+                    ) {
+                        rgb(0xF59E0B)
+                    } else if state.is_interactive() {
+                        rgb(0x22C55E)
+                    } else if is_topmost {
+                        ob.accent()
+                    } else {
+                        ob.border_hairline()
+                    };
+                    let unified = self.render_floating_cua_unified_header(
+                        idx,
+                        &win_id,
+                        state,
+                        fw.collapsed,
+                        drag_payload,
+                        pal,
+                        &lang,
+                        cx,
+                    );
+                    (unified, 32.0, border_col)
                 }
-            };
+                _ => {
+                    let kind_icon: AnyElement = match &fw.content {
+                        FloatingTabContent::MiniApp(_) => {
+                            tg_icon_rgba(IconName::HubAppStore, 13.0, ob.accent())
+                                .into_any_element()
+                        }
+                        FloatingTabContent::BrowserTab { .. } => {
+                            openbot_stage_icon(OpenBotStageIcon::Globe, 13.0, ob.text_primary())
+                                .into_any_element()
+                        }
+                        FloatingTabContent::CustomTab(tab) => {
+                            openbot_stage_icon(tab.kind.stage_icon(), 13.0, ob.text_primary())
+                                .into_any_element()
+                        }
+                        FloatingTabContent::SidePane(pane) => {
+                            tg_icon_rgba(pane.icon(), 13.0, ob.text_primary()).into_any_element()
+                        }
+                        FloatingTabContent::ComputerWindowStream(_) => unreachable!(),
+                    };
 
-            let header = div()
-                .id(("chat-floating-win-hdr", idx))
-                .h(px(FLOATING_WINDOW_COLLAPSED_H))
-                .w_full()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .bg(ob.bg_surface())
-                .border_b_1()
-                .border_color(ob.border_hairline())
-                .cursor_grab()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                    cx.new(|_| TabDragGhostView::from_payload(payload))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(kind_icon)
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_primary())
-                                .child(title),
-                        )
-                        .when(is_bot_chat, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0x22C55E22))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0x4ADE80))
-                                    .child(tr_str(&lang, "Bot 可见", "Bot Aware")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
+                    let generic_header = div()
+                        .id(("chat-floating-win-hdr", idx))
+                        .h(px(FLOATING_WINDOW_COLLAPSED_H))
+                        .w_full()
                         .flex_shrink_0()
+                        .px(px(10.0))
+                        .bg(ob.bg_surface())
+                        .border_b_1()
+                        .border_color(ob.border_hairline())
+                        .cursor_grab()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .id(("chat-floating-win-collapse", idx))
-                                .cursor_pointer()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.bg_control_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .text_color(ob.text_muted())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.floating_tabs.toggle_collapsed(&win_id_collapse);
-                                        if this
-                                            .floating_tabs
-                                            .windows
-                                            .iter()
-                                            .any(|w| w.id == win_id_collapse && w.collapsed)
-                                        {
-                                            this.hide_floating_window_native_view(
-                                                &win_id_collapse,
-                                                cx,
-                                            );
-                                        }
-                                        this.persist_workspace_tab_session_now(cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if fw.collapsed { "▢" } else { "—" }),
-                        )
-                        .when(!is_cua_stream, |row| {
-                            row.child(
-                                div()
-                                    .id(("chat-floating-win-dock", idx))
-                                    .cursor_pointer()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(ob.bg_control_hover()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.dock_floating_window_to_side_panel(
-                                                &win_id_dock,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(openbot_stage_icon(
-                                        OpenBotStageIcon::PanelRight,
-                                        12.0,
-                                        ob.text_muted(),
-                                    )),
-                            )
+                        .justify_between()
+                        .gap(px(6.0))
+                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                            cx.new(|_| TabDragGhostView::from_payload(payload))
                         })
                         .child(
                             div()
-                                .id(("chat-floating-win-close", idx))
-                                .cursor_pointer()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(rgba(0xEF444433)))
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_floating_window(&win_id_close, cx);
-                                    }),
+                                .gap(px(6.0))
+                                .child(kind_icon)
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(title),
                                 )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    11.0,
-                                    ob.text_muted(),
-                                )),
-                        ),
-                );
+                                .when(is_bot_chat, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgba(0x22C55E22))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x4ADE80))
+                                            .child(tr_str(&lang, "Bot 可见", "Bot Aware")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .id(("chat-floating-win-collapse", idx))
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(ob.bg_control_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_muted())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.floating_tabs
+                                                    .toggle_collapsed(&win_id_collapse);
+                                                if this
+                                                    .floating_tabs
+                                                    .windows
+                                                    .iter()
+                                                    .any(|w| w.id == win_id_collapse && w.collapsed)
+                                                {
+                                                    this.hide_floating_window_native_view(
+                                                        &win_id_collapse,
+                                                        cx,
+                                                    );
+                                                }
+                                                this.persist_workspace_tab_session_now(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if fw.collapsed { "▢" } else { "—" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("chat-floating-win-dock", idx))
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(ob.bg_control_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.dock_floating_window_to_side_panel(
+                                                    &win_id_dock,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::PanelRight,
+                                            12.0,
+                                            ob.text_muted(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("chat-floating-win-close", idx))
+                                        .cursor_pointer()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(rgba(0xEF444433)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_floating_window(&win_id_close, cx);
+                                            }),
+                                        )
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::Close,
+                                            11.0,
+                                            ob.text_muted(),
+                                        )),
+                                ),
+                        )
+                        .into_any_element();
+                    let border_col = if is_topmost {
+                        ob.accent()
+                    } else {
+                        ob.border_hairline()
+                    };
+                    (generic_header, FLOATING_WINDOW_COLLAPSED_H, border_col)
+                }
+            };
+
+            let card_h = if fw.collapsed { header_h } else { fw.height };
+            let body_h = (fw.height - header_h).max(120.0);
 
             let win_rect = chat_col_rect.map(|c| {
                 crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
@@ -298,11 +333,7 @@ impl AppShell {
                 .rounded(px(12.0))
                 .bg(ob.bg_canvas())
                 .border_1()
-                .border_color(if is_topmost {
-                    ob.accent()
-                } else {
-                    ob.border_hairline()
-                })
+                .border_color(card_border_col)
                 .shadow_lg()
                 .overflow_hidden()
                 .flex()
